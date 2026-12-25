@@ -1,4 +1,4 @@
-# AI 娘化 3D 角斗场 · AI Girls 3D Arena (v0.1 初版)
+# AI 拟人乱斗 · AI 咒术回战 (`ai-kaisen`)
 
 基于 **Godot 4.4.1** 与 **Blender 4.5.9 LTS** 自动化管线制作的 **原生桌面 3D 格斗小游戏**（100% 离线可玩，支持**局域网 ENet 联机**）。
 

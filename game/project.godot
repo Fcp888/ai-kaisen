@@ -10,8 +10,8 @@ config_version=5
 
 [application]
 
-config/name="AI娘化3D角斗场"
-config/description="大圆形3D角斗场 · DeepSeek/Claude/ChatGPT/Gemini 娘化体术与大招对决 · 支持局域网联机"
+config/name="AI拟人乱斗 · AI咒术回战"
+config/description="AI拟人乱斗（AI咒术回战）· 1:30大圆形角斗场 · DeepSeek/Claude/ChatGPT/Gemini 领域与大招对决 · 支持局域网联机"
 run/main_scene="res://scenes/MainMenu.tscn"
 config/features=PackedStringArray("4.4", "Forward Plus")
 config/icon="res://icon.svg"

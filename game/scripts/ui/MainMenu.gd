@@ -131,7 +131,7 @@ func _build_ui() -> void:
 	mg.add_child(vb)
 
 	var title := Label.new()
-	title.text = "AI 娘化 3D 角斗场"
+	title.text = "AI 拟人乱斗 · AI 咒术回战"
 	title.add_theme_font_size_override("font_size", 36)
 	title.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
 	vb.add_child(title)
