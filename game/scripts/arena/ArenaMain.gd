@@ -1,0 +1,436 @@
+extends Node3D
+class_name ArenaMain
+## 主战斗场景：1:30 大圆形角斗场 + 双方角色 + 电影感镜头 + 全套特效/星雨/领域/局域网结算
+
+var arena_builder: ArenaBuilder = null
+var domain_overlay: DomainOverlay = null
+var p1: FighterController = null
+var p2: FighterController = null
+var p2_ai: FighterAI = null
+var camera: Camera3D = null
+var hud: HUD = null
+
+var shake_amount: float = 0.0
+var hitstop_timer: float = 0.0
+var match_state: String = "intro"  # intro, fighting, over
+var intro_timer: float = 1.6
+var match_time: float = 0.0
+var fx_particles: Array[Dictionary] = []
+var shockwaves: Array[Dictionary] = []
+var slash_arcs: Array[Dictionary] = []
+var afterimages: Array[Dictionary] = []
+var dmg_labels: Array[Dictionary] = []
+var rain_timers: Array[Dictionary] = []
+
+var cam_current_pos: Vector3 = Vector3(0, 5.5, 11.5)
+var cam_current_look: Vector3 = Vector3(0, 1.4, 0)
+var cam_user_yaw: float = 0.0
+var cam_user_pitch: float = -0.22
+var mouse_captured: bool = false
+
+func _ready() -> void:
+	Projectile.preload_props()
+	arena_builder = ArenaBuilder.new()
+	add_child(arena_builder)
+
+	domain_overlay = DomainOverlay.new()
+	domain_overlay.arena_ref = arena_builder
+	add_child(domain_overlay)
+
+	camera = Camera3D.new()
+	camera.fov = 60.0
+	camera.far = 220.0
+	add_child(camera)
+
+	_spawn_fighters()
+
+	hud = HUD.new()
+	add_child(hud)
+	hud.bind_fighters(p1, p2)
+	hud.rematch_pressed.connect(_on_rematch)
+	hud.menu_pressed.connect(_on_back_to_menu)
+	hud.show_banner("READY!", Color(0.35, 0.88, 1.0), 1.0)
+	AudioManager.play("buff", -2.0)
+
+	# 仅非局域网或本机操作时允许右键拖拽转动视角（无需强锁鼠标，操作更友好）
+	NetworkManager.peer_disconnected_game.connect(_on_peer_left)
+
+func _spawn_fighters() -> void:
+	var is_lan := NetworkManager.is_lan_active()
+	var local_is_p1 := (not is_lan) or NetworkManager.is_hosting
+	var p1_id := GameState.local_char_id if local_is_p1 else GameState.remote_char_id
+	var p2_id := GameState.remote_char_id if local_is_p1 else GameState.local_char_id
+
+	p1 = FighterController.new()
+	p1.name = "Fighter_P1"
+	p1.position = Vector3(-6.5, 0.1, 0.0)
+	p1.rotation.y = -PI * 0.5
+	add_child(p1)
+	p1.setup_fighter(p1_id, 0, local_is_p1, false, self)
+
+	p2 = FighterController.new()
+	p2.name = "Fighter_P2"
+	p2.position = Vector3(6.5, 0.1, 0.0)
+	p2.rotation.y = PI * 0.5
+	add_child(p2)
+	var p2_is_ai := (GameState.mode == GameState.GameMode.VS_AI) or (GameState.mode == GameState.GameMode.TRAINING)
+	p2.setup_fighter(p2_id, 1, not local_is_p1, p2_is_ai, self)
+
+	p1.opponent = p2
+	p2.opponent = p1
+	p1.defeated.connect(_on_fighter_defeated)
+	p2.defeated.connect(_on_fighter_defeated)
+
+	if p2_is_ai:
+		p2_ai = FighterAI.new()
+		add_child(p2_ai)
+		p2_ai.setup(p2, 0 if GameState.mode == GameState.GameMode.TRAINING else GameState.ai_difficulty)
+		if GameState.mode == GameState.GameMode.TRAINING:
+			# 训练场木桩不乱抢风头，但仍会轻微走位供你测试打击感
+			p2_ai.set_physics_process(false)
+
+	# 若是局域网客户端，把相机切到自己操作的角色 p2
+	var me := get_local_fighter()
+	var foe := me.opponent
+	if me and foe:
+		var back := (me.global_position - foe.global_position).normalized()
+		cam_current_pos = me.global_position + back * 8.6 + Vector3(0, 4.2, 0)
+		cam_current_look = foe.global_position + Vector3(0, 1.3, 0)
+
+func get_local_fighter() -> FighterController:
+	if p1 and p1.is_local_player:
+		return p1
+	return p2
+
+func get_fighters() -> Array:
+	return [p1, p2]
+
+func is_match_running() -> bool:
+	return match_state == "fighting"
+
+func get_cam_basis() -> Basis:
+	return camera.global_transform.basis
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventMouseMotion and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
+		cam_user_yaw -= event.relative.x * 0.0055
+		cam_user_pitch = clampf(cam_user_pitch - event.relative.y * 0.004, -0.55, 0.25)
+	if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+		_on_back_to_menu()
+
+func _process(delta: float) -> void:
+	if hitstop_timer > 0.0:
+		hitstop_timer -= delta
+		Engine.time_scale = 0.08
+		if hitstop_timer <= 0.0:
+			Engine.time_scale = 1.0
+	else:
+		Engine.time_scale = 1.0
+
+	if match_state == "intro":
+		intro_timer -= delta
+		if intro_timer <= 0.0:
+			match_state = "fighting"
+			hud.show_banner("FIGHT!", Color(1.0, 0.86, 0.25), 0.9)
+	elif match_state == "fighting":
+		match_time += delta
+		hud.update_timer(match_time)
+
+	_update_camera(delta)
+	_update_fx(delta)
+	_update_rain(delta)
+
+	# 训练场木桩血量低于 20% 自动回满，方便无限测试技能！
+	if GameState.mode == GameState.GameMode.TRAINING and p2 and p2.hp < p2.max_hp * 0.2:
+		p2.hp = p2.max_hp
+		p2.is_dead = false
+		p2.hp_changed.emit(p2.hp, p2.max_hp)
+
+func _update_camera(delta: float) -> void:
+	var me := get_local_fighter()
+	if me == null or not is_instance_valid(me):
+		return
+	var foe := me.opponent
+	var desired_pos := Vector3.ZERO
+	var desired_look := me.global_position + Vector3(0, 1.4, 0)
+
+	if foe != null and is_instance_valid(foe) and me.lock_on:
+		var to_foe := foe.global_position - me.global_position
+		var dist := maxf(to_foe.length(), 1.0)
+		var back := Vector3(-to_foe.x, 0, -to_foe.z).normalized()
+		if back.length_squared() < 0.01:
+			back = Vector3(0, 0, 1)
+		# 略带右侧过肩偏移，清晰看到自己人物 + 远端巨型技能与大圆形角斗场！
+		var right := back.cross(Vector3.UP).normalized()
+		var cam_dist := clampf(6.8 + dist * 0.16, 6.8, 12.2)
+		var cam_h := clampf(3.3 + dist * 0.08, 3.3, 5.8)
+		if domain_overlay and domain_overlay.is_active:
+			cam_dist += 2.6
+			cam_h += 1.4
+		desired_pos = me.global_position + back * cam_dist + right * 1.15 + Vector3(0, cam_h, 0)
+		desired_look = me.global_position.lerp(foe.global_position, 0.56) + Vector3(0, 1.35, 0)
+	else:
+		var yaw := me.rotation.y + cam_user_yaw
+		var off := Vector3(sin(yaw) * 8.5, 4.0 - cam_user_pitch * 4.0, cos(yaw) * 8.5)
+		desired_pos = me.global_position + off
+
+	# 防止穿出角斗场外墙
+	var max_cam_r := GameState.ARENA_RADIUS + 1.8
+	var cf := Vector2(desired_pos.x, desired_pos.z)
+	if cf.length() > max_cam_r:
+		cf = cf.normalized() * max_cam_r
+		desired_pos.x = cf.x
+		desired_pos.z = cf.y
+
+	cam_current_pos = cam_current_pos.lerp(desired_pos, minf(1.0, delta * 7.5))
+	cam_current_look = cam_current_look.lerp(desired_look, minf(1.0, delta * 9.5))
+
+	var shake_off := Vector3.ZERO
+	if shake_amount > 0.001:
+		shake_off = Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1)) * shake_amount
+		shake_amount = maxf(0.0, shake_amount - delta * 2.2)
+
+	camera.global_position = cam_current_pos + shake_off
+	camera.look_at(cam_current_look + shake_off * 0.35, Vector3.UP)
+
+# ====================== 技能与特效工厂 ======================
+func spawn_projectile(params: Dictionary) -> Projectile:
+	var p := Projectile.new()
+	add_child(p)
+	p.setup(params)
+	return p
+
+func activate_domain(caster: FighterController, center: Vector3) -> void:
+	domain_overlay.activate(caster, center, 5.5)
+	hud.show_banner("领域展开 · 算力碾压！", Color(0.50, 0.90, 1.0), 1.8)
+	add_screen_shake(0.55)
+	spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.55, 0.92, 1.0), 22.0)
+
+func apply_domain_tick(caster: Node, dmg: float, overload_dur: float) -> void:
+	for f in get_fighters():
+		if f == caster or f == null or not is_instance_valid(f) or f.is_dead:
+			continue
+		f.apply_overload(overload_dur)
+		f.take_hit(dmg, Vector3(0, 0.5, 0), false, caster, 0.0)
+		spawn_fx_burst(f.global_position + Vector3(0, 1.2, 0), Color(0.48, 0.88, 1.0), 6, 0.32, 0.4)
+
+func apply_domain_collapse(caster: Node, dmg: float) -> void:
+	hud.show_banner("白洞坍缩！", Color(1.0, 1.0, 1.0), 0.9)
+	add_screen_shake(0.85)
+	spawn_shockwave(domain_overlay.center_pos + Vector3(0, 0.4, 0), Color(0.90, 0.96, 1.0), 25.0)
+	for f in get_fighters():
+		if f == caster or f == null or not is_instance_valid(f) or f.is_dead:
+			continue
+		var push: Vector3 = (f.global_position - domain_overlay.center_pos).normalized() * 16.0 + Vector3(0, 9.0, 0)
+		f.take_hit(dmg, push, true, caster, 0.0)
+
+func spawn_star_rain(caster: FighterController, target_pos: Vector3, count: int, dmg: float) -> void:
+	for i in range(count):
+		rain_timers.append({
+			"delay": i * 0.11,
+			"caster": caster,
+			"pos": target_pos + Vector3(randf_range(-5.5, 5.5), 14.0 + randf_range(0, 4.0), randf_range(-5.5, 5.5)),
+			"dmg": dmg,
+			"type": "gemini_star",
+		})
+
+func spawn_gemini_supernova(caster: FighterController, aim: Vector3, count: int, dmg: float) -> void:
+	hud.show_banner("超新星 · 紫星风暴！", Color(0.82, 0.46, 1.0), 1.3)
+	var right := aim.cross(Vector3.UP).normalized()
+	if right.length_squared() < 0.01: right = Vector3.RIGHT
+	for i in range(count):
+		var arc_ang := lerpf(-1.15, 1.15, float(i) / maxf(float(count - 1), 1.0))
+		var ring_off := right * sin(arc_ang) * 3.8 + Vector3.UP * (1.2 + cos(arc_ang) * 2.1 + (i % 3) * 0.55)
+		var start_p := caster.global_position + ring_off + aim * 1.6
+		var spread := right * sin(arc_ang) * 0.22 + Vector3.UP * randf_range(-0.08, 0.14)
+		var d: Vector3 = (aim + spread).normalized()
+		rain_timers.append({
+			"delay": (i / 6) * 0.12 + randf_range(0.0, 0.04),
+			"caster": caster,
+			"pos": start_p,
+			"dir": d,
+			"dmg": dmg,
+			"type": "gemini_super_star" if i % 3 == 0 else "gemini_star",
+			"speed": randf_range(17.5, 23.0),
+		})
+
+func _update_rain(delta: float) -> void:
+	for i in range(rain_timers.size() - 1, -1, -1):
+		var r := rain_timers[i]
+		r["delay"] = float(r["delay"]) - delta
+		if float(r["delay"]) <= 0.0:
+			var caster: FighterController = r["caster"]
+			if is_instance_valid(caster):
+				if r.has("dir"):
+					spawn_projectile({
+						"type": r["type"], "owner": caster, "arena": self,
+						"pos": r["pos"], "dir": r["dir"], "speed": r["speed"],
+						"damage": r["dmg"], "radius": 1.1 if r["type"] == "gemini_super_star" else 0.72,
+						"life": 2.4, "knockback": 7.5, "knockup": 2.5, "pierce": false,
+						"color": Color(0.76, 0.40, 1.0), "homing_target": caster.opponent, "homing_strength": 3.4,
+					})
+				else:
+					spawn_projectile({
+						"type": r["type"], "owner": caster, "arena": self,
+						"pos": r["pos"], "dir": Vector3(randf_range(-0.15, 0.15), -1.0, randf_range(-0.15, 0.15)).normalized(),
+						"speed": 26.0, "damage": r["dmg"], "radius": 0.95,
+						"life": 1.4, "knockback": 4.0, "knockup": 2.0, "pierce": false,
+						"color": Color(0.84, 0.45, 1.0),
+					})
+			rain_timers.remove_at(i)
+
+func get_incoming_threat(target: FighterController) -> Vector3:
+	for child in get_children():
+		if child is Projectile and child.owner_fighter != target:
+			var d: float = child.global_position.distance_to(target.global_position)
+			if d < 10.5 and child.direction.dot((target.global_position - child.global_position).normalized()) > 0.65:
+				return child.direction.cross(Vector3.UP).normalized() * (1.0 if randf() > 0.5 else -1.0)
+	return Vector3.ZERO
+
+func spawn_fx_burst(pos: Vector3, color: Color, count: int, size_s: float = 0.35, life: float = 0.45) -> void:
+	for i in range(count):
+		var m := MeshInstance3D.new()
+		var sp := SphereMesh.new()
+		sp.radius = size_s * randf_range(0.5, 1.1)
+		sp.height = sp.radius * 2.0
+		sp.radial_segments = 6; sp.rings = 4
+		var mat := StandardMaterial3D.new()
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.albedo_color = color
+		m.mesh = sp; m.material_override = mat
+		m.position = pos
+		add_child(m)
+		fx_particles.append({
+			"node": m, "mat": mat,
+			"vel": Vector3(randf_range(-7.5, 7.5), randf_range(1.5, 8.5), randf_range(-7.5, 7.5)),
+			"life": life * randf_range(0.7, 1.25), "max_life": life,
+		})
+
+func spawn_shockwave(pos: Vector3, color: Color, max_r: float) -> void:
+	var m := MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = 0.72; tm.outer_radius = 1.0
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(color.r, color.g, color.b, 0.9)
+	m.mesh = tm; m.material_override = mat
+	m.position = pos
+	m.scale = Vector3(0.4, 0.25, 0.4)
+	add_child(m)
+	shockwaves.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.42, "max_r": max_r})
+
+func spawn_slash_arc(pos: Vector3, yaw: float, color: Color, heavy: bool) -> void:
+	var m := MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = 1.15 if heavy else 0.75
+	tm.outer_radius = 1.55 if heavy else 0.98
+	tm.rings = 32; tm.ring_segments = 6
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(color.r, color.g, color.b, 0.88)
+	m.mesh = tm; m.material_override = mat
+	m.position = pos
+	m.rotation = Vector3(randf_range(-0.3, 0.3), yaw, 0.35 if heavy else -0.25)
+	m.scale = Vector3(1.0, 0.14, 1.0)
+	add_child(m)
+	slash_arcs.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.20})
+
+func spawn_afterimage(f: FighterController, color: Color) -> void:
+	var m := MeshInstance3D.new()
+	var cap := CapsuleMesh.new(); cap.radius = 0.42; cap.height = 1.68
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(color.r, color.g, color.b, 0.42)
+	m.mesh = cap; m.material_override = mat
+	m.position = f.global_position + Vector3(0, 0.86, 0)
+	add_child(m)
+	afterimages.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.26})
+
+func spawn_damage_text(pos: Vector3, amount: int, heavy: bool, is_ban: bool) -> void:
+	var lb := Label3D.new()
+	lb.text = ("封禁! -" if is_ban else "-") + str(amount)
+	lb.font_size = 72 if (heavy or is_ban) else 48
+	lb.outline_size = 14
+	lb.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	lb.modulate = Color(1.0, 0.22, 0.26) if is_ban else (Color(1.0, 0.88, 0.22) if heavy else Color(1.0, 1.0, 1.0))
+	lb.position = pos + Vector3(randf_range(-0.4, 0.4), 0, randf_range(-0.4, 0.4))
+	add_child(lb)
+	dmg_labels.append({"node": lb, "age": 0.0, "dur": 0.78})
+
+func add_screen_shake(v: float) -> void:
+	shake_amount = maxf(shake_amount, v)
+
+func trigger_hitstop(dur: float) -> void:
+	hitstop_timer = maxf(hitstop_timer, dur)
+
+func _update_fx(delta: float) -> void:
+	for i in range(fx_particles.size() - 1, -1, -1):
+		var p := fx_particles[i]
+		p["life"] = float(p["life"]) - delta
+		var m: MeshInstance3D = p["node"]
+		if float(p["life"]) <= 0.0:
+			m.queue_free(); fx_particles.remove_at(i); continue
+		var v: Vector3 = p["vel"]; v.y -= 14.0 * delta; p["vel"] = v
+		m.position += v * delta
+		var t := float(p["life"]) / float(p["max_life"])
+		m.scale = Vector3.ONE * t
+		p["mat"].albedo_color.a = t
+	for i in range(shockwaves.size() - 1, -1, -1):
+		var s := shockwaves[i]
+		s["age"] = float(s["age"]) + delta
+		var t := float(s["age"]) / float(s["dur"])
+		var m: MeshInstance3D = s["node"]
+		if t >= 1.0: m.queue_free(); shockwaves.remove_at(i); continue
+		var r := lerpf(0.6, float(s["max_r"]), 1.0 - pow(1.0 - t, 3.0))
+		m.scale = Vector3(r, 0.25, r)
+		s["mat"].albedo_color.a = (1.0 - t) * 0.9
+	for i in range(slash_arcs.size() - 1, -1, -1):
+		var a := slash_arcs[i]
+		a["age"] = float(a["age"]) + delta
+		var t := float(a["age"]) / float(a["dur"])
+		var m: MeshInstance3D = a["node"]
+		if t >= 1.0: m.queue_free(); slash_arcs.remove_at(i); continue
+		m.scale = Vector3(1.0 + t * 0.85, 0.14, 1.0 + t * 0.85)
+		a["mat"].albedo_color.a = (1.0 - t) * 0.9
+	for i in range(afterimages.size() - 1, -1, -1):
+		var af := afterimages[i]
+		af["age"] = float(af["age"]) + delta
+		var t := float(af["age"]) / float(af["dur"])
+		if t >= 1.0: af["node"].queue_free(); afterimages.remove_at(i); continue
+		af["mat"].albedo_color.a = (1.0 - t) * 0.42
+	for i in range(dmg_labels.size() - 1, -1, -1):
+		var d := dmg_labels[i]
+		d["age"] = float(d["age"]) + delta
+		var t := float(d["age"]) / float(d["dur"])
+		var lb: Label3D = d["node"]
+		if t >= 1.0: lb.queue_free(); dmg_labels.remove_at(i); continue
+		lb.position.y += delta * 2.2
+		lb.modulate.a = 1.0 - t
+
+func _on_fighter_defeated(loser: FighterController) -> void:
+	if match_state == "over":
+		return
+	match_state = "over"
+	var winner := p2 if loser == p1 else p1
+	winner.play_victory()
+	var me := get_local_fighter()
+	var win_text := "VICTORY!" if winner == me else "K.O. — 败北"
+	hud.show_result(win_text, GameState.get_char(winner.char_id)["name"] + " 获胜！")
+
+func _on_peer_left(_id: int) -> void:
+	hud.show_result("对手已断开连接", "点击返回大厅重新建房或单人开打")
+	match_state = "over"
+
+func _on_rematch() -> void:
+	if NetworkManager.is_lan_active() and NetworkManager.is_hosting:
+		NetworkManager.host_start_match()
+	get_tree().reload_current_scene()
+
+func _on_back_to_menu() -> void:
+	NetworkManager.close_connection()
+	Engine.time_scale = 1.0
+	get_tree().change_scene_to_file("res://scenes/MainMenu.tscn")

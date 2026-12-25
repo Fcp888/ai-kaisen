@@ -1,0 +1,35 @@
+# 第三方便携软件与下载缓存（体积大，不上传仓库）
+tools/godot/
+tools/blender/
+tools/downloads/
+tools/animations/
+*.parts/
+
+# 原始角色压缩包与解压大文件（>160MB）
+assets/raw_zips/
+assets/extracted/
+
+# Godot 编辑器缓存与自动生成文件
+game/.godot/
+game/**/*.import
+build/
+
+# Godot 无头/GPU 导入时自动从 GLB 解出的冗余贴图（贴图已内嵌在 .glb 中）
+game/assets/models/*_BaseColor.png
+game/assets/models/*_UpperLid.png
+game/assets/models/*_Quad_Patch.png
+game/assets/props/fengjin_stamp_fengjin_stripe.png
+game/assets/props/gemini_star_gemini_star_grad.png
+game/assets/props/giant_whale_whale_base.png
+game/assets/props/giant_whale_whale_emit.png
+
+# 历史临时 QA 截图与日志（正式精选 6 张截图已整理至 docs/screenshots/）
+assets/qa/
+*.log
+*.err
+*.tmp
+
+# 早期 Web 方案临时文件（已切换为原生 Godot 4 工程）
+vendor/
+public/js/
+public/css/
