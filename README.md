@@ -53,6 +53,9 @@
 - `assets/ATTRIBUTION.md` & `assets/LICENSE_CC_BY_4.0.txt`：角色开源署名与许可
 
 ## 致谢与许可
-- 4 位 3D 角色基础资产来自 [`ningfangtianwai-pixel/ai-girls-3d`](https://github.com/ningfangtianwai-pixel/ai-girls-3d)（CC BY 4.0，已附完整署名与许可文本）。
-- 动作库参考：[`Kinemiq/free-game-animations`](https://github.com/Kinemiq/free-game-animations)（CC0 1.0）。
-- 引擎：Godot 4.4.1（MIT）；建模烘焙：Blender 4.5.9 LTS（GPL）。
+- **本项目原创代码与脚本**：采用 [MIT License](LICENSE)。
+- **3D 角色模型**（`whale-adult`、`claude-adult`、`chatgpt-adult`、`gemini`）：**Manny / [ningfangtianwai-pixel](https://github.com/ningfangtianwai-pixel)**，[AI Girls 3D](https://github.com/ningfangtianwai-pixel/ai-girls-3d)（[CC BY 4.0](assets/LICENSE_CC_BY_4.0.txt)）。本项目进行了减面优化、归一化身高、重绑骨骼与平滑权重及烘焙动作等修改。
+- **完整署名与修改说明**：见 [ATTRIBUTION.md](ATTRIBUTION.md) 与上游原文件 [assets/ATTRIBUTION.md](assets/ATTRIBUTION.md)。
+- **动作库参考**：[Kinemiq/free-game-animations](https://github.com/Kinemiq/free-game-animations)（源自 Quaternius Universal Animation Library，CC0 1.0）。
+- **引擎与工具**：Godot 4.4.1（MIT）；Blender 4.5.9 LTS（GPL）。
+- **品牌声明**：角色名称仅用于同人创作主题识别，不代表各 AI 品牌官方出品或背书。
