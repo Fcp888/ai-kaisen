@@ -1,6 +1,6 @@
 extends CharacterBody3D
 class_name FighterController
-## 流畅 3D 格斗角色控制器：体术 4 连击（拳/拳/勾拳/高鞭腿）、闪避无敌帧、残影、四大招牌技能与局域网同步！
+## 动漫格斗角色控制器：二阶弹簧体感、三相位连击、闪避取消与 0.18s 全动作输入缓冲。
 
 signal hp_changed(hp: float, max_hp: float)
 signal mp_changed(mp: float, max_mp: float)
@@ -9,7 +9,7 @@ signal combo_changed(combo: int)
 signal state_badge_changed(text: String, color: Color)
 signal defeated(fighter: FighterController)
 
-@export var fighter_slot: int = 0  # 0=P1 1=P2
+@export var fighter_slot: int = 0
 @export var char_id: String = "whale"
 @export var is_local_player: bool = true
 @export var is_ai: bool = false
@@ -31,17 +31,16 @@ var anim_player: AnimationPlayer = null
 var arena_ref: Node = null
 var opponent: FighterController = null
 
-# 状态与计时器
 var is_dead: bool = false
-var state_name: String = "idle"  # idle, run, jump, dodge, attack, cast, hit, ko, victory
+var state_name: String = "idle"
 var state_timer: float = 0.0
 var anim_cur: String = ""
 var invuln_timer: float = 0.0
 var hitstun_timer: float = 0.0
-var silence_timer: float = 0.0     # 被 Claude「封禁」大字命中 -> 封技沉默!
-var overload_timer: float = 0.0    # 被 GPT「算力碾压」领域困住 -> 信息过载极度减速!
-var shield_timer: float = 0.0      # Claude 宪法护盾
-var deep_think_timer: float = 0.0  # DeepSeek R1 深度思考增伤
+var silence_timer: float = 0.0
+var overload_timer: float = 0.0
+var shield_timer: float = 0.0
+var deep_think_timer: float = 0.0
 var dodge_dir: Vector3 = Vector3.ZERO
 var attack_step: int = 0
 var attack_combo_window: float = 0.0
@@ -54,33 +53,90 @@ var orbit_orbs: Array[MeshInstance3D] = []
 var orbit_timer: float = 0.0
 var orbit_fire_timer: float = 0.0
 
-var cooldowns := {"Q": 0.0, "E": 0.0, "R": 0.0, "F": 0.0}
+var cooldowns: Dictionary = {"Q": 0.0, "E": 0.0, "R": 0.0, "F": 0.0}
 var char_info: Dictionary = {}
 var shield_mesh: MeshInstance3D = null
 var think_ring: MeshInstance3D = null
 var silence_label: Label3D = null
 var aim_dir_override: Vector3 = Vector3.ZERO
 
-# 局域网插值目标
 var net_target_pos: Vector3 = Vector3.ZERO
 var net_target_yaw: float = 0.0
 var net_sync_timer: float = 0.0
 
-# 相机（仅本地玩家）
 var cam_yaw: float = 0.0
 var cam_pitch: float = -0.22
 var lock_on: bool = true
 
+# 六类输入共享 0.18s 缓冲；同类新输入刷新旧输入，避免一次按键被执行两次。
+const INPUT_BUFFER_WINDOW: float = 0.18
+var input_buffer: Array[Dictionary] = []
+var wish_dir: Vector3 = Vector3.ZERO
+
+# 实测运动学量：加速度驱动俯仰， yaw 角速度 + 速度驱动压弯。
+var prev_flat_vel: Vector3 = Vector3.ZERO
+var measured_accel: Vector3 = Vector3.ZERO
+var prev_yaw: float = 0.0
+var yaw_velocity: float = 0.0
+
+# 二阶弹簧状态（值 + 速度），不是逐帧 lerp 假弹簧。
+var spring_pitch: float = 0.0
+var spring_pitch_vel: float = 0.0
+var spring_roll: float = 0.0
+var spring_roll_vel: float = 0.0
+var spring_y: float = 0.0
+var spring_y_vel: float = 0.0
+var spring_stretch: float = 0.0
+var spring_stretch_vel: float = 0.0
+var spring_yaw: float = 0.0
+var spring_yaw_vel: float = 0.0
+
+# 起步 / 刹车 / 起跳 / 落地 / 闪避收势。
+var brake_timer: float = 0.0
+var brake_duration: float = 0.28
+var brake_speed: float = 0.0
+var brake_dir: Vector3 = Vector3.ZERO
+var brake_dust_done: bool = false
+var takeoff_timer: float = 0.0
+var landing_timer: float = 0.0
+var landing_impact: float = 0.0
+var start_dust_cooldown: float = 0.0
+var dodge_recovery_timer: float = 0.0
+
+# 闪避冲刺。
+var dodge_duration: float = 0.32
+var dodge_elapsed: float = 0.0
+var ghost_count: int = 0
+
+# 体术：0~0.24 蓄势，0.24~0.52 爆发，0.52~1.0 余韵。
+var attack_elapsed: float = 0.0
+var attack_duration: float = 0.0
+var attack_active_started: bool = false
+var remote_action_only: bool = false
+
+# 施法先存招，前摇结束才真正释放，保证大招起手可读。
+var cast_slot: String = ""
+var cast_aim: Vector3 = Vector3.FORWARD
+var cast_elapsed: float = 0.0
+var cast_duration: float = 0.0
+var cast_release_at: float = 0.0
+var cast_fired: bool = false
+var hit_direction: Vector3 = Vector3.ZERO
+var hitstun_duration: float = 0.0
+
 func _ready() -> void:
 	collision_layer = 2
 	collision_mask = 1
-	var col := CollisionShape3D.new()
-	var cap := CapsuleShape3D.new()
+	var col: CollisionShape3D = CollisionShape3D.new()
+	var cap: CapsuleShape3D = CapsuleShape3D.new()
 	cap.radius = 0.45
 	cap.height = 1.72
 	col.shape = cap
 	col.position.y = 0.86
 	add_child(col)
+	prev_yaw = rotation.y
+	net_target_pos = global_position
+	net_target_yaw = rotation.y
 
 func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) -> void:
 	char_id = id
@@ -95,42 +151,42 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	ult = 100.0 if GameState.mode == GameState.GameMode.TRAINING else 35.0
 	move_speed = float(char_info["move_speed"])
 
-	if model_root != null:
+	if model_root != null and is_instance_valid(model_root):
 		model_root.queue_free()
 	model_root = Node3D.new()
 	add_child(model_root)
+	_reset_feel_state()
 
-	var path: String = char_info["model"]
+	var path: String = str(char_info["model"])
 	if ResourceLoader.exists(path):
-		var sc: PackedScene = load(path)
-		var inst := sc.instantiate()
-		model_root.add_child(inst)
-		anim_player = _find_anim_player(inst)
-		if anim_player != null:
-			_configure_loop_anims()
-			_play_anim("Idle", 0.05)
+		var sc: PackedScene = load(path) as PackedScene
+		if sc != null:
+			var inst: Node = sc.instantiate()
+			model_root.add_child(inst)
+			anim_player = _find_anim_player(inst)
+			if anim_player != null:
+				_configure_loop_anims()
+				_play_anim("Idle", 0.05)
 
-	# 脚底角色光圈（清晰分辨敌我与站位比例！）
-	var ring := MeshInstance3D.new()
-	var tm := TorusMesh.new()
+	var ring: MeshInstance3D = MeshInstance3D.new()
+	var tm: TorusMesh = TorusMesh.new()
 	tm.inner_radius = 0.72
 	tm.outer_radius = 0.85
-	var rm := StandardMaterial3D.new()
+	var rm: StandardMaterial3D = StandardMaterial3D.new()
 	rm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	rm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	var base_c: Color = char_info["color"]
+	var base_c: Color = char_info.get("color", Color.WHITE)
 	rm.albedo_color = Color(base_c.r, base_c.g, base_c.b, 0.75)
 	ring.mesh = tm
 	ring.position.y = 0.06
 	ring.material_override = rm
 	add_child(ring)
 
-	# 护盾球体（隐藏备用）
 	shield_mesh = MeshInstance3D.new()
-	var sm := SphereMesh.new()
+	var sm: SphereMesh = SphereMesh.new()
 	sm.radius = 1.25
 	sm.height = 2.5
-	var shmat := StandardMaterial3D.new()
+	var shmat: StandardMaterial3D = StandardMaterial3D.new()
 	shmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	shmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	shmat.albedo_color = Color(1.0, 0.36, 0.28, 0.28)
@@ -141,12 +197,11 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	shield_mesh.visible = false
 	add_child(shield_mesh)
 
-	# DeepSeek R1 深度思考光环
 	think_ring = MeshInstance3D.new()
-	var trm := TorusMesh.new()
+	var trm: TorusMesh = TorusMesh.new()
 	trm.inner_radius = 1.0
 	trm.outer_radius = 1.15
-	var tmat := StandardMaterial3D.new()
+	var tmat: StandardMaterial3D = StandardMaterial3D.new()
 	tmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	tmat.albedo_color = Color(0.28, 0.92, 1.0)
 	think_ring.mesh = trm
@@ -155,7 +210,6 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	think_ring.visible = false
 	add_child(think_ring)
 
-	# 头顶状态标（「封禁中！」「信息过载！」）
 	silence_label = Label3D.new()
 	silence_label.text = ""
 	silence_label.font_size = 56
@@ -167,34 +221,59 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 
 	net_target_pos = global_position
 	net_target_yaw = rotation.y
+	prev_yaw = rotation.y
 	hp_changed.emit(hp, max_hp)
 	mp_changed.emit(mp, max_mp)
 	ult_changed.emit(ult, max_ult)
 
+func _reset_feel_state() -> void:
+	prev_flat_vel = Vector3.ZERO
+	measured_accel = Vector3.ZERO
+	yaw_velocity = 0.0
+	spring_pitch = 0.0
+	spring_pitch_vel = 0.0
+	spring_roll = 0.0
+	spring_roll_vel = 0.0
+	spring_y = 0.0
+	spring_y_vel = 0.0
+	spring_stretch = 0.0
+	spring_stretch_vel = 0.0
+	spring_yaw = 0.0
+	spring_yaw_vel = 0.0
+	brake_timer = 0.0
+	takeoff_timer = 0.0
+	landing_timer = 0.0
+	dodge_recovery_timer = 0.0
+	input_buffer.clear()
+
 func _find_anim_player(n: Node) -> AnimationPlayer:
 	if n is AnimationPlayer:
-		return n
+		return n as AnimationPlayer
 	for c in n.get_children():
-		var f := _find_anim_player(c)
-		if f != null:
-			return f
+		var found: AnimationPlayer = _find_anim_player(c)
+		if found != null:
+			return found
 	return null
 
 func _configure_loop_anims() -> void:
+	if anim_player == null:
+		return
 	for an in anim_player.get_animation_list():
-		if an in ["Idle", "Run", "Jump_Air", "Victory"]:
-			var a := anim_player.get_animation(an)
-			if a: a.loop_mode = Animation.LOOP_LINEAR
+		var key: String = str(an)
+		if key in ["Idle", "Run", "Jump_Air", "Victory"]:
+			var animation: Animation = anim_player.get_animation(key)
+			if animation != null:
+				animation.loop_mode = Animation.LOOP_LINEAR
 
 func _play_anim(aname: String, blend: float = 0.12, speed_s: float = 1.0) -> void:
 	if anim_player == null:
 		return
-	var target := aname
+	var target: String = aname
 	if not anim_player.has_animation(target):
-		# 模糊匹配导出前缀
 		for k in anim_player.get_animation_list():
-			if k.contains(aname):
-				target = k
+			var key: String = str(k)
+			if key.contains(aname):
+				target = key
 				break
 	if not anim_player.has_animation(target):
 		return
@@ -205,52 +284,129 @@ func _play_anim(aname: String, blend: float = 0.12, speed_s: float = 1.0) -> voi
 		anim_player.speed_scale = speed_s
 
 func _physics_process(delta: float) -> void:
+	var dt: float = minf(delta, 0.04)
+	if dt <= 0.0:
+		return
 	if is_dead:
 		if not is_on_floor():
-			velocity.y -= gravity * delta
-			move_and_slide()
+			velocity.y -= gravity * dt
+		velocity.x = move_toward(velocity.x, 0.0, 10.0 * dt)
+		velocity.z = move_toward(velocity.z, 0.0, 10.0 * dt)
+		move_and_slide()
+		_measure_motion(dt)
+		_update_procedural_body_lean(dt)
 		return
 
-	# 冷却与资源恢复
+	_tick_timers(dt)
+	_update_visual_status(dt)
+	if orbit_timer > 0.0:
+		_update_orbit_orbs(dt)
+
+	if NetworkManager.is_lan_active() and not is_local_player:
+		_tick_remote_action(dt)
+		var old_pos: Vector3 = global_position
+		global_position = global_position.lerp(net_target_pos, minf(1.0, dt * 18.0))
+		rotation.y = lerp_angle(rotation.y, net_target_yaw, minf(1.0, dt * 18.0))
+		velocity = (global_position - old_pos) / dt
+		_measure_motion(dt)
+		_update_procedural_body_lean(dt)
+		return
+
+	var was_on_floor: bool = is_on_floor()
+	if is_local_player and not is_ai and state_name != "victory":
+		_handle_player_input(dt)
+	_consume_input_buffer()
+
+	if hitstun_timer > 0.0:
+		_update_hit_motion(dt)
+	elif state_name == "dodge":
+		_update_dodge(dt)
+	elif state_name == "attack":
+		_update_attack(dt)
+	elif state_name == "cast":
+		_update_cast(dt)
+	elif state_name == "victory":
+		velocity.x = move_toward(velocity.x, 0.0, 22.0 * dt)
+		velocity.z = move_toward(velocity.z, 0.0, 22.0 * dt)
+		_play_anim("Victory", 0.12, 1.0)
+	else:
+		_update_locomotion(dt)
+
+	# 状态尾帧立即消费缓冲，下一物理帧即可进入新动作，无空窗吃键。
+	if hitstun_timer <= 0.0 and state_name != "victory":
+		_consume_input_buffer()
+
+	var gravity_scale: float = _current_gravity_scale(dt)
+	if not was_on_floor:
+		velocity.y -= gravity * gravity_scale * dt
+	elif velocity.y < 0.0:
+		velocity.y = -0.5
+
+	var impact_vy: float = velocity.y
+	move_and_slide()
+	if not was_on_floor and is_on_floor() and impact_vy < -1.5:
+		_on_landed(-impact_vy)
+	if is_on_floor():
+		jumps_left = 2
+	_clamp_to_arena()
+	_measure_motion(dt)
+	_update_procedural_body_lean(dt)
+	_broadcast_net_state(dt)
+
+func _tick_timers(dt: float) -> void:
 	for k in cooldowns.keys():
-		if cooldowns[k] > 0.0:
-			cooldowns[k] = maxf(0.0, cooldowns[k] - delta)
-	var training := GameState.mode == GameState.GameMode.TRAINING
+		var key: String = str(k)
+		cooldowns[key] = maxf(0.0, float(cooldowns[key]) - dt)
+	var training: bool = GameState.mode == GameState.GameMode.TRAINING
 	if training:
 		mp = max_mp
 		ult = max_ult
 		for k in cooldowns.keys():
-			cooldowns[k] = minf(cooldowns[k], 0.2)
+			var key: String = str(k)
+			cooldowns[key] = minf(float(cooldowns[key]), 0.2)
 	else:
-		mp = minf(max_mp, mp + delta * 11.5)
+		mp = minf(max_mp, mp + dt * 11.5)
 	mp_changed.emit(mp, max_mp)
 	ult_changed.emit(ult, max_ult)
 
-	invuln_timer = maxf(0.0, invuln_timer - delta)
-	silence_timer = maxf(0.0, silence_timer - delta)
-	overload_timer = maxf(0.0, overload_timer - delta)
-	shield_timer = maxf(0.0, shield_timer - delta)
-	deep_think_timer = maxf(0.0, deep_think_timer - delta)
-	flash_timer = maxf(0.0, flash_timer - delta)
-	if attack_combo_window > 0.0:
-		attack_combo_window -= delta
+	invuln_timer = maxf(0.0, invuln_timer - dt)
+	hitstun_timer = maxf(0.0, hitstun_timer - dt)
+	silence_timer = maxf(0.0, silence_timer - dt)
+	overload_timer = maxf(0.0, overload_timer - dt)
+	shield_timer = maxf(0.0, shield_timer - dt)
+	deep_think_timer = maxf(0.0, deep_think_timer - dt)
+	flash_timer = maxf(0.0, flash_timer - dt)
+	brake_timer = maxf(0.0, brake_timer - dt)
+	takeoff_timer = maxf(0.0, takeoff_timer - dt)
+	landing_timer = maxf(0.0, landing_timer - dt)
+	start_dust_cooldown = maxf(0.0, start_dust_cooldown - dt)
+	dodge_recovery_timer = maxf(0.0, dodge_recovery_timer - dt)
+
+	if state_name != "attack" and attack_combo_window > 0.0:
+		attack_combo_window = maxf(0.0, attack_combo_window - dt)
 		if attack_combo_window <= 0.0:
 			attack_step = 0
 	if combo_decay > 0.0:
-		combo_decay -= delta
+		combo_decay = maxf(0.0, combo_decay - dt)
 		if combo_decay <= 0.0:
 			combo_count = 0
 			combo_changed.emit(0)
 
-	# 视觉状态同步
-	if shield_mesh:
+	for i in range(input_buffer.size() - 1, -1, -1):
+		var entry: Dictionary = input_buffer[i]
+		entry["ttl"] = float(entry["ttl"]) - dt
+		if float(entry["ttl"]) <= 0.0:
+			input_buffer.remove_at(i)
+
+func _update_visual_status(dt: float) -> void:
+	if shield_mesh != null:
 		shield_mesh.visible = shield_timer > 0.0
-		shield_mesh.rotation.y += delta * 2.5
-	if think_ring:
+		shield_mesh.rotation.y += dt * 2.5
+	if think_ring != null:
 		think_ring.visible = deep_think_timer > 0.0
-		think_ring.rotation.x += delta * 4.0
-		think_ring.rotation.y += delta * 5.2
-	if silence_label:
+		think_ring.rotation.x += dt * 4.0
+		think_ring.rotation.y += dt * 5.2
+	if silence_label != null:
 		if silence_timer > 0.0:
 			silence_label.text = "【封禁中 %.1fs】" % silence_timer
 			silence_label.modulate = Color(1.0, 0.16, 0.22)
@@ -263,282 +419,680 @@ func _physics_process(delta: float) -> void:
 		else:
 			silence_label.text = ""
 
-	# GPT R 技能环绕光球自动攻击
-	if orbit_timer > 0.0:
-		_update_orbit_orbs(delta)
+func _action_pressed(action: String) -> bool:
+	return InputMap.has_action(action) and Input.is_action_pressed(action)
 
-	# 远端局域网玩家：平滑插值同步！
-	if NetworkManager.is_lan_active() and not is_local_player:
-		global_position = global_position.lerp(net_target_pos, minf(1.0, delta * 18.0))
-		rotation.y = lerp_angle(rotation.y, net_target_yaw, minf(1.0, delta * 18.0))
-		_update_procedural_body_lean(delta)
-		return
+func _action_just_pressed(action: String) -> bool:
+	return InputMap.has_action(action) and Input.is_action_just_pressed(action)
 
-	# 重力
-	if not is_on_floor():
-		velocity.y -= gravity * delta
-	else:
-		jumps_left = 2
-
-	# 处理硬直
-	if hitstun_timer > 0.0:
-		hitstun_timer -= delta
-		velocity.x = lerpf(velocity.x, 0.0, delta * 5.5)
-		velocity.z = lerpf(velocity.z, 0.0, delta * 5.5)
-		move_and_slide()
-		_clamp_to_arena()
-		_broadcast_net_state(delta)
-		return
-
-	# 闪避无敌帧冲刺
-	if state_name == "dodge":
-		state_timer -= delta
-		ghost_timer -= delta
-		if ghost_timer <= 0.0 and arena_ref:
-			ghost_timer = 0.05
-			arena_ref.spawn_afterimage(self, char_info["color"])
-		velocity.x = dodge_dir.x * (move_speed * 2.45)
-		velocity.z = dodge_dir.z * (move_speed * 2.45)
-		if state_timer <= 0.0:
-			state_name = "idle"
-		move_and_slide()
-		_clamp_to_arena()
-		_update_procedural_body_lean(delta)
-		_broadcast_net_state(delta)
-		return
-
-	# 攻击或施法动作窗口
-	if state_name == "attack":
-		state_timer -= delta
-		velocity.x = lerpf(velocity.x, 0.0, delta * 8.0)
-		velocity.z = lerpf(velocity.z, 0.0, delta * 8.0)
-		if not attack_hit_done and state_timer <= 0.22:
-			attack_hit_done = true
-			_resolve_melee_hit()
-		if state_timer <= 0.0:
-			state_name = "idle"
-		move_and_slide()
-		_clamp_to_arena()
-		_update_procedural_body_lean(delta)
-		_broadcast_net_state(delta)
-		return
-
-	if state_name == "cast":
-		state_timer -= delta
-		velocity.x = lerpf(velocity.x, 0.0, delta * 7.0)
-		velocity.z = lerpf(velocity.z, 0.0, delta * 7.0)
-		if state_timer <= 0.0:
-			state_name = "idle"
-		move_and_slide()
-		_clamp_to_arena()
-		_update_procedural_body_lean(delta)
-		_broadcast_net_state(delta)
-		return
-
-	# 本地玩家输入
-	if is_local_player and not is_ai:
-		_handle_player_input(delta)
-
-	move_and_slide()
-	_clamp_to_arena()
-	_update_procedural_body_lean(delta)
-	_broadcast_net_state(delta)
-
-func _handle_player_input(delta: float) -> void:
-	if Input.is_action_just_pressed("lock_toggle"):
+func _handle_player_input(_dt: float) -> void:
+	if _action_just_pressed("lock_toggle"):
 		lock_on = not lock_on
+	wish_dir = _read_wish_direction()
+	var dodge_hint: Vector3 = wish_dir
+	if dodge_hint.length_squared() < 0.01:
+		dodge_hint = Vector3(velocity.x, 0.0, velocity.z)
+	if _action_just_pressed("jump"):
+		_buffer_action("jump", Vector3.ZERO)
+	if _action_just_pressed("dodge"):
+		_buffer_action("dodge", dodge_hint)
+	if _action_just_pressed("attack"):
+		_buffer_action("attack", Vector3.ZERO)
+	if _action_just_pressed("skill_q"):
+		_buffer_action("skill_q", Vector3.ZERO)
+	if _action_just_pressed("skill_e"):
+		_buffer_action("skill_e", Vector3.ZERO)
+	if _action_just_pressed("skill_r"):
+		_buffer_action("skill_r", Vector3.ZERO)
+	if _action_just_pressed("skill_f"):
+		_buffer_action("skill_f", Vector3.ZERO)
 
-	var in_vec := Vector2.ZERO
-	if Input.is_action_pressed("move_forward"): in_vec.y -= 1.0
-	if Input.is_action_pressed("move_back"):    in_vec.y += 1.0
-	if Input.is_action_pressed("move_left"):    in_vec.x -= 1.0
-	if Input.is_action_pressed("move_right"):   in_vec.x += 1.0
+func _read_wish_direction() -> Vector3:
+	var in_vec: Vector2 = Vector2.ZERO
+	if _action_pressed("move_forward"):
+		in_vec.y -= 1.0
+	if _action_pressed("move_back"):
+		in_vec.y += 1.0
+	if _action_pressed("move_left"):
+		in_vec.x -= 1.0
+	if _action_pressed("move_right"):
+		in_vec.x += 1.0
 	in_vec = in_vec.normalized()
+	if in_vec.length_squared() < 0.01:
+		return Vector3.ZERO
+	if arena_ref != null and arena_ref.has_method("get_cam_basis"):
+		var cam_basis: Basis = arena_ref.get_cam_basis()
+		var fwd: Vector3 = Vector3(cam_basis.z.x, 0.0, cam_basis.z.z).normalized()
+		var right: Vector3 = Vector3(cam_basis.x.x, 0.0, cam_basis.x.z).normalized()
+		return (fwd * in_vec.y + right * in_vec.x).normalized()
+	return Vector3(in_vec.x, 0.0, in_vec.y).normalized()
 
-	var spd_mul := 0.32 if overload_timer > 0.0 else 1.0
-	if arena_ref and arena_ref.has_method("get_cam_basis"):
-		var basis: Basis = arena_ref.get_cam_basis()
-		var fwd := Vector3(basis.z.x, 0.0, basis.z.z).normalized()
-		var right := Vector3(basis.x.x, 0.0, basis.x.z).normalized()
-		var move_dir := (fwd * in_vec.y + right * in_vec.x)
-		if move_dir.length_squared() > 0.01:
-			move_dir = move_dir.normalized()
-			velocity.x = lerpf(velocity.x, move_dir.x * move_speed * spd_mul, minf(1.0, delta * 14.0))
-			velocity.z = lerpf(velocity.z, move_dir.z * move_speed * spd_mul, minf(1.0, delta * 14.0))
-			var target_yaw := atan2(-move_dir.x, -move_dir.z)
-			if lock_on and opponent and is_instance_valid(opponent):
-				var to_op := opponent.global_position - global_position
+func _buffer_action(action: String, dir_hint: Vector3) -> void:
+	for entry in input_buffer:
+		if str(entry["action"]) == action:
+			entry["ttl"] = INPUT_BUFFER_WINDOW
+			entry["dir"] = dir_hint
+			return
+	input_buffer.append({"action": action, "dir": dir_hint, "ttl": INPUT_BUFFER_WINDOW})
+	if input_buffer.size() > 8:
+		input_buffer.pop_front()
+
+func _consume_input_buffer() -> bool:
+	for i in range(input_buffer.size()):
+		var entry: Dictionary = input_buffer[i]
+		var action: String = str(entry["action"])
+		var buffered_dir: Vector3 = entry.get("dir", Vector3.ZERO)
+		var succeeded: bool = false
+		match action:
+			"jump":
+				if _can_jump():
+					_perform_jump()
+					succeeded = true
+			"dodge":
+				succeeded = try_dodge(buffered_dir)
+			"attack":
+				succeeded = try_attack()
+			"skill_q":
+				succeeded = try_skill("Q")
+			"skill_e":
+				succeeded = try_skill("E")
+			"skill_r":
+				succeeded = try_skill("R")
+			"skill_f":
+				succeeded = try_skill("F")
+		if succeeded:
+			input_buffer.remove_at(i)
+			return true
+	return false
+
+func _can_jump() -> bool:
+	if is_dead or hitstun_timer > 0.0 or overload_timer > 0.0 or jumps_left <= 0:
+		return false
+	return state_name in ["idle", "run", "jump", "hit"]
+
+func _perform_jump() -> void:
+	var second_jump: bool = not is_on_floor()
+	velocity.y = jump_velocity * (0.94 if second_jump else 1.0)
+	jumps_left -= 1
+	state_name = "jump"
+	state_timer = 0.0
+	brake_timer = 0.0
+	takeoff_timer = 0.18
+	spring_stretch = minf(spring_stretch, -0.10)
+	spring_stretch_vel = 3.0
+	spring_y_vel = 1.2
+	_play_anim("Jump_Air", 0.06, 1.15 if second_jump else 0.85)
+	_spawn_dust(global_position + Vector3(0, 0.08, 0), _character_accent(), 1.1 if second_jump else 0.8)
+	AudioManager.play("whoosh_light", -4.0)
+
+func _update_locomotion(dt: float) -> void:
+	if hitstun_timer <= 0.0 and state_name == "hit":
+		state_name = "idle"
+	var flat: Vector3 = Vector3(velocity.x, 0.0, velocity.z)
+	var spd_mul: float = 0.32 if overload_timer > 0.0 else 1.0
+
+	if is_local_player and not is_ai:
+		var old_speed: float = prev_flat_vel.length()
+		var reversing: bool = false
+		if wish_dir.length_squared() > 0.01 and flat.length_squared() > 0.2:
+			reversing = wish_dir.dot(flat.normalized()) < -0.35
+		if is_on_floor() and old_speed > 4.2 and brake_timer <= 0.0:
+			if wish_dir.length_squared() < 0.01 or reversing:
+				_start_brake(prev_flat_vel)
+
+		if brake_timer > 0.0:
+			var brake_decel: float = maxf(22.0, brake_speed / 0.22)
+			flat = flat.move_toward(Vector3.ZERO, brake_decel * dt)
+			if wish_dir.length_squared() > 0.01 and not reversing:
+				brake_timer = 0.0
+		elif wish_dir.length_squared() > 0.01:
+			if old_speed < 0.65 and start_dust_cooldown <= 0.0 and is_on_floor():
+				start_dust_cooldown = 0.32
+				spring_pitch_vel -= 1.7
+				spring_stretch_vel -= 0.8
+				_spawn_dust(global_position + Vector3(0, 0.06, 0), _character_accent(), 0.65)
+			var target_vel: Vector3 = wish_dir * move_speed * spd_mul
+			flat = flat.move_toward(target_vel, 38.0 * spd_mul * dt)
+			var target_yaw: float = atan2(-wish_dir.x, -wish_dir.z)
+			if lock_on and opponent != null and is_instance_valid(opponent):
+				var to_op: Vector3 = opponent.global_position - global_position
 				target_yaw = atan2(-to_op.x, -to_op.z)
-			rotation.y = lerp_angle(rotation.y, target_yaw, minf(1.0, delta * 14.0))
-			if is_on_floor():
-				_play_anim("Run", 0.10, 1.35 * spd_mul)
+			rotation.y = lerp_angle(rotation.y, target_yaw, minf(1.0, dt * 15.0))
 		else:
-			velocity.x = lerpf(velocity.x, 0.0, minf(1.0, delta * 14.0))
-			velocity.z = lerpf(velocity.z, 0.0, minf(1.0, delta * 14.0))
-			if lock_on and opponent and is_instance_valid(opponent):
-				var to_op := opponent.global_position - global_position
-				rotation.y = lerp_angle(rotation.y, atan2(-to_op.x, -to_op.z), minf(1.0, delta * 10.0))
-			if is_on_floor():
-				_play_anim("Idle", 0.14, 1.0)
+			flat = flat.move_toward(Vector3.ZERO, 24.0 * dt)
+			if lock_on and opponent != null and is_instance_valid(opponent):
+				var to_op: Vector3 = opponent.global_position - global_position
+				rotation.y = lerp_angle(rotation.y, atan2(-to_op.x, -to_op.z), minf(1.0, dt * 11.0))
+		velocity.x = flat.x
+		velocity.z = flat.z
 
 	if not is_on_floor():
+		state_name = "jump"
 		_play_anim("Jump_Air", 0.12, 1.0)
+	elif flat.length() > 0.35:
+		state_name = "run"
+		if not is_ai:
+			_play_anim("Run", 0.10, clampf(0.85 + flat.length() / maxf(move_speed, 1.0) * 0.48, 0.8, 1.55) * spd_mul)
+	else:
+		state_name = "idle"
+		if not is_ai:
+			_play_anim("Idle", 0.14, 1.0)
 
-	if Input.is_action_just_pressed("jump") and jumps_left > 0 and overload_timer <= 0.0:
-		velocity.y = jump_velocity
-		jumps_left -= 1
-		AudioManager.play("whoosh_light", -4.0)
+func _start_brake(from_velocity: Vector3) -> void:
+	brake_timer = brake_duration
+	brake_speed = from_velocity.length()
+	brake_dir = from_velocity.normalized()
+	brake_dust_done = false
+	spring_pitch_vel -= 3.0
+	spring_y_vel -= 1.7
+	spring_stretch_vel -= 1.5
+	_spawn_dust(global_position + Vector3(0, 0.07, 0), _character_accent(), 1.35)
 
-	if Input.is_action_just_pressed("dodge"):
-		try_dodge(Vector3(velocity.x, 0, velocity.z))
-	elif Input.is_action_just_pressed("attack"):
-		try_attack()
-	elif Input.is_action_just_pressed("skill_q"):
-		try_skill("Q")
-	elif Input.is_action_just_pressed("skill_e"):
-		try_skill("E")
-	elif Input.is_action_just_pressed("skill_r"):
-		try_skill("R")
-	elif Input.is_action_just_pressed("skill_f"):
-		try_skill("F")
+func _on_landed(impact_speed: float) -> void:
+	landing_impact = clampf(impact_speed / 15.0, 0.18, 1.0)
+	landing_timer = 0.28
+	spring_stretch_vel -= 3.2 * landing_impact
+	spring_y_vel -= 2.0 * landing_impact
+	spring_pitch_vel -= 1.2 * landing_impact
+	_spawn_dust(global_position + Vector3(0, 0.07, 0), _character_accent(), 0.9 + landing_impact * 1.6)
 
-func _update_procedural_body_lean(delta: float) -> void:
-	if model_root == null:
+func _current_gravity_scale(dt: float) -> float:
+	if state_name == "attack" and attack_step == 4 and attack_duration > 0.0:
+		var p: float = clampf(attack_elapsed / attack_duration, 0.0, 1.0)
+		if p >= 0.34 and p <= 0.60:
+			velocity.y = move_toward(velocity.y, 0.0, 13.0 * dt)
+			return 0.16
+	if state_name == "cast" and cast_slot == "F" and not cast_fired:
+		velocity.y = move_toward(velocity.y, 0.0, 12.0 * dt)
+		return 0.20
+	return 1.0
+
+func _measure_motion(dt: float) -> void:
+	var flat: Vector3 = Vector3(velocity.x, 0.0, velocity.z)
+	measured_accel = (flat - prev_flat_vel) / dt
+	yaw_velocity = wrapf(rotation.y - prev_yaw, -PI, PI) / dt
+	prev_flat_vel = flat
+	prev_yaw = rotation.y
+
+func _update_hit_motion(dt: float) -> void:
+	state_name = "hit"
+	velocity.x = move_toward(velocity.x, 0.0, 18.0 * dt)
+	velocity.z = move_toward(velocity.z, 0.0, 18.0 * dt)
+	if hitstun_timer <= 0.0:
+		state_name = "idle"
+
+func _update_dodge(dt: float) -> void:
+	dodge_elapsed += dt
+	state_timer = maxf(0.0, dodge_duration - dodge_elapsed)
+	var p: float = clampf(dodge_elapsed / maxf(dodge_duration, 0.01), 0.0, 1.0)
+	var dash_speed: float = move_speed * lerpf(2.65, 0.72, smoothstep(0.0, 1.0, p))
+	velocity.x = dodge_dir.x * dash_speed
+	velocity.z = dodge_dir.z * dash_speed
+	ghost_timer -= dt
+	if ghost_count < 4 and ghost_timer <= 0.0:
+		_spawn_dodge_ghost()
+		ghost_timer = dodge_duration / 4.0
+	_play_anim("Dodge", 0.04, lerpf(1.85, 0.82, smoothstep(0.55, 1.0, p)))
+	if p >= 1.0:
+		state_name = "idle"
+		state_timer = 0.0
+		dodge_recovery_timer = 0.22
+		spring_roll_vel += dodge_dir.dot(global_transform.basis.x) * 1.8
+		spring_yaw_vel += 1.1
+		velocity.x = dodge_dir.x * move_speed * 0.62
+		velocity.z = dodge_dir.z * move_speed * 0.62
+
+func _spawn_dodge_ghost() -> void:
+	ghost_count += 1
+	if arena_ref != null and arena_ref.has_method("spawn_afterimage"):
+		arena_ref.spawn_afterimage(self, _character_color())
+
+func _attack_duration(step: int) -> float:
+	match step:
+		1:
+			return 0.42
+		2:
+			return 0.48
+		3:
+			return 0.56
+		_:
+			return 0.86
+
+func _attack_clip(step: int) -> String:
+	match step:
+		1:
+			return "Punch_Jab"
+		2:
+			return "Punch_Cross"
+		3:
+			return "Punch_Hook"
+		_:
+			return "Kick_Spinning" if char_id == "gemini" else "Kick_Roundhouse"
+
+func _attack_lunge(step: int) -> float:
+	match step:
+		1:
+			return 6.0
+		2:
+			return 8.4
+		3:
+			return 7.4
+		_:
+			return 9.0
+
+func _update_attack(dt: float) -> void:
+	attack_elapsed += dt
+	state_timer = maxf(0.0, attack_duration - attack_elapsed)
+	var p: float = clampf(attack_elapsed / maxf(attack_duration, 0.01), 0.0, 1.0)
+	var fwd: Vector3 = -global_transform.basis.z
+	var flat: Vector3 = Vector3(velocity.x, 0.0, velocity.z)
+
+	if p < 0.24:
+		flat = flat.move_toward(-fwd * 0.85, 20.0 * dt)
+	elif p < 0.52:
+		if not attack_active_started:
+			_begin_attack_active()
+		var active_p: float = smoothstep(0.24, 0.52, p)
+		var lunge: float = _attack_lunge(attack_step) * lerpf(1.0, 0.38, active_p)
+		flat = fwd * lunge
+		if attack_step == 3:
+			flat += global_transform.basis.x * sin(active_p * PI) * 2.2
+	else:
+		flat = flat.move_toward(fwd * 0.65, 20.0 * dt)
+
+	velocity.x = flat.x
+	velocity.z = flat.z
+	if not attack_hit_done and p >= 0.34:
+		attack_hit_done = true
+		if not remote_action_only:
+			_resolve_melee_hit()
+
+	var anim_speed: float = 0.65 if p < 0.24 else (1.85 if p < 0.52 else 0.75)
+	_play_anim(_attack_clip(attack_step), 0.04, anim_speed)
+	if p >= 1.0:
+		state_name = "idle"
+		state_timer = 0.0
+		attack_combo_window = 0.72
+		remote_action_only = false
+		spring_pitch_vel += 0.65
+
+func _begin_attack_active() -> void:
+	attack_active_started = true
+	spring_pitch_vel -= 2.0
+	spring_stretch_vel += 1.9
+	var fwd: Vector3 = -global_transform.basis.z
+	if attack_step == 4 and not remote_action_only:
+		velocity.y = maxf(velocity.y, 5.8)
+		spring_y_vel += 1.8
+	AudioManager.play("whoosh_heavy" if attack_step >= 3 else "whoosh_light", 0.0 if attack_step < 4 else 1.5)
+	if arena_ref != null and arena_ref.has_method("spawn_slash_arc"):
+		arena_ref.spawn_slash_arc(global_position + Vector3(0, 1.05, 0) + fwd * 1.15, rotation.y, _character_accent(), attack_step >= 3)
+
+func _skill_clip(slot: String) -> String:
+	if slot == "Q" and char_id == "claude":
+		return "Punch_Cross"
+	if slot == "E":
+		if char_id in ["whale", "claude"]:
+			return "Domain_Pose"
+		if char_id in ["chatgpt", "gemini"]:
+			return "Dodge"
+	if slot == "R" and char_id in ["chatgpt", "gemini"]:
+		return "Domain_Pose"
+	if slot == "F" and char_id == "chatgpt":
+		return "Domain_Pose"
+	return "Cast_Forward"
+
+func _begin_cast(slot: String, aim: Vector3) -> void:
+	cast_slot = slot
+	cast_aim = aim.normalized()
+	cast_elapsed = 0.0
+	cast_release_at = 0.15 if slot == "F" else 0.12
+	cast_duration = 0.88 if slot == "F" else 0.52
+	cast_fired = false
+	state_name = "cast"
+	state_timer = cast_duration
+	brake_timer = 0.0
+	if slot == "F" and is_on_floor() and not remote_action_only:
+		velocity.y = maxf(velocity.y, 1.6)
+	spring_pitch_vel += 1.0
+	spring_y_vel += 0.9 if slot == "F" else 0.35
+	_play_anim(_skill_clip(slot), 0.06, 0.65)
+
+func _update_cast(dt: float) -> void:
+	cast_elapsed += dt
+	state_timer = maxf(0.0, cast_duration - cast_elapsed)
+	var flat_aim: Vector3 = Vector3(cast_aim.x, 0.0, cast_aim.z).normalized()
+	if not cast_fired:
+		velocity.x = move_toward(velocity.x, 0.0, 20.0 * dt)
+		velocity.z = move_toward(velocity.z, 0.0, 20.0 * dt)
+		if cast_elapsed >= cast_release_at:
+			cast_fired = true
+			_execute_skill(cast_slot, cast_aim)
+			spring_pitch_vel -= 3.2 if cast_slot == "F" else 2.0
+			spring_stretch_vel += 2.4
+			if state_name != "cast":
+				return
+	else:
+		var release_age: float = cast_elapsed - cast_release_at
+		var push: Vector3 = flat_aim * (2.4 if release_age < 0.09 else 0.0)
+		var recoil: Vector3 = -flat_aim * (3.0 if cast_slot == "F" else 1.35)
+		var target: Vector3 = push + recoil * clampf(release_age / 0.20, 0.0, 1.0)
+		velocity.x = move_toward(velocity.x, target.x, 22.0 * dt)
+		velocity.z = move_toward(velocity.z, target.z, 22.0 * dt)
+
+	var anim_speed: float = 0.65 if not cast_fired else (1.85 if cast_elapsed - cast_release_at < 0.16 else 0.75)
+	_play_anim(_skill_clip(cast_slot), 0.04, anim_speed)
+	if cast_elapsed >= cast_duration:
+		state_name = "idle"
+		state_timer = 0.0
+		cast_slot = ""
+		remote_action_only = false
+		spring_pitch_vel += 0.8
+
+func _tick_remote_action(dt: float) -> void:
+	if state_name == "attack":
+		attack_elapsed += dt
+		state_timer = maxf(0.0, attack_duration - attack_elapsed)
+		var p: float = clampf(attack_elapsed / maxf(attack_duration, 0.01), 0.0, 1.0)
+		if p >= 0.24 and not attack_active_started:
+			_begin_attack_active()
+		if p >= 0.34:
+			attack_hit_done = true
+		var anim_speed: float = 0.65 if p < 0.24 else (1.85 if p < 0.52 else 0.75)
+		_play_anim(_attack_clip(attack_step), 0.04, anim_speed)
+		if p >= 1.0:
+			state_name = "idle"
+			remote_action_only = false
+	elif state_name == "cast":
+		cast_elapsed += dt
+		state_timer = maxf(0.0, cast_duration - cast_elapsed)
+		if not cast_fired and cast_elapsed >= cast_release_at:
+			cast_fired = true
+			_execute_skill(cast_slot, cast_aim)
+		if state_name == "cast":
+			var anim_speed: float = 0.65 if not cast_fired else (1.85 if cast_elapsed - cast_release_at < 0.16 else 0.75)
+			_play_anim(_skill_clip(cast_slot), 0.04, anim_speed)
+		if state_name == "cast" and cast_elapsed >= cast_duration:
+			state_name = "idle"
+			remote_action_only = false
+	elif state_name == "dodge":
+		dodge_elapsed += dt
+		state_timer = maxf(0.0, dodge_duration - dodge_elapsed)
+		ghost_timer -= dt
+		if ghost_count < 4 and ghost_timer <= 0.0:
+			_spawn_dodge_ghost()
+			ghost_timer = dodge_duration / 4.0
+		if dodge_elapsed >= dodge_duration:
+			state_name = "idle"
+			dodge_recovery_timer = 0.22
+
+func _spring_step(value: float, vel: float, target: float, frequency: float, damping: float, dt: float) -> Vector2:
+	var accel: float = frequency * frequency * (target - value) - 2.0 * damping * frequency * vel
+	vel += accel * dt
+	value += vel * dt
+	return Vector2(value, vel)
+
+func _update_procedural_body_lean(dt: float) -> void:
+	if model_root == null or not is_instance_valid(model_root):
 		return
-	var t_now := Time.get_ticks_msec() * 0.001
-	var flat_v := Vector3(velocity.x, 0, velocity.z)
-	var spd_ratio := clampf(flat_v.length() / maxf(move_speed, 1.0), 0.0, 1.8)
-	var local_v := global_transform.basis.inverse() * flat_v
+	var now: float = Time.get_ticks_msec() * 0.001
+	var flat_v: Vector3 = Vector3(velocity.x, 0.0, velocity.z)
+	var speed_ratio: float = clampf(flat_v.length() / maxf(move_speed, 1.0), 0.0, 1.8)
+	var local_v: Vector3 = global_transform.basis.inverse() * flat_v
+	var local_accel: Vector3 = global_transform.basis.inverse() * measured_accel
 
-	var target_pitch := clampf(-local_v.z * 0.028, -0.26, 0.26)
-	var target_roll := clampf(local_v.x * 0.028, -0.22, 0.22)
-	var target_yaw := 0.0
-	var target_y := 0.0
-	var target_scale := Vector3.ONE
+	var target_pitch: float = clampf(local_accel.z * 0.009, -0.17, 0.17)
+	target_pitch += -0.075 * clampf(-local_v.z / maxf(move_speed, 1.0), -1.0, 1.0)
+	var target_roll: float = clampf(-yaw_velocity * speed_ratio * 0.048 - local_accel.x * 0.006, -0.30, 0.30)
+	var target_yaw: float = 0.0
+	var target_y: float = 0.0
+	var target_stretch: float = 0.0
+	var spin_yaw: float = 0.0
+
+	if speed_ratio > 0.12 and is_on_floor():
+		target_y += absf(sin(now * 12.5)) * 0.075 * minf(speed_ratio, 1.2)
+	else:
+		target_y += sin(now * 2.8) * 0.025
+		target_stretch += sin(now * 2.8) * 0.012
 
 	if state_name == "dodge":
-		target_pitch = -0.42
-		target_yaw = 0.0
-		target_scale = Vector3(0.92, 0.90, 1.18)
+		var p: float = clampf(dodge_elapsed / maxf(dodge_duration, 0.01), 0.0, 1.0)
+		target_pitch = lerpf(-0.43, -0.20, p)
+		target_roll += sin(p * PI) * 0.12
+		target_y = -0.08 + 0.04 * p
+		target_stretch = -0.08 + 0.12 * sin(p * PI)
 	elif state_name == "attack":
-		# 体术 4 连击全身极具爆发力的动作编排（绝不僵硬、绝不撕裂裙摆！）
+		var p: float = clampf(attack_elapsed / maxf(attack_duration, 0.01), 0.0, 1.0)
+		var anticipation: float = smoothstep(0.0, 0.24, p)
+		var active: float = smoothstep(0.24, 0.52, p)
+		var recovery: float = smoothstep(0.52, 1.0, p)
 		match attack_step:
-			1:  # 左直拳突刺
-				var p := clampf(1.0 - state_timer / 0.28, 0.0, 1.0)
-				var kick := sin(p * PI)
-				target_pitch = -0.26 * kick
-				target_yaw = -0.42 * kick
-				target_scale = Vector3(1.0 - 0.05 * kick, 1.0 - 0.03 * kick, 1.0 + 0.08 * kick)
-			2:  # 右重直拳拧腰
-				var p := clampf(1.0 - state_timer / 0.32, 0.0, 1.0)
-				var kick := sin(p * PI)
-				target_pitch = -0.32 * kick
-				target_yaw = 0.50 * kick
-				target_scale = Vector3(1.0 - 0.06 * kick, 1.0 - 0.04 * kick, 1.0 + 0.10 * kick)
-			3:  # 宽摆勾拳横扫
-				var p := clampf(1.0 - state_timer / 0.36, 0.0, 1.0)
-				var kick := sin(p * PI)
-				target_pitch = -0.20 * kick
-				target_yaw = (1.15 * p - 0.55)
-				target_roll = -0.24 * kick
-			4:  # 终结高鞭腿 / 360° 凌空旋风飞踢！
-				var p := clampf(1.0 - state_timer / 0.44, 0.0, 1.0)
-				target_yaw = p * TAU
-				target_pitch = -0.28 * sin(p * PI)
-				target_roll = 0.34 * sin(p * PI)
-				target_y = 0.52 * sin(p * PI)
+			1:
+				if p < 0.24:
+					target_pitch = lerpf(0.0, 0.13, anticipation)
+					target_yaw = 0.30 * anticipation
+					target_stretch = -0.055 * anticipation
+				elif p < 0.52:
+					target_pitch = lerpf(0.13, -0.31, active)
+					target_yaw = lerpf(0.30, -0.43, active)
+					target_stretch = 0.07 * sin(active * PI)
+				else:
+					target_pitch = lerpf(-0.31, 0.035, recovery)
+					target_yaw = lerpf(-0.43, 0.0, recovery)
+			2:
+				if p < 0.24:
+					target_pitch = lerpf(0.0, 0.18, anticipation)
+					target_yaw = -0.43 * anticipation
+					target_stretch = -0.08 * anticipation
+					target_y = -0.06 * anticipation
+				elif p < 0.52:
+					target_pitch = lerpf(0.18, -0.39, active)
+					target_yaw = lerpf(-0.43, 0.52, active)
+					target_stretch = 0.09 * sin(active * PI)
+				else:
+					target_pitch = lerpf(-0.39, 0.045, recovery)
+					target_yaw = lerpf(0.52, 0.0, recovery)
+			3:
+				if p < 0.24:
+					target_pitch = 0.10 * anticipation
+					target_yaw = -0.82 * anticipation
+					target_roll += -0.16 * anticipation
+					target_stretch = -0.07 * anticipation
+				elif p < 0.52:
+					target_pitch = lerpf(0.10, -0.27, active)
+					target_yaw = lerpf(-0.82, 1.02, active)
+					target_roll += lerpf(-0.16, 0.25, active)
+				else:
+					target_pitch = lerpf(-0.27, 0.03, recovery)
+					target_yaw = lerpf(1.02, 0.0, recovery)
+					target_roll += 0.25 * (1.0 - recovery)
+			4:
+				spin_yaw = TAU * smoothstep(0.24, 0.65, p)
+				if p < 0.24:
+					target_pitch = 0.12 * anticipation
+					target_y = -0.17 * anticipation
+					target_stretch = -0.13 * anticipation
+				elif p < 0.65:
+					var spin_p: float = smoothstep(0.24, 0.65, p)
+					target_pitch = -0.28 * sin(spin_p * PI)
+					target_roll = 0.34 * sin(spin_p * PI)
+					target_y = 0.18 * sin(spin_p * PI)
+					target_stretch = 0.10 * sin(spin_p * PI)
+				else:
+					target_pitch = -0.12 * (1.0 - recovery)
+					target_y = -0.16 * (1.0 - recovery)
+					target_stretch = -0.12 * (1.0 - recovery)
 	elif state_name == "cast":
-		var p := clampf(1.0 - state_timer / 0.48, 0.0, 1.0)
-		target_pitch = lerpf(0.22, -0.28, p)
-		target_y = 0.32 * sin(p * PI)
-		target_scale = Vector3(1.05, 0.96, 1.05) if p < 0.4 else Vector3(0.96, 1.06, 0.96)
+		if not cast_fired:
+			var charge: float = clampf(cast_elapsed / maxf(cast_release_at, 0.01), 0.0, 1.0)
+			target_pitch = 0.22 * charge
+			target_y = (0.32 if cast_slot == "F" else 0.10) * sin(charge * PI * 0.5)
+			target_stretch = -0.055 * charge
+			target_yaw = -0.20 * charge
+		else:
+			var q: float = clampf((cast_elapsed - cast_release_at) / maxf(cast_duration - cast_release_at, 0.01), 0.0, 1.0)
+			target_pitch = lerpf(-0.34, 0.075, smoothstep(0.0, 1.0, q))
+			target_y = (0.25 if cast_slot == "F" else 0.06) * (1.0 - q) - 0.045 * sin(q * PI)
+			target_stretch = 0.075 * sin(q * PI)
+			target_yaw = lerpf(0.28, 0.0, q)
 	elif hitstun_timer > 0.0:
-		target_pitch = 0.34
-		target_roll = sin(t_now * 45.0) * 0.14
-	elif spd_ratio > 0.15 and is_on_floor():
-		# 灵动轻快的奔跑步伐弹跳
-		target_y = absf(sin(t_now * 12.5)) * 0.11 * minf(spd_ratio, 1.2)
-		target_pitch += -0.10 * minf(spd_ratio, 1.2)
-		target_roll += sin(t_now * 6.25) * 0.05
-	else:
-		# 呼吸待机微动（永远活灵活现！）
-		target_y = sin(t_now * 2.8) * 0.032
-		target_scale = Vector3(1.0, 1.0 + sin(t_now * 2.8) * 0.015, 1.0)
+		var local_hit: Vector3 = global_transform.basis.inverse() * hit_direction
+		target_pitch = clampf(0.22 + local_hit.z * 0.25, -0.38, 0.42)
+		target_roll = clampf(-local_hit.x * 0.32 + sin(now * 47.0) * 0.10, -0.42, 0.42)
+		target_yaw = sin(now * 38.0) * 0.07
+		target_stretch = -0.07
+	elif state_name == "ko":
+		target_pitch = 0.75
+		target_y = -0.25
+		target_stretch = -0.12
 
+	# 跑步急停：先弓背低重心，再由欠阻尼弹簧自然过冲回正。
+	if brake_timer > 0.0 and state_name in ["idle", "run", "jump"]:
+		var q: float = clampf(1.0 - brake_timer / brake_duration, 0.0, 1.0)
+		if q < 0.48:
+			var crouch: float = smoothstep(0.0, 0.48, q)
+			target_pitch = lerpf(target_pitch, -0.48, crouch)
+			target_y = lerpf(target_y, -0.19, crouch)
+			target_stretch = lerpf(target_stretch, -0.12, crouch)
+		else:
+			var recover: float = smoothstep(0.48, 1.0, q)
+			target_pitch = lerpf(-0.48, 0.065, recover)
+			target_y = lerpf(-0.19, 0.025, recover)
+			target_stretch = lerpf(-0.12, 0.025, recover)
+		if q > 0.42 and not brake_dust_done:
+			brake_dust_done = true
+			_spawn_dust(global_position + Vector3(0, 0.06, 0), _character_accent(), 0.85)
+
+	if landing_timer > 0.0 and state_name in ["idle", "run", "jump"]:
+		var left: float = landing_timer / 0.28
+		target_y -= 0.17 * landing_impact * left
+		target_stretch -= 0.18 * landing_impact * left
+		target_pitch -= 0.16 * landing_impact * left
+	if takeoff_timer > 0.0 and state_name in ["idle", "run", "jump"]:
+		var jump_p: float = 1.0 - takeoff_timer / 0.18
+		target_stretch += -0.12 if jump_p < 0.24 else 0.13 * (1.0 - jump_p)
+	if dodge_recovery_timer > 0.0 and state_name in ["idle", "run"]:
+		var left: float = dodge_recovery_timer / 0.22
+		target_yaw += 0.20 * left
+		target_roll += 0.13 * left
+		target_pitch += 0.07 * left
 	if flash_timer > 0.0:
-		target_scale = Vector3(1.12, 0.91, 1.12)
+		target_stretch -= 0.09
 
-	model_root.rotation.x = lerpf(model_root.rotation.x, target_pitch, minf(1.0, delta * 18.0))
-	model_root.rotation.z = lerpf(model_root.rotation.z, target_roll, minf(1.0, delta * 18.0))
-	model_root.rotation.y = target_yaw if (state_name == "attack" and attack_step == 4) else lerp_angle(model_root.rotation.y, target_yaw, minf(1.0, delta * 18.0))
-	model_root.position.y = lerpf(model_root.position.y, target_y, minf(1.0, delta * 18.0))
-	model_root.scale = model_root.scale.lerp(target_scale, minf(1.0, delta * 18.0))
+	var damping: float = 0.50 if brake_timer > 0.0 or landing_timer > 0.0 else 0.68
+	var result: Vector2 = _spring_step(spring_pitch, spring_pitch_vel, target_pitch, 18.0, damping, dt)
+	spring_pitch = clampf(result.x, -0.65, 0.65)
+	spring_pitch_vel = result.y
+	result = _spring_step(spring_roll, spring_roll_vel, target_roll, 16.0, damping, dt)
+	spring_roll = clampf(result.x, -0.48, 0.48)
+	spring_roll_vel = result.y
+	result = _spring_step(spring_y, spring_y_vel, target_y, 20.0, damping, dt)
+	spring_y = clampf(result.x, -0.32, 0.42)
+	spring_y_vel = result.y
+	result = _spring_step(spring_stretch, spring_stretch_vel, target_stretch, 22.0, damping, dt)
+	spring_stretch = clampf(result.x, -0.24, 0.22)
+	spring_stretch_vel = result.y
+	result = _spring_step(spring_yaw, spring_yaw_vel, target_yaw, 18.0, 0.62, dt)
+	spring_yaw = result.x
+	spring_yaw_vel = result.y
+
+	model_root.rotation.x = spring_pitch
+	model_root.rotation.z = spring_roll
+	model_root.rotation.y = spin_yaw if state_name == "attack" and attack_step == 4 else spring_yaw
+	model_root.position.y = spring_y
+	var width: float = 1.0 - spring_stretch * 0.42
+	model_root.scale = Vector3(width, maxf(0.76, 1.0 + spring_stretch), width)
+
+func _character_color() -> Color:
+	var col: Color = char_info.get("color", Color.WHITE)
+	return col
+
+func _character_accent() -> Color:
+	var col: Color = char_info.get("accent", _character_color())
+	return col
+
+func _spawn_dust(pos: Vector3, col: Color, radius: float) -> void:
+	if arena_ref == null:
+		return
+	if arena_ref.has_method("spawn_dust_ring"):
+		arena_ref.spawn_dust_ring(pos, col, radius)
+	elif arena_ref.has_method("spawn_fx_burst"):
+		arena_ref.spawn_fx_burst(pos, Color(col, 0.55), maxi(4, int(radius * 5.0)), 0.24, 0.32)
 
 func get_aim_direction() -> Vector3:
 	if aim_dir_override.length_squared() > 0.01:
 		return aim_dir_override.normalized()
 	if opponent != null and is_instance_valid(opponent):
-		var to_op := (opponent.global_position + Vector3(0, 1.0, 0)) - (global_position + Vector3(0, 1.1, 0))
+		var to_op: Vector3 = (opponent.global_position + Vector3(0, 1.0, 0)) - (global_position + Vector3(0, 1.1, 0))
 		return to_op.normalized()
 	return (-global_transform.basis.z).normalized()
 
 func try_dodge(dir_hint: Vector3) -> bool:
-	if is_dead or hitstun_timer > 0.0 or state_name == "dodge":
+	if is_dead or hitstun_timer > 0.0 or state_name == "dodge" or state_name == "victory":
 		return false
+	if state_name == "attack":
+		var p: float = clampf(attack_elapsed / maxf(attack_duration, 0.01), 0.0, 1.0)
+		if not attack_hit_done and p < 0.52:
+			return false
+	elif state_name == "cast":
+		var p: float = clampf(cast_elapsed / maxf(cast_duration, 0.01), 0.0, 1.0)
+		if not cast_fired or p < 0.65:
+			return false
+
 	if dir_hint.length_squared() < 0.1:
 		dir_hint = -global_transform.basis.z
 	dodge_dir = Vector3(dir_hint.x, 0.0, dir_hint.z).normalized()
+	if dodge_dir.length_squared() < 0.01:
+		dodge_dir = -global_transform.basis.z
 	rotation.y = atan2(-dodge_dir.x, -dodge_dir.z)
 	state_name = "dodge"
-	state_timer = 0.28
-	invuln_timer = 0.34
+	dodge_duration = 0.32
+	dodge_elapsed = 0.0
+	state_timer = dodge_duration
+	invuln_timer = 0.36
 	ghost_timer = 0.0
-	_play_anim("Dodge", 0.05, 1.55)
+	ghost_count = 0
+	brake_timer = 0.0
+	dodge_recovery_timer = 0.0
+	remote_action_only = false
+	spring_pitch_vel -= 2.2
+	spring_stretch_vel -= 1.2
+	_spawn_dodge_ghost()
+	_play_anim("Dodge", 0.04, 1.85)
 	AudioManager.play("dodge", -1.0)
 	if NetworkManager.is_lan_active() and is_local_player:
 		rpc("_rpc_anim_event", "dodge", global_position, rotation.y, Vector3.ZERO)
 	return true
 
 func try_attack() -> bool:
-	if is_dead or hitstun_timer > 0.0 or state_name in ["dodge", "attack", "cast"]:
+	if is_dead or hitstun_timer > 0.0 or state_name == "victory":
 		return false
-	if opponent and is_instance_valid(opponent):
-		var to_op := opponent.global_position - global_position
+	if state_name in ["attack", "cast"]:
+		return false
+	if state_name == "dodge" and state_timer > 0.09:
+		return false
+	if state_name not in ["idle", "run", "jump", "hit", "dodge"]:
+		return false
+	if opponent != null and is_instance_valid(opponent):
+		var to_op: Vector3 = opponent.global_position - global_position
 		if to_op.length() < 12.0:
 			rotation.y = atan2(-to_op.x, -to_op.z)
 
-	# 体术 4 段连击：左直拳 -> 右重直 -> 宽摆勾拳 -> 高鞭腿 / 回旋踢终结!
 	attack_step = (attack_step % 4) + 1
-	attack_combo_window = 0.95
+	attack_combo_window = 0.0
 	attack_hit_done = false
+	attack_active_started = false
+	attack_elapsed = 0.0
+	attack_duration = _attack_duration(attack_step)
+	remote_action_only = false
 	state_name = "attack"
-	var clip := "Punch_Jab"
-	var lunge := 4.5
-	var dur := 0.30
-	match attack_step:
-		1:
-			clip = "Punch_Jab"; dur = 0.28; lunge = 4.2
-			AudioManager.play("whoosh_light", -1.5)
-		2:
-			clip = "Punch_Cross"; dur = 0.32; lunge = 5.4
-			AudioManager.play("whoosh_light", 0.0)
-		3:
-			clip = "Punch_Hook"; dur = 0.36; lunge = 6.2
-			AudioManager.play("whoosh_heavy", -1.0)
-		4:
-			clip = "Kick_Roundhouse" if char_id != "gemini" else "Kick_Spinning"
-			dur = 0.44; lunge = 8.0
-			AudioManager.play("whoosh_heavy", 1.5)
-
-	state_timer = dur
-	var fwd := -global_transform.basis.z
-	velocity.x = fwd.x * lunge
-	velocity.z = fwd.z * lunge
-	if attack_step == 4:
-		velocity.y = maxf(velocity.y, 4.2)
-	_play_anim(clip, 0.04, 1.35)
-	if arena_ref and arena_ref.has_method("spawn_slash_arc"):
-		arena_ref.spawn_slash_arc(global_position + Vector3(0, 1.05, 0) + fwd * 1.15, rotation.y, char_info["accent"], attack_step >= 3)
+	state_timer = attack_duration
+	brake_timer = 0.0
+	dodge_recovery_timer = 0.0
+	velocity.x *= 0.55
+	velocity.z *= 0.55
+	spring_yaw_vel += -0.7 if attack_step % 2 == 1 else 0.7
+	_play_anim(_attack_clip(attack_step), 0.04, 0.65)
 	if NetworkManager.is_lan_active() and is_local_player:
 		rpc("_rpc_anim_event", "attack_%d" % attack_step, global_position, rotation.y, Vector3.ZERO)
 	return true
@@ -546,14 +1100,14 @@ func try_attack() -> bool:
 func _resolve_melee_hit() -> void:
 	if opponent == null or not is_instance_valid(opponent) or opponent.is_dead:
 		return
-	var reach := 3.45 if attack_step == 4 else 2.85
-	var dist := global_position.distance_to(opponent.global_position)
+	var reach: float = 3.45 if attack_step == 4 else 2.85
+	var dist: float = global_position.distance_to(opponent.global_position)
 	if dist <= reach and opponent.invuln_timer <= 0.0:
-		var fwd := -global_transform.basis.z
-		var dmg := 42.0 if attack_step == 1 else (54.0 if attack_step == 2 else (68.0 if attack_step == 3 else 98.0))
+		var fwd: Vector3 = -global_transform.basis.z
+		var dmg: float = 42.0 if attack_step == 1 else (54.0 if attack_step == 2 else (68.0 if attack_step == 3 else 98.0))
 		if deep_think_timer > 0.0:
 			dmg *= 1.3
-		var kb := fwd * (4.5 if attack_step < 3 else (7.5 if attack_step == 3 else 13.5)) + Vector3(0, 1.0 if attack_step < 4 else 5.2, 0)
+		var kb: Vector3 = fwd * (4.5 if attack_step < 3 else (7.5 if attack_step == 3 else 13.5)) + Vector3(0, 1.0 if attack_step < 4 else 5.2, 0)
 		opponent.take_hit(dmg, kb, attack_step >= 3, self, 0.0)
 		ult = minf(max_ult, ult + (7.5 if attack_step < 4 else 14.0))
 		mp = minf(max_mp, mp + 6.0)
@@ -561,22 +1115,23 @@ func _resolve_melee_hit() -> void:
 		combo_decay = 3.2
 		combo_changed.emit(combo_count)
 		AudioManager.play("hit_heavy" if attack_step >= 3 else "hit_light", 1.0)
-		if arena_ref:
-			arena_ref.spawn_fx_burst(opponent.global_position + Vector3(0, 1.05, 0), char_info["accent"], 12 if attack_step == 4 else 7, 0.34, 0.35)
+		if arena_ref != null:
+			arena_ref.spawn_fx_burst(opponent.global_position + Vector3(0, 1.05, 0), _character_accent(), 12 if attack_step == 4 else 7, 0.34, 0.35)
 			arena_ref.add_screen_shake(0.35 if attack_step == 4 else 0.14)
 			if attack_step >= 3:
 				arena_ref.trigger_hitstop(0.055 if attack_step == 4 else 0.03)
 
 func try_skill(slot: String) -> bool:
-	if is_dead or hitstun_timer > 0.0 or silence_timer > 0.0 or state_name in ["dodge", "cast"]:
+	slot = slot.to_upper()
+	var can_attack_cancel: bool = state_name == "attack" and attack_hit_done
+	if is_dead or hitstun_timer > 0.0 or silence_timer > 0.0 or (state_name in ["dodge", "cast", "victory"]) or (state_name == "attack" and not can_attack_cancel):
 		return false
-	var sdata: Dictionary = char_info["skills"].get(slot, {})
-	if sdata.is_empty():
+	var skills: Dictionary = char_info.get("skills", {})
+	var sdata: Dictionary = skills.get(slot, {})
+	if sdata.is_empty() or float(cooldowns.get(slot, 0.0)) > 0.0:
 		return false
-	if cooldowns.get(slot, 0.0) > 0.0:
-		return false
-	var cost := float(sdata.get("cost", 0.0))
-	var ult_req := float(sdata.get("ult_req", 0.0))
+	var cost: float = float(sdata.get("cost", 0.0))
+	var ult_req: float = float(sdata.get("ult_req", 0.0))
 	if ult_req > 0.0 and ult < ult_req:
 		return false
 	if mp < cost:
@@ -588,26 +1143,22 @@ func try_skill(slot: String) -> bool:
 	else:
 		ult = minf(max_ult, ult + float(sdata.get("ult", 10.0)))
 	cooldowns[slot] = float(sdata.get("cd", 3.0))
-
-	var aim := get_aim_direction()
-	var flat_aim := Vector3(aim.x, 0.0, aim.z).normalized()
+	var aim: Vector3 = get_aim_direction()
+	var flat_aim: Vector3 = Vector3(aim.x, 0.0, aim.z).normalized()
 	if flat_aim.length_squared() > 0.01:
 		rotation.y = atan2(-flat_aim.x, -flat_aim.z)
-
-	_execute_skill(slot, aim)
+	remote_action_only = false
+	_begin_cast(slot, aim)
 	if NetworkManager.is_lan_active() and is_local_player:
 		rpc("_rpc_skill_event", slot, global_position, rotation.y, aim)
 	return true
 
 func _execute_skill(slot: String, aim: Vector3) -> void:
-	var dmg_mul := 1.0
+	var dmg_mul: float = 1.0
 	if deep_think_timer > 0.0 and slot != "E":
 		dmg_mul = 1.65
 		deep_think_timer = 0.0
-
-	var spawn_pos := global_position + Vector3(0, 1.25, 0) + aim * 1.5
-	state_name = "cast"
-	state_timer = 0.38 if slot != "F" else 0.62
+	var spawn_pos: Vector3 = global_position + Vector3(0, 1.25, 0) + aim * 1.5
 
 	match char_id:
 		"whale":
@@ -615,66 +1166,74 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				_play_anim("Cast_Forward", 0.05, 1.5)
 				AudioManager.play("whoosh_light", 0.5)
 				for i in range(-1, 2):
-					var d := aim.rotated(Vector3.UP, deg_to_rad(i * 7.5))
+					var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 7.5))
 					_spawn_proj("orb", spawn_pos, d, 29.0, 52.0 * dmg_mul, 0.72, 2.2, 5.5, 1.2, 0.0, false, Color(0.22, 0.85, 1.0))
 			elif slot == "E":
 				_play_anim("Domain_Pose", 0.08, 1.3)
 				AudioManager.play("buff", 1.5)
 				deep_think_timer = 4.5
 				mp = minf(max_mp, mp + 32.0)
-				if arena_ref: arena_ref.spawn_shockwave(global_position + Vector3(0, 0.2, 0), Color(0.25, 0.90, 1.0), 4.5)
+				if arena_ref != null:
+					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.2, 0), Color(0.25, 0.90, 1.0), 4.5)
 			elif slot == "R":
 				_play_anim("Cast_Forward", 0.05, 1.4)
 				AudioManager.play("impact_whale", -2.0)
-				if opponent and is_instance_valid(opponent):
-					var center := opponent.global_position
-					if arena_ref:
+				if opponent != null and is_instance_valid(opponent):
+					var center: Vector3 = opponent.global_position
+					if arena_ref != null:
 						arena_ref.spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.18, 0.72, 1.0), 7.5)
 						arena_ref.spawn_fx_burst(center + Vector3(0, 0.9, 0), Color(0.32, 0.88, 1.0), 22, 0.52, 0.65)
 					if opponent.invuln_timer <= 0.0:
-						var pull := (global_position - opponent.global_position).normalized() * 9.0 + Vector3(0, 4.5, 0)
+						var pull: Vector3 = (global_position - opponent.global_position).normalized() * 9.0 + Vector3(0, 4.5, 0)
 						opponent.take_hit(92.0 * dmg_mul, pull, true, self, 0.0)
 			elif slot == "F":
-				# 【招牌大招】巨型发光蓝鲸 (2.9× 人物大!) 瞄准发射!
 				_play_anim("Cast_Forward", 0.04, 1.05)
 				AudioManager.play("skill_whale", 3.5)
-				var w_pos := global_position + Vector3(0, 2.0, 0) + aim * 3.1
+				var w_pos: Vector3 = global_position + Vector3(0, 2.0, 0) + aim * 3.1
 				_spawn_proj("giant_whale", w_pos, aim, 23.0, 275.0 * dmg_mul, 2.45, 3.0, 18.0, 8.5, 0.0, true, Color(0.25, 0.86, 1.0), 2.4)
-				if arena_ref:
+				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(0.22, 0.85, 1.0), 8.0)
 					arena_ref.add_screen_shake(0.45)
+					if is_local_player and arena_ref.has_method("trigger_fov_punch"):
+						arena_ref.trigger_fov_punch(6.0)
+					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
+						arena_ref.hud.set_screen_fx("ult_flash", 0.72)
 
 		"claude":
 			if slot == "Q":
 				_play_anim("Punch_Cross", 0.05, 1.45)
 				AudioManager.play("whoosh_heavy", 0.5)
 				for i in [-1, 1]:
-					var d := aim.rotated(Vector3.UP, deg_to_rad(i * 4.0))
-					_spawn_proj("blade", spawn_pos + Vector3(0, i * 0.15, 0), d, 32.0, 62.0 * dmg_mul, 0.9, 2.0, 6.5, 1.0, 0.0, false, Color(1.0, 0.42, 0.30))
+					var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 4.0))
+					_spawn_proj("blade", spawn_pos + Vector3(0, float(i) * 0.15, 0), d, 32.0, 62.0 * dmg_mul, 0.9, 2.0, 6.5, 1.0, 0.0, false, Color(1.0, 0.42, 0.30))
 			elif slot == "E":
 				_play_anim("Domain_Pose", 0.06, 1.4)
 				AudioManager.play("shield", 2.0)
 				shield_timer = 3.2
-				if arena_ref: arena_ref.spawn_shockwave(global_position + Vector3(0, 0.5, 0), Color(1.0, 0.35, 0.25), 5.0)
-				if opponent and is_instance_valid(opponent) and global_position.distance_to(opponent.global_position) < 5.5:
+				if arena_ref != null:
+					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.5, 0), Color(1.0, 0.35, 0.25), 5.0)
+				if opponent != null and is_instance_valid(opponent) and global_position.distance_to(opponent.global_position) < 5.5:
 					opponent.take_hit(55.0, (opponent.global_position - global_position).normalized() * 14.0 + Vector3(0, 3.0, 0), true, self, 0.0)
 			elif slot == "R":
 				_play_anim("Cast_Forward", 0.05, 1.4)
 				AudioManager.play("skill_fengjin", -3.0)
-				if arena_ref:
+				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.5, 0), Color(1.0, 0.15, 0.20), 8.5)
 					arena_ref.spawn_fx_burst(spawn_pos, Color(1.0, 0.22, 0.22), 20, 0.45, 0.5)
-				if opponent and is_instance_valid(opponent) and global_position.distance_to(opponent.global_position) < 9.5 and opponent.invuln_timer <= 0.0:
+				if opponent != null and is_instance_valid(opponent) and global_position.distance_to(opponent.global_position) < 9.5 and opponent.invuln_timer <= 0.0:
 					opponent.take_hit(108.0 * dmg_mul, (opponent.global_position - global_position).normalized() * 18.0 + Vector3(0, 5.0, 0), true, self, 1.0)
 			elif slot == "F":
-				# 【招牌大招】巨型 3D 立体「封禁」双字向前发射（与巨鲸同大 + 沉默封技 3 秒！）
 				_play_anim("Cast_Forward", 0.04, 1.0)
 				AudioManager.play("skill_fengjin", 3.5)
-				var fj_pos := global_position + Vector3(0, 2.0, 0) + aim * 3.0
+				var fj_pos: Vector3 = global_position + Vector3(0, 2.0, 0) + aim * 3.0
 				_spawn_proj("fengjin", fj_pos, aim, 24.5, 255.0 * dmg_mul, 2.55, 3.0, 20.0, 6.5, 3.0, true, Color(1.0, 0.12, 0.16), 2.2)
-				if arena_ref:
+				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(1.0, 0.10, 0.16), 8.2)
 					arena_ref.add_screen_shake(0.50)
+					if is_local_player and arena_ref.has_method("trigger_fov_punch"):
+						arena_ref.trigger_fov_punch(6.5)
+					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
+						arena_ref.hud.set_screen_fx("ult_flash", 0.76)
 
 		"chatgpt":
 			if slot == "Q":
@@ -685,55 +1244,65 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				_play_anim("Dodge", 0.04, 1.7)
 				AudioManager.play("dodge", 2.0)
 				state_name = "dodge"
-				state_timer = 0.36
+				dodge_duration = 0.36
+				dodge_elapsed = 0.0
+				state_timer = dodge_duration
 				invuln_timer = 0.42
+				ghost_count = 0
+				ghost_timer = 0.0
 				dodge_dir = Vector3(aim.x, 0.0, aim.z).normalized()
-				if arena_ref: arena_ref.spawn_fx_burst(global_position + Vector3(0, 1.0, 0), Color(0.85, 0.95, 1.0), 18, 0.42, 0.5)
+				_spawn_dodge_ghost()
+				if arena_ref != null:
+					arena_ref.spawn_fx_burst(global_position + Vector3(0, 1.0, 0), Color(0.85, 0.95, 1.0), 18, 0.42, 0.5)
 			elif slot == "R":
 				_play_anim("Domain_Pose", 0.06, 1.3)
 				AudioManager.play("shield", 1.5)
 				_spawn_orbit_orbs()
 			elif slot == "F":
-				# 【招牌大招】算力碾压 — 五条悟「无量空处」黑洞星空领域展开！
 				_play_anim("Domain_Pose", 0.05, 0.95)
 				AudioManager.play("skill_domain", 4.0)
-				state_timer = 0.9
+				state_timer = maxf(state_timer, 0.72)
+				cast_duration = maxf(cast_duration, cast_elapsed + 0.72)
 				invuln_timer = 1.1
-				if arena_ref and arena_ref.has_method("activate_domain"):
+				if arena_ref != null and arena_ref.has_method("activate_domain"):
 					arena_ref.activate_domain(self, global_position)
 
 		"gemini":
 			if slot == "Q":
 				_play_anim("Cast_Forward", 0.05, 1.7)
 				AudioManager.play("skill_star", 1.5)
-				# 5 颗紫蓝渐变四角星扇形连射!
 				for i in range(-2, 3):
-					var d := aim.rotated(Vector3.UP, deg_to_rad(i * 6.5))
-					_spawn_proj("gemini_star", spawn_pos + Vector3(0, abs(i)*0.08, 0), d, 31.0, 38.0 * dmg_mul, 0.65, 2.2, 4.0, 0.8, 0.0, false, Color(0.76, 0.42, 1.0), 2.8)
+					var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 6.5))
+					_spawn_proj("gemini_star", spawn_pos + Vector3(0, absi(i) * 0.08, 0), d, 31.0, 38.0 * dmg_mul, 0.65, 2.2, 4.0, 0.8, 0.0, false, Color(0.76, 0.42, 1.0), 2.8)
 			elif slot == "E":
 				_play_anim("Dodge", 0.04, 1.9)
 				AudioManager.play("skill_star", 0.5)
-				if arena_ref: arena_ref.spawn_fx_burst(global_position + Vector3(0, 1.0, 0), Color(0.78, 0.42, 1.0), 18, 0.45, 0.5)
-				if opponent and is_instance_valid(opponent):
-					var side := (opponent.global_position - global_position).normalized().cross(Vector3.UP)
-					var dest := opponent.global_position + side * 3.8 + (global_position - opponent.global_position).normalized() * 1.5
-					var flat := Vector2(dest.x, dest.z)
+				if arena_ref != null:
+					arena_ref.spawn_fx_burst(global_position + Vector3(0, 1.0, 0), Color(0.78, 0.42, 1.0), 18, 0.45, 0.5)
+				if opponent != null and is_instance_valid(opponent):
+					var side: Vector3 = (opponent.global_position - global_position).normalized().cross(Vector3.UP)
+					var dest: Vector3 = opponent.global_position + side * 3.8 + (global_position - opponent.global_position).normalized() * 1.5
+					var flat: Vector2 = Vector2(dest.x, dest.z)
 					if flat.length() > GameState.ARENA_RADIUS - 1.5:
 						flat = flat.normalized() * (GameState.ARENA_RADIUS - 1.5)
 					global_position = Vector3(flat.x, 0.2, flat.y)
-				if arena_ref: arena_ref.spawn_fx_burst(global_position + Vector3(0, 1.0, 0), Color(0.92, 0.52, 1.0), 22, 0.48, 0.55)
+				if arena_ref != null:
+					arena_ref.spawn_fx_burst(global_position + Vector3(0, 1.0, 0), Color(0.92, 0.52, 1.0), 22, 0.48, 0.55)
 			elif slot == "R":
 				_play_anim("Domain_Pose", 0.05, 1.4)
 				AudioManager.play("skill_supernova", 0.5)
-				if arena_ref and opponent and is_instance_valid(opponent):
+				if arena_ref != null and opponent != null and is_instance_valid(opponent):
 					arena_ref.spawn_star_rain(self, opponent.global_position, 11, 36.0 * dmg_mul)
 			elif slot == "F":
-				# 【招牌大招】超新星群 — 倾泻 18 颗紫蓝渐变巨型四角星风暴向前轰炸!
 				_play_anim("Cast_Forward", 0.04, 1.05)
 				AudioManager.play("skill_supernova", 3.5)
-				if arena_ref:
+				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(0.78, 0.42, 1.0), 7.5)
 					arena_ref.spawn_gemini_supernova(self, aim, 18, 34.0 * dmg_mul)
+					if is_local_player and arena_ref.has_method("trigger_fov_punch"):
+						arena_ref.trigger_fov_punch(6.0)
+					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
+						arena_ref.hud.set_screen_fx("ult_flash", 0.72)
 
 func _spawn_proj(type: String, pos: Vector3, dir: Vector3, spd: float, dmg: float, rad: float, life: float, kb: float, ku: float, sil: float, pierce: bool, col: Color, homing: float = 0.0) -> void:
 	if arena_ref == null or not arena_ref.has_method("spawn_projectile"):
@@ -746,61 +1315,78 @@ func _spawn_proj(type: String, pos: Vector3, dir: Vector3, spd: float, dmg: floa
 	})
 
 func _spawn_orbit_orbs() -> void:
-	for o in orbit_orbs:
-		if is_instance_valid(o): o.queue_free()
+	for orb in orbit_orbs:
+		if is_instance_valid(orb):
+			orb.queue_free()
 	orbit_orbs.clear()
 	orbit_timer = 5.0
 	orbit_fire_timer = 0.4
 	for i in range(4):
-		var m := MeshInstance3D.new()
-		var sp := SphereMesh.new(); sp.radius = 0.30; sp.height = 0.60
-		var mat := StandardMaterial3D.new()
+		var orb: MeshInstance3D = MeshInstance3D.new()
+		var sphere: SphereMesh = SphereMesh.new()
+		sphere.radius = 0.30
+		sphere.height = 0.60
+		var mat: StandardMaterial3D = StandardMaterial3D.new()
 		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		mat.albedo_color = Color(0.86, 0.96, 1.0)
-		m.mesh = sp; m.material_override = mat
-		add_child(m)
-		orbit_orbs.append(m)
+		orb.mesh = sphere
+		orb.material_override = mat
+		add_child(orb)
+		orbit_orbs.append(orb)
 
-func _update_orbit_orbs(delta: float) -> void:
-	orbit_timer -= delta
-	orbit_fire_timer -= delta
+func _update_orbit_orbs(dt: float) -> void:
+	orbit_timer -= dt
+	orbit_fire_timer -= dt
 	for i in range(orbit_orbs.size()):
-		var o := orbit_orbs[i]
-		if not is_instance_valid(o): continue
-		var ang: float = Time.get_ticks_msec() * 0.004 + i * TAU / max(orbit_orbs.size(), 1)
-		o.position = Vector3(cos(ang) * 1.65, 1.25 + sin(ang * 2.0) * 0.25, sin(ang) * 1.65)
-	if orbit_fire_timer <= 0.0 and opponent and is_instance_valid(opponent) and not opponent.is_dead:
+		var orb: MeshInstance3D = orbit_orbs[i]
+		if not is_instance_valid(orb):
+			continue
+		var ang: float = Time.get_ticks_msec() * 0.004 + float(i) * TAU / float(maxi(orbit_orbs.size(), 1))
+		orb.position = Vector3(cos(ang) * 1.65, 1.25 + sin(ang * 2.0) * 0.25, sin(ang) * 1.65)
+	if orbit_fire_timer <= 0.0 and opponent != null and is_instance_valid(opponent) and not opponent.is_dead:
 		orbit_fire_timer = 0.85
-		var dir := get_aim_direction()
+		var dir: Vector3 = get_aim_direction()
 		_spawn_proj("orb", global_position + Vector3(0, 1.4, 0) + dir * 1.4, dir, 27.0, 34.0, 0.6, 2.2, 3.0, 0.8, 0.0, false, Color(0.82, 0.94, 1.0), 5.0)
 	if orbit_timer <= 0.0:
-		for o in orbit_orbs:
-			if is_instance_valid(o): o.queue_free()
+		for orb in orbit_orbs:
+			if is_instance_valid(orb):
+				orb.queue_free()
 		orbit_orbs.clear()
 
 func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, silence_dur: float = 0.0) -> void:
 	if is_dead:
 		return
-	var final_dmg := amount * (0.25 if shield_timer > 0.0 else 1.0)
+	var final_dmg: float = amount * (0.25 if shield_timer > 0.0 else 1.0)
 	hp = maxf(0.0, hp - final_dmg)
 	ult = minf(max_ult, ult + final_dmg * 0.09)
 	if silence_dur > 0.0:
 		silence_timer = maxf(silence_timer, silence_dur)
 		state_badge_changed.emit("封禁中！", Color(1.0, 0.16, 0.22))
 	flash_timer = 0.14
-	if arena_ref and arena_ref.has_method("spawn_damage_text"):
+	if arena_ref != null and arena_ref.has_method("spawn_damage_text"):
 		arena_ref.spawn_damage_text(global_position + Vector3(0, 2.05, 0), int(round(final_dmg)), heavy, silence_dur > 0.0)
 	hp_changed.emit(hp, max_hp)
 
 	if shield_timer <= 0.0:
 		velocity = impulse
+		hit_direction = Vector3(impulse.x, 0.0, impulse.z).normalized()
 		hitstun_timer = 0.42 if heavy else 0.18
+		hitstun_duration = hitstun_timer
 		state_name = "hit"
+		state_timer = hitstun_timer
+		cast_slot = ""
+		cast_fired = true
+		brake_timer = 0.0
+		spring_pitch_vel += 2.4 if heavy else 1.2
+		spring_roll_vel += 1.6 if heavy else 0.8
+		_spawn_dust(global_position + Vector3(0, 0.06, 0), _character_accent(), 1.2 if heavy else 0.65)
 		_play_anim("Hit_Heavy" if heavy else "Hit_Light", 0.04, 1.25)
 
 	if hp <= 0.0:
 		is_dead = true
+		hitstun_timer = 0.0
 		state_name = "ko"
+		input_buffer.clear()
 		_play_anim("KO_Death", 0.08, 1.0)
 		AudioManager.play("ko", 3.0)
 		defeated.emit(self)
@@ -811,21 +1397,24 @@ func apply_overload(dur: float) -> void:
 
 func play_victory() -> void:
 	state_name = "victory"
+	input_buffer.clear()
+	velocity.x = 0.0
+	velocity.z = 0.0
 	_play_anim("Victory", 0.12, 1.0)
 
 func _clamp_to_arena() -> void:
-	var max_r := GameState.ARENA_RADIUS - 0.85
-	var flat := Vector2(global_position.x, global_position.z)
+	var max_r: float = GameState.ARENA_RADIUS - 0.85
+	var flat: Vector2 = Vector2(global_position.x, global_position.z)
 	if flat.length() > max_r:
 		flat = flat.normalized() * max_r
 		global_position.x = flat.x
 		global_position.z = flat.y
 
-func _broadcast_net_state(delta: float) -> void:
+func _broadcast_net_state(dt: float) -> void:
 	if not NetworkManager.is_lan_active() or not is_local_player or NetworkManager.remote_peer_id == 0:
 		return
-	net_sync_timer += delta
-	if net_sync_timer >= 0.033:  # 30Hz 丝滑局域网状态同步!
+	net_sync_timer += dt
+	if net_sync_timer >= 0.033:
 		net_sync_timer = 0.0
 		rpc_id(NetworkManager.remote_peer_id, "_rpc_sync_state", global_position, rotation.y, anim_cur, hp, mp, ult)
 
@@ -845,17 +1434,31 @@ func _rpc_sync_state(pos: Vector3, yaw: float, anim: String, rhp: float, rmp: fl
 func _rpc_anim_event(ev: String, pos: Vector3, yaw: float, _extra: Vector3) -> void:
 	global_position = pos
 	rotation.y = yaw
+	remote_action_only = true
 	if ev == "dodge":
-		_play_anim("Dodge", 0.05, 1.55)
+		state_name = "dodge"
+		dodge_duration = 0.32
+		dodge_elapsed = 0.0
+		state_timer = dodge_duration
+		ghost_timer = 0.0
+		ghost_count = 0
+		dodge_dir = -global_transform.basis.z
+		_spawn_dodge_ghost()
+		_play_anim("Dodge", 0.04, 1.85)
 		AudioManager.play("dodge", -1.0)
 	elif ev.begins_with("attack_"):
 		attack_step = int(ev.split("_")[1])
-		var clip := "Punch_Jab" if attack_step == 1 else ("Punch_Cross" if attack_step == 2 else ("Punch_Hook" if attack_step == 3 else "Kick_Roundhouse"))
-		_play_anim(clip, 0.04, 1.35)
-		AudioManager.play("whoosh_heavy" if attack_step >= 3 else "whoosh_light", 0.0)
+		attack_elapsed = 0.0
+		attack_duration = _attack_duration(attack_step)
+		state_timer = attack_duration
+		attack_hit_done = false
+		attack_active_started = false
+		state_name = "attack"
+		_play_anim(_attack_clip(attack_step), 0.04, 0.65)
 
 @rpc("any_peer", "reliable")
 func _rpc_skill_event(slot: String, pos: Vector3, yaw: float, aim: Vector3) -> void:
 	global_position = pos
 	rotation.y = yaw
-	_execute_skill(slot, aim)
+	remote_action_only = true
+	_begin_cast(slot, aim)

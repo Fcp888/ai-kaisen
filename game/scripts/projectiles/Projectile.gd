@@ -1,6 +1,7 @@
 extends Node3D
 class_name Projectile
-## 统一技能弹体系统：巨型蓝鲸、3D 立体「封禁」大字、Gemini 紫蓝渐变四角星、水弹、书页刃、白龙炎弹
+## 统一技能弹体系统（电影感打磨版）：巨型蓝鲸破浪水幕、3D 立体「封禁」大字 + 猩红电弧锁链、
+## Gemini 紫蓝渐变四角星 + 十字星芒、弯弧新月书页光刃、通用能量球
 
 var proj_type: String = "orb"
 var owner_fighter: Node = null
@@ -22,6 +23,15 @@ var age: float = 0.0
 var trail_timer: float = 0.0
 var tint_color: Color = Color(0.3, 0.8, 1.0)
 var arena_ref: Node = null
+
+# 打磨版附加节点引用
+var whale_rings: Array[MeshInstance3D] = []     # 巨鲸两侧尾流波纹环（脉动扩张）
+var whale_ring_mats: Array[StandardMaterial3D] = []
+var bow_shield: MeshInstance3D = null           # 巨鲸头部破浪水幕锥形能量罩
+var bow_shield_mat: ShaderMaterial = null
+var fengjin_arc_root: Node3D = null             # 封禁四周跳跃的猩红电弧锁链光环容器
+var star_flare_mat: ShaderMaterial = null       # Gemini 十字交叉星芒
+var blade_trail_mats: Array[StandardMaterial3D] = []  # 新月刃渐变拖尾片
 
 static var _whale_scene: PackedScene = null
 static var _fengjin_scene: PackedScene = null
@@ -63,10 +73,48 @@ func _orient_to_dir() -> void:
 	if direction.length_squared() > 0.001:
 		look_at(global_position + direction, Vector3.UP)
 
+## 生成一条弧形能量带网格（XY 平面，顶点色 alpha 两端渐隐），用于封禁电弧与新月刃
+func _make_arc_band(r_in: float, r_out: float, arc_deg: float, segments: int, color: Color) -> MeshInstance3D:
+	var verts := PackedVector3Array()
+	var cols := PackedColorArray()
+	var start := -deg_to_rad(arc_deg) * 0.5
+	var span := deg_to_rad(arc_deg)
+	for i in range(segments):
+		var t0 := float(i) / float(segments)
+		var t1 := float(i + 1) / float(segments)
+		var a0 := start + span * t0
+		var a1 := start + span * t1
+		var fade0 := sin(PI * t0)
+		var fade1 := sin(PI * t1)
+		var p0 := Vector3(cos(a0) * r_in, sin(a0) * r_in, 0.0)
+		var p1 := Vector3(cos(a0) * r_out, sin(a0) * r_out, 0.0)
+		var p2 := Vector3(cos(a1) * r_in, sin(a1) * r_in, 0.0)
+		var p3 := Vector3(cos(a1) * r_out, sin(a1) * r_out, 0.0)
+		verts.append_array([p0, p1, p2, p1, p3, p2])
+		var c0 := Color(color.r, color.g, color.b, color.a * fade0)
+		var c1 := Color(color.r, color.g, color.b, color.a * fade1)
+		cols.append_array([c0, c0, c1, c0, c1, c1])
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_COLOR] = cols
+	var am := ArrayMesh.new()
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.vertex_color_use_as_albedo = true
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat.albedo_color = Color(1, 1, 1, 1)
+	var mi := MeshInstance3D.new()
+	mi.mesh = am
+	mi.material_override = mat
+	return mi
+
 func _build_visual() -> void:
 	match proj_type:
 		"giant_whale":
-			# 招牌大招：2.8~3.2 倍人物大的发光蓝鲸 + 游动尾鳍动画 + 破浪光环!
+			# 招牌大招：2.8~3.2 倍人物大的发光蓝鲸 + swim_surge 游动摆尾 + 破浪水幕锥形罩 + 尾流波纹环!
 			if _whale_scene != null:
 				var w := _whale_scene.instantiate()
 				w.scale = Vector3.ONE * 1.15  # 原模型已 5.0m 长 ≈ 2.94× 人物身高!
@@ -74,12 +122,48 @@ func _build_visual() -> void:
 				visual_root.add_child(w)
 				anim_player = _find_anim_player(w)
 				if anim_player != null and anim_player.get_animation_list().size() > 0:
-					var aname := anim_player.get_animation_list()[0]
-					var a := anim_player.get_animation(aname)
+					# 优先播放 swim_surge 游动摆尾动画
+					var pick: StringName = anim_player.get_animation_list()[0]
+					for an in anim_player.get_animation_list():
+						if String(an).to_lower().contains("swim"):
+							pick = an
+							break
+					var a := anim_player.get_animation(pick)
 					if a: a.loop_mode = Animation.LOOP_LINEAR
-					anim_player.play(aname)
+					anim_player.play(pick)
 					anim_player.speed_scale = 2.1
-			# 环绕激浪能量环
+			# 头部破浪水幕锥形半透明能量罩（Shader 流动水纹，朝向前方 -Z）
+			var wsh := Shader.new()
+			wsh.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled, depth_draw_never;
+uniform float u_time = 0.0;
+
+void fragment() {
+	float flow = sin(UV.y * 24.0 - u_time * 9.0 + sin(UV.x * 18.0 + u_time * 5.0) * 1.5) * 0.5 + 0.5;
+	float flow2 = sin(UV.y * 11.0 - u_time * 6.0 + UV.x * 6.0) * 0.5 + 0.5;
+	vec3 col = mix(vec3(0.30, 0.85, 1.0), vec3(0.88, 0.98, 1.0), flow * 0.7 + flow2 * 0.3);
+	float a = (0.14 + flow * 0.22 + flow2 * 0.08) * (1.0 - UV.y * 0.45);
+	ALBEDO = col * 1.6;
+	ALPHA = a;
+}
+"""
+			bow_shield_mat = ShaderMaterial.new()
+			bow_shield_mat.shader = wsh
+			bow_shield = MeshInstance3D.new()
+			var cone := CylinderMesh.new()
+			cone.top_radius = 0.12
+			cone.bottom_radius = 1.75
+			cone.height = 3.4
+			cone.radial_segments = 32
+			cone.cap_top = false
+			cone.cap_bottom = false
+			bow_shield.mesh = cone
+			bow_shield.rotation_degrees.x = -90.0  # 锥尖朝向前方 -Z
+			bow_shield.position = Vector3(0, 0, -2.9)
+			bow_shield.material_override = bow_shield_mat
+			visual_root.add_child(bow_shield)
+			# 两侧尾流波纹环 ×2（脉动扩张的青白激浪能量环）
 			for i in range(2):
 				var ring := MeshInstance3D.new()
 				var tm := TorusMesh.new()
@@ -88,12 +172,14 @@ func _build_visual() -> void:
 				var rmat := StandardMaterial3D.new()
 				rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 				rmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-				rmat.albedo_color = Color(0.32, 0.88, 1.0, 0.72)
+				rmat.albedo_color = Color(0.32, 0.88, 1.0, 0.72) if i == 0 else Color(0.75, 0.96, 1.0, 0.55)
 				ring.mesh = tm
 				ring.rotation_degrees.x = 90.0
 				ring.position.z = 1.0 + i * 1.4
 				ring.material_override = rmat
 				visual_root.add_child(ring)
+				whale_rings.append(ring)
+				whale_ring_mats.append(rmat)
 			var light := OmniLight3D.new()
 			light.light_color = Color(0.25, 0.82, 1.0)
 			light.light_energy = 5.0
@@ -101,7 +187,7 @@ func _build_visual() -> void:
 			visual_root.add_child(light)
 
 		"fengjin":
-			# 招牌大招：与巨鲸同大的 3D 立体黑红钢印「封禁」双字 + 猩红警示光环!
+			# 招牌大招：与巨鲸同大的 3D 立体黑红钢印「封禁」双字 + 猩红警示光环 + 环绕电弧锁链!
 			# 双面正读：去掉 PI 反转并移除中心红点，保证从发射者背后和对手迎面看都是端正的「封禁」!
 			if _fengjin_scene != null:
 				var fj := _fengjin_scene.instantiate()
@@ -121,6 +207,13 @@ func _build_visual() -> void:
 			halo.position.z = 0.0
 			halo.material_override = hmat
 			visual_root.add_child(halo)
+			# 环绕四周跳跃的猩红警示电弧 / 锁链光环（4 条旋转能量短弧，XY 平面面向相机）
+			fengjin_arc_root = Node3D.new()
+			visual_root.add_child(fengjin_arc_root)
+			for i in range(4):
+				var arc := _make_arc_band(3.35, 3.62, 62.0, 10, Color(1.0, 0.14, 0.20, 0.9))
+				arc.rotation.z = deg_to_rad(float(i) * 90.0 + 22.0)
+				fengjin_arc_root.add_child(arc)
 			var light := OmniLight3D.new()
 			light.light_color = Color(1.0, 0.12, 0.16)
 			light.light_energy = 4.2
@@ -133,6 +226,49 @@ func _build_visual() -> void:
 				var st := _star_scene.instantiate()
 				st.scale = Vector3.ONE * (1.25 if is_big else 0.56)
 				visual_root.add_child(st)
+			# 十字交叉柔和紫粉星芒片（billboard 始终朝相机，晶莹四芒星辉）
+			var fsh := Shader.new()
+			fsh.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled, depth_draw_never;
+uniform float u_time = 0.0;
+uniform vec4 u_col : source_color = vec4(0.82, 0.48, 1.0, 1.0);
+
+void vertex() {
+	mat4 bb = mat4(
+		vec4(normalize(INV_VIEW_MATRIX[0].xyz), 0.0),
+		vec4(normalize(INV_VIEW_MATRIX[1].xyz), 0.0),
+		vec4(normalize(INV_VIEW_MATRIX[2].xyz), 0.0),
+		MODEL_MATRIX[3]
+	);
+	float sx = length(MODEL_MATRIX[0].xyz);
+	float sy = length(MODEL_MATRIX[1].xyz);
+	MODELVIEW_MATRIX = VIEW_MATRIX * bb;
+	MODELVIEW_MATRIX[0].xyz *= sx;
+	MODELVIEW_MATRIX[1].xyz *= sy;
+}
+
+void fragment() {
+	vec2 c = UV - 0.5;
+	float d = length(c);
+	float core = exp(-d * 9.0);
+	float flare = max(exp(-abs(c.x) * 26.0), exp(-abs(c.y) * 26.0)) * exp(-d * 4.5);
+	float tw = 0.85 + 0.15 * sin(u_time * 10.0);
+	float a = clamp((core * 1.1 + flare * 0.9) * tw, 0.0, 1.0);
+	vec3 col = mix(u_col.rgb, vec3(1.0, 0.85, 1.0), core * 0.7);
+	ALBEDO = col * (1.3 + core * 1.5);
+	ALPHA = a * u_col.a * 0.85;
+}
+"""
+			star_flare_mat = ShaderMaterial.new()
+			star_flare_mat.shader = fsh
+			star_flare_mat.set_shader_parameter("u_col", Color(0.82, 0.48, 1.0) if is_big else Color(0.70, 0.55, 1.0))
+			var flare := MeshInstance3D.new()
+			var fpm := PlaneMesh.new()
+			fpm.size = Vector2(4.4, 4.4) if is_big else Vector2(2.0, 2.0)
+			flare.mesh = fpm
+			flare.material_override = star_flare_mat
+			visual_root.add_child(flare)
 			var glow := OmniLight3D.new()
 			glow.light_color = Color(0.75, 0.42, 1.0)
 			glow.light_energy = 3.2 if is_big else 1.5
@@ -140,16 +276,21 @@ func _build_visual() -> void:
 			visual_root.add_child(glow)
 
 		"blade":
-			# Claude 书页光刃（锋利弯弧片）
-			var bm := MeshInstance3D.new()
-			var box := BoxMesh.new()
-			box.size = Vector3(1.5, 0.12, 0.65)
-			var mat := StandardMaterial3D.new()
-			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-			mat.albedo_color = tint_color
-			bm.mesh = box
-			bm.material_override = mat
-			visual_root.add_child(bm)
+			# Claude 书页光刃：弯弧新月能量刃造型（主刃弧 + 多片渐变拖尾弧片）
+			var main_blade := _make_arc_band(0.55, 1.12, 150.0, 18, Color(tint_color.r, tint_color.g, tint_color.b, 0.98))
+			visual_root.add_child(main_blade)
+			# 刃口内侧亮白芯
+			var core_blade := _make_arc_band(0.55, 0.78, 150.0, 18, Color(1.0, 1.0, 1.0, 0.9))
+			core_blade.position.z = -0.02
+			visual_root.add_child(core_blade)
+			# 渐变拖尾弧片（错位跟随，层层衰减）
+			for i in range(3):
+				var fade := 0.5 - float(i) * 0.14
+				var trail := _make_arc_band(0.55, 1.12, 150.0 - float(i) * 22.0, 14, Color(tint_color.r, tint_color.g, tint_color.b, fade))
+				trail.position.z = 0.18 + float(i) * 0.22
+				trail.rotation.z = deg_to_rad(10.0 + float(i) * 14.0)
+				visual_root.add_child(trail)
+				blade_trail_mats.append(trail.material_override as StandardMaterial3D)
 
 		_:
 			# 通用能量球（思维水弹 / 白龙星辉弹）
@@ -197,7 +338,9 @@ func _process(delta: float) -> void:
 
 	# 炫酷飞行姿态
 	if proj_type == "gemini_star" or proj_type == "gemini_super_star":
-		visual_root.rotation.z += delta * 11.0
+		visual_root.rotation.z += delta * 16.0  # 更凌厉的自转
+		if star_flare_mat:
+			star_flare_mat.set_shader_parameter("u_time", age)
 	elif proj_type == "fengjin":
 		# 始终让「封禁」正面朝向当前相机 -> 发射者/对手/旁观者永远看到端正清晰的「封禁」二字！
 		var cam := get_viewport().get_camera_3d()
@@ -208,27 +351,53 @@ func _process(delta: float) -> void:
 				visual_root.rotate_y(PI)
 		var s := 1.0 + sin(age * 16.0) * 0.035
 		visual_root.scale = Vector3.ONE * s
+		# 猩红电弧锁链光环高速旋转 + 跳跃闪烁
+		if fengjin_arc_root != null:
+			fengjin_arc_root.rotation.z += delta * 4.2
+			var flick := 0.7 + 0.3 * sin(age * 22.0) * sin(age * 7.3)
+			fengjin_arc_root.scale = Vector3.ONE * (1.0 + 0.06 * sin(age * 12.0))
+			for arc in fengjin_arc_root.get_children():
+				var arc3d := arc as Node3D
+				if arc3d:
+					arc3d.visible = flick > 0.45 or int(age * 20.0 + arc3d.rotation.z) % 3 != 0
 	elif proj_type == "giant_whale":
 		# 巨鲸优雅上下起伏破浪飞行
 		visual_root.position.y = sin(age * 6.5) * 0.24
+		# 破浪水幕 Shader 时间推进
+		if bow_shield_mat:
+			bow_shield_mat.set_shader_parameter("u_time", age)
+		# 尾流波纹环脉动扩张呼吸
+		for i in range(whale_rings.size()):
+			var pulse := 1.0 + 0.16 * sin(age * 8.0 + float(i) * 1.9)
+			whale_rings[i].scale = Vector3.ONE * pulse
+			whale_ring_mats[i].albedo_color.a = (0.72 if i == 0 else 0.55) * (0.7 + 0.3 * sin(age * 6.0 + float(i) * 2.3))
 	elif proj_type == "blade":
-		visual_root.rotation.y += delta * 14.0
+		# 新月能量刃绕飞行轴凌厉滚转
+		visual_root.rotation.z += delta * 9.0
 
 	# 拖尾粒子
 	trail_timer += delta
 	var trail_gap := 0.032 if proj_type in ["giant_whale", "fengjin"] else 0.055
+	if proj_type == "giant_whale":
+		trail_gap = 0.026  # 更细腻的青白泡沫尾迹
 	if trail_timer >= trail_gap and arena_ref != null and arena_ref.has_method("spawn_fx_burst"):
 		trail_timer = 0.0
 		var col := tint_color
 		var sc := 0.28
+		var cnt := 1
 		if proj_type == "giant_whale":
-			col = Color(0.32, 0.88, 1.0); sc = 0.52
+			# 青白泡沫交替，质感更细腻
+			col = Color(0.32, 0.88, 1.0) if int(age * 40.0) % 2 == 0 else Color(0.82, 0.97, 1.0)
+			sc = 0.5; cnt = 2
 		elif proj_type == "fengjin":
-			col = Color(1.0, 0.12, 0.18); sc = 0.24
+			col = Color(1.0, 0.12, 0.18); sc = 0.24; cnt = 2
 		elif proj_type == "gemini_star" or proj_type == "gemini_super_star":
-			col = Color(0.76, 0.40, 1.0); sc = 0.22
+			# 晶莹紫蓝渐变尾迹
+			var g := 0.5 + 0.5 * sin(age * 9.0)
+			col = Color(0.76, 0.40, 1.0).lerp(Color(0.38, 0.58, 1.0), g)
+			sc = 0.22
 		var tpos := global_position - direction * (0.9 if proj_type == "fengjin" else 0.0)
-		arena_ref.spawn_fx_burst(tpos, col, 2 if proj_type in ["giant_whale", "fengjin"] else 1, sc, 0.30)
+		arena_ref.spawn_fx_burst(tpos, col, cnt, sc, 0.30)
 
 	# 边界检测（超过角斗场大圆墙则炸裂）
 	var flat_r := Vector2(global_position.x, global_position.z).length()
@@ -268,6 +437,8 @@ func _on_hit(target: Node) -> void:
 			arena_ref.spawn_shockwave(target.global_position + Vector3(0, 0.3, 0), Color(1.0, 0.10, 0.16), 9.0)
 			arena_ref.spawn_fx_burst(target.global_position + Vector3(0, 1.2, 0), Color(1.0, 0.18, 0.22), 28, 0.62, 0.75)
 			arena_ref.add_screen_shake(0.72)
+			# 命中瞬间：红色十字封条冲击波！
+			_spawn_fengjin_cross(target.global_position + Vector3(0, 1.2, 0))
 		elif proj_type == "gemini_super_star":
 			AudioManager.play("hit_heavy", 1.5)
 			arena_ref.spawn_shockwave(target.global_position + Vector3(0, 0.4, 0), Color(0.78, 0.38, 1.0), 5.0)
@@ -276,6 +447,40 @@ func _on_hit(target: Node) -> void:
 		else:
 			arena_ref.spawn_fx_burst(target.global_position + Vector3(0, 1.0, 0), tint_color, 10, 0.30, 0.35)
 			arena_ref.add_screen_shake(0.16)
+
+## 封禁命中特效：面向相机的红色十字封条，瞬时展开后碎散
+func _spawn_fengjin_cross(pos: Vector3) -> void:
+	var parent := get_parent()
+	if parent == null:
+		return
+	var cross := Node3D.new()
+	parent.add_child(cross)
+	cross.global_position = pos
+	var bar_mats: Array[StandardMaterial3D] = []
+	for i in range(2):
+		var bar := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		bm.size = Vector3(4.2, 0.7, 0.1)
+		var mat := StandardMaterial3D.new()
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.albedo_color = Color(1.0, 0.10, 0.14, 0.95)
+		bar.mesh = bm
+		bar.material_override = mat
+		bar.rotation.z = deg_to_rad(45.0 if i == 0 else -45.0)
+		cross.add_child(bar)
+		bar_mats.append(mat)
+	# 面向当前相机，保证封条正面冲击感
+	var cam := get_viewport().get_camera_3d()
+	if cam != null:
+		cross.look_at(cam.global_position, Vector3.UP)
+	cross.scale = Vector3.ONE * 0.35
+	var tw := cross.create_tween()
+	tw.set_parallel(true)
+	tw.tween_property(cross, "scale", Vector3.ONE * 1.9, 0.5).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	for bm2 in bar_mats:
+		tw.tween_property(bm2, "albedo_color:a", 0.0, 0.5).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	tw.chain().tween_callback(cross.queue_free)
 
 func _spawn_expire_burst() -> void:
 	if arena_ref == null:

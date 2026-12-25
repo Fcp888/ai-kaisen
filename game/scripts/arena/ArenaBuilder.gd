@@ -1,70 +1,262 @@
 extends Node3D
 class_name ArenaBuilder
-## 1:30 巨大圆形角斗场生成器（直径 51m / 半径 25.5m，黄昏星穹科技古风角斗场）
+## 星海神殿 · 悬浮大圆形角斗场（1:30 宏伟比例，直径 51m / 半径 25.5m）
+## 3A 级美术重做版：动态星云极光黄昏天穹 + 星阵大理石地板 + 分层宏伟建筑 + 电影级光影
 
 var arena_radius: float = GameState.ARENA_RADIUS
+
+# ---- 对外/内部引用 ----
 var world_env: WorldEnvironment = null
 var sun_light: DirectionalLight3D = null
-var barrier_mat: ShaderMaterial = null
+var rim_light: DirectionalLight3D = null
+var fill_light: OmniLight3D = null
+var sky_mat: ShaderMaterial = null
 var floor_mat: ShaderMaterial = null
+var barrier_mat: ShaderMaterial = null
+
 var pillars: Array[Node3D] = []
 var ring_ornaments: Array[MeshInstance3D] = []
+var flames: Array[MeshInstance3D] = []
+var flame_phase: Array[float] = []
+var rocks: Array[MeshInstance3D] = []
+var rock_base_y: Array[float] = []
+var rock_phase: Array[float] = []
+var rock_speed: Array[float] = []
+
 var time_acc: float = 0.0
 
+# 共享材质（避免重复分配）
+var _stone_mat: StandardMaterial3D = null
+var _stone_dark_mat: StandardMaterial3D = null
+var _gold_mat: StandardMaterial3D = null
+var _gem_cyan_mat: StandardMaterial3D = null
+var _gem_purple_mat: StandardMaterial3D = null
+var _flame_mat: StandardMaterial3D = null
+var _spark_mesh: SphereMesh = null
+var _spark_draw_mat: StandardMaterial3D = null
+
+const WARM_SUN := Color(1.0, 0.82, 0.60)
+const VOID_SUN := Color(0.52, 0.48, 0.92)
+const DAY_FOG := Color(0.11, 0.10, 0.22)
+const VOID_FOG := Color(0.015, 0.012, 0.05)
+
+
 func _ready() -> void:
+	_init_shared_assets()
 	_build_environment()
 	_build_floor()
 	_build_boundary_wall()
-	_build_colosseum_architecture()
-	_build_floating_rings()
+	_build_grand_arches()
+	_build_torch_pillars()
+	_build_banners()
+	_build_stands_and_audience()
+	_build_sky_rings_and_rocks()
+	_build_ambient_dust()
 
+
+# ============================================================
+# 共享资源
+# ============================================================
+func _init_shared_assets() -> void:
+	_stone_mat = StandardMaterial3D.new()
+	_stone_mat.albedo_color = Color(0.13, 0.15, 0.23)
+	_stone_mat.roughness = 0.58
+	_stone_mat.metallic = 0.28
+
+	_stone_dark_mat = StandardMaterial3D.new()
+	_stone_dark_mat.albedo_color = Color(0.085, 0.095, 0.155)
+	_stone_dark_mat.roughness = 0.66
+	_stone_dark_mat.metallic = 0.18
+
+	_gold_mat = StandardMaterial3D.new()
+	_gold_mat.albedo_color = Color(0.72, 0.55, 0.26)
+	_gold_mat.roughness = 0.32
+	_gold_mat.metallic = 0.9
+
+	_gem_cyan_mat = StandardMaterial3D.new()
+	_gem_cyan_mat.albedo_color = Color(0.35, 0.80, 1.0)
+	_gem_cyan_mat.emission_enabled = true
+	_gem_cyan_mat.emission = Color(0.30, 0.72, 1.0)
+	_gem_cyan_mat.emission_energy_multiplier = 2.8
+
+	_gem_purple_mat = StandardMaterial3D.new()
+	_gem_purple_mat.albedo_color = Color(0.75, 0.42, 1.0)
+	_gem_purple_mat.emission_enabled = true
+	_gem_purple_mat.emission = Color(0.70, 0.38, 1.0)
+	_gem_purple_mat.emission_energy_multiplier = 2.6
+
+	_flame_mat = StandardMaterial3D.new()
+	_flame_mat.albedo_color = Color(1.0, 0.62, 0.22)
+	_flame_mat.emission_enabled = true
+	_flame_mat.emission = Color(1.0, 0.58, 0.18)
+	_flame_mat.emission_energy_multiplier = 3.4
+
+	_spark_mesh = SphereMesh.new()
+	_spark_mesh.radius = 0.05
+	_spark_mesh.height = 0.1
+	_spark_mesh.radial_segments = 6
+	_spark_mesh.rings = 3
+
+	_spark_draw_mat = StandardMaterial3D.new()
+	_spark_draw_mat.albedo_color = Color(1.0, 0.72, 0.32)
+	_spark_draw_mat.emission_enabled = true
+	_spark_draw_mat.emission = Color(1.0, 0.62, 0.22)
+	_spark_draw_mat.emission_energy_multiplier = 2.6
+	_spark_mesh.material = _spark_draw_mat
+
+
+# ============================================================
+# 1. 环境：动态星云极光黄昏天空 + 电影级三点光 + 克制后处理
+# ============================================================
 func _build_environment() -> void:
 	world_env = WorldEnvironment.new()
 	var env := Environment.new()
 	env.background_mode = Environment.BG_SKY
+
 	var sky := Sky.new()
-	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.03, 0.05, 0.14)
-	sky_mat.sky_horizon_color = Color(0.16, 0.14, 0.30)
-	sky_mat.ground_bottom_color = Color(0.03, 0.03, 0.07)
-	sky_mat.ground_horizon_color = Color(0.10, 0.09, 0.18)
-	sky_mat.sun_angle_max = 22.0
+	sky_mat = ShaderMaterial.new()
+	var sky_shader := Shader.new()
+	sky_shader.code = """
+shader_type sky;
+uniform float u_time = 0.0;
+uniform float u_domain = 0.0;
+
+float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise2(vec2 p) {
+	vec2 i = floor(p); vec2 f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+			   mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+float fbm(vec2 p) {
+	float v = 0.0; float a = 0.5;
+	for (int i = 0; i < 4; i++) { v += a * noise2(p); p = p * 2.03 + 17.7; a *= 0.5; }
+	return v;
+}
+
+void sky() {
+	vec3 dir = EYEDIR;
+	float h = clamp(dir.y, -1.0, 1.0);
+	float th = clamp(h, 0.0, 1.0);
+
+	// ---- 层次丰富的黄昏星穹：暖金橘紫晚霞 -> 靛蓝深空 ----
+	vec3 horizon_c = vec3(0.98, 0.50, 0.20);
+	vec3 dusk_c    = vec3(0.46, 0.19, 0.44);
+	vec3 zenith_c  = vec3(0.040, 0.060, 0.185);
+	vec3 col = mix(horizon_c, dusk_c, smoothstep(0.0, 0.20, th));
+	col = mix(col, zenith_c, smoothstep(0.10, 0.62, th));
+	// 地平线以下沉稳暗部
+	col = mix(vec3(0.030, 0.024, 0.058), col, smoothstep(-0.18, 0.015, h));
+
+	// ---- 平滑球面蓝紫/青金极光幕布（无方格噪点接缝）----
+	float aw1 = sin(dir.x * 2.9 + u_time * 0.16) * cos(dir.z * 2.5 - u_time * 0.11);
+	float aw2 = sin(dir.x * 5.6 - dir.z * 3.8 + u_time * 0.22) * 0.45;
+	float aur = smoothstep(-0.20, 0.88, aw1 + aw2);
+	float curtain = aur * smoothstep(0.04, 0.30, th) * (1.0 - smoothstep(0.45, 0.96, th));
+	float wave_band = 0.78 + 0.22 * sin(dir.x * 3.4 + u_time * 0.14);
+	vec3 aurora_c = mix(vec3(0.16, 0.85, 0.68), vec3(0.46, 0.30, 0.96), 0.5 + 0.5 * sin(dir.z * 2.2 - u_time * 0.10));
+	col += aurora_c * curtain * wave_band * 0.38;
+
+	// ---- 闪烁群星 ----
+	vec2 sp = dir.xz / (abs(dir.y) + 0.62) * 55.0;
+	vec2 cell = floor(sp);
+	vec2 fr = fract(sp) - 0.5;
+	float sh = hash21(cell);
+	vec2 off = (vec2(hash21(cell + 11.3), hash21(cell + 27.7)) - 0.5) * 0.7;
+	float star = (1.0 - smoothstep(0.0, 0.10, length(fr - off))) * step(0.80, sh);
+	float tw = 0.45 + 0.55 * sin(u_time * (1.2 + sh * 3.2) + sh * 41.0);
+	col += vec3(0.92, 0.95, 1.0) * star * tw * smoothstep(0.10, 0.38, th) * 1.15;
+
+	// ---- 天顶巨型发光「星环皓月」+ 倾斜双环 + 柔和光晕 ----
+	vec3 moon_dir = normalize(vec3(0.38, 0.62, -0.55));
+	float mdot = clamp(dot(dir, moon_dir), -1.0, 1.0);
+	float mang = acos(mdot);
+	float moon_r = 0.105;
+	float disc = 1.0 - smoothstep(moon_r * 0.90, moon_r, mang);
+	vec3 mcross = normalize(cross(moon_dir, vec3(0.0, 1.0, 0.0)));
+	vec3 mup = normalize(cross(mcross, moon_dir));
+	vec2 muv = vec2(dot(dir, mcross), dot(dir, mup)) / moon_r;
+	float mare = fbm(muv * 2.8 + 4.2);
+	vec3 moon_col = mix(vec3(1.08, 1.00, 0.86), vec3(0.72, 0.70, 0.70), mare * 0.55);
+	// 倾斜双环（椭圆化投影模拟透视倾角）
+	float ring_r = length(muv * vec2(1.0, 2.15));
+	float ring_side = dot(normalize(muv + vec2(1e-4)), normalize(vec2(0.85, 0.30)));
+	float ring1 = (1.0 - smoothstep(0.025, 0.10, abs(ring_r - 1.85))) * (1.0 - disc);
+	float ring2 = (1.0 - smoothstep(0.020, 0.07, abs(ring_r - 2.55))) * (1.0 - disc);
+	vec3 rings_col = vec3(0.85, 0.74, 1.00) * (ring1 * 0.85 + ring2 * 0.50) * (0.55 + 0.45 * ring_side);
+	// 柔和光晕
+	float halo = pow(max(mdot, 0.0), 70.0) * 0.55 + pow(max(mdot, 0.0), 420.0) * 1.1;
+	col += vec3(1.00, 0.90, 0.74) * halo * 0.85;
+	col += rings_col;
+	col = mix(col, moon_col * 1.65, disc);
+
+	// ---- 无量空处领域：整片天穹压暗为深渊紫黑，唯余冷星 ----
+	vec3 abyss = col * 0.10 + vec3(0.022, 0.010, 0.055);
+	abyss += vec3(0.50, 0.32, 0.95) * star * tw * 0.9;
+	abyss += vec3(0.45, 0.25, 0.90) * halo * 0.5;
+	col = mix(col, abyss, u_domain);
+
+	COLOR = col;
+}
+"""
+	sky_mat.shader = sky_shader
 	sky.sky_material = sky_mat
 	env.sky = sky
+
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = 0.52
+	env.ambient_light_energy = 0.50
+
+	# ACES + 克制的 bloom + SSAO 接地感 + 柔和远景雾
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_exposure = 0.96
+	env.tonemap_exposure = 1.0
 	env.glow_enabled = true
-	env.glow_intensity = 0.42
-	env.glow_strength = 0.78
-	env.glow_bloom = 0.06
+	env.glow_intensity = 0.48
+	env.glow_strength = 0.80
+	env.glow_bloom = 0.05
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_ADDITIVE
+	env.ssao_enabled = true
+	env.ssao_radius = 2.2
+	env.ssao_intensity = 2.6
 	env.fog_enabled = true
-	env.fog_light_color = Color(0.08, 0.10, 0.22)
-	env.fog_density = 0.0042
+	env.fog_light_color = DAY_FOG
+	env.fog_density = 0.0036
+	env.fog_sky_affect = 0.35
+
 	world_env.environment = env
 	add_child(world_env)
 
-	# 主日光（电影级斜逆光，突出立体感、绝不过曝！）
+	# ---- 主光：暖金夕照（清晰长斜影，绝不过曝）----
 	sun_light = DirectionalLight3D.new()
-	sun_light.rotation_degrees = Vector3(-42.0, 32.0, 0.0)
-	sun_light.light_color = Color(1.0, 0.93, 0.85)
-	sun_light.light_energy = 1.28
+	sun_light.rotation_degrees = Vector3(-38.0, 28.0, 0.0)
+	sun_light.light_color = WARM_SUN
+	sun_light.light_energy = 1.45
 	sun_light.shadow_enabled = true
-	sun_light.shadow_blur = 1.5
-	sun_light.directional_shadow_max_distance = 80.0
+	sun_light.shadow_blur = 1.2
+	sun_light.directional_shadow_max_distance = 130.0
 	add_child(sun_light)
 
-	# 补光（冷蓝侧光凸显人物与质感）
-	var rim := DirectionalLight3D.new()
-	rim.rotation_degrees = Vector3(-24.0, -148.0, 0.0)
-	rim.light_color = Color(0.55, 0.72, 1.0)
-	rim.light_energy = 0.95
-	add_child(rim)
+	# ---- 冷青轮廓背光（凸显发丝与服饰边缘）----
+	rim_light = DirectionalLight3D.new()
+	rim_light.rotation_degrees = Vector3(-22.0, -152.0, 0.0)
+	rim_light.light_color = Color(0.46, 0.74, 1.0)
+	rim_light.light_energy = 0.92
+	add_child(rim_light)
 
+	# ---- 地面中央低饱和暖微补光 ----
+	fill_light = OmniLight3D.new()
+	fill_light.position = Vector3(0.0, 4.5, 0.0)
+	fill_light.light_color = Color(1.0, 0.78, 0.52)
+	fill_light.light_energy = 0.42
+	fill_light.omni_range = 36.0
+	fill_light.omni_attenuation = 1.6
+	add_child(fill_light)
+
+
+# ============================================================
+# 2. 世界坐标星阵大理石地板
+# ============================================================
 func _build_floor() -> void:
-	# 物理碰撞地板（大圆盘）
+	# 物理碰撞地板（契约：StaticBody3D + CylinderShape3D，y=0 顶面，完全不变）
 	var body := StaticBody3D.new()
 	var col := CollisionShape3D.new()
 	var cyl := CylinderShape3D.new()
@@ -75,10 +267,10 @@ func _build_floor() -> void:
 	body.add_child(col)
 	add_child(body)
 
-	# 自定义 GLSL 地板着色器（严格使用世界坐标 wpos.xz，同心星环刻度绝不变形！）
 	var shader := Shader.new()
 	shader.code = """
 shader_type spatial;
+render_mode specular_schlick_ggx;
 uniform float arena_radius = 25.5;
 uniform float u_time = 0.0;
 uniform float u_domain = 0.0;
@@ -91,8 +283,14 @@ void vertex() {
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float noise(vec2 p) {
 	vec2 i = floor(p); vec2 f = fract(p);
-	f = f*f*(3.0-2.0*f);
-	return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y);
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+			   mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+float fbm(vec2 p) {
+	float v = 0.0; float a = 0.5;
+	for (int i = 0; i < 4; i++) { v += a * noise(p); p = p * 2.03 + 13.1; a *= 0.5; }
+	return v;
 }
 
 void fragment() {
@@ -100,41 +298,83 @@ void fragment() {
 	float r = length(p);
 	float ang = atan(p.y, p.x);
 
-	// 精致暖灰蓝石砖 + 棋盘微反差（清晰呈现 1:30 巨大移动速度感与空间距离！）
-	float n1 = noise(p * 0.45);
-	float n2 = noise(p * 2.1);
-	float tile_r = abs(fract(r * 0.35) - 0.5);
-	float tile_a = abs(fract(ang * 16.0 / 6.28318) - 0.5);
-	float checker = mod(floor(r * 0.35) + floor((ang + 3.14159) * 8.0 / 6.28318), 2.0);
-	float seam = smoothstep(0.032, 0.0, tile_r) * 0.45 + smoothstep(0.025, 0.0, tile_a) * smoothstep(2.5, 6.0, r) * 0.30;
+	// ---- 深曜石蓝灰大理石基底（沉稳大气，绝不泛白）----
+	float n1 = noise(p * 0.35);
+	float n2 = noise(p * 2.3);
+	float n3 = fbm(p * 0.13);
+	float tile_r = abs(fract(r * 0.32) - 0.5);
+	float tile_a = abs(fract((ang + 3.14159) * 20.0 / 6.28318) - 0.5);
+	float seam = (1.0 - smoothstep(0.0, 0.030, tile_r)) * 0.50
+			   + (1.0 - smoothstep(0.0, 0.022, tile_a)) * smoothstep(2.2, 5.5, r) * 0.35;
+	vec3 base = mix(vec3(0.048, 0.060, 0.102), vec3(0.086, 0.100, 0.150),
+					n1 * 0.50 + n3 * 0.45 + n2 * 0.12);
+	base -= vec3(seam * 0.030);
 
-	vec3 base_day = mix(vec3(0.042, 0.056, 0.105), vec3(0.082, 0.102, 0.168), n1 * 0.55 + checker * 0.35 + n2 * 0.10);
-	base_day -= vec3(seam * 0.032);
+	// ---- 局部柔和青金石纹裂隙 ----
+	float vein = 1.0 - smoothstep(0.0, 0.035, abs(fbm(p * 0.55 + 7.3) - 0.5));
+	vec3 lazuli = vec3(0.10, 0.34, 0.55) * vein * 0.32;
 
-	// 刀锋般锐利的发光同心战术刻度环 + 中心八芒星决斗阵 + 边界脉冲警戒圈
-	float ring1 = smoothstep(0.11, 0.0, abs(r - 4.0));
-	float ring2 = smoothstep(0.09, 0.0, abs(r - 12.5));
-	float ring3 = smoothstep(0.09, 0.0, abs(r - 19.5));
-	float edge = smoothstep(0.32, 0.0, abs(r - (arena_radius - 0.55)));
-	float spokes = smoothstep(0.012, 0.0, abs(sin(ang * 6.0))) * smoothstep(4.0, 4.8, r) * smoothstep(arena_radius - 0.3, arena_radius - 1.5, r) * 0.38;
-	float star_center = smoothstep(0.08, 0.0, abs(sin(ang * 4.0) * 1.9 - (r - 2.0))) * smoothstep(4.4, 0.0, r);
+	// ---- 暖金青铜同心战术刻度环（4m / 11m / 18m / 24.5m）----
+	float ring1 = 1.0 - smoothstep(0.0, 0.10, abs(r - 4.0));
+	float ring2 = 1.0 - smoothstep(0.0, 0.09, abs(r - 11.0));
+	float ring3 = 1.0 - smoothstep(0.0, 0.09, abs(r - 18.0));
+	float ring4 = 1.0 - smoothstep(0.0, 0.10, abs(r - 24.5));
+	float rings = ring1 + ring2 * 0.85 + ring3 * 0.85 + ring4;
 
-	vec3 glow_col = vec3(0.18, 0.62, 1.0) * (ring1 * 0.95 + ring2 * 0.55 + ring3 * 0.45 + spokes + star_center * 0.90);
-	glow_col += vec3(0.72, 0.32, 1.0) * edge * (1.05 + 0.3 * sin(u_time * 3.0 + ang * 8.0));
+	// ---- 12 条细锐方位辐射线 ----
+	float spokes = (1.0 - smoothstep(0.0, 0.010, abs(sin(ang * 6.0))))
+				 * smoothstep(4.2, 5.0, r) * (1.0 - smoothstep(24.2, 24.9, r)) * 0.55;
 
+	// ---- 中心直径 8m 八芒星罗盘法阵 + 慢速旋转内环符文脉冲 ----
+	float star_mask = 1.0 - smoothstep(3.92, 4.05, r);
+	float star_r = 2.5 + 1.1 * abs(cos(ang * 4.0));
+	float star_edge = (1.0 - smoothstep(0.0, 0.10, abs(r - star_r))) * star_mask;
+	float star_core = 1.0 - smoothstep(0.0, 0.55, r);
+	float rang = ang - u_time * 0.18;
+	float rune_seg = floor(rang * 2.549);
+	float runes = (1.0 - smoothstep(0.0, 0.06, abs(r - 1.55)))
+				* step(0.45, fract(rang * 2.549))
+				* (0.65 + 0.35 * sin(u_time * 2.2 + rune_seg * 1.7));
+	float ring_inner = 1.0 - smoothstep(0.0, 0.05, abs(r - 0.85));
+
+	vec3 gold = vec3(0.95, 0.72, 0.32);
+	vec3 inlay = gold * (rings * 0.85 + spokes + star_edge + ring_inner * 0.9);
+	vec3 rune_glow = vec3(1.00, 0.82, 0.45) * (runes * 1.35 + star_core * 0.35);
+
+	// ---- 边界 25.0m 柔和呼吸紫青脉冲警戒光带 ----
+	float edge = 1.0 - smoothstep(0.0, 0.34, abs(r - 25.0));
+	vec3 edge_col = mix(vec3(0.35, 0.75, 1.0), vec3(0.78, 0.36, 1.0),
+						0.5 + 0.5 * sin(u_time * 1.6 + ang * 4.0));
+	vec3 edge_glow = edge_col * edge * (0.90 + 0.45 * sin(u_time * 2.4));
+
+	vec3 albedo = base + inlay * 0.55 + lazuli;
+	vec3 emission = inlay * 0.90 + rune_glow + edge_glow + lazuli * 0.8;
+	float metal = clamp(rings + spokes + star_edge, 0.0, 1.0) * 0.80 + 0.15;
+	float rough = mix(0.34, 0.62, n2) - clamp(rings + spokes, 0.0, 1.0) * 0.18;
+
+	// ---- 无量空处领域：地板切换为黑洞星空 ----
 	if (u_domain > 0.001) {
-		float wave = 0.5 + 0.5 * sin(r * 1.5 - u_time * 6.0 + sin(ang * 6.0) * 2.0);
-		vec3 void_base = mix(vec3(0.01, 0.015, 0.05), vec3(0.08, 0.16, 0.42), wave * 0.5);
-		float grid_v = smoothstep(0.08, 0.0, abs(fract(r * 0.45 - u_time * 0.9) - 0.5));
-		vec3 void_em = vec3(0.45, 0.90, 1.0) * grid_v * 1.6 + vec3(0.90, 0.52, 1.0) * edge * 2.1;
-		base_day = mix(base_day, void_base, u_domain);
-		glow_col = mix(glow_col, void_em, u_domain);
+		float wave = 0.5 + 0.5 * sin(r * 1.4 - u_time * 5.5 + sin(ang * 6.0) * 2.0);
+		vec3 void_base = mix(vec3(0.012, 0.010, 0.035), vec3(0.07, 0.10, 0.30), wave * 0.45);
+		float grid_v = 1.0 - smoothstep(0.0, 0.07, abs(fract(r * 0.42 - u_time * 0.8) - 0.5));
+		vec3 void_em = vec3(0.42, 0.85, 1.0) * grid_v * 1.5
+					 + vec3(0.85, 0.45, 1.0) * edge * 2.0
+					 + vec3(0.55, 0.35, 1.0) * (star_edge + runes) * 1.4;
+		albedo = mix(albedo, void_base, u_domain);
+		emission = mix(emission, void_em, u_domain);
 	}
 
-	ALBEDO = base_day;
-	ROUGHNESS = mix(0.34, 0.58, n2);
-	METALLIC = 0.25;
-	EMISSION = glow_col;
+	// ---- 程序化石面法线扰动：轻微凹凸砖石接缝感 ----
+	float e = 0.06;
+	float nx = noise(p * 2.6 + vec2(e, 0.0)) - noise(p * 2.6 - vec2(e, 0.0));
+	float nz = noise(p * 2.6 + vec2(0.0, e)) - noise(p * 2.6 - vec2(0.0, e));
+	vec3 wn = normalize(vec3(nx * 1.6, 1.0, nz * 1.6));
+	NORMAL = normalize((VIEW_MATRIX * vec4(wn, 0.0)).xyz);
+
+	ALBEDO = albedo;
+	METALLIC = metal;
+	ROUGHNESS = rough;
+	EMISSION = emission;
 }
 """
 	floor_mat = ShaderMaterial.new()
@@ -152,25 +392,24 @@ void fragment() {
 	disc.material_override = floor_mat
 	add_child(disc)
 
-	# 外圈石质平台阶梯（增强宏伟角斗场尺度感）
+	# 外圈石质平台阶梯
 	var rim_mesh := MeshInstance3D.new()
 	var torus := TorusMesh.new()
 	torus.inner_radius = arena_radius - 0.1
 	torus.outer_radius = arena_radius + 2.2
 	torus.rings = 72
 	torus.ring_segments = 16
-	var stone := StandardMaterial3D.new()
-	stone.albedo_color = Color(0.12, 0.14, 0.22)
-	stone.roughness = 0.55
-	stone.metallic = 0.35
 	rim_mesh.mesh = torus
 	rim_mesh.scale.y = 0.55
 	rim_mesh.position.y = 0.15
-	rim_mesh.material_override = stone
+	rim_mesh.material_override = _stone_mat
 	add_child(rim_mesh)
 
+
+# ============================================================
+# 边界能量墙（保留战斗范围提示）
+# ============================================================
 func _build_boundary_wall() -> void:
-	# 半透明六边形能量边界墙（提醒战斗范围）
 	var sh := Shader.new()
 	sh.code = """
 shader_type spatial;
@@ -179,7 +418,7 @@ uniform float u_time = 0.0;
 void fragment() {
 	float h = UV.y;
 	float fade = pow(1.0 - h, 2.2) * 0.55;
-	float band = smoothstep(0.08, 0.0, abs(fract(UV.x * 24.0) - 0.5));
+	float band = 1.0 - smoothstep(0.0, 0.08, abs(fract(UV.x * 24.0) - 0.5));
 	float scan = 0.65 + 0.35 * sin(h * 26.0 - u_time * 3.0);
 	vec3 col = mix(vec3(0.25, 0.68, 1.0), vec3(0.82, 0.35, 1.0), h);
 	ALBEDO = col * (0.4 + 0.6 * band) * scan;
@@ -202,76 +441,397 @@ void fragment() {
 	wall.material_override = barrier_mat
 	add_child(wall)
 
-func _build_colosseum_architecture() -> void:
-	# 环形多层角斗场看台与 16 根发光石柱（远景参考物让走位速度感超强！）
-	var pillar_mat := StandardMaterial3D.new()
-	pillar_mat.albedo_color = Color(0.14, 0.16, 0.25)
-	pillar_mat.roughness = 0.5
-	pillar_mat.metallic = 0.4
 
-	var gem_mat := StandardMaterial3D.new()
-	gem_mat.albedo_color = Color(0.35, 0.80, 1.0)
-	gem_mat.emission_enabled = true
-	gem_mat.emission = Color(0.30, 0.72, 1.0)
-	gem_mat.emission_energy_multiplier = 2.6
+# ============================================================
+# 3a. 东/南/西/北 四座巨型能量牌楼（高 ~16m，360° 方位感）
+# ============================================================
+func _build_grand_arches() -> void:
+	var arch_r: float = arena_radius + 5.2
+	for i in range(4):
+		var ang: float = TAU * float(i) / 4.0
+		var arch := Node3D.new()
+		arch.position = Vector3(cos(ang) * arch_r, 0.0, sin(ang) * arch_r)
+		arch.rotation.y = -ang
 
+		# 方底座
+		var base := MeshInstance3D.new()
+		var base_m := BoxMesh.new()
+		base_m.size = Vector3(9.2, 1.4, 3.2)
+		base.mesh = base_m
+		base.position.y = 0.7
+		base.material_override = _stone_dark_mat
+		arch.add_child(base)
+
+		# 双立柱（八棱 + 金箍环）
+		for side in [-1.0, 1.0]:
+			var col_mesh := MeshInstance3D.new()
+			var cm := CylinderMesh.new()
+			cm.top_radius = 0.58
+			cm.bottom_radius = 0.74
+			cm.height = 11.6
+			cm.radial_segments = 8
+			col_mesh.mesh = cm
+			col_mesh.position = Vector3(side * 3.4, 1.4 + 5.8, 0.0)
+			col_mesh.material_override = _stone_mat
+			arch.add_child(col_mesh)
+
+			var band := MeshInstance3D.new()
+			var bm := CylinderMesh.new()
+			bm.top_radius = 0.80
+			bm.bottom_radius = 0.80
+			bm.height = 0.42
+			bm.radial_segments = 8
+			band.mesh = bm
+			band.position = Vector3(side * 3.4, 8.2, 0.0)
+			band.material_override = _gold_mat
+			arch.add_child(band)
+
+			# 柱础
+			var foot := MeshInstance3D.new()
+			var fm := BoxMesh.new()
+			fm.size = Vector3(1.9, 0.8, 1.9)
+			foot.mesh = fm
+			foot.position = Vector3(side * 3.4, 1.8, 0.0)
+			foot.material_override = _stone_dark_mat
+			arch.add_child(foot)
+
+		# 横梁
+		var beam := MeshInstance3D.new()
+		var beam_m := BoxMesh.new()
+		beam_m.size = Vector3(9.8, 1.7, 2.3)
+		beam.mesh = beam_m
+		beam.position.y = 13.85
+		beam.material_override = _stone_mat
+		arch.add_child(beam)
+
+		# 顶部檐冠
+		var crest := MeshInstance3D.new()
+		var crest_m := BoxMesh.new()
+		crest_m.size = Vector3(7.2, 0.9, 1.7)
+		crest.mesh = crest_m
+		crest.position.y = 15.15
+		crest.material_override = _stone_dark_mat
+		arch.add_child(crest)
+
+		# 梁上发光阵纹饰条（面向场内）
+		var strip := MeshInstance3D.new()
+		var strip_m := BoxMesh.new()
+		strip_m.size = Vector3(7.6, 0.16, 0.10)
+		strip.mesh = strip_m
+		strip.position = Vector3(0.0, 13.55, -1.18)
+		strip.material_override = _gem_cyan_mat
+		arch.add_child(strip)
+
+		# 中央悬浮阵纹宝石（青/紫交替）
+		var gem := MeshInstance3D.new()
+		var gm := SphereMesh.new()
+		gm.radius = 0.62
+		gm.height = 1.5
+		gm.radial_segments = 6
+		gm.rings = 3
+		gem.mesh = gm
+		gem.position = Vector3(0.0, 12.2, -0.4)
+		gem.material_override = _gem_cyan_mat if i % 2 == 0 else _gem_purple_mat
+		arch.add_child(gem)
+
+		add_child(arch)
+
+
+# ============================================================
+# 3b. 16 根复合火炬石柱（底座台阶→八棱柱身→金箍环→火盆晶核→火焰+火星粒子）
+# ============================================================
+func _build_torch_pillars() -> void:
 	var count := 16
+	var r: float = arena_radius + 3.0
 	for i in range(count):
-		var ang := TAU * float(i) / float(count)
-		var r := arena_radius + 3.4
+		var ang: float = TAU * float(i) / float(count)
+		var h: float = 11.5 if i % 2 == 0 else 8.2
 		var holder := Node3D.new()
 		holder.position = Vector3(cos(ang) * r, 0.0, sin(ang) * r)
 		holder.rotation.y = -ang
 
-		# 石柱本体
-		var p := MeshInstance3D.new()
-		var cm := CylinderMesh.new()
-		cm.top_radius = 0.72
-		cm.bottom_radius = 1.02
-		var h := 13.5 if i % 2 == 0 else 8.5
-		cm.height = h
-		cm.radial_segments = 8
-		p.mesh = cm
-		p.position.y = h * 0.5
-		p.material_override = pillar_mat
-		holder.add_child(p)
+		# 底座双台阶
+		var step1 := MeshInstance3D.new()
+		var s1 := BoxMesh.new()
+		s1.size = Vector3(2.0, 0.36, 2.0)
+		step1.mesh = s1
+		step1.position.y = 0.18
+		step1.material_override = _stone_dark_mat
+		holder.add_child(step1)
 
-		# 柱顶发光晶核（形成宏伟圆环天际线）
-		var gem := MeshInstance3D.new()
-		var gm := SphereMesh.new()
-		gm.radius = 0.65
-		gm.height = 1.3
-		gm.radial_segments = 6
-		gm.rings = 3
-		gem.mesh = gm
-		gem.position.y = h + 1.3
-		gem.material_override = gem_mat
-		holder.add_child(gem)
+		var step2 := MeshInstance3D.new()
+		var s2 := BoxMesh.new()
+		s2.size = Vector3(1.5, 0.36, 1.5)
+		step2.mesh = s2
+		step2.position.y = 0.52
+		step2.material_override = _stone_mat
+		holder.add_child(step2)
+
+		# 八棱柱身
+		var shaft := MeshInstance3D.new()
+		var sm := CylinderMesh.new()
+		sm.top_radius = 0.44
+		sm.bottom_radius = 0.60
+		sm.height = h
+		sm.radial_segments = 8
+		shaft.mesh = sm
+		shaft.position.y = 0.70 + h * 0.5
+		shaft.material_override = _stone_mat
+		holder.add_child(shaft)
+
+		# 柱腰金属箍环
+		var band := MeshInstance3D.new()
+		var bm := CylinderMesh.new()
+		bm.top_radius = 0.66
+		bm.bottom_radius = 0.66
+		bm.height = 0.30
+		bm.radial_segments = 8
+		band.mesh = bm
+		band.position.y = 0.70 + h * 0.62
+		band.material_override = _gold_mat
+		holder.add_child(band)
+
+		# 顶部悬浮火盆
+		var bowl := MeshInstance3D.new()
+		var bowl_m := CylinderMesh.new()
+		bowl_m.top_radius = 0.62
+		bowl_m.bottom_radius = 0.30
+		bowl_m.height = 0.55
+		bowl_m.radial_segments = 8
+		bowl.mesh = bowl_m
+		bowl.position.y = 0.70 + h + 0.42
+		bowl.material_override = _gold_mat
+		holder.add_child(bowl)
+
+		# 暖金跳动火焰光球
+		var flame := MeshInstance3D.new()
+		var fm := SphereMesh.new()
+		fm.radius = 0.36
+		fm.height = 0.80
+		fm.radial_segments = 8
+		fm.rings = 4
+		flame.mesh = fm
+		flame.position.y = 0.70 + h + 0.88
+		flame.material_override = _flame_mat
+		holder.add_child(flame)
+		flames.append(flame)
+		flame_phase.append(randf() * TAU)
+
+		# 高柱顶端再加一枚悬浮晶核
+		if i % 2 == 0:
+			var gem := MeshInstance3D.new()
+			var gm := SphereMesh.new()
+			gm.radius = 0.42
+			gm.height = 1.05
+			gm.radial_segments = 6
+			gm.rings = 3
+			gem.mesh = gm
+			gem.position.y = 0.70 + h + 1.85
+			gem.material_override = _gem_cyan_mat if i % 4 == 0 else _gem_purple_mat
+			holder.add_child(gem)
+
+		# 向上飘浮的火星/灵光粒子
+		var sparks := GPUParticles3D.new()
+		sparks.amount = 22
+		sparks.lifetime = 1.9
+		sparks.randomness = 0.45
+		var pm := ParticleProcessMaterial.new()
+		pm.direction = Vector3(0.0, 1.0, 0.0)
+		pm.spread = 15.0
+		pm.gravity = Vector3(0.0, 0.85, 0.0)
+		pm.initial_velocity_min = 0.7
+		pm.initial_velocity_max = 1.7
+		pm.scale_min = 0.035
+		pm.scale_max = 0.09
+		pm.color = Color(1.0, 0.68, 0.28)
+		sparks.process_material = pm
+		sparks.draw_pass_1 = _spark_mesh
+		sparks.position.y = 0.70 + h + 0.80
+		holder.add_child(sparks)
+
+		# 两盏远端火盆暖光（东西对角，克制数量防过曝）
+		if i == 0 or i == 8:
+			var ol := OmniLight3D.new()
+			ol.light_color = Color(1.0, 0.70, 0.38)
+			ol.light_energy = 0.85
+			ol.omni_range = 10.0
+			ol.omni_attenuation = 1.8
+			ol.position.y = 0.70 + h + 0.9
+			holder.add_child(ol)
 
 		add_child(holder)
 		pillars.append(holder)
 
-	# 外围环形观众看台（真正的中空石块弧环，不遮挡地板和天际线！）
+
+# ============================================================
+# 3c. 飘动长条战旗（红/青/白/紫四阵营，顶点着色器波浪）
+# ============================================================
+func _make_banner_material(color: Color) -> ShaderMaterial:
+	var sh := Shader.new()
+	sh.code = """
+shader_type spatial;
+render_mode cull_disabled;
+uniform vec4 banner_color : source_color = vec4(0.75, 0.18, 0.22, 1.0);
+uniform vec4 accent_color : source_color = vec4(0.95, 0.80, 0.45, 1.0);
+uniform float u_phase = 0.0;
+varying float v_shade;
+
+void vertex() {
+	float amp = UV.y * UV.y;
+	float w1 = sin(TIME * 1.7 + u_phase + UV.y * 4.5 + UV.x * 2.0);
+	float w2 = sin(TIME * 2.9 + u_phase * 1.7 + UV.y * 8.0) * 0.35;
+	VERTEX.z += (w1 * 0.28 + w2 * 0.12) * amp;
+	VERTEX.x += sin(TIME * 1.1 + u_phase) * 0.06 * amp;
+	v_shade = 0.82 + 0.18 * cos(TIME * 1.7 + u_phase + UV.y * 4.5 + UV.x * 2.0);
+}
+
+void fragment() {
+	float border = step(UV.x, 0.07) + step(0.93, UV.x) + step(0.90, UV.y);
+	vec2 c = UV - vec2(0.5, 0.36);
+	float sigil = 1.0 - smoothstep(0.0, 0.030, abs(length(c * vec2(1.0, 1.45)) - 0.16));
+	vec3 col = banner_color.rgb * v_shade;
+	col = mix(col, accent_color.rgb, clamp(border * 0.85 + sigil, 0.0, 1.0));
+	ALBEDO = col;
+	ROUGHNESS = 0.75;
+	EMISSION = accent_color.rgb * sigil * 0.55;
+}
+"""
+	var mat := ShaderMaterial.new()
+	mat.shader = sh
+	mat.set_shader_parameter("banner_color", color)
+	mat.set_shader_parameter("u_phase", randf() * TAU)
+	return mat
+
+
+func _spawn_banner(anchor: Vector3, face_ang: float, mat: ShaderMaterial) -> void:
+	var b := MeshInstance3D.new()
+	var qm := QuadMesh.new()
+	qm.size = Vector2(1.35, 4.2)
+	qm.subdivide_width = 6
+	qm.subdivide_depth = 16
+	b.mesh = qm
+	b.position = anchor + Vector3(0.0, -2.16, 0.0)
+	b.rotation.y = face_ang
+	b.material_override = mat
+	add_child(b)
+
+
+func _build_banners() -> void:
+	# DeepSeek 红 / Claude 青 / GPT 白 / Gemini 紫
+	var faction_cols: Array[Color] = [
+		Color(0.72, 0.14, 0.18),
+		Color(0.10, 0.52, 0.58),
+		Color(0.82, 0.82, 0.86),
+		Color(0.42, 0.20, 0.68),
+	]
+	var mats: Array[ShaderMaterial] = []
+	for c in faction_cols:
+		mats.append(_make_banner_material(c))
+
+	# 四座牌楼横梁两侧各挂一面（共 8 面）
+	var arch_r: float = arena_radius + 5.2
+	for i in range(4):
+		var ang: float = TAU * float(i) / 4.0
+		var tangent := Vector3(-sin(ang), 0.0, cos(ang))
+		var radial := Vector3(cos(ang), 0.0, sin(ang))
+		for side in [-1.0, 1.0]:
+			var anchor: Vector3 = radial * arch_r + tangent * side * 2.1 + Vector3(0.0, 13.0, 0.0) - radial * 1.3
+			var mi: int = (i * 2 + (0 if side < 0.0 else 1)) % 4
+			_spawn_banner(anchor, -ang + PI * 0.5, mats[mi])
+
+	# 主柱 1/5/9/13 号侧挂战旗（共 4 面，合计 12 面）
+	var pr: float = arena_radius + 3.0
+	for k in range(4):
+		var pi: int = k * 4 + 1
+		var ang2: float = TAU * float(pi) / 16.0
+		var anchor2 := Vector3(cos(ang2) * (pr - 0.8), 8.6, sin(ang2) * (pr - 0.8))
+		_spawn_banner(anchor2, -ang2 + PI * 0.5, mats[k])
+
+
+# ============================================================
+# 3d. 三层中空环形看台 + MultiMesh 观众灯海（270+ 呼吸灯火）
+# ============================================================
+func _build_stands_and_audience() -> void:
+	var tier_data: Array[Vector2] = []  # x: 半径, y: 顶面高度
 	for tier in range(3):
 		var segs := 32
-		var r_tier := arena_radius + 7.2 + tier * 5.2
-		var h_tier := 2.4 + tier * 2.5
+		var r_tier: float = arena_radius + 7.2 + float(tier) * 5.2
+		var h_tier: float = 2.4 + float(tier) * 2.5
 		var sm := StandardMaterial3D.new()
-		sm.albedo_color = Color(0.11 + tier * 0.02, 0.13 + tier * 0.02, 0.22 + tier * 0.025)
-		sm.roughness = 0.68
-		sm.metallic = 0.18
+		sm.albedo_color = Color(0.10 + tier * 0.02, 0.12 + tier * 0.02, 0.20 + tier * 0.025)
+		sm.roughness = 0.66
+		sm.metallic = 0.22
 		var bm := BoxMesh.new()
-		bm.size = Vector3(TAU * r_tier / segs * 0.96, h_tier, 3.6)
+		bm.size = Vector3(TAU * r_tier / float(segs) * 0.96, h_tier, 3.6)
 		for i in range(segs):
-			var ang := TAU * float(i) / float(segs)
+			var ang: float = TAU * float(i) / float(segs)
 			var blk := MeshInstance3D.new()
 			blk.mesh = bm
 			blk.position = Vector3(cos(ang) * r_tier, h_tier * 0.5 - 0.4, sin(ang) * r_tier)
 			blk.rotation.y = -ang + PI * 0.5
 			blk.material_override = sm
 			add_child(blk)
+		tier_data.append(Vector2(r_tier - 0.6, h_tier - 0.15))
 
-	# 高空环形灯光灯带（让圆形角斗场轮廓分明如史诗剧场）
+	# ---- 观众席灯海点阵（MultiMesh 高性能，暖金/星蓝呼吸闪烁）----
+	var lamp_mesh := SphereMesh.new()
+	lamp_mesh.radius = 0.11
+	lamp_mesh.height = 0.22
+	lamp_mesh.radial_segments = 6
+	lamp_mesh.rings = 4
+
+	var lamp_shader := Shader.new()
+	lamp_shader.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled;
+varying float v_phase;
+varying vec3 v_col;
+void vertex() {
+	v_phase = INSTANCE_CUSTOM.x;
+	v_col = COLOR.rgb;
+}
+void fragment() {
+	float pulse = 0.55 + 0.45 * sin(TIME * (1.1 + v_phase) + v_phase * 40.0);
+	ALBEDO = v_col * (0.45 + pulse * 0.9);
+}
+"""
+	var lamp_mat := ShaderMaterial.new()
+	lamp_mat.shader = lamp_shader
+
+	var per_tier := 92
+	var total: int = per_tier * tier_data.size()
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_colors = true
+	mm.use_custom_data = true
+	mm.mesh = lamp_mesh
+	mm.instance_count = total
+
+	var idx := 0
+	for tier in range(tier_data.size()):
+		var lr: float = tier_data[tier].x
+		var ly: float = tier_data[tier].y
+		for j in range(per_tier):
+			var ang2: float = TAU * float(j) / float(per_tier) + float(tier) * 0.11
+			var pos := Vector3(cos(ang2) * lr, ly, sin(ang2) * lr)
+			mm.set_instance_transform(idx, Transform3D(Basis(), pos))
+			var warm: bool = (j + tier) % 3 != 0
+			var c: Color = Color(1.0, 0.72, 0.38) if warm else Color(0.45, 0.72, 1.0)
+			mm.set_instance_color(idx, c)
+			mm.set_instance_custom_data(idx, Color(randf(), 0.0, 0.0, 0.0))
+			idx += 1
+
+	var mmi := MultiMeshInstance3D.new()
+	mmi.multimesh = mm
+	mmi.material_override = lamp_mat
+	add_child(mmi)
+
+
+# ============================================================
+# 3e. 高空反向旋转双层星环 + 浮空碎石阵
+# ============================================================
+func _build_sky_rings_and_rocks() -> void:
+	# 高空环形灯光灯带
 	var halo := MeshInstance3D.new()
 	var ht := TorusMesh.new()
 	ht.inner_radius = arena_radius + 5.5
@@ -289,13 +849,12 @@ func _build_colosseum_architecture() -> void:
 	add_child(halo)
 	ring_ornaments.append(halo)
 
-func _build_floating_rings() -> void:
-	# 天穹中缓缓旋转的巨型星环（增强史诗科技角斗场氛围）
+	# 双层巨型星环（缓缓反向旋转）
 	for i in range(2):
 		var m := MeshInstance3D.new()
 		var t := TorusMesh.new()
-		t.inner_radius = 18.0 + i * 9.0
-		t.outer_radius = 18.28 + i * 9.0
+		t.inner_radius = 26.0 + float(i) * 10.0
+		t.outer_radius = 26.3 + float(i) * 10.0
 		t.rings = 96
 		t.ring_segments = 8
 		var mat := StandardMaterial3D.new()
@@ -304,26 +863,124 @@ func _build_floating_rings() -> void:
 		mat.emission = mat.albedo_color
 		mat.emission_energy_multiplier = 2.2
 		m.mesh = t
-		m.position.y = 24.0 + i * 5.0
+		m.position.y = 26.0 + float(i) * 6.0
 		m.rotation_degrees = Vector3(14.0 if i == 0 else -18.0, 0.0, 9.0 if i == 0 else -12.0)
 		m.material_override = mat
 		add_child(m)
 		ring_ornaments.append(m)
 
+	# 浮空发光古石碎块阵（28~42m，20+ 块缓慢升降旋转）
+	var rock_runemat := StandardMaterial3D.new()
+	rock_runemat.albedo_color = Color(0.14, 0.17, 0.26)
+	rock_runemat.roughness = 0.55
+	rock_runemat.metallic = 0.3
+	rock_runemat.emission_enabled = true
+	rock_runemat.emission = Color(0.25, 0.60, 0.95)
+	rock_runemat.emission_energy_multiplier = 0.9
+
+	var rock_count := 22
+	for i in range(rock_count):
+		var ang: float = TAU * float(i) / float(rock_count) + randf() * 0.25
+		var rr: float = randf_range(34.0, 48.0)
+		var ry: float = randf_range(8.0, 18.0)
+		var rock := MeshInstance3D.new()
+		var pm := PrismMesh.new()
+		pm.size = Vector3(randf_range(0.55, 1.65), randf_range(0.7, 2.0), randf_range(0.55, 1.55))
+		rock.mesh = pm
+		rock.position = Vector3(cos(ang) * rr, ry, sin(ang) * rr)
+		rock.rotation = Vector3(randf() * PI, randf() * PI, randf() * PI)
+		rock.material_override = _stone_mat if i % 3 != 0 else rock_runemat
+		add_child(rock)
+		rocks.append(rock)
+		rock_base_y.append(ry)
+		rock_phase.append(randf() * TAU)
+		rock_speed.append(randf_range(0.05, 0.22) * (1.0 if i % 2 == 0 else -1.0))
+
+
+# ============================================================
+# 3f. 全场柔和悬浮灵能光尘
+# ============================================================
+func _build_ambient_dust() -> void:
+	var dust := GPUParticles3D.new()
+	dust.amount = 260
+	dust.lifetime = 12.0
+	dust.preprocess = 12.0
+	dust.randomness = 0.8
+	var pm := ParticleProcessMaterial.new()
+	pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	pm.emission_box_extents = Vector3(30.0, 2.0, 30.0)
+	pm.direction = Vector3(0.0, 1.0, 0.0)
+	pm.spread = 180.0
+	pm.gravity = Vector3(0.0, 0.05, 0.0)
+	pm.initial_velocity_min = 0.10
+	pm.initial_velocity_max = 0.35
+	pm.scale_min = 0.04
+	pm.scale_max = 0.11
+	pm.color = Color(0.78, 0.86, 1.0)
+	dust.process_material = pm
+
+	var dm := SphereMesh.new()
+	dm.radius = 0.05
+	dm.height = 0.1
+	dm.radial_segments = 6
+	dm.rings = 3
+	var dmat := StandardMaterial3D.new()
+	dmat.albedo_color = Color(0.75, 0.85, 1.0)
+	dmat.emission_enabled = true
+	dmat.emission = Color(0.60, 0.75, 1.0)
+	dmat.emission_energy_multiplier = 1.4
+	dm.material = dmat
+	dust.draw_pass_1 = dm
+	dust.position.y = 7.0
+	add_child(dust)
+
+
+# ============================================================
+# 对外契约：无量空处领域过渡（日光/雾气/地板/天空 → 黑洞星空）
+# ============================================================
 func set_domain_blend(blend: float) -> void:
+	var b: float = clampf(blend, 0.0, 1.0)
 	if floor_mat:
-		floor_mat.set_shader_parameter("u_domain", clampf(blend, 0.0, 1.0))
+		floor_mat.set_shader_parameter("u_domain", b)
+	if sky_mat:
+		sky_mat.set_shader_parameter("u_domain", b)
 	if sun_light:
-		sun_light.light_energy = lerpf(1.28, 0.16, blend)
+		sun_light.light_energy = lerpf(1.45, 0.12, b)
+		var sc: Color = WARM_SUN.lerp(VOID_SUN, b)
+		sun_light.light_color = sc
+	if rim_light:
+		rim_light.light_energy = lerpf(0.92, 0.40, b)
+	if fill_light:
+		fill_light.light_energy = lerpf(0.42, 0.08, b)
 	if world_env and world_env.environment:
-		world_env.environment.ambient_light_energy = lerpf(0.52, 0.24, blend)
-		world_env.environment.fog_light_color = Color(0.14, 0.16, 0.32).lerp(Color(0.01, 0.02, 0.08), blend)
+		var env: Environment = world_env.environment
+		env.ambient_light_energy = lerpf(0.50, 0.20, b)
+		var fc: Color = DAY_FOG.lerp(VOID_FOG, b)
+		env.fog_light_color = fc
+		env.fog_density = lerpf(0.0036, 0.0085, b)
+		env.glow_strength = lerpf(0.80, 1.10, b)
+
 
 func _process(delta: float) -> void:
 	time_acc += delta
 	if floor_mat:
 		floor_mat.set_shader_parameter("u_time", time_acc)
+	if sky_mat:
+		sky_mat.set_shader_parameter("u_time", time_acc)
 	if barrier_mat:
 		barrier_mat.set_shader_parameter("u_time", time_acc)
+
+	# 星环反向缓旋
 	for i in range(ring_ornaments.size()):
 		ring_ornaments[i].rotation.y += delta * (0.08 if i % 2 == 0 else -0.06)
+
+	# 火焰呼吸跳动
+	for i in range(flames.size()):
+		var s: float = 1.0 + 0.14 * sin(time_acc * 6.0 + flame_phase[i]) + 0.05 * sin(time_acc * 11.0 + flame_phase[i] * 2.0)
+		flames[i].scale = Vector3(s, 1.0 + (s - 1.0) * 1.6, s)
+
+	# 浮空碎石缓慢升降 + 自旋
+	for i in range(rocks.size()):
+		rocks[i].rotation.y += delta * rock_speed[i]
+		var ny: float = rock_base_y[i] + sin(time_acc * 0.35 + rock_phase[i]) * 0.8
+		rocks[i].position.y = ny

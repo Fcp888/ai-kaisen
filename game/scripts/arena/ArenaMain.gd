@@ -12,6 +12,8 @@ var hud: HUD = null
 
 var shake_amount: float = 0.0
 var hitstop_timer: float = 0.0
+var fov_punch: float = 0.0
+var base_fov: float = 60.0
 var match_state: String = "intro"  # intro, fighting, over
 var intro_timer: float = 1.6
 var match_time: float = 0.0
@@ -112,7 +114,7 @@ func get_cam_basis() -> Basis:
 	return camera.global_transform.basis
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventMouseMotion and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
+	if event is InputEventMouseMotion and Input.is_key_pressed(KEY_ALT):
 		cam_user_yaw -= event.relative.x * 0.0055
 		cam_user_pitch = clampf(cam_user_pitch - event.relative.y * 0.004, -0.55, 0.25)
 	if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
@@ -139,6 +141,17 @@ func _process(delta: float) -> void:
 	_update_camera(delta)
 	_update_fx(delta)
 	_update_rain(delta)
+
+	# 全屏氛围状态暗角反馈（封禁红边 / 算力过载青紫扫描边）
+	if hud and hud.has_method("set_screen_fx"):
+		var me := get_local_fighter()
+		if me != null and is_instance_valid(me):
+			if me.silence_timer > 0.0:
+				hud.set_screen_fx("ban", clampf(me.silence_timer * 0.5, 0.25, 0.9))
+			elif me.overload_timer > 0.0:
+				hud.set_screen_fx("overload", 0.78)
+			else:
+				hud.set_screen_fx("none", 0.0)
 
 	# 训练场木桩血量低于 20% 自动回满，方便无限测试技能！
 	if GameState.mode == GameState.GameMode.TRAINING and p2 and p2.hp < p2.max_hp * 0.2:
@@ -192,6 +205,8 @@ func _update_camera(delta: float) -> void:
 
 	camera.global_position = cam_current_pos + shake_off
 	camera.look_at(cam_current_look + shake_off * 0.35, Vector3.UP)
+	fov_punch = lerpf(fov_punch, 0.0, minf(1.0, delta * 6.5))
+	camera.fov = base_fov + fov_punch
 
 # ====================== 技能与特效工厂 ======================
 func spawn_projectile(params: Dictionary) -> Projectile:
@@ -203,7 +218,10 @@ func spawn_projectile(params: Dictionary) -> Projectile:
 func activate_domain(caster: FighterController, center: Vector3) -> void:
 	domain_overlay.activate(caster, center, 5.5)
 	hud.show_banner("领域展开 · 算力碾压！", Color(0.50, 0.90, 1.0), 1.8)
-	add_screen_shake(0.55)
+	add_screen_shake(0.58)
+	trigger_fov_punch(10.0)
+	if hud.has_method("set_screen_fx"):
+		hud.set_screen_fx("ult_flash", 0.85)
 	spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.55, 0.92, 1.0), 22.0)
 
 func apply_domain_tick(caster: Node, dmg: float, overload_dur: float) -> void:
@@ -366,6 +384,24 @@ func add_screen_shake(v: float) -> void:
 
 func trigger_hitstop(dur: float) -> void:
 	hitstop_timer = maxf(hitstop_timer, dur)
+
+func trigger_fov_punch(delta_fov: float) -> void:
+	fov_punch = clampf(delta_fov, -12.0, 14.0)
+
+func spawn_dust_ring(pos: Vector3, color: Color = Color(0.76, 0.82, 0.92), max_r: float = 2.8) -> void:
+	var m := MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = 0.55; tm.outer_radius = 0.95
+	tm.rings = 24; tm.ring_segments = 6
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(color.r, color.g, color.b, 0.45)
+	m.mesh = tm; m.material_override = mat
+	m.position = Vector3(pos.x, maxf(0.08, pos.y), pos.z)
+	m.scale = Vector3(0.35, 0.16, 0.35)
+	add_child(m)
+	shockwaves.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.34, "max_r": max_r})
 
 func _update_fx(delta: float) -> void:
 	for i in range(fx_particles.size() - 1, -1, -1):

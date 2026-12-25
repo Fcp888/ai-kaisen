@@ -23,8 +23,9 @@ game/assets/props/gemini_star_gemini_star_grad.png
 game/assets/props/giant_whale_whale_base.png
 game/assets/props/giant_whale_whale_emit.png
 
-# 历史临时 QA 截图与日志（正式精选 6 张截图已整理至 docs/screenshots/）
+# 历史临时 QA 截图与日志（正式精选截图已整理至 docs/screenshots/）
 assets/qa/
+agents_workspace/
 *.log
 *.err
 *.tmp

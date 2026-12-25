@@ -1,9 +1,9 @@
 extends Node
-## 干净同步的实机 GPU 6 场景截图验收器
+## 确定性（按秒等待，不受高帧率显卡影响）的实机 GPU 7 场景截图验收器
 
 var out_dir: String = "D:/antigravity spacework/AI娘化3D格斗/assets/qa/"
 var stage: int = 0
-var frames_wait: int = 0
+var wait_sec: float = 0.0
 var cur_scene: Node = null
 var busy: bool = false
 
@@ -16,10 +16,10 @@ func _swap_to_menu() -> void:
 	await get_tree().process_frame
 	cur_scene = load("res://scenes/MainMenu.tscn").instantiate()
 	get_tree().root.add_child(cur_scene)
-	frames_wait = 18
+	wait_sec = 0.45
 	stage = 1
 
-func _swap_to_arena(p1_id: String, p2_id: String, next_stage: int, wait_f: int) -> void:
+func _swap_to_arena(p1_id: String, p2_id: String, next_stage: int, sec: float) -> void:
 	if cur_scene: cur_scene.queue_free()
 	await get_tree().process_frame
 	GameState.mode = GameState.GameMode.TRAINING
@@ -27,7 +27,7 @@ func _swap_to_arena(p1_id: String, p2_id: String, next_stage: int, wait_f: int) 
 	GameState.remote_char_id = p2_id
 	cur_scene = load("res://scenes/Arena.tscn").instantiate()
 	get_tree().root.add_child(cur_scene)
-	frames_wait = wait_f
+	wait_sec = sec
 	stage = next_stage
 
 func _capture(fname: String) -> void:
@@ -36,10 +36,10 @@ func _capture(fname: String) -> void:
 	img.save_png(out_dir + fname)
 	print("[QA SHOT] ", fname, " ", img.get_width(), "x", img.get_height())
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	if busy: return
-	if frames_wait > 0:
-		frames_wait -= 1
+	if wait_sec > 0.0:
+		wait_sec -= delta
 		return
 	busy = true
 	await _advance()
@@ -49,48 +49,60 @@ func _advance() -> void:
 	match stage:
 		1:
 			await _capture("qa_01_menu.png")
-			await _swap_to_arena("whale", "chatgpt", 2, 18)
+			await _swap_to_arena("whale", "chatgpt", 2, 0.45)
 		2:
 			cur_scene.match_state = "fighting"
 			cur_scene.hud.banner_timer = 0.0
 			cur_scene.hud.banner_label.text = ""
 			await _capture("qa_02_arena.png")
-			# DeepSeek 释放巨型蓝鲸!
+			# DeepSeek 释放巨型蓝鲸 (0.15s 前摇 + 0.27s 飞跃)
 			cur_scene.p1.ult = 100.0
 			cur_scene.p1.try_skill("F")
-			frames_wait = 12
+			wait_sec = 0.42
 			stage = 3
 		3:
 			await _capture("qa_03_whale.png")
-			await _swap_to_arena("claude", "whale", 4, 16)
+			await _swap_to_arena("claude", "whale", 4, 0.35)
 		4:
 			cur_scene.match_state = "fighting"
 			cur_scene.hud.banner_label.text = ""
 			cur_scene.p1.ult = 100.0
 			cur_scene.p1.try_skill("F")
-			frames_wait = 12
+			wait_sec = 0.40
 			stage = 5
 		5:
 			await _capture("qa_04_fengjin.png")
-			await _swap_to_arena("chatgpt", "gemini", 6, 16)
+			await _swap_to_arena("chatgpt", "gemini", 6, 0.35)
 		6:
 			cur_scene.match_state = "fighting"
 			cur_scene.hud.banner_label.text = ""
 			cur_scene.p1.ult = 100.0
 			cur_scene.p1.try_skill("F")
-			frames_wait = 32
+			wait_sec = 0.90
 			stage = 7
 		7:
 			await _capture("qa_05_domain.png")
-			await _swap_to_arena("gemini", "claude", 8, 16)
+			await _swap_to_arena("gemini", "claude", 8, 0.35)
 		8:
 			cur_scene.match_state = "fighting"
 			cur_scene.hud.banner_label.text = ""
 			cur_scene.p1.ult = 100.0
 			cur_scene.p1.try_skill("F")
-			frames_wait = 16
+			wait_sec = 0.45
 			stage = 9
 		9:
 			await _capture("qa_06_gemini.png")
-			print("[QA COMPLETE] ALL 6 REAL-GPU SHOTS DONE!")
+			await _swap_to_arena("chatgpt", "whale", 10, 0.35)
+		10:
+			cur_scene.match_state = "fighting"
+			cur_scene.hud.banner_label.text = ""
+			cur_scene.p1.global_position = Vector3(-1.5, 0.1, 0.0)
+			cur_scene.p2.global_position = Vector3(1.1, 0.1, 0.0)
+			cur_scene.p1.attack_step = 3
+			cur_scene.p1.try_attack()
+			wait_sec = 0.32
+			stage = 11
+		11:
+			await _capture("qa_07_combat_feel.png")
+			print("[QA COMPLETE] ALL 7 REAL-GPU SHOTS DONE!")
 			get_tree().quit(0)
