@@ -20,6 +20,16 @@ var fill_light: OmniLight3D = null
 var sky_mat: ShaderMaterial = null
 var floor_mat: ShaderMaterial = null
 var barrier_mat: ShaderMaterial = null
+var _stage_dim_mats: Array[Dictionary] = []
+var _stage_mode: int = 0
+var _stage_fog_color: Color = DAY_FOG
+var _sun_base_color: Color = WARM_SUN
+var _rim_base_color: Color = Color(0.46, 0.74, 1.0)
+var _domain_blend: float = 0.0
+var _cyber_skyline: Node3D = null
+var _skyline_dim_mats: Array[StandardMaterial3D] = []
+var _ring_mats: Array[StandardMaterial3D] = []
+var _arch_gems: Array[MeshInstance3D] = []
 
 var pillars: Array[Node3D] = []
 var ring_ornaments: Array[MeshInstance3D] = []
@@ -119,8 +129,135 @@ func _make_stage_mat(theme: String, accent: Color) -> StandardMaterial3D:
 			m.roughness = 0.48; m.metallic = 0.32
 	return m
 
+func _register_dim_mat(mat: StandardMaterial3D) -> void:
+	if mat == null:
+		return
+	_stage_dim_mats.append({
+		"mat": mat,
+		"base_alpha": mat.albedo_color.a,
+		"base_emit": mat.emission_energy_multiplier,
+	})
+
+func _stage_mode_for(stage_id: String) -> int:
+	match stage_id:
+		"sky_islands":
+			return 1
+		"cyber_tower":
+			return 2
+		_:
+			return 0
+
+func _ensure_cyber_skyline() -> void:
+	if _cyber_skyline != null:
+		return
+	_cyber_skyline = Node3D.new()
+	_cyber_skyline.name = "CyberSkyline"
+	var tower_mat := StandardMaterial3D.new()
+	tower_mat.albedo_color = Color(0.035, 0.038, 0.075)
+	tower_mat.roughness = 0.65
+	tower_mat.metallic = 0.45
+	var win_cyan := StandardMaterial3D.new()
+	win_cyan.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	win_cyan.albedo_color = Color(0.24, 0.86, 1.0, 0.62)
+	win_cyan.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	var win_purple := StandardMaterial3D.new()
+	win_purple.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	win_purple.albedo_color = Color(0.76, 0.34, 1.0, 0.58)
+	win_purple.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_skyline_dim_mats.append(win_cyan)
+	_skyline_dim_mats.append(win_purple)
+
+	var count := 26
+	for i in range(count):
+		var ang: float = TAU * float(i) / float(count) + sin(float(i) * 2.1) * 0.06
+		var dist: float = 45.0 + float((i * 7) % 18)
+		var tw: float = 4.2 + float((i * 5) % 6) * 0.9
+		var td: float = 4.2 + float((i * 3) % 5) * 0.8
+		var th: float = 18.0 + float((i * 11) % 34)
+		var holder := Node3D.new()
+		holder.position = Vector3(cos(ang) * dist, th * 0.5 - 14.0, sin(ang) * dist)
+		holder.rotation.y = -ang
+		var body := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		bm.size = Vector3(tw, th, td)
+		body.mesh = bm
+		body.material_override = tower_mat
+		holder.add_child(body)
+		# 面向场内的细霓虹窗带与楼顶信标线
+		var wmat := win_cyan if i % 2 == 0 else win_purple
+		for s in range(3):
+			var strip := MeshInstance3D.new()
+			var sm := BoxMesh.new()
+			sm.size = Vector3(0.14, th * (0.28 + float((i + s) % 3) * 0.14), 0.12)
+			strip.mesh = sm
+			strip.material_override = wmat
+			strip.position = Vector3(-tw * 0.5 - 0.05, th * (0.14 - float(s) * 0.16), float(s - 1) * td * 0.28)
+			holder.add_child(strip)
+		var roof := MeshInstance3D.new()
+		var rm := BoxMesh.new()
+		rm.size = Vector3(tw + 0.18, 0.26, td + 0.18)
+		roof.mesh = rm
+		roof.material_override = wmat
+		roof.position.y = th * 0.5
+		holder.add_child(roof)
+		_cyber_skyline.add_child(holder)
+	add_child(_cyber_skyline)
+
+func _apply_stage_palette(stage_mode: int, accent: Color) -> void:
+	match stage_mode:
+		1:
+			_stone_mat.albedo_color = Color(0.24, 0.34, 0.33)
+			_stone_mat.roughness = 0.46; _stone_mat.metallic = 0.16
+			_stone_dark_mat.albedo_color = Color(0.11, 0.19, 0.20)
+			_gold_mat.albedo_color = Color(0.84, 0.76, 0.52)
+			_stage_fog_color = Color(0.24, 0.44, 0.46)
+			_sun_base_color = Color(1.0, 0.96, 0.84)
+			_rim_base_color = Color(0.38, 0.95, 0.78)
+		2:
+			_stone_mat.albedo_color = Color(0.09, 0.10, 0.16)
+			_stone_mat.roughness = 0.30; _stone_mat.metallic = 0.78
+			_stone_dark_mat.albedo_color = Color(0.045, 0.052, 0.092)
+			_gold_mat.albedo_color = Color(0.46, 0.48, 0.62)
+			_stage_fog_color = Color(0.065, 0.052, 0.14)
+			_sun_base_color = Color(0.76, 0.86, 1.0)
+			_rim_base_color = Color(0.76, 0.38, 1.0)
+		_:
+			_stone_mat.albedo_color = Color(0.13, 0.15, 0.23)
+			_stone_mat.roughness = 0.58; _stone_mat.metallic = 0.28
+			_stone_dark_mat.albedo_color = Color(0.085, 0.095, 0.155)
+			_gold_mat.albedo_color = Color(0.72, 0.55, 0.26)
+			_stage_fog_color = DAY_FOG
+			_sun_base_color = WARM_SUN
+			_rim_base_color = Color(0.46, 0.74, 1.0)
+
+	if sky_mat != null:
+		sky_mat.set_shader_parameter("u_stage_mode", stage_mode)
+	if floor_mat != null:
+		floor_mat.set_shader_parameter("u_stage_mode", stage_mode)
+	if barrier_mat != null:
+		barrier_mat.set_shader_parameter("u_accent", Vector3(accent.r, accent.g, accent.b))
+		barrier_mat.set_shader_parameter("u_stage_mode", stage_mode)
+	for i in range(_ring_mats.size()):
+		var rm: StandardMaterial3D = _ring_mats[i]
+		var rc: Color = accent if i % 2 == 0 else (Color(0.95, 0.88, 0.62) if stage_mode == 1 else (Color(0.28, 0.86, 1.0) if stage_mode == 2 else Color(0.85, 0.45, 1.0)))
+		rm.albedo_color = rc
+		rm.emission = rc
+	if sun_light != null:
+		sun_light.light_color = _sun_base_color
+		sun_light.light_energy = 1.32 if stage_mode == 1 else (1.28 if stage_mode == 2 else 1.45)
+	if rim_light != null:
+		rim_light.light_color = _rim_base_color
+	if world_env != null and world_env.environment != null:
+		world_env.environment.fog_light_color = _stage_fog_color
+		world_env.environment.fog_density = 0.0028 if stage_mode == 1 else (0.0040 if stage_mode == 2 else 0.0036)
+	_ensure_cyber_skyline()
+	_cyber_skyline.visible = (stage_mode == 2)
+	for sm in _skyline_dim_mats:
+		_register_dim_mat(sm)
+
 func build_stage(stage_id: String) -> void:
 	current_stage_id = stage_id
+	_stage_mode = _stage_mode_for(stage_id)
 	stage_info = StageCatalog.get_stage(stage_id)
 	arena_radius = float(stage_info.get("arena_radius", GameState.ARENA_RADIUS))
 	if _floor_col_shape != null:
@@ -128,13 +265,9 @@ func build_stage(stage_id: String) -> void:
 	if floor_mat != null:
 		floor_mat.set_shader_parameter("arena_radius", arena_radius)
 
-	# 主题灯光染色（保持 star_temple 默认暖金夕照）
-	var sun_col: Color = stage_info.get("sun_color", WARM_SUN)
 	var accent: Color = stage_info.get("accent", Color(0.42, 0.78, 1.0))
-	if sun_light != null:
-		sun_light.light_color = sun_col
-	if rim_light != null:
-		rim_light.light_color = accent
+	_stage_dim_mats.clear()
+	_apply_stage_palette(_stage_mode, accent)
 
 	if stage_root == null:
 		stage_root = Node3D.new()
@@ -164,25 +297,82 @@ func build_stage(stage_id: String) -> void:
 		var bm := BoxMesh.new()
 		bm.size = sz
 		mi.mesh = bm
-		mi.material_override = _make_stage_mat(th, accent)
+		var body_mat := _make_stage_mat(th, accent)
+		mi.material_override = body_mat
 		sb.add_child(mi)
-		# 顶部细镶边
+		# 顶部细镶边（克制透明与发光，领域展开时同步压暗）
 		var cap := MeshInstance3D.new()
 		var cm := BoxMesh.new()
-		cm.size = Vector3(sz.x + 0.14, 0.10, sz.z + 0.14)
+		cm.size = Vector3(sz.x + 0.14, 0.08, sz.z + 0.14)
 		var cmat := StandardMaterial3D.new()
 		cmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		cmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		cmat.albedo_color = Color(accent.r, accent.g, accent.b, 0.65)
+		cmat.albedo_color = Color(accent.r, accent.g, accent.b, 0.50)
 		cap.mesh = cm; cap.material_override = cmat
 		cap.position.y = sz.y * 0.5 + 0.01
 		sb.add_child(cap)
+		_register_dim_mat(cmat)
+
+		if th == "jade":
+			# 浮空仙岛倒锥岩底与玉石挑檐
+			var skirt := MeshInstance3D.new()
+			var skm := CylinderMesh.new()
+			var base_r := maxf(sz.x, sz.z) * 0.54
+			skm.top_radius = base_r; skm.bottom_radius = 0.55; skm.height = minf(sz.y * 1.15, 3.8); skm.radial_segments = 7
+			var rock_m := StandardMaterial3D.new()
+			rock_m.albedo_color = Color(0.11, 0.19, 0.20)
+			rock_m.roughness = 0.72; rock_m.metallic = 0.10
+			skirt.mesh = skm; skirt.material_override = rock_m
+			skirt.position.y = -sz.y * 0.5 - skm.height * 0.42
+			sb.add_child(skirt)
+			var cornice := MeshInstance3D.new()
+			var cbm := BoxMesh.new()
+			cbm.size = Vector3(sz.x + 0.46, 0.22, sz.z + 0.46)
+			cornice.mesh = cbm; cornice.material_override = _stone_dark_mat
+			cornice.position.y = sz.y * 0.5 - 0.10
+			sb.add_child(cornice)
+		elif th == "cyber":
+			# 机房天台四角钢构立柱与侧向散热桁架条
+			var steel_m := StandardMaterial3D.new()
+			steel_m.albedo_color = Color(0.14, 0.16, 0.24)
+			steel_m.metallic = 0.88; steel_m.roughness = 0.26
+			for sx in [-1.0, 1.0]:
+				for sz_s in [-1.0, 1.0]:
+					var pil := MeshInstance3D.new()
+					var pm := BoxMesh.new()
+					pm.size = Vector3(0.32, sz.y + 0.08, 0.32)
+					pil.mesh = pm; pil.material_override = steel_m
+					pil.position = Vector3(sx * (sz.x * 0.5 - 0.08), 0.0, sz_s * (sz.z * 0.5 - 0.08))
+					sb.add_child(pil)
+			var truss_m := StandardMaterial3D.new()
+			truss_m.albedo_color = Color(0.20, 0.24, 0.34)
+			truss_m.metallic = 0.82; truss_m.roughness = 0.32
+			for ry in [-0.28, 0.24]:
+				var band := MeshInstance3D.new()
+				var trm := BoxMesh.new()
+				trm.size = Vector3(sz.x + 0.10, 0.16, sz.z + 0.10)
+				band.mesh = trm; band.material_override = truss_m
+				band.position.y = sz.y * ry
+				sb.add_child(band)
+		else:
+			# 星海神殿台阶挑檐
+			var cornice2 := MeshInstance3D.new()
+			var cbm2 := BoxMesh.new()
+			cbm2.size = Vector3(sz.x + 0.38, 0.22, sz.z + 0.38)
+			cornice2.mesh = cbm2; cornice2.material_override = _stone_dark_mat
+			cornice2.position.y = sz.y * 0.5 - 0.11
+			sb.add_child(cornice2)
+
 		if climb:
-			StageProps.tag_climbable(sb, sb, sz, accent)
+			var climb_mats = StageProps.tag_climbable(sb, sb, sz, accent)
+			if climb_mats is Array:
+				for cm_item in climb_mats:
+					if cm_item is StandardMaterial3D:
+						_register_dim_mat(cm_item)
 		stage_root.add_child(sb)
 		platform_bodies.append(sb)
 
-	# 2) 跨岛玉石/合金栈桥（斜坡可直接走上去）
+	# 2) 跨岛玉石/合金栈桥（斜坡可直接走上去 + 两侧低护栏）
 	var brs: Array = stage_info.get("bridges", [])
 	for bd in brs:
 		var p_from: Vector3 = bd["from"]
@@ -203,6 +393,20 @@ func build_stage(stage_id: String) -> void:
 		bm.size = Vector3(w, 0.36, blen)
 		mi.mesh = bm; mi.material_override = _make_stage_mat(th, accent)
 		sb.add_child(mi)
+		var rail_m := StandardMaterial3D.new()
+		rail_m.albedo_color = accent.darkened(0.28)
+		rail_m.metallic = 0.65 if th == "cyber" else 0.25
+		rail_m.roughness = 0.32
+		rail_m.emission_enabled = true; rail_m.emission = accent * 0.28
+		rail_m.emission_energy_multiplier = 0.38
+		_register_dim_mat(rail_m)
+		for side in [-1.0, 1.0]:
+			var kerb := MeshInstance3D.new()
+			var km := BoxMesh.new()
+			km.size = Vector3(0.14, 0.22, blen)
+			kerb.mesh = km; kerb.material_override = rail_m
+			kerb.position = Vector3(side * (w * 0.5 - 0.07), 0.24, 0.0)
+			sb.add_child(kerb)
 		stage_root.add_child(sb)
 		sb.look_at_from_position(mid, p_to, Vector3.UP)
 
@@ -221,6 +425,7 @@ func build_stage(stage_id: String) -> void:
 		stage_root.add_child(prop)
 		prop.setup(d["pos"], float(d.get("radius", 1.0)), float(d.get("height", 3.4)), float(d.get("hp", 110.0)), str(d.get("kind", "crystal_pillar")), str(d.get("drop_kind", "mp")))
 		destructibles.append(prop)
+	set_domain_blend(_domain_blend)
 
 
 # ============================================================
@@ -289,6 +494,7 @@ func _build_environment() -> void:
 shader_type sky;
 uniform float u_time = 0.0;
 uniform float u_domain = 0.0;
+uniform int u_stage_mode = 0;
 
 float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float noise2(vec2 p) {
@@ -308,25 +514,6 @@ void sky() {
 	float h = clamp(dir.y, -1.0, 1.0);
 	float th = clamp(h, 0.0, 1.0);
 
-	// ---- 层次丰富的黄昏星穹：暖金橘紫晚霞 -> 靛蓝深空 ----
-	vec3 horizon_c = vec3(0.98, 0.50, 0.20);
-	vec3 dusk_c    = vec3(0.46, 0.19, 0.44);
-	vec3 zenith_c  = vec3(0.040, 0.060, 0.185);
-	vec3 col = mix(horizon_c, dusk_c, smoothstep(0.0, 0.20, th));
-	col = mix(col, zenith_c, smoothstep(0.10, 0.62, th));
-	// 地平线以下沉稳暗部
-	col = mix(vec3(0.030, 0.024, 0.058), col, smoothstep(-0.18, 0.015, h));
-
-	// ---- 平滑球面蓝紫/青金极光幕布（无方格噪点接缝）----
-	float aw1 = sin(dir.x * 2.9 + u_time * 0.16) * cos(dir.z * 2.5 - u_time * 0.11);
-	float aw2 = sin(dir.x * 5.6 - dir.z * 3.8 + u_time * 0.22) * 0.45;
-	float aur = smoothstep(-0.20, 0.88, aw1 + aw2);
-	float curtain = aur * smoothstep(0.04, 0.30, th) * (1.0 - smoothstep(0.45, 0.96, th));
-	float wave_band = 0.78 + 0.22 * sin(dir.x * 3.4 + u_time * 0.14);
-	vec3 aurora_c = mix(vec3(0.16, 0.85, 0.68), vec3(0.46, 0.30, 0.96), 0.5 + 0.5 * sin(dir.z * 2.2 - u_time * 0.10));
-	col += aurora_c * curtain * wave_band * 0.38;
-
-	// ---- 闪烁群星 ----
 	vec2 sp = dir.xz / (abs(dir.y) + 0.62) * 55.0;
 	vec2 cell = floor(sp);
 	vec2 fr = fract(sp) - 0.5;
@@ -334,35 +521,76 @@ void sky() {
 	vec2 off = (vec2(hash21(cell + 11.3), hash21(cell + 27.7)) - 0.5) * 0.7;
 	float star = (1.0 - smoothstep(0.0, 0.10, length(fr - off))) * step(0.80, sh);
 	float tw = 0.45 + 0.55 * sin(u_time * (1.2 + sh * 3.2) + sh * 41.0);
-	col += vec3(0.92, 0.95, 1.0) * star * tw * smoothstep(0.10, 0.38, th) * 1.15;
-
-	// ---- 天顶巨型发光「星环皓月」+ 倾斜双环 + 柔和光晕 ----
 	vec3 moon_dir = normalize(vec3(0.38, 0.62, -0.55));
 	float mdot = clamp(dot(dir, moon_dir), -1.0, 1.0);
-	float mang = acos(mdot);
-	float moon_r = 0.105;
-	float disc = 1.0 - smoothstep(moon_r * 0.90, moon_r, mang);
-	vec3 mcross = normalize(cross(moon_dir, vec3(0.0, 1.0, 0.0)));
-	vec3 mup = normalize(cross(mcross, moon_dir));
-	vec2 muv = vec2(dot(dir, mcross), dot(dir, mup)) / moon_r;
-	float mare = fbm(muv * 2.8 + 4.2);
-	vec3 moon_col = mix(vec3(1.08, 1.00, 0.86), vec3(0.72, 0.70, 0.70), mare * 0.55);
-	// 倾斜双环（椭圆化投影模拟透视倾角）
-	float ring_r = length(muv * vec2(1.0, 2.15));
-	float ring_side = dot(normalize(muv + vec2(1e-4)), normalize(vec2(0.85, 0.30)));
-	float ring1 = (1.0 - smoothstep(0.025, 0.10, abs(ring_r - 1.85))) * (1.0 - disc);
-	float ring2 = (1.0 - smoothstep(0.020, 0.07, abs(ring_r - 2.55))) * (1.0 - disc);
-	vec3 rings_col = vec3(0.85, 0.74, 1.00) * (ring1 * 0.85 + ring2 * 0.50) * (0.55 + 0.45 * ring_side);
-	// 柔和光晕
 	float halo = pow(max(mdot, 0.0), 70.0) * 0.55 + pow(max(mdot, 0.0), 420.0) * 1.1;
-	col += vec3(1.00, 0.90, 0.74) * halo * 0.85;
-	col += rings_col;
-	col = mix(col, moon_col * 1.65, disc);
 
-	// ---- 无量空处领域：整片天穹压暗为深渊紫黑，唯余冷星 ----
-	vec3 abyss = col * 0.10 + vec3(0.022, 0.010, 0.055);
-	abyss += vec3(0.50, 0.32, 0.95) * star * tw * 0.9;
-	abyss += vec3(0.45, 0.25, 0.90) * halo * 0.5;
+	vec3 col = vec3(0.0);
+	if (u_stage_mode == 1) {
+		// ---- 浮空仙岛：青碧天穹 + 层叠云海 + 温润金辉 ----
+		vec3 horizon_j = vec3(0.76, 0.88, 0.82);
+		vec3 mid_j     = vec3(0.24, 0.58, 0.64);
+		vec3 zenith_j  = vec3(0.07, 0.24, 0.40);
+		col = mix(horizon_j, mid_j, smoothstep(0.0, 0.26, th));
+		col = mix(col, zenith_j, smoothstep(0.18, 0.82, th));
+		col = mix(vec3(0.14, 0.28, 0.30), col, smoothstep(-0.22, 0.02, h));
+		vec2 cp = dir.xz / (abs(dir.y) + 0.36) * 2.2 + vec2(u_time * 0.018, -u_time * 0.008);
+		float cloud_n = fbm(cp);
+		float cloud_band = smoothstep(0.42, 0.78, cloud_n) * (1.0 - smoothstep(0.04, 0.42, abs(th - 0.14)));
+		col = mix(col, vec3(0.92, 0.94, 0.88), cloud_band * 0.62);
+		float sun_d = clamp(dot(dir, normalize(vec3(0.45, 0.38, -0.78))), 0.0, 1.0);
+		col += vec3(1.0, 0.92, 0.74) * (pow(sun_d, 28.0) * 0.35 + pow(sun_d, 260.0) * 0.65);
+		col = min(col, vec3(0.96));
+	} else if (u_stage_mode == 2) {
+		// ---- 霓虹算力塔：深靛赛博夜空 + 地平线紫青网格辉光 + 光柱 ----
+		vec3 horizon_c2 = vec3(0.20, 0.10, 0.34);
+		vec3 zenith_c2  = vec3(0.016, 0.020, 0.068);
+		col = mix(horizon_c2, zenith_c2, smoothstep(0.0, 0.52, th));
+		col = mix(vec3(0.014, 0.016, 0.042), col, smoothstep(-0.18, 0.02, h));
+		float scan = (1.0 - smoothstep(0.0, 0.022, abs(fract(th * 20.0 - u_time * 0.08) - 0.5))) * (1.0 - smoothstep(0.0, 0.28, th));
+		col += mix(vec3(0.24, 0.82, 1.0), vec3(0.76, 0.32, 1.0), 0.5 + 0.5 * sin(dir.x * 2.5)) * scan * 0.22;
+		float beams = pow(max(0.0, sin(atan(dir.z, dir.x) * 8.0 + 0.6)), 14.0) * (1.0 - smoothstep(0.02, 0.45, th));
+		col += mix(vec3(0.18, 0.78, 1.0), vec3(0.72, 0.28, 1.0), 0.5 + 0.5 * cos(dir.x * 4.0)) * beams * 0.20;
+		col += vec3(0.84, 0.90, 1.0) * star * tw * smoothstep(0.12, 0.42, th) * 0.95;
+		col = min(col, vec3(0.95));
+	} else {
+		// ---- 星海神殿：黄昏星穹 + 蓝紫极光 + 星环皓月 ----
+		vec3 horizon_c = vec3(0.98, 0.50, 0.20);
+		vec3 dusk_c    = vec3(0.46, 0.19, 0.44);
+		vec3 zenith_c  = vec3(0.040, 0.060, 0.185);
+		col = mix(horizon_c, dusk_c, smoothstep(0.0, 0.20, th));
+		col = mix(col, zenith_c, smoothstep(0.10, 0.62, th));
+		col = mix(vec3(0.030, 0.024, 0.058), col, smoothstep(-0.18, 0.015, h));
+		float aw1 = sin(dir.x * 2.9 + u_time * 0.16) * cos(dir.z * 2.5 - u_time * 0.11);
+		float aw2 = sin(dir.x * 5.6 - dir.z * 3.8 + u_time * 0.22) * 0.45;
+		float aur = smoothstep(-0.20, 0.88, aw1 + aw2);
+		float curtain = aur * smoothstep(0.04, 0.30, th) * (1.0 - smoothstep(0.45, 0.96, th));
+		float wave_band = 0.78 + 0.22 * sin(dir.x * 3.4 + u_time * 0.14);
+		vec3 aurora_c = mix(vec3(0.16, 0.85, 0.68), vec3(0.46, 0.30, 0.96), 0.5 + 0.5 * sin(dir.z * 2.2 - u_time * 0.10));
+		col += aurora_c * curtain * wave_band * 0.38;
+		col += vec3(0.92, 0.95, 1.0) * star * tw * smoothstep(0.10, 0.38, th) * 1.15;
+		float mang = acos(mdot);
+		float moon_r = 0.105;
+		float disc = 1.0 - smoothstep(moon_r * 0.90, moon_r, mang);
+		vec3 mcross = normalize(cross(moon_dir, vec3(0.0, 1.0, 0.0)));
+		vec3 mup = normalize(cross(mcross, moon_dir));
+		vec2 muv = vec2(dot(dir, mcross), dot(dir, mup)) / moon_r;
+		float mare = fbm(muv * 2.8 + 4.2);
+		vec3 moon_col = mix(vec3(1.08, 1.00, 0.86), vec3(0.72, 0.70, 0.70), mare * 0.55);
+		float ring_r = length(muv * vec2(1.0, 2.15));
+		float ring_side = dot(normalize(muv + vec2(1e-4)), normalize(vec2(0.85, 0.30)));
+		float ring1 = (1.0 - smoothstep(0.025, 0.10, abs(ring_r - 1.85))) * (1.0 - disc);
+		float ring2 = (1.0 - smoothstep(0.020, 0.07, abs(ring_r - 2.55))) * (1.0 - disc);
+		vec3 rings_col = vec3(0.85, 0.74, 1.00) * (ring1 * 0.85 + ring2 * 0.50) * (0.55 + 0.45 * ring_side);
+		col += vec3(1.00, 0.90, 0.74) * halo * 0.85;
+		col += rings_col;
+		col = mix(col, moon_col * 1.65, disc);
+	}
+
+	// ---- 领域展开：统一压暗为深渊紫黑 ----
+	vec3 abyss = col * 0.08 + vec3(0.020, 0.010, 0.048);
+	abyss += vec3(0.50, 0.32, 0.95) * star * tw * 0.85;
+	abyss += vec3(0.45, 0.25, 0.90) * halo * 0.35;
 	col = mix(col, abyss, u_domain);
 
 	COLOR = col;
@@ -444,6 +672,7 @@ render_mode specular_schlick_ggx;
 uniform float arena_radius = 25.5;
 uniform float u_time = 0.0;
 uniform float u_domain = 0.0;
+uniform int u_stage_mode = 0;
 varying vec3 wpos;
 
 void vertex() {
@@ -467,77 +696,111 @@ void fragment() {
 	vec2 p = wpos.xz;
 	float r = length(p);
 	float ang = atan(p.y, p.x);
-
-	// ---- 深曜石蓝灰大理石基底（沉稳大气，绝不泛白）----
 	float n1 = noise(p * 0.35);
 	float n2 = noise(p * 2.3);
 	float n3 = fbm(p * 0.13);
-	float tile_r = abs(fract(r * 0.32) - 0.5);
-	float tile_a = abs(fract((ang + 3.14159) * 20.0 / 6.28318) - 0.5);
-	float seam = (1.0 - smoothstep(0.0, 0.030, tile_r)) * 0.50
-			   + (1.0 - smoothstep(0.0, 0.022, tile_a)) * smoothstep(2.2, 5.5, r) * 0.35;
-	vec3 base = mix(vec3(0.048, 0.060, 0.102), vec3(0.086, 0.100, 0.150),
-					n1 * 0.50 + n3 * 0.45 + n2 * 0.12);
-	base -= vec3(seam * 0.030);
 
-	// ---- 局部柔和青金石纹裂隙 ----
-	float vein = 1.0 - smoothstep(0.0, 0.035, abs(fbm(p * 0.55 + 7.3) - 0.5));
-	vec3 lazuli = vec3(0.10, 0.34, 0.55) * vein * 0.32;
+	vec3 albedo = vec3(0.0);
+	vec3 emission = vec3(0.0);
+	float metal = 0.2;
+	float rough = 0.5;
+	float edge = 1.0 - smoothstep(0.0, 0.34, abs(r - (arena_radius - 0.5)));
+	vec3 edge_col = vec3(0.35, 0.75, 1.0);
 
-	// ---- 暖金青铜同心战术刻度环（4m / 11m / 18m / 24.5m）----
-	float ring1 = 1.0 - smoothstep(0.0, 0.10, abs(r - 4.0));
-	float ring2 = 1.0 - smoothstep(0.0, 0.09, abs(r - 11.0));
-	float ring3 = 1.0 - smoothstep(0.0, 0.09, abs(r - 18.0));
-	float ring4 = 1.0 - smoothstep(0.0, 0.10, abs(r - 24.5));
-	float rings = ring1 + ring2 * 0.85 + ring3 * 0.85 + ring4;
+	if (u_stage_mode == 1) {
+		// ---- 浮空仙岛：青玉雕纹石台 + 同心云雷纹 + 温润灵脉裂隙 ----
+		float tile_r = abs(fract(r * 0.28) - 0.5);
+		float tile_a = abs(fract((ang + 3.14159) * 16.0 / 6.28318) - 0.5);
+		float seam = (1.0 - smoothstep(0.0, 0.028, tile_r)) * 0.45
+				   + (1.0 - smoothstep(0.0, 0.024, tile_a)) * smoothstep(2.8, 6.0, r) * 0.32;
+		vec3 base = mix(vec3(0.11, 0.19, 0.19), vec3(0.19, 0.31, 0.28), n1 * 0.48 + n3 * 0.42 + n2 * 0.10);
+		base -= vec3(seam * 0.036);
+		float vein = 1.0 - smoothstep(0.0, 0.030, abs(fbm(p * 0.48 + 3.7) - 0.5));
+		vec3 jade_vein = vec3(0.20, 0.78, 0.64) * vein * 0.24;
+		float cr1 = 1.0 - smoothstep(0.0, 0.09, abs(r - 4.5));
+		float cr2 = 1.0 - smoothstep(0.0, 0.08, abs(r - 12.5));
+		float cr3 = 1.0 - smoothstep(0.0, 0.09, abs(r - 20.5));
+		float fret = (1.0 - smoothstep(0.0, 0.015, abs(sin(ang * 8.0)))) * smoothstep(4.6, 5.4, r) * (1.0 - smoothstep(20.0, 21.0, r)) * 0.36;
+		vec3 inlay = vec3(0.76, 0.84, 0.66) * (cr1 + cr2 * 0.75 + cr3 * 0.8 + fret);
+		edge_col = vec3(0.28, 0.90, 0.70);
+		albedo = base + jade_vein * 0.6 + inlay * 0.35;
+		emission = jade_vein * 0.42 + inlay * 0.22 + edge_col * edge * 0.38;
+		metal = clamp(cr1 + cr2 + cr3, 0.0, 1.0) * 0.38 + 0.12;
+		rough = mix(0.32, 0.56, n2);
+	} else if (u_stage_mode == 2) {
+		// ---- 霓虹算力塔：拉丝钛合金天台 + PCB 电路总线 + 散热格栅 ----
+		vec2 gp = abs(fract(p * 0.45) - 0.5);
+		float grid_line = 1.0 - smoothstep(0.0, 0.032, min(gp.x, gp.y));
+		vec2 sp_cell = floor(p * 0.45);
+		float ch = hash(sp_cell);
+		vec3 base = mix(vec3(0.048, 0.056, 0.084), vec3(0.072, 0.082, 0.118), ch * 0.55 + n2 * 0.25);
+		// PCB 纵横母线脉冲
+		float bus_x = (1.0 - smoothstep(0.0, 0.035, abs(fract(p.x * 0.18) - 0.5))) * step(0.45, fract(p.y * 0.11 + ch));
+		float bus_z = (1.0 - smoothstep(0.0, 0.035, abs(fract(p.y * 0.18) - 0.5))) * step(0.48, fract(p.x * 0.11 + ch));
+		float pulse = 0.55 + 0.45 * sin(u_time * 2.1 + r * 0.35);
+		vec3 pcb = mix(vec3(0.24, 0.80, 1.0), vec3(0.72, 0.32, 1.0), 0.5 + 0.5 * sin(ang * 2.0 + r * 0.1)) * (bus_x + bus_z) * pulse * 0.34;
+		// 边缘黄黑警示斜纹带
+		float hband = (1.0 - smoothstep(0.0, 0.55, abs(r - (arena_radius - 0.85))));
+		float chevron = step(0.5, fract((ang * 14.0 + r * 0.8) * 1.2));
+		vec3 hazard = vec3(0.88, 0.58, 0.14) * chevron * hband * 0.28;
+		float ring_c = (1.0 - smoothstep(0.0, 0.09, abs(r - 5.2))) + (1.0 - smoothstep(0.0, 0.08, abs(r - 13.8))) * 0.7;
+		edge_col = mix(vec3(0.66, 0.32, 1.0), vec3(0.24, 0.86, 1.0), 0.5 + 0.5 * sin(u_time * 1.5 + ang * 3.0));
+		albedo = base + vec3(0.025, 0.035, 0.06) * grid_line + hazard;
+		emission = pcb + vec3(0.32, 0.72, 1.0) * ring_c * 0.28 + edge_col * edge * 0.45;
+		metal = 0.72 - grid_line * 0.18;
+		rough = mix(0.24, 0.44, ch);
+	} else {
+		// ---- 星海神殿：深曜石蓝灰大理石 + 暖金青铜罗盘法阵 ----
+		float tile_r = abs(fract(r * 0.32) - 0.5);
+		float tile_a = abs(fract((ang + 3.14159) * 20.0 / 6.28318) - 0.5);
+		float seam = (1.0 - smoothstep(0.0, 0.030, tile_r)) * 0.50
+				   + (1.0 - smoothstep(0.0, 0.022, tile_a)) * smoothstep(2.2, 5.5, r) * 0.35;
+		vec3 base = mix(vec3(0.048, 0.060, 0.102), vec3(0.086, 0.100, 0.150),
+						n1 * 0.50 + n3 * 0.45 + n2 * 0.12);
+		base -= vec3(seam * 0.030);
+		float vein = 1.0 - smoothstep(0.0, 0.035, abs(fbm(p * 0.55 + 7.3) - 0.5));
+		vec3 lazuli = vec3(0.10, 0.34, 0.55) * vein * 0.32;
+		float ring1 = 1.0 - smoothstep(0.0, 0.10, abs(r - 4.0));
+		float ring2 = 1.0 - smoothstep(0.0, 0.09, abs(r - 11.0));
+		float ring3 = 1.0 - smoothstep(0.0, 0.09, abs(r - 18.0));
+		float ring4 = 1.0 - smoothstep(0.0, 0.10, abs(r - 24.5));
+		float rings = ring1 + ring2 * 0.85 + ring3 * 0.85 + ring4;
+		float spokes = (1.0 - smoothstep(0.0, 0.010, abs(sin(ang * 6.0))))
+					 * smoothstep(4.2, 5.0, r) * (1.0 - smoothstep(24.2, 24.9, r)) * 0.55;
+		float star_mask = 1.0 - smoothstep(3.92, 4.05, r);
+		float star_r = 2.5 + 1.1 * abs(cos(ang * 4.0));
+		float star_edge = (1.0 - smoothstep(0.0, 0.10, abs(r - star_r))) * star_mask;
+		float star_core = 1.0 - smoothstep(0.0, 0.55, r);
+		float rang = ang - u_time * 0.18;
+		float rune_seg = floor(rang * 2.549);
+		float runes = (1.0 - smoothstep(0.0, 0.06, abs(r - 1.55)))
+					* step(0.45, fract(rang * 2.549))
+					* (0.65 + 0.35 * sin(u_time * 2.2 + rune_seg * 1.7));
+		float ring_inner = 1.0 - smoothstep(0.0, 0.05, abs(r - 0.85));
+		vec3 gold = vec3(0.95, 0.72, 0.32);
+		vec3 inlay = gold * (rings * 0.85 + spokes + star_edge + ring_inner * 0.9);
+		vec3 rune_glow = vec3(1.00, 0.82, 0.45) * (runes * 1.35 + star_core * 0.35);
+		edge_col = mix(vec3(0.35, 0.75, 1.0), vec3(0.78, 0.36, 1.0), 0.5 + 0.5 * sin(u_time * 1.6 + ang * 4.0));
+		albedo = base + inlay * 0.55 + lazuli;
+		emission = inlay * 0.90 + rune_glow + edge_col * edge * (0.90 + 0.45 * sin(u_time * 2.4)) + lazuli * 0.8;
+		metal = clamp(rings + spokes + star_edge, 0.0, 1.0) * 0.80 + 0.15;
+		rough = mix(0.34, 0.62, n2) - clamp(rings + spokes, 0.0, 1.0) * 0.18;
+	}
 
-	// ---- 12 条细锐方位辐射线 ----
-	float spokes = (1.0 - smoothstep(0.0, 0.010, abs(sin(ang * 6.0))))
-				 * smoothstep(4.2, 5.0, r) * (1.0 - smoothstep(24.2, 24.9, r)) * 0.55;
-
-	// ---- 中心直径 8m 八芒星罗盘法阵 + 慢速旋转内环符文脉冲 ----
-	float star_mask = 1.0 - smoothstep(3.92, 4.05, r);
-	float star_r = 2.5 + 1.1 * abs(cos(ang * 4.0));
-	float star_edge = (1.0 - smoothstep(0.0, 0.10, abs(r - star_r))) * star_mask;
-	float star_core = 1.0 - smoothstep(0.0, 0.55, r);
-	float rang = ang - u_time * 0.18;
-	float rune_seg = floor(rang * 2.549);
-	float runes = (1.0 - smoothstep(0.0, 0.06, abs(r - 1.55)))
-				* step(0.45, fract(rang * 2.549))
-				* (0.65 + 0.35 * sin(u_time * 2.2 + rune_seg * 1.7));
-	float ring_inner = 1.0 - smoothstep(0.0, 0.05, abs(r - 0.85));
-
-	vec3 gold = vec3(0.95, 0.72, 0.32);
-	vec3 inlay = gold * (rings * 0.85 + spokes + star_edge + ring_inner * 0.9);
-	vec3 rune_glow = vec3(1.00, 0.82, 0.45) * (runes * 1.35 + star_core * 0.35);
-
-	// ---- 边界 25.0m 柔和呼吸紫青脉冲警戒光带 ----
-	float edge = 1.0 - smoothstep(0.0, 0.34, abs(r - 25.0));
-	vec3 edge_col = mix(vec3(0.35, 0.75, 1.0), vec3(0.78, 0.36, 1.0),
-						0.5 + 0.5 * sin(u_time * 1.6 + ang * 4.0));
-	vec3 edge_glow = edge_col * edge * (0.90 + 0.45 * sin(u_time * 2.4));
-
-	vec3 albedo = base + inlay * 0.55 + lazuli;
-	vec3 emission = inlay * 0.90 + rune_glow + edge_glow + lazuli * 0.8;
-	float metal = clamp(rings + spokes + star_edge, 0.0, 1.0) * 0.80 + 0.15;
-	float rough = mix(0.34, 0.62, n2) - clamp(rings + spokes, 0.0, 1.0) * 0.18;
-
-	// ---- 领域展开期间：地板沉为干净墨曜石底面，突出上层国漫修仙大阵锐利线框 ----
 	if (u_domain > 0.001) {
 		vec3 void_base = mix(vec3(0.014, 0.018, 0.032), vec3(0.030, 0.038, 0.062), n1 * 0.55);
-		vec3 void_em = edge_col * edge * 0.30;
+		vec3 void_em = edge_col * edge * 0.25;
 		albedo = mix(albedo, void_base, u_domain);
 		emission = mix(emission, void_em, u_domain);
 	}
 
-	// ---- 程序化石面法线扰动：轻微凹凸砖石接缝感 ----
 	float e = 0.06;
 	float nx = noise(p * 2.6 + vec2(e, 0.0)) - noise(p * 2.6 - vec2(e, 0.0));
 	float nz = noise(p * 2.6 + vec2(0.0, e)) - noise(p * 2.6 - vec2(0.0, e));
 	vec3 wn = normalize(vec3(nx * 1.6, 1.0, nz * 1.6));
 	NORMAL = normalize((VIEW_MATRIX * vec4(wn, 0.0)).xyz);
 
-	ALBEDO = albedo;
+	ALBEDO = min(albedo, vec3(0.95));
 	METALLIC = metal;
 	ROUGHNESS = rough;
 	EMISSION = emission;
@@ -581,14 +844,17 @@ func _build_boundary_wall() -> void:
 shader_type spatial;
 render_mode cull_disabled, blend_add, unshaded, depth_draw_never;
 uniform float u_time = 0.0;
+uniform vec3 u_accent = vec3(0.25, 0.68, 1.0);
+uniform int u_stage_mode = 0;
 void fragment() {
 	float h = UV.y;
-	float fade = pow(1.0 - h, 2.2) * 0.55;
+	float fade = pow(1.0 - h, 2.2) * 0.52;
 	float band = 1.0 - smoothstep(0.0, 0.08, abs(fract(UV.x * 24.0) - 0.5));
 	float scan = 0.65 + 0.35 * sin(h * 26.0 - u_time * 3.0);
-	vec3 col = mix(vec3(0.25, 0.68, 1.0), vec3(0.82, 0.35, 1.0), h);
+	vec3 top_col = (u_stage_mode == 1) ? vec3(0.84, 0.94, 0.72) : ((u_stage_mode == 2) ? vec3(0.76, 0.32, 1.0) : vec3(0.82, 0.35, 1.0));
+	vec3 col = mix(u_accent, top_col, h);
 	ALBEDO = col * (0.4 + 0.6 * band) * scan;
-	ALPHA = clamp(fade * (0.38 + 0.62 * band), 0.0, 0.48);
+	ALPHA = clamp(fade * (0.36 + 0.56 * band), 0.0, 0.42);
 }
 """
 	barrier_mat = ShaderMaterial.new()
@@ -1014,6 +1280,7 @@ func _build_sky_rings_and_rocks() -> void:
 	halo.material_override = hmat
 	add_child(halo)
 	ring_ornaments.append(halo)
+	_ring_mats.append(hmat)
 
 	# 双层巨型星环（缓缓反向旋转）
 	for i in range(2):
@@ -1034,6 +1301,7 @@ func _build_sky_rings_and_rocks() -> void:
 		m.material_override = mat
 		add_child(m)
 		ring_ornaments.append(m)
+		_ring_mats.append(mat)
 
 	# 浮空发光古石碎块阵（28~42m，20+ 块缓慢升降旋转）
 	var rock_runemat := StandardMaterial3D.new()
@@ -1106,32 +1374,48 @@ func _build_ambient_dust() -> void:
 # ============================================================
 func set_domain_blend(blend: float, accent_color: Color = Color(0.32, 0.78, 1.0), ink_color: Color = Color(0.02, 0.03, 0.08)) -> void:
 	var b: float = clampf(blend, 0.0, 1.0)
+	_domain_blend = b
+	var dim_mul := lerpf(1.0, 0.10, b)
 	if floor_mat:
 		floor_mat.set_shader_parameter("u_domain", b)
 	if sky_mat:
 		sky_mat.set_shader_parameter("u_domain", b)
 	if sun_light:
-		sun_light.light_energy = lerpf(1.45, 0.42, b)
+		var base_e := 1.32 if _stage_mode == 1 else (1.28 if _stage_mode == 2 else 1.45)
+		sun_light.light_energy = lerpf(base_e, 0.42, b)
 		sun_light.light_specular = lerpf(1.0, 0.06, b)
-		sun_light.light_color = WARM_SUN.lerp(VOID_SUN.lerp(Color.WHITE, 0.65), b)
+		sun_light.light_color = _sun_base_color.lerp(VOID_SUN.lerp(Color.WHITE, 0.65), b)
 	if rim_light:
 		rim_light.light_energy = lerpf(0.92, 0.85, b)
 		rim_light.light_specular = lerpf(1.0, 0.045, b)
 		var rim_tint := Color(0.80, 0.90, 1.0).lerp(accent_color, 0.30)
-		rim_light.light_color = Color(0.46, 0.74, 1.0).lerp(rim_tint, b)
+		rim_light.light_color = _rim_base_color.lerp(rim_tint, b)
 	if fill_light:
 		fill_light.light_energy = lerpf(0.42, 0.22, b)
 	if world_env and world_env.environment:
 		var env: Environment = world_env.environment
-		# 天空变暗时补回中性环境色，防止角色暗部和地面融在一起。
 		env.ambient_light_sky_contribution = lerpf(1.0, 0.12, b)
 		env.ambient_light_color = Color.BLACK.lerp(Color(0.84, 0.88, 1.0), b)
 		env.ambient_light_energy = lerpf(0.50, 0.26, b)
-		env.fog_light_color = DAY_FOG.lerp(VOID_FOG.lerp(ink_color, 0.80), b)
-		env.fog_density = lerpf(0.0036, 0.0048, b)
+		env.fog_light_color = _stage_fog_color.lerp(VOID_FOG.lerp(ink_color, 0.80), b)
+		var base_fog := 0.0028 if _stage_mode == 1 else (0.0040 if _stage_mode == 2 else 0.0036)
+		env.fog_density = lerpf(base_fog, 0.0048, b)
 		env.glow_intensity = lerpf(0.48, 0.16, b)
 		env.glow_strength = lerpf(0.80, 0.32, b)
 		env.glow_bloom = lerpf(0.05, 0.0, b)
+	for entry in _stage_dim_mats:
+		var m: StandardMaterial3D = entry.get("mat") as StandardMaterial3D
+		if m == null:
+			continue
+		m.albedo_color.a = float(entry["base_alpha"]) * dim_mul
+		if m.emission_enabled:
+			m.emission_energy_multiplier = float(entry["base_emit"]) * dim_mul
+	for pad in jump_pads:
+		if pad != null and is_instance_valid(pad) and pad.has_method("set_domain_dim"):
+			pad.set_domain_dim(b)
+	for prop in destructibles:
+		if prop != null and is_instance_valid(prop) and prop.has_method("set_domain_dim"):
+			prop.set_domain_dim(b)
 
 
 func _process(delta: float) -> void:

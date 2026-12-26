@@ -1,6 +1,6 @@
 extends Node3D
 class_name MainMenu
-## v0.5 精品 3D 大厅：极简导航主页 / 独立选人与技能难度页 / 独立局域网联机页 / 右侧轮播展示台
+## v0.8 精品 3D 大厅：极简导航主页 / 独立选人与技能难度页 / 独立局域网联机页 / 右侧轮播展示台
 
 enum Page { HOME, ROSTER, LAN }
 
@@ -70,6 +70,7 @@ var roster_diff_btns: Dictionary = {}
 var roster_diff_row: Control = null
 var roster_stage_btns: Dictionary = {}
 var roster_fmt_btns: Dictionary = {}
+var roster_stage_desc_label: Label = null
 var lan_stage_btns: Dictionary = {}
 var lan_fmt_btns: Dictionary = {}
 var roster_hero_name: Label = null
@@ -92,6 +93,12 @@ var lan_ip_input: LineEdit = null
 var lan_rooms_box: VBoxContainer = null
 var lan_empty_label: Label = null
 var lan_matchup_label: Label = null
+var lan_slots_grid: GridContainer = null
+var lan_slot_cards: Array[PanelContainer] = []
+var lan_slot_bars: Array[ColorRect] = []
+var lan_slot_heads: Array[Label] = []
+var lan_slot_owners: Array[Label] = []
+var lan_slot_chars: Array[Label] = []
 var lan_status_label: Label = null
 var lan_start_btn: Button = null
 
@@ -119,6 +126,7 @@ func _ready() -> void:
 	NetworkManager.start_match_signal.connect(_on_start_match_rpc)
 	NetworkManager.remote_char_selected.connect(_on_remote_char_selected)
 	NetworkManager.match_config_changed.connect(func(_s, _f): _refresh_stage_fmt_btns())
+	NetworkManager.lobby_updated.connect(func(_peers, _stage_id, _fmt): _refresh_lan_lobby())
 
 # 供 QA 与外部脚本切换页面：home / roster / training / lan
 func show_page(page_name: String) -> void:
@@ -573,7 +581,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战  ·  v0.5"
+	sub.text = "AI 咒术回战 · v0.8"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -582,7 +590,7 @@ func _build_page_home(root: Control) -> void:
 	t_box.add_child(sub_row)
 
 	var slogan := Label.new()
-	slogan.text = "1:30 星海神殿角斗场 · 全员修仙大阵 · 局域网联机"
+	slogan.text = "3 立体舞台 · 攀岩破掩体 · 2v2/4人混战 · 局域网联机"
 	slogan.add_theme_font_size_override("font_size", 13)
 	slogan.add_theme_color_override("font_color", Color(0.82, 0.92, 1.0))
 	slogan.add_theme_color_override("font_outline_color", Color(0.02, 0.04, 0.12, 0.88))
@@ -916,6 +924,14 @@ func _build_page_roster(root: Control) -> void:
 		roster_fmt_btns[fid] = fb
 	vb.add_child(fmt_row)
 
+	roster_stage_desc_label = Label.new()
+	roster_stage_desc_label.add_theme_font_size_override("font_size", 11)
+	roster_stage_desc_label.add_theme_color_override("font_color", Color(0.62, 0.76, 0.90, 0.88))
+	roster_stage_desc_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	roster_stage_desc_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	roster_stage_desc_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(roster_stage_desc_label)
+
 	var sp := Control.new(); sp.size_flags_vertical = Control.SIZE_EXPAND_FILL; vb.add_child(sp)
 
 	# 底部主行动按钮
@@ -961,11 +977,11 @@ func _build_page_lan(root: Control) -> void:
 
 	var mg := MarginContainer.new()
 	mg.add_theme_constant_override("margin_left", 22); mg.add_theme_constant_override("margin_right", 22)
-	mg.add_theme_constant_override("margin_top", 18); mg.add_theme_constant_override("margin_bottom", 18)
+	mg.add_theme_constant_override("margin_top", 12); mg.add_theme_constant_override("margin_bottom", 12)
 	page_lan.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 12)
+	vb.add_theme_constant_override("separation", 8)
 	mg.add_child(vb)
 
 	# 顶部角色快切
@@ -1049,7 +1065,7 @@ func _build_page_lan(root: Control) -> void:
 	vb.add_child(s_lbl)
 
 	var list_panel := PanelContainer.new()
-	list_panel.custom_minimum_size = Vector2(0, 128)
+	list_panel.custom_minimum_size = Vector2(0, 96)
 	list_panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	list_panel.add_theme_stylebox_override("panel", _style_box(Color(0.03, 0.05, 0.10, 0.72), Color(0.28, 0.44, 0.66, 0.42), 1, 8))
 	var lmg := MarginContainer.new()
@@ -1136,24 +1152,41 @@ func _build_page_lan(root: Control) -> void:
 		lan_fmt_btns[fid2] = lfb
 	vb.add_child(lfmt_row)
 
-	# 对阵状态与开始按钮
+	# 对阵状态、4 槽位大厅预览与开始按钮
 	var status_card := PanelContainer.new()
 	status_card.add_theme_stylebox_override("panel", _style_box(Color(0.06, 0.08, 0.16, 0.80), Color(0.95, 0.78, 0.34, 0.38), 1, 8))
 	var smg := MarginContainer.new()
 	smg.add_theme_constant_override("margin_left", 14); smg.add_theme_constant_override("margin_right", 14)
-	smg.add_theme_constant_override("margin_top", 8); smg.add_theme_constant_override("margin_bottom", 8)
+	smg.add_theme_constant_override("margin_top", 6); smg.add_theme_constant_override("margin_bottom", 6)
 	status_card.add_child(smg)
 	var svb := VBoxContainer.new()
-	svb.add_theme_constant_override("separation", 3)
+	svb.add_theme_constant_override("separation", 4)
 	smg.add_child(svb)
 	lan_matchup_label = Label.new()
-	lan_matchup_label.add_theme_font_size_override("font_size", 14)
+	lan_matchup_label.add_theme_font_size_override("font_size", 13)
 	lan_matchup_label.add_theme_color_override("font_color", Color(0.94, 0.96, 1.0))
+	lan_matchup_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	svb.add_child(lan_matchup_label)
+
+	lan_slots_grid = GridContainer.new()
+	lan_slots_grid.columns = 4
+	lan_slots_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lan_slots_grid.add_theme_constant_override("h_separation", 6)
+	lan_slots_grid.add_theme_constant_override("v_separation", 4)
+	lan_slots_grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	svb.add_child(lan_slots_grid)
+	lan_slot_cards.clear()
+	lan_slot_bars.clear()
+	lan_slot_heads.clear()
+	lan_slot_owners.clear()
+	lan_slot_chars.clear()
+	for slot_idx in range(4):
+		lan_slots_grid.add_child(_make_lan_slot_card(slot_idx))
+
 	lan_status_label = Label.new()
 	lan_status_label.text = "准备就绪：建房或加入房间后即可开战。"
 	lan_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD
-	lan_status_label.add_theme_font_size_override("font_size", 13)
+	lan_status_label.add_theme_font_size_override("font_size", 12)
 	lan_status_label.add_theme_color_override("font_color", Color(1.0, 0.86, 0.40))
 	svb.add_child(lan_status_label)
 	vb.add_child(status_card)
@@ -1170,6 +1203,65 @@ func _build_page_lan(root: Control) -> void:
 		NetworkManager.host_start_match()
 	)
 	vb.add_child(lan_start_btn)
+	_refresh_lan_lobby()
+
+func _make_lan_slot_card(slot_idx: int) -> PanelContainer:
+	var card := PanelContainer.new()
+	card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	card.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	card.add_theme_stylebox_override("panel", _style_box(Color(0.08, 0.11, 0.20, 0.94), Color(0.32, 0.40, 0.56, 0.45), 1, 6))
+
+	var mg := MarginContainer.new()
+	mg.add_theme_constant_override("margin_left", 5); mg.add_theme_constant_override("margin_right", 6)
+	mg.add_theme_constant_override("margin_top", 3); mg.add_theme_constant_override("margin_bottom", 3)
+	mg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	card.add_child(mg)
+
+	var hb := HBoxContainer.new()
+	hb.add_theme_constant_override("separation", 6)
+	hb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	mg.add_child(hb)
+
+	var bar := ColorRect.new()
+	bar.custom_minimum_size = Vector2(3, 0)
+	bar.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	bar.color = Color(0.32, 0.84, 1.0)
+	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hb.add_child(bar)
+
+	var vb := VBoxContainer.new()
+	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vb.add_theme_constant_override("separation", 1)
+	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hb.add_child(vb)
+
+	var head := Label.new()
+	head.text = "P%d" % (slot_idx + 1)
+	head.add_theme_font_size_override("font_size", 11)
+	head.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	head.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(head)
+
+	var owner_l := Label.new()
+	owner_l.text = "AI 补位"
+	owner_l.add_theme_font_size_override("font_size", 11)
+	owner_l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	owner_l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(owner_l)
+
+	var char_l := Label.new()
+	char_l.text = "-"
+	char_l.add_theme_font_size_override("font_size", 12)
+	char_l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	char_l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(char_l)
+
+	lan_slot_cards.append(card)
+	lan_slot_bars.append(bar)
+	lan_slot_heads.append(head)
+	lan_slot_owners.append(owner_l)
+	lan_slot_chars.append(char_l)
+	return card
 
 # -------------------- 卡片组件 --------------------
 func _make_portrait_card(cid: String, w: int, h: int, show_tag: bool, on_click: Callable) -> Button:
@@ -1438,6 +1530,10 @@ func _refresh_stage_fmt_btns() -> void:
 			else:
 				_style_button(btn2, Color(0.07, 0.09, 0.18, 0.86), Color(0.13, 0.17, 0.28, 0.95), Color(0.32, 0.40, 0.56, 0.48), Color(0.95, 0.78, 0.34, 0.80), 6)
 				btn2.add_theme_color_override("font_color", Color(0.84, 0.90, 0.96))
+	if roster_stage_desc_label != null:
+		var st_desc_info: Dictionary = StageCatalog.get_stage(GameState.selected_stage_id)
+		roster_stage_desc_label.text = str(st_desc_info.get("desc", ""))
+	_refresh_lan_lobby()
 
 func _refresh_lan_cards() -> void:
 	for cid in lan_char_cards.keys():
@@ -1450,11 +1546,142 @@ func _refresh_lan_cards() -> void:
 			st.set_border_width_all(2 if sel else 1)
 
 func _refresh_lan_matchup() -> void:
-	if lan_matchup_label == null:
-		return
-	var me := str(GameState.get_char(GameState.local_char_id)["short"])
-	var foe := str(GameState.get_char(GameState.remote_char_id)["short"]) if NetworkManager.is_lan_active() else "等待加入"
-	lan_matchup_label.text = "我方：%s   VS   对手：%s" % [me, foe]
+	_refresh_lan_lobby()
+
+func _compute_lan_slot_states(fmt: int, peers: Dictionary) -> Array[Dictionary]:
+	var states: Array[Dictionary] = []
+	var expected := 2 if fmt == GameState.MatchFormat.DUEL_1V1 else 4
+	var in_room := not peers.is_empty()
+	var local_id: int = multiplayer.get_unique_id() if (in_room and multiplayer.multiplayer_peer != null) else 1
+
+	var slot_to_peer := {}
+	for k in peers.keys():
+		var e: Dictionary = peers[k]
+		var s_idx := int(e.get("slot", -1))
+		if s_idx >= 0 and s_idx < 4:
+			slot_to_peer[s_idx] = int(k)
+
+	# 与 NetworkManager.host_start_match() 一致的 AI 补位去重角色分配
+	var remaining: Array = GameState.CHAR_ORDER.duplicate()
+	for k2 in peers.keys():
+		var used_c := str(peers[k2].get("char", ""))
+		if used_c != "":
+			remaining.erase(used_c)
+
+	for s in range(4):
+		var active := s < expected
+		var team_txt := "单挑"
+		var team_col := Color(1.0, 0.88, 0.50)
+		if fmt == GameState.MatchFormat.TEAM_2V2:
+			if s < 2:
+				team_txt = "蓝队"
+				team_col = Color(0.45, 0.80, 1.0)
+			else:
+				team_txt = "红队"
+				team_col = Color(1.0, 0.50, 0.50)
+		elif fmt == GameState.MatchFormat.FFA_4P:
+			team_txt = "混战"
+			team_col = Color(0.98, 0.82, 0.42)
+
+		var cid: String = str(GameState.slot_chars[s]) if s < GameState.slot_chars.size() else "whale"
+		var owner_txt := "AI 补位"
+		var owner_col := Color(0.66, 0.73, 0.84)
+
+		if not active:
+			owner_txt = "单挑未启用"
+			cid = ""
+		elif in_room and slot_to_peer.has(s):
+			var pid: int = int(slot_to_peer[s])
+			if pid == local_id:
+				owner_txt = "本机"
+				owner_col = Color(0.52, 0.98, 0.72)
+				cid = GameState.local_char_id
+			else:
+				owner_txt = "玩家#%d" % pid
+				owner_col = Color(0.72, 0.88, 1.0)
+				var ec := str(peers[pid].get("char", ""))
+				cid = ec if (ec != "" and GameState.CHARACTERS.has(ec)) else cid
+		else:
+			# 空槽（AI 补位）或未开房预览阵容
+			if not in_room and s == 0:
+				owner_txt = "本机"
+				owner_col = Color(0.52, 0.98, 0.72)
+				cid = GameState.local_char_id
+			if not remaining.has(cid):
+				cid = str(remaining[0]) if not remaining.is_empty() else str(GameState.CHAR_ORDER[s % GameState.CHAR_ORDER.size()])
+			remaining.erase(cid)
+
+		states.append({
+			"active": active, "team": team_txt, "team_col": team_col,
+			"owner": owner_txt, "owner_col": owner_col, "char_id": cid,
+		})
+	return states
+
+func _refresh_lan_lobby() -> void:
+	var fmt := int(GameState.match_format)
+	var peers: Dictionary = NetworkManager.lobby_peers
+
+	if lan_matchup_label != null:
+		if fmt == GameState.MatchFormat.DUEL_1V1:
+			var me := str(GameState.get_char(GameState.local_char_id)["short"])
+			var has_foe := NetworkManager.is_lan_active() and NetworkManager.remote_peer_id != 0
+			var foe := str(GameState.get_char(GameState.remote_char_id)["short"]) if has_foe else "等待加入"
+			lan_matchup_label.text = "我方：%s   VS   对手：%s" % [me, foe]
+		elif fmt == GameState.MatchFormat.TEAM_2V2:
+			lan_matchup_label.text = "2v2 组队 · 蓝队 P1/P2  VS  红队 P3/P4（真人 %d/4）" % peers.size() if not peers.is_empty() else "2v2 组队 · 蓝队 P1/P2  VS  红队 P3/P4（未开房预览）"
+		else:
+			lan_matchup_label.text = "4人混战 · P1~P4 各自为战（真人 %d/4）" % peers.size() if not peers.is_empty() else "4人混战 · P1~P4 各自为战（未开房预览）"
+
+	var states := _compute_lan_slot_states(fmt, peers)
+	for s in range(mini(4, lan_slot_cards.size())):
+		var st: Dictionary = states[s]
+		var card: PanelContainer = lan_slot_cards[s]
+		var bar: ColorRect = lan_slot_bars[s]
+		var head: Label = lan_slot_heads[s]
+		var owner_l: Label = lan_slot_owners[s]
+		var char_l: Label = lan_slot_chars[s]
+		var active: bool = st["active"]
+		var team_col: Color = st["team_col"]
+
+		if not active:
+			card.add_theme_stylebox_override("panel", _style_box(Color(0.05, 0.06, 0.10, 0.62), Color(0.26, 0.30, 0.38, 0.38), 1, 6))
+			bar.color = Color(0.34, 0.37, 0.44, 0.55)
+			head.text = "P%d" % (s + 1)
+			head.add_theme_color_override("font_color", Color(0.48, 0.52, 0.60))
+			owner_l.text = "单挑未启用"
+			owner_l.add_theme_color_override("font_color", Color(0.50, 0.54, 0.62))
+			char_l.text = "—"
+			char_l.add_theme_color_override("font_color", Color(0.42, 0.45, 0.52))
+			continue
+
+		var cid: String = st["char_id"]
+		var info := GameState.get_char(cid)
+		var acc: Color = info["accent"]
+		var bg_col := Color(0.08, 0.11, 0.20, 0.94)
+		if fmt == GameState.MatchFormat.TEAM_2V2:
+			bg_col = Color(0.07, 0.13, 0.24, 0.94) if s < 2 else Color(0.19, 0.07, 0.11, 0.94)
+		card.add_theme_stylebox_override("panel", _style_box(bg_col, Color(team_col.r, team_col.g, team_col.b, 0.48), 1, 6))
+		bar.color = acc
+		if fmt == GameState.MatchFormat.DUEL_1V1:
+			head.text = "P%d" % (s + 1)
+		else:
+			head.text = "P%d · %s" % [s + 1, str(st["team"])]
+		head.add_theme_color_override("font_color", team_col)
+		owner_l.text = str(st["owner"])
+		owner_l.add_theme_color_override("font_color", st["owner_col"])
+		char_l.text = str(info["short"])
+		char_l.add_theme_color_override("font_color", acc.lightened(0.12))
+
+	if lan_start_btn != null:
+		if fmt == GameState.MatchFormat.DUEL_1V1:
+			lan_start_btn.disabled = not (NetworkManager.is_hosting and NetworkManager.remote_peer_id != 0)
+			lan_start_btn.text = "开始联机对战"
+		elif not NetworkManager.is_hosting:
+			lan_start_btn.disabled = true
+			lan_start_btn.text = "开始联机对战"
+		else:
+			lan_start_btn.disabled = false
+			lan_start_btn.text = "开始联机对战" if peers.size() >= 4 else "开始联机对战 (AI自动补位)"
 
 # ====================== 网络回调 ======================
 func _on_rooms_updated(rooms: Array) -> void:
@@ -1487,19 +1714,18 @@ func _on_remote_char_selected(cid: String) -> void:
 		lan_status_label.text = "对手已选：%s" % GameState.get_char(cid)["name"]
 
 func _on_peer_connected(id: int) -> void:
-	_refresh_lan_matchup()
+	_refresh_lan_lobby()
 	if NetworkManager.is_hosting:
 		lan_status_label.text = "同学已连入！(ID %d) 点【开始联机对战】即可开打！" % id
-		lan_start_btn.disabled = false
 	else:
 		lan_status_label.text = "已连入主机！等待房主开始对战……"
 
 func _on_peer_disconnected(_id: int) -> void:
-	lan_start_btn.disabled = true
-	_refresh_lan_matchup()
+	_refresh_lan_lobby()
 	lan_status_label.text = "对方已断开连接。"
 
 func _on_conn_failed() -> void:
+	_refresh_lan_lobby()
 	lan_start_btn.disabled = true
 	lan_status_label.text = "连接主机失败，请确认同一 WiFi 且已放行防火墙端口 27890。"
 

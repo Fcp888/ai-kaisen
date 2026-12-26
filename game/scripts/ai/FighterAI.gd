@@ -646,6 +646,8 @@ func _decide() -> void:
 
 	if _try_ultimate():
 		return
+	if _try_detonate_cooling_core():
+		return
 	if fighter.silence_timer > 0.0:
 		_think_silenced()
 		return
@@ -660,6 +662,26 @@ func _decide() -> void:
 			_think_gemini()
 		_:
 			_think_melee_and_space()
+
+## v0.8：对手贴近存活散热核心且自身在安全距离外时，用 Q 瞄准核心中心引爆
+func _try_detonate_cooling_core() -> bool:
+	if difficulty < 1 or _op == null or not is_instance_valid(_op) or not _can_cast("Q"):
+		return false
+	var arena: Node = fighter.get("arena_ref") as Node
+	var builder: Node = arena.get("arena_builder") as Node if (arena != null and is_instance_valid(arena)) else null
+	if builder == null or not is_instance_valid(builder) or not builder.has_method("get_destructibles"):
+		return false
+	for d in builder.call("get_destructibles"):
+		if d == null or not is_instance_valid(d) or not (d is Node3D) or String(d.get("prop_kind")) != "cooling_core" or bool(d.get("is_broken")):
+			continue
+		var cp: Vector3 = (d as Node3D).global_position
+		var dop: Vector3 = _op.global_position - cp
+		var dme: Vector3 = fighter.global_position - cp
+		if Vector2(dop.x, dop.z).length() < 6.5 and Vector2(dme.x, dme.z).length() > 7.4:
+			var aim: Vector3 = (cp + Vector3(0.0, 1.45, 0.0)) - (fighter.global_position + Vector3(0.0, 1.1, 0.0))
+			if aim.length_squared() > 0.01 and _cast("Q", aim.normalized()):
+				return true
+	return false
 
 ## v0.3：全员 F 均为【领域展开】（自身为中心），无需预判瞄准
 func _try_ultimate() -> bool:
@@ -813,7 +835,18 @@ func _apply_movement(delta: float, busy: bool) -> void:
 
 	var enemy_domain: String = _enemy_domain_id()
 
-	if move_mode == "slide":
+	var pk: Node3D = _find_needed_pickup() if (move_mode != "slide" and slide_timer <= 0.0 and combo_left <= 0 and pause_timer <= 0.0 and enemy_domain != STYLE_WHALE) else null
+	if pk != null:
+		var to_pk: Vector3 = pk.global_position - fighter.global_position
+		to_pk.y = 0.0
+		if _dist_flat < FACE_HUG:
+			want = (-_dir + _side * strafe_dir * 0.8).normalized() * spd * 0.9
+		elif to_pk.length_squared() > 0.04:
+			want = to_pk.normalized() * spd
+		else:
+			want = Vector3.ZERO
+		anim = "Run"
+	elif move_mode == "slide":
 		if slide_timer <= 0.0:
 			_finish_slide()
 			return
@@ -878,6 +911,24 @@ func _apply_movement(delta: float, busy: bool) -> void:
 			_play("Dodge", 0.06, 1.2)
 		else:
 			_play("Run", 0.12, 1.3 * spd / maxf(fighter.move_speed, 1.0))
+
+## v0.8：按难度距离阈值与缺口挑选掉落光球（简单不抢球，无逐帧随机抖动）
+func _find_needed_pickup() -> Node3D:
+	if difficulty <= 0 or not is_inside_tree():
+		return null
+	var me: Vector3 = fighter.global_position
+	var best: Node3D = null
+	var best_d: float = 8.0 if difficulty == 1 else 10.5
+	for n in get_tree().get_nodes_in_group("pickup"):
+		var p: Node3D = n as Node3D
+		if p == null or not is_instance_valid(p):
+			continue
+		var d: float = Vector2(p.global_position.x - me.x, p.global_position.z - me.z).length()
+		var k: String = String(p.get("kind"))
+		if d <= best_d and absf(p.global_position.y - me.y) <= 2.0 and ((k == "hp" and fighter.hp < fighter.max_hp * 0.72) or (k == "mp" and fighter.mp < fighter.max_mp * 0.55) or (k == "ult" and fighter.ult < fighter.max_ult * 0.90)):
+			best = p
+			best_d = d
+	return best
 
 ## 急停：速度清零 + 刹车尘环 + 短暂停顿
 func _finish_slide() -> void:

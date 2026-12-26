@@ -6,6 +6,41 @@ class_name HUD
 signal rematch_pressed()
 signal menu_pressed()
 
+const ALLY_COLOR := Color("#45d6ff")
+const ENEMY_COLOR := Color("#ff697b")
+const SLOT_COLORS := [Color("#66c9f3"), Color("#f78b78"), Color("#bb9af5"), Color("#6cd5ad")]
+const LOCK_COLOR := Color("#ffda78")
+
+class OverheadPlate:
+	extends Control
+
+	var fighter: FighterController
+	var caption: String
+	var accent: Color
+	var health_px := -1
+
+	func _init(f: FighterController, title: String, color: Color) -> void:
+		fighter = f
+		caption = title
+		accent = color
+		size = Vector2(74, 16)
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		hide()
+
+	func update_health() -> void:
+		var width := roundi(70.0 * clampf(fighter.hp / maxf(fighter.max_hp, 1.0), 0.0, 1.0))
+		if width != health_px:
+			health_px = width
+			queue_redraw()
+
+	func _draw() -> void:
+		draw_rect(Rect2(Vector2.ZERO, size), Color(0.025, 0.04, 0.08, 0.88))
+		var font := get_theme_default_font()
+		draw_string_outline(font, Vector2(0, 10), caption, HORIZONTAL_ALIGNMENT_CENTER, 74, 10, 2, Color.BLACK)
+		draw_string(font, Vector2(0, 10), caption, HORIZONTAL_ALIGNMENT_CENTER, 74, 10, accent.lightened(0.55))
+		draw_rect(Rect2(2, 12, 70, 3), Color("#374156"))
+		draw_rect(Rect2(2, 12, health_px, 3), accent)
+
 class DomainClashBar:
 	extends Control
 
@@ -95,6 +130,11 @@ class DomainClashBar:
 
 var p1: FighterController = null
 var p2: FighterController = null
+var all_fighters: Array[FighterController] = []
+var _local_fighter: FighterController
+var _plate_layer: Control
+var _plates: Array[OverheadPlate] = []
+var _stage_caption := ""
 var extra_fighters: Array[FighterController] = []
 var extra_cards_box: VBoxContainer = null
 var extra_bars: Array[Dictionary] = []
@@ -229,6 +269,11 @@ func _build_ui() -> void:
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(root)
 
+	_plate_layer = Control.new()
+	_plate_layer.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_plate_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(_plate_layer)
+
 	# 4 人混战 / 2v2 精简侧边小血条（仅 >2 人时显示）
 	extra_cards_box = VBoxContainer.new()
 	extra_cards_box.set_anchors_preset(Control.PRESET_TOP_RIGHT)
@@ -284,7 +329,7 @@ func _build_ui() -> void:
 
 	# 中央计时徽章（金边深色徽章：计时 + 角斗场状态/局域网 Ping，在任何特效下都清晰！）
 	var mid_panel := PanelContainer.new()
-	mid_panel.custom_minimum_size = Vector2(156, 66)
+	mid_panel.custom_minimum_size = Vector2(192 if NetworkManager.is_lan_active() else 156, 66)
 	mid_panel.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
 	var mp_st := StyleBoxFlat.new()
 	mp_st.bg_color = Color(0.04, 0.06, 0.12, 0.86)
@@ -295,6 +340,7 @@ func _build_ui() -> void:
 	mid_panel.add_theme_stylebox_override("panel", mp_st)
 	var mid := VBoxContainer.new()
 	mid.alignment = BoxContainer.ALIGNMENT_CENTER
+	mid.add_theme_constant_override("separation", 0)
 	timer_label = Label.new()
 	timer_label.text = "00:00"
 	timer_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -302,9 +348,8 @@ func _build_ui() -> void:
 	timer_label.add_theme_color_override("font_color", Color(1.0, 0.95, 0.80))
 	mid.add_child(timer_label)
 	ping_label = Label.new()
-	ping_label.text = "单人模式"
 	ping_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	ping_label.add_theme_font_size_override("font_size", 13)
+	ping_label.add_theme_font_size_override("font_size", 12)
 	ping_label.add_theme_color_override("font_color", Color(0.65, 0.92, 1.0))
 	mid.add_child(ping_label)
 	mid_panel.add_child(mid)
@@ -368,7 +413,8 @@ func _build_ui() -> void:
 	# 底部技能栏（双手舒适键位徽章 + 操作速查）
 	var bottom := VBoxContainer.new()
 	bottom.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
-	bottom.offset_left = 36; bottom.offset_right = -36; bottom.offset_bottom = -18; bottom.offset_top = -132
+	bottom.offset_left = 36; bottom.offset_right = -36; bottom.offset_bottom = -16; bottom.offset_top = -148
+	bottom.add_theme_constant_override("separation", 9)
 	bottom.alignment = BoxContainer.ALIGNMENT_END
 	root.add_child(bottom)
 
@@ -438,11 +484,11 @@ func _build_ui() -> void:
 	hint_vb.add_theme_constant_override("separation", 1)
 	hint_line1 = Label.new()
 	hint_line1.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	hint_line1.add_theme_font_size_override("font_size", 12)
+	hint_line1.add_theme_font_size_override("font_size", 11)
 	hint_line1.add_theme_color_override("font_color", Color(0.88, 0.93, 1.0, 0.95))
 	hint_line2 = Label.new()
 	hint_line2.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	hint_line2.add_theme_font_size_override("font_size", 12)
+	hint_line2.add_theme_font_size_override("font_size", 11)
 	hint_line2.add_theme_color_override("font_color", Color(0.72, 0.82, 0.95, 0.85))
 	hint_vb.add_child(hint_line1); hint_vb.add_child(hint_line2)
 	hint_bg.add_child(hint_vb)
@@ -582,90 +628,174 @@ void fragment() {
 	fx_rect.visible = false
 	add_child(fx_rect)
 
-func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
-	p1 = fp1; p2 = fp2
-	p1_ghost_val = -1.0; p2_ghost_val = -1.0
-	p1_ghost_delay = 0.0; p2_ghost_delay = 0.0
-	var c1 := GameState.get_char(p1.char_id)
-	var c2 := GameState.get_char(p2.char_id)
-	p1_name.text = c1["name"]
-	p2_name.text = c2["name"]
-	set_domain_badge(0, "", Color.WHITE)
-	set_domain_badge(1, "", Color.WHITE)
-	if domain_clash_bar:
-		domain_clash_bar.visible = false
-	var me := p1 if p1.is_local_player else p2
-	me.combo_changed.connect(func(c): combo_label.text = ("%d COMBO!" % c) if c >= 2 else "")
-	_refresh_keybind_labels()
+func set_stage_label(stage_name: String, fmt_label: String) -> void:
+	_stage_caption = "%s · %s" % [stage_name, fmt_label]
+	_refresh_stage_caption()
 
-func bind_all_fighters(all_fighters: Array[FighterController]) -> void:
-	if all_fighters.size() >= 2:
-		bind_fighters(all_fighters[0], all_fighters[1])
+func _refresh_stage_caption() -> void:
+	var suffix := " · LAN %dms" % NetworkManager.current_ping_ms if NetworkManager.is_lan_active() else ""
+	ping_label.text = _stage_caption + suffix
+
+func _fighter_color(f: FighterController) -> Color:
+	if GameState.match_format == GameState.MatchFormat.TEAM_2V2:
+		return ALLY_COLOR if GameState.are_allies(_local_fighter.team_id, f.team_id, GameState.match_format) else ENEMY_COLOR
+	return SLOT_COLORS[f.fighter_slot % SLOT_COLORS.size()]
+
+func _fighter_title(f: FighterController) -> String:
+	var info := GameState.get_char(f.char_id)
+	if all_fighters.size() <= 2:
+		return info["name"]
+	var team := ""
+	if GameState.match_format == GameState.MatchFormat.TEAM_2V2:
+		team = " · 蓝队" if f.team_id == 0 else " · 红队"
+	return "P%d %s%s" % [f.fighter_slot + 1, info["short"], team]
+
+func _bind_top_bar(f: FighterController, label: Label, hp: ProgressBar) -> void:
+	label.text = _fighter_title(f)
+	var color := _fighter_color(f)
+	if all_fighters.size() <= 2:
+		color = Color(0.22, 0.82, 1.0) if f == p1 else Color(1.0, 0.34, 0.38)
+	label.add_theme_color_override("font_color", color.lightened(0.6))
+	label.add_theme_color_override("font_outline_color", Color(0.02, 0.04, 0.09, 0.85))
+	label.add_theme_constant_override("outline_size", 3)
+	var fill := hp.get_theme_stylebox("fill") as StyleBoxFlat
+	fill.bg_color = color
+
+func _on_combo_changed(count: int) -> void:
+	combo_label.text = ("%d COMBO!" % count) if count >= 2 else ""
+
+func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
+	bind_all_fighters([fp1, fp2])
+
+func bind_all_fighters(roster: Array[FighterController]) -> void:
+	if is_instance_valid(_local_fighter) and _local_fighter.combo_changed.is_connected(_on_combo_changed):
+		_local_fighter.combo_changed.disconnect(_on_combo_changed)
+	all_fighters = roster.duplicate()
 	extra_fighters.clear()
 	extra_bars.clear()
-	if extra_cards_box == null:
+	_plates.clear()
+	for box in [_plate_layer, extra_cards_box]:
+		for child in box.get_children():
+			child.hide()
+			child.queue_free()
+	_plate_layer.visible = all_fighters.size() > 2
+	extra_cards_box.visible = all_fighters.size() > 2
+	if all_fighters.size() < 2:
+		p1 = null
+		p2 = null
+		_local_fighter = null
 		return
-	for c in extra_cards_box.get_children():
-		c.queue_free()
+
+	# 联机槽位以房主为准。只调整 HUD 副本，让本地玩家的蓝条和技能始终对应。
+	_local_fighter = all_fighters[0]
+	for f in all_fighters:
+		if is_instance_valid(f) and f.is_local_player:
+			_local_fighter = f
+			break
+	if all_fighters.size() > 2 and _local_fighter != all_fighters[0]:
+		all_fighters[all_fighters.find(_local_fighter)] = all_fighters[0]
+		all_fighters[0] = _local_fighter
+	p1 = all_fighters[0]
+	p2 = all_fighters[1]
+	p1_ghost_val = -1.0; p2_ghost_val = -1.0
+	p1_ghost_delay = 0.0; p2_ghost_delay = 0.0
+	_bind_top_bar(p1, p1_name, p1_hp)
+	_bind_top_bar(p2, p2_name, p2_hp)
+	clear_domain_badges()
+	domain_clash_bar.hide()
+	_local_fighter.combo_changed.connect(_on_combo_changed)
+	_refresh_keybind_labels()
+
 	if all_fighters.size() <= 2:
-		extra_cards_box.visible = false
 		return
-	extra_cards_box.visible = true
-	for i in range(2, all_fighters.size()):
-		var f := all_fighters[i]
-		if f == null or not is_instance_valid(f):
+	for f in all_fighters:
+		if not is_instance_valid(f) or f.is_local_player:
 			continue
-		extra_fighters.append(f)
-		var card := PanelContainer.new()
-		var st := StyleBoxFlat.new()
-		st.bg_color = Color(0.04, 0.06, 0.13, 0.84)
-		st.border_color = GameState.get_char(f.char_id)["accent"]
-		st.set_border_width_all(1); st.set_corner_radius_all(6)
-		st.content_margin_left = 8; st.content_margin_right = 8
-		st.content_margin_top = 4; st.content_margin_bottom = 4
-		card.add_theme_stylebox_override("panel", st)
-		var vb := VBoxContainer.new()
-		vb.add_theme_constant_override("separation", 2)
-		var lb := Label.new()
-		var team_tag := ("蓝队" if f.team_id == 0 else "红队") if GameState.match_format == GameState.MatchFormat.TEAM_2V2 else "混战"
-		lb.text = "P%d %s · %s" % [f.fighter_slot + 1, GameState.get_char(f.char_id)["short"], team_tag]
-		lb.add_theme_font_size_override("font_size", 12)
-		lb.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
-		var bar := _make_bar(Color(0.08, 0.10, 0.16, 0.8), Color(0.88, 0.42, 0.96) if f.team_id != 0 else Color(0.28, 0.84, 1.0), Vector2(0, 8))
-		vb.add_child(lb); vb.add_child(bar)
-		card.add_child(vb)
-		extra_cards_box.add_child(card)
-		extra_bars.append({"fighter": f, "bar": bar, "label": lb})
+		var prefix := "P%d" % (f.fighter_slot + 1)
+		if GameState.match_format == GameState.MatchFormat.TEAM_2V2:
+			prefix = "友" if f.team_id == _local_fighter.team_id else "敌"
+		var plate := OverheadPlate.new(f, "%s·%s" % [prefix, GameState.get_char(f.char_id)["short"]], _fighter_color(f))
+		_plate_layer.add_child(plate)
+		_plates.append(plate)
+		if f != p1 and f != p2:
+			_add_extra_card(f)
+
+func _add_extra_card(f: FighterController) -> void:
+	extra_fighters.append(f)
+	var color := _fighter_color(f)
+	var card := PanelContainer.new()
+	var st := StyleBoxFlat.new()
+	st.bg_color = Color(0.04, 0.06, 0.13, 0.89)
+	st.border_color = color
+	st.set_border_width_all(1); st.set_corner_radius_all(6)
+	st.content_margin_left = 8; st.content_margin_right = 8
+	st.content_margin_top = 4; st.content_margin_bottom = 4
+	card.add_theme_stylebox_override("panel", st)
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 2)
+	var lb := Label.new()
+	lb.text = _fighter_title(f)
+	lb.add_theme_font_size_override("font_size", 12)
+	lb.add_theme_color_override("font_color", color.lightened(0.5))
+	var bar := _make_bar(Color(0.08, 0.10, 0.16, 0.8), color, Vector2(0, 8))
+	vb.add_child(lb); vb.add_child(bar)
+	card.add_child(vb)
+	extra_cards_box.add_child(card)
+	extra_bars.append({"fighter": f, "bar": bar, "label": lb, "style": st, "color": color})
+
+func _update_plates() -> void:
+	var cam := get_viewport().get_camera_3d()
+	_plate_layer.visible = cam != null and not result_panel.visible
+	if not _plate_layer.visible:
+		return
+	var occupied: Array[Rect2] = []
+	for plate in _plates:
+		var f := plate.fighter
+		if not is_instance_valid(f) or f.is_dead or f.is_local_player:
+			plate.hide()
+			continue
+		var anchor := f.global_position + Vector3.UP * 2.35
+		if cam.is_position_behind(anchor):
+			plate.hide()
+			continue
+		var point := cam.unproject_position(anchor)
+		if not _plate_layer.get_rect().has_point(point):
+			plate.hide()
+			continue
+		var rect := Rect2((point - plate.size * Vector2(0.5, 1.0)).round(), plate.size)
+		rect.position.x = clampf(rect.position.x, 0, _plate_layer.size.x - plate.size.x)
+		# 同一视线上最多三张名牌，依次向上错开。
+		for i in range(occupied.size()):
+			for other in occupied:
+				if rect.intersects(other):
+					rect.position.y = other.position.y - plate.size.y - 2
+		occupied.append(rect)
+		plate.position = rect.position
+		plate.update_health()
+		plate.show()
 
 func _refresh_keybind_labels() -> void:
 	if melee_title_label:
 		melee_title_label.text = "[%s] 体术4连击" % KeybindManager.format_action_compact("attack", 3)
-	var me := p1 if (p1 and p1.is_local_player) else p2
-	if stamina_bar != null:
-		var show_st := (me != null and is_instance_valid(me) and me.parkour != null and me.parkour.stamina < 99.0)
-		stamina_bar.visible = show_st
-		if show_st:
-			stamina_bar.value = me.parkour.stamina
-	for eb in extra_bars:
-		var ef: FighterController = eb["fighter"]
-		var ebar: ProgressBar = eb["bar"]
-		if ef != null and is_instance_valid(ef):
-			ebar.max_value = ef.max_hp
-			ebar.value = ef.hp
+	var me := _local_fighter
 	if me and is_instance_valid(me):
 		var mc := GameState.get_char(me.char_id)
 		for slot in ["Q", "E", "R", "F"]:
 			if skill_cards.has(slot):
 				skill_cards[slot]["title"].text = "[%s] %s" % [KeybindManager.format_action_compact(SLOT_ACTIONS[slot], 3), mc["skills"][slot]["name"]]
 	if hint_line1:
-		hint_line1.text = "当前键位：移动 WASD/↑↓←→ · 跳/蹬墙 %s · 闪避 %s · 锁敌/自由 %s · 切目标 G/小+ · Alt+鼠标 视角" % [
+		hint_line1.text = "移动 %s%s%s%s  ·  跳/蹬墙 %s  ·  闪避 %s  ·  锁敌 %s  ·  切换 G/小+  ·  视角 Alt+鼠标" % [
+			KeybindManager.format_action_compact("move_forward", 1),
+			KeybindManager.format_action_compact("move_left", 1),
+			KeybindManager.format_action_compact("move_back", 1),
+			KeybindManager.format_action_compact("move_right", 1),
 			KeybindManager.format_action_compact("jump", 1),
 			KeybindManager.format_action_compact("dodge", 2),
 			KeybindManager.format_action_compact("lock_toggle", 2),
 		]
 	_refresh_lock_badge_text()
 	if hint_line2:
-		hint_line2.text = "普攻 [%s] · 技能1 [%s] · 技能2 [%s] · 技能3 [%s] · 大招[领域] [%s] · 右下改键" % [
+		hint_line2.text = "普攻 %s  ·  技能 %s   %s   %s  ·  领域 %s" % [
 			KeybindManager.format_action_compact("attack", 3),
 			KeybindManager.format_action_compact("skill_q", 3),
 			KeybindManager.format_action_compact("skill_e", 3),
@@ -706,7 +836,9 @@ func _process(delta: float) -> void:
 		var r2 := _update_ghost_bar(p2, p2_hp_ghost, p2_ghost_val, p2_ghost_delay, delta)
 		p2_ghost_val = r2.x; p2_ghost_delay = r2.y
 
-	var me := p1 if (p1 and p1.is_local_player) else p2
+	var me := _local_fighter
+	if not _plates.is_empty():
+		_update_plates()
 	if stamina_bar != null:
 		var show_st := (me != null and is_instance_valid(me) and me.parkour != null and me.parkour.stamina < 99.0)
 		stamina_bar.visible = show_st
@@ -718,6 +850,8 @@ func _process(delta: float) -> void:
 		if ef != null and is_instance_valid(ef):
 			ebar.max_value = ef.max_hp
 			ebar.value = ef.hp
+			var targeted := _is_locked_ui and is_instance_valid(me) and me.opponent == ef and not ef.is_dead
+			eb["style"].border_color = LOCK_COLOR if targeted else eb["color"]
 	if me and is_instance_valid(me):
 		for slot in ["Q", "E", "R", "F"]:
 			var cd: float = me.cooldowns.get(slot, 0.0)
@@ -743,13 +877,6 @@ func _process(delta: float) -> void:
 		else:
 			f_card["style"].border_color = Color(1.0, 0.82, 0.25, 0.95)
 
-	if NetworkManager.is_lan_active():
-		ping_label.text = "局域网 %d ms" % NetworkManager.current_ping_ms
-	elif GameState.mode == GameState.GameMode.TRAINING:
-		ping_label.text = "训练场（无限蓝）"
-	else:
-		ping_label.text = "1:30 角斗场"
-
 	if banner_timer > 0.0:
 		banner_timer -= delta
 		if banner_timer <= 0.0:
@@ -773,6 +900,8 @@ func _process(delta: float) -> void:
 		fx_rect.visible = false
 
 func update_timer(sec: float) -> void:
+	if NetworkManager.is_lan_active():
+		_refresh_stage_caption()
 	var m := int(sec) / 60
 	var s := int(sec) % 60
 	timer_label.text = "%02d:%02d" % [m, s]
@@ -818,10 +947,18 @@ func update_domain_clash(active: bool, p1_name_txt: String, p2_name_txt: String,
 	if active:
 		domain_clash_bar.set_state(p1_name_txt, p2_name_txt, p1_col, p2_col, balance, time_left)
 
-## 当前生效领域状态徽章：slot=0 为 P1，slot=1 为 P2；text 为空字符串时隐藏
+func clear_domain_badges() -> void:
+	p1_domain_badge.hide()
+	p2_domain_badge.hide()
+
+## 按真实槽位匹配顶部两名角色，兼容联机视角和重新排序的 HUD。
 func set_domain_badge(slot: int, text: String, col: Color) -> void:
-	var badge: PanelContainer = p1_domain_badge if slot == 0 else p2_domain_badge
-	if badge == null or slot < 0 or slot > 1:
+	var badge: PanelContainer
+	if is_instance_valid(p1) and p1.fighter_slot == slot:
+		badge = p1_domain_badge
+	elif is_instance_valid(p2) and p2.fighter_slot == slot:
+		badge = p2_domain_badge
+	else:
 		return
 	if text.is_empty():
 		badge.visible = false

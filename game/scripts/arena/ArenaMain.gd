@@ -33,6 +33,9 @@ var cam_user_yaw: float = 0.0
 var cam_user_pitch: float = -0.22
 var free_cam_yaw: float = 0.0
 var _was_locked: bool = true
+const CAMERA_MARGIN := 0.45
+var _camera_ray := PhysicsRayQueryParameters3D.new()
+var _camera_recovery: float = 0.0
 var lock_reticle: Node3D = null
 var _reticle_diamond: MeshInstance3D = null
 var _reticle_ring: MeshInstance3D = null
@@ -55,11 +58,24 @@ func _ready() -> void:
 	add_child(camera)
 
 	_spawn_fighters()
+	var fighter_rids: Array[RID] = []
+	for f in fighters:
+		fighter_rids.append(f.get_rid())
+	_camera_ray.exclude = fighter_rids
 	_create_lock_reticle()
 
 	hud = HUD.new()
 	add_child(hud)
 	hud.bind_all_fighters(fighters)
+	var stage: Dictionary = GameState.STAGE_META.get(arena_builder.current_stage_id, {})
+	var fmt := "1v1"
+	if GameState.match_format == GameState.MatchFormat.TEAM_2V2:
+		fmt = "2v2"
+	elif GameState.match_format == GameState.MatchFormat.FFA_4P:
+		fmt = "4P"
+	elif GameState.mode == GameState.GameMode.TRAINING:
+		fmt = "训练"
+	hud.set_stage_label(stage.get("name", arena_builder.current_stage_id), fmt)
 	domain_cutin = DomainCutin.new()
 	add_child(domain_cutin)
 	_update_camera(0.0, true)
@@ -301,6 +317,26 @@ func _create_lock_reticle() -> void:
 		tick.rotation.y = i * PI * 0.5
 		tick.position = tick.basis.x * 0.47
 
+func _has_vertical_enemy(me: FighterController) -> bool:
+	for foe in fighters:
+		if not is_instance_valid(foe) or foe == me or foe.is_dead:
+			continue
+		if GameState.are_allies(me.team_id, foe.team_id, GameState.match_format):
+			continue
+		if absf(foe.global_position.y - me.global_position.y) > 1.8:
+			return true
+	return false
+
+func _clear_camera_path(pivot: Vector3, endpoint: Vector3) -> Vector3:
+	_camera_ray.from = pivot
+	# 将余量也纳入检测，避免镜头进入余量区后才突然回弹。
+	_camera_ray.to = endpoint + pivot.direction_to(endpoint) * CAMERA_MARGIN
+	var hit := get_world_3d().direct_space_state.intersect_ray(_camera_ray)
+	if hit.is_empty():
+		return endpoint
+	var contact: Vector3 = hit.position
+	return contact.move_toward(pivot, CAMERA_MARGIN)
+
 func _update_camera(delta: float, initial: bool = false) -> void:
 	var me: FighterController = get_local_fighter()
 	if me == null or not is_instance_valid(me):
@@ -322,7 +358,7 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 
 	var desired_pos: Vector3
 	var desired_look: Vector3
-	var max_cam_r: float = GameState.ARENA_RADIUS + 1.8
+	var max_cam_r: float = (arena_builder.arena_radius if arena_builder != null else GameState.ARENA_RADIUS) + 1.8
 	if locked and has_target:
 		var to_foe: Vector3 = foe.global_position - me.global_position
 		var dist: float = maxf(to_foe.length(), 1.0)
@@ -333,6 +369,9 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		var right: Vector3 = Vector3.UP.cross(back)
 		var cam_dist: float = clampf(6.8 + dist * 0.16, 6.8, 12.2)
 		var cam_h: float = clampf(3.3 + dist * 0.08, 3.3, 5.8)
+		if fighters.size() > 2 and _has_vertical_enemy(me):
+			cam_dist = minf(cam_dist + 1.2, 13.4)
+			cam_h = minf(cam_h + 0.55, 6.35)
 		if domain_overlay and domain_overlay.is_active:
 			cam_dist += 2.6
 			cam_h += 1.4
@@ -351,17 +390,34 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		desired_pos = me.global_position + cam_back * clampf(wall_dist, 0.0, 8.8) + Vector3.UP * (4.3 - cam_user_pitch * 3.5)
 		desired_look = me.global_position + Vector3(0, 1.35, 0) - cam_back * 1.25
 
-	# 自由模式下同步平移视点和焦点，横移不会带动镜头偏航。
-	var follow: float = minf(1.0, delta * 7.5)
-	cam_current_pos = cam_current_pos.lerp(desired_pos, follow)
-	cam_current_look = cam_current_look.lerp(desired_look, minf(1.0, delta * 9.5) if locked and has_target else follow)
+	# 从本地角色肩部检测，避免双人中点落在掩体另一侧。脱离遮挡后缓慢拉远。
+	var pivot := me.global_position + Vector3.UP * 1.5
+	desired_pos.y = maxf(desired_pos.y, 1.2)
+	var clear_pos := _clear_camera_path(pivot, desired_pos)
+	var rate := 7.5
+	if clear_pos != desired_pos:
+		_camera_recovery = 0.45
+		rate = 24.0 if pivot.distance_squared_to(clear_pos) < pivot.distance_squared_to(cam_current_pos) else 4.5
+	elif _camera_recovery > 0.0:
+		_camera_recovery = maxf(0.0, _camera_recovery - delta)
+		rate = 4.5
+	var follow := 1.0 if initial else 1.0 - exp(-rate * delta)
+	cam_current_pos = cam_current_pos.lerp(clear_pos, follow)
+	var look_rate := 9.5 if locked and has_target else 7.5
+	cam_current_look = cam_current_look.lerp(desired_look, 1.0 if initial else 1.0 - exp(-look_rate * delta))
 
 	var shake_off := Vector3.ZERO
 	if shake_amount > 0.001:
 		shake_off = Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1)) * shake_amount
 		shake_amount = maxf(0.0, shake_amount - delta * 2.2)
 
-	camera.global_position = cam_current_pos + shake_off
+	# 转向时插值路径也可能穿过柱子，最终机位（含震屏）再做一次硬限位。
+	var safe_pos := _clear_camera_path(pivot, cam_current_pos + shake_off)
+	if safe_pos != cam_current_pos + shake_off:
+		cam_current_pos = safe_pos
+		_camera_recovery = 0.45
+	safe_pos.y = maxf(safe_pos.y, 1.2)
+	camera.global_position = safe_pos
 	camera.look_at(cam_current_look + shake_off * 0.35, Vector3.UP)
 	fov_punch = lerpf(fov_punch, 0.0, minf(1.0, delta * 6.5))
 	camera.fov = base_fov + fov_punch
@@ -445,9 +501,8 @@ func _update_domain_gameplay(delta: float) -> void:
 	if domain_overlay == null or not domain_overlay.is_active:
 		if hud and hud.has_method("update_domain_clash"):
 			hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
-		if hud and hud.has_method("set_domain_badge"):
-			hud.set_domain_badge(0, "", Color.WHITE)
-			hud.set_domain_badge(1, "", Color.WHITE)
+		if hud:
+			hud.clear_domain_badges()
 		return
 
 	var owner_f: FighterController = domain_overlay.owner_fighter as FighterController
