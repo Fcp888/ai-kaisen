@@ -109,12 +109,23 @@ var stage_anim_label: Label = null
 var stage_accent_bar: ColorRect = null
 
 var keybind_panel: KeybindPanel = null
+var settings_panel: SettingsPanel = null
+var world_env: WorldEnvironment = null
+var bgm_btn: Button = null
+var settings_btn: Button = null
 
 func _ready() -> void:
+	AudioManager.play_bgm("menu", 0.6)
 	_build_3d_stage()
 	_build_ui()
 	keybind_panel = KeybindPanel.new()
 	add_child(keybind_panel)
+	settings_panel = SettingsPanel.new()
+	add_child(settings_panel)
+	settings_panel.glow_changed.connect(_on_glow_changed)
+	settings_panel.bgm_mute_changed.connect(func(_m): _refresh_bgm_button())
+	_on_glow_changed(settings_panel.glow_enabled)
+	_refresh_bgm_button()
 	KeybindManager.bindings_changed.connect(_refresh_roster_skills)
 	_refresh_preview(GameState.local_char_id, true)
 	_switch_page(Page.HOME, false)
@@ -215,6 +226,7 @@ void sky() {
 	e.tonemap_mode = Environment.TONE_MAPPER_ACES
 	e.glow_enabled = true; e.glow_intensity = 0.42; e.glow_strength = 0.70; e.glow_bloom = 0.04
 	env.environment = e
+	world_env = env
 	add_child(env)
 
 	var sun := DirectionalLight3D.new()
@@ -382,7 +394,7 @@ func _process(delta: float) -> void:
 				_play_showcase("Idle")
 
 func _input(event: InputEvent) -> void:
-	if keybind_panel != null and keybind_panel.visible:
+	if (keybind_panel != null and keybind_panel.visible) or (settings_panel != null and settings_panel.visible):
 		return
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
 		if current_page != Page.HOME:
@@ -483,6 +495,46 @@ func _build_top_bar(root: Control) -> void:
 	mg.add_child(page_badge_label)
 	top_bar.add_child(page_badge_panel)
 
+	bgm_btn = Button.new()
+	bgm_btn.name = "BgmToggleButton"
+	bgm_btn.text = "♪ BGM 开"
+	bgm_btn.custom_minimum_size = Vector2(108, 34)
+	bgm_btn.add_theme_font_size_override("font_size", 13)
+	_style_button(bgm_btn, Color(0.05, 0.07, 0.14, 0.82), Color(0.14, 0.12, 0.08, 0.92), Color(0.88, 0.72, 0.34, 0.55), Color(1.0, 0.84, 0.38, 0.95), 6)
+	bgm_btn.pressed.connect(func():
+		AudioManager.play("ui_click", -1.5)
+		AudioManager.toggle_bgm_mute()
+		_refresh_bgm_button()
+		if settings_panel != null:
+			settings_panel.sync_bgm_from_audio(true)
+	)
+	top_bar.add_child(bgm_btn)
+
+	settings_btn = Button.new()
+	settings_btn.name = "SettingsButton"
+	settings_btn.text = "设置"
+	settings_btn.custom_minimum_size = Vector2(66, 34)
+	settings_btn.add_theme_font_size_override("font_size", 13)
+	settings_btn.add_theme_color_override("font_color", Color(1.0, 0.90, 0.56))
+	_style_button(settings_btn, Color(0.05, 0.07, 0.14, 0.82), Color(0.14, 0.12, 0.08, 0.92), Color(0.88, 0.72, 0.34, 0.55), Color(1.0, 0.84, 0.38, 0.95), 6)
+	settings_btn.pressed.connect(func():
+		AudioManager.play("ui_click", -1.5)
+		if settings_panel != null:
+			settings_panel.open_panel()
+	)
+	top_bar.add_child(settings_btn)
+
+func _refresh_bgm_button() -> void:
+	if bgm_btn == null:
+		return
+	var muted := AudioManager.bgm_muted
+	bgm_btn.text = "♪ 静音" if muted else "♪ BGM 开"
+	bgm_btn.add_theme_color_override("font_color", Color(0.72, 0.78, 0.88) if muted else Color(1.0, 0.90, 0.56))
+
+func _on_glow_changed(enabled: bool) -> void:
+	if world_env != null and world_env.environment != null:
+		world_env.environment.glow_enabled = enabled
+
 func _build_stage_plaque(root: Control) -> void:
 	var plaque := PanelContainer.new()
 	plaque.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
@@ -581,7 +633,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.8"
+	sub.text = "AI 咒术回战 · v0.9"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))

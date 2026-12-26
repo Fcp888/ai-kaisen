@@ -314,17 +314,20 @@ func build_stage(stage_id: String) -> void:
 		_register_dim_mat(cmat)
 
 		if th == "jade":
-			# 浮空仙岛倒锥岩底与玉石挑檐
-			var skirt := MeshInstance3D.new()
-			var skm := CylinderMesh.new()
-			var base_r := maxf(sz.x, sz.z) * 0.54
-			skm.top_radius = base_r; skm.bottom_radius = 0.55; skm.height = minf(sz.y * 1.15, 3.8); skm.radial_segments = 7
-			var rock_m := StandardMaterial3D.new()
-			rock_m.albedo_color = Color(0.11, 0.19, 0.20)
-			rock_m.roughness = 0.72; rock_m.metallic = 0.10
-			skirt.mesh = skm; skirt.material_override = rock_m
-			skirt.position.y = -sz.y * 0.5 - skm.height * 0.42
-			sb.add_child(skirt)
+			# 浮空仙岛倒锥岩底与玉石挑檐（限制高度并抬升底端，确保绝不穿出 y=0 地面）
+			var bottom_clearance := maxf(0.08, pos.y - sz.y * 0.5)
+			var skirt_h := minf(bottom_clearance * 0.88, minf(sz.y * 0.72, 2.2))
+			if skirt_h > 0.25:
+				var skirt := MeshInstance3D.new()
+				var skm := CylinderMesh.new()
+				var base_r := maxf(sz.x, sz.z) * 0.54
+				skm.top_radius = base_r; skm.bottom_radius = 0.62; skm.height = skirt_h; skm.radial_segments = 7
+				var rock_m := StandardMaterial3D.new()
+				rock_m.albedo_color = Color(0.11, 0.19, 0.20)
+				rock_m.roughness = 0.72; rock_m.metallic = 0.10
+				skirt.mesh = skm; skirt.material_override = rock_m
+				skirt.position.y = -sz.y * 0.5 - skirt_h * 0.5 + 0.06
+				sb.add_child(skirt)
 			var cornice := MeshInstance3D.new()
 			var cbm := BoxMesh.new()
 			cbm.size = Vector3(sz.x + 0.46, 0.22, sz.z + 0.46)
@@ -426,6 +429,8 @@ func build_stage(stage_id: String) -> void:
 		prop.setup(d["pos"], float(d.get("radius", 1.0)), float(d.get("height", 3.4)), float(d.get("hp", 110.0)), str(d.get("kind", "crystal_pillar")), str(d.get("drop_kind", "mp")))
 		destructibles.append(prop)
 	set_domain_blend(_domain_blend)
+	if AudioManager != null and AudioManager.has_method("play_bgm") and is_inside_tree():
+		AudioManager.play_bgm(stage_id, 0.6)
 
 
 # ============================================================

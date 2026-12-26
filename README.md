@@ -109,8 +109,9 @@
 3. 各自选定角色后，房主点击【开始联机对战】即可开打。
 
 ## 本地运行与打包
-- 双击 `启动游戏.bat` 启动（优先独立 `.exe`，否则用自带便携版 Godot 4.4.1 直接原生运行）。
-- 如需导出单文件 Windows `.exe`，先在 Godot 编辑器下载 `4.4.1.stable` 导出模板再运行 `导出独立EXE.bat`。
+- 双击 `启动游戏.bat` 启动（自动优先运行已导出的独立单文件 `build\AI娘化3D角斗场.exe`，`130.33 MB`；无 `.exe` 时回退自带便携版 Godot 4.4.1）。
+- 需要重新导出单文件 Windows `.exe` 时，运行 `tools/fetch_win_templates.py`（HTTP Range 仅拉取 Windows x86_64 导出模板，约 61 MB）后双击 `导出独立EXE.bat`。
+- 配套文档与校验工具：[docs/COMBAT_GUIDE.md](docs/COMBAT_GUIDE.md)（全数值与机制手册）、`tools/check_project_health.py`（资源/着色器/署名体检）、`game/scenes/AllCharsCombatQA.tscn`（48 项技能回归）、`game/scenes/Lan4PlayerStressTest.tscn`（4 进程 ENet 压测）、`game/scenes/BalanceSim.tscn`（12 组 AI 平衡模拟）。
 
 ## 致谢与许可
 - **本项目原创代码与脚本**：[MIT License](LICENSE)。

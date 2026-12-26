@@ -1,5 +1,6 @@
 # 第三方便携软件与下载缓存（体积大，不上传仓库）
 tools/godot/
+tools/godot_templates/
 tools/blender/
 tools/downloads/
 tools/animations/
