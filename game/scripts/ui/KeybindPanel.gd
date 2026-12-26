@@ -12,6 +12,8 @@ const LAPTOP := [KEY_J, KEY_Q, KEY_E, KEY_R, KEY_F, KEY_TAB]
 
 var conflict_label: Label
 var status_label: Label = null
+var _preset_label: Label
+var _preset_buttons: Array[Button] = []
 
 var listening_action: String = ""
 var listening_idx: int = -1
@@ -61,15 +63,30 @@ func _build_ui() -> void:
 	header.add_theme_constant_override("separation", 12)
 	vb.add_child(header)
 	var title := Label.new()
-	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title.text = "键位设置 · 自动保存"
 	title.add_theme_font_size_override("font_size", 22)
 	title.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
 	header.add_child(title)
+	_preset_label = Label.new()
+	_preset_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_preset_label.add_theme_font_size_override("font_size", 14)
+	_preset_label.add_theme_color_override("font_color", Color("#afc1d5"))
+	header.add_child(_preset_label)
+	var active := StyleBoxFlat.new()
+	active.bg_color = Color("#504021")
+	active.border_color = Color("#ffdb83")
+	active.set_border_width_all(2)
+	active.set_corner_radius_all(15)
 	for laptop in [false, true]:
 		var preset := Button.new()
 		preset.text = "笔记本/全键预设" if laptop else "小键盘预设（默认）"
 		preset.custom_minimum_size = Vector2(176, 38)
+		preset.toggle_mode = true
+		preset.add_theme_stylebox_override("pressed", active)
+		preset.add_theme_stylebox_override("hover_pressed", active)
+		preset.add_theme_color_override("font_pressed_color", active.border_color)
+		preset.add_theme_color_override("font_hover_pressed_color", active.border_color)
+		_preset_buttons.append(preset)
 		preset.tooltip_text = "普攻 J · 技1 Q · 技2 E · 技3 R · 领域 F · 锁敌 Tab" if laptop else "普攻 小4 · 技1 小5 · 技2 小7 · 技3 小6 · 领域 小8 · 锁敌 小9"
 		preset.pressed.connect(_apply_preset.bind(laptop))
 		header.add_child(preset)
@@ -97,9 +114,14 @@ func _build_ui() -> void:
 	conflict_label = Label.new()
 	conflict_label.add_theme_font_size_override("font_size", 15)
 	conflict_label.add_theme_color_override("font_color", Color("#ffb945"))
+	conflict_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	conflict_label.max_lines_visible = 2
 	conflict_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	conflict_label.mouse_filter = Control.MOUSE_FILTER_PASS
 	vb.add_child(conflict_label)
+	# 自动换行与省略号并用时，Label 的最小高度可能只有 1 像素。
+	var line_height := conflict_label.get_theme_font("font").get_height(conflict_label.get_theme_font_size("font_size"))
+	conflict_label.custom_minimum_size.y = 2 * ceilf(line_height) + conflict_label.get_theme_constant("line_spacing")
 
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -134,6 +156,31 @@ func _build_ui() -> void:
 	btn_row.add_child(b_close)
 
 	_rebuild_rows()
+
+func _keyboard_specs(specs: Array) -> Array:
+	var keys := specs.filter(func(spec): return spec.begins_with("key:"))
+	keys.sort()
+	return keys
+
+func _refresh_preset() -> void:
+	var numpad := true
+	var laptop := true
+	# 恢复默认会同时装入小键盘和备用字母键，单独比对整套默认配置。
+	var defaults := true
+	for i in COMBAT_ACTIONS.size():
+		var action: String = COMBAT_ACTIONS[i]
+		var keys := _keyboard_specs(KeybindManager.get_specs(action))
+		numpad = numpad and keys == ["key:%d" % NUMPAD[i]]
+		laptop = laptop and keys == ["key:%d" % LAPTOP[i]]
+		defaults = defaults and keys == _keyboard_specs(KeybindManager.DEFAULT_BINDINGS[action])
+	_preset_buttons[0].set_pressed_no_signal(numpad or defaults)
+	_preset_buttons[1].set_pressed_no_signal(laptop)
+	var layout := "自定义"
+	if numpad or defaults:
+		layout = "小键盘预设"
+	elif laptop:
+		layout = "笔记本/全键预设"
+	_preset_label.text = "当前方案：" + layout
 
 func _apply_preset(laptop: bool) -> void:
 	_cancel_listen()
@@ -251,6 +298,7 @@ func _commit_spec(spec: String) -> void:
 func _rebuild_rows() -> void:
 	if rows_box == null:
 		return
+	_refresh_preset()
 	var conflicts := _refresh_conflicts()
 	for c in rows_box.get_children():
 		c.queue_free()

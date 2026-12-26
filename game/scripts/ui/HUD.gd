@@ -559,6 +559,7 @@ var result_panel: PanelContainer
 var result_title: Label
 var result_sub: Label
 var _result_quote: Label
+var _result_mvp: Label
 var _result_stats: HBoxContainer
 var _stat_values: Array[Label] = []
 var _rematch: Button
@@ -1176,6 +1177,8 @@ func _build_ui() -> void:
 	rp_st.bg_color = Color(0.05, 0.07, 0.14, 0.94)
 	rp_st.border_color = Color(0.45, 0.82, 1.0, 0.9)
 	rp_st.set_border_width_all(3); rp_st.set_corner_radius_all(16)
+	rp_st.content_margin_top = 12
+	rp_st.content_margin_bottom = 12
 	result_panel.add_theme_stylebox_override("panel", rp_st)
 	result_panel.visible = false
 	add_child(result_panel)
@@ -1199,6 +1202,20 @@ func _build_ui() -> void:
 	italic.variation_transform = Transform2D(Vector2.RIGHT, Vector2(-0.16, 1), Vector2.ZERO)
 	_result_quote.add_theme_font_override("font", italic)
 	_result_quote.hide()
+	_result_mvp = Label.new()
+	_result_mvp.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	_result_mvp.add_theme_font_size_override("font_size", 16)
+	_result_mvp.add_theme_color_override("font_color", Color("#ffdf91"))
+	var badge := StyleBoxFlat.new()
+	badge.bg_color = Color("#392d1c")
+	badge.border_color = Color("#97733b")
+	badge.set_border_width_all(1)
+	badge.set_corner_radius_all(16)
+	badge.set_content_margin_all(4)
+	badge.content_margin_left = 16
+	badge.content_margin_right = 16
+	_result_mvp.add_theme_stylebox_override("normal", badge)
+	_result_mvp.hide()
 	var btn_row := HBoxContainer.new()
 	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
 	btn_row.add_theme_constant_override("separation", 20)
@@ -1241,6 +1258,7 @@ func _build_ui() -> void:
 	rv.add_child(result_title)
 	rv.add_child(result_sub)
 	rv.add_child(_result_quote)
+	rv.add_child(_result_mvp)
 	rv.add_child(_result_stats)
 	rv.add_child(btn_row)
 	result_panel.add_child(rv)
@@ -1807,6 +1825,32 @@ func _winner_id(title: String, stats: Dictionary) -> String:
 			winner = fighter
 	return winner.char_id if winner else ""
 
+func _update_result_mvp(stats: Dictionary) -> void:
+	_result_mvp.hide()
+	if all_fighters.size() <= 2 and not stats.has("mvp_name"):
+		return
+	var supplied := str(stats.get("mvp_name", "")).strip_edges()
+	var best: FighterController
+	for fighter in all_fighters:
+		if not is_instance_valid(fighter):
+			continue
+		if not supplied.is_empty() and supplied != GameState.get_char(fighter.char_id)["name"]:
+			continue
+		if not best or fighter.total_damage_dealt > best.total_damage_dealt or (
+			fighter.total_damage_dealt == best.total_damage_dealt and fighter.max_combo_reached > best.max_combo_reached):
+			best = fighter
+	if supplied.is_empty():
+		if not best or all_fighters.size() <= 2:
+			return
+		supplied = GameState.get_char(best.char_id)["name"]
+	var damage := str(roundi(best.total_damage_dealt)) if best else "—"
+	var combo := str(best.max_combo_reached) if best else "—"
+	if stats.has("mvp_name"):
+		damage = str(stats.get("mvp_damage", damage))
+		combo = str(stats.get("mvp_combo", combo))
+	_result_mvp.text = "MVP · %s（伤害 %s / 连击 %s）" % [supplied, damage, combo]
+	_result_mvp.show()
+
 func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	set_cinematic_ko(false)
 	_help_card.hide()
@@ -1828,6 +1872,10 @@ func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	var quotes: Array = VICTORY_QUOTES.get(_winner_id(title, stats), [])
 	_result_quote.text = "" if quotes.is_empty() else "“%s”" % quotes.pick_random()
 	_result_quote.visible = not quotes.is_empty()
+	_update_result_mvp(stats)
+	var half_height := 178 if _result_mvp.visible else 155
+	result_panel.offset_top = -half_height
+	result_panel.offset_bottom = half_height
 	result_panel.visible = true
 	_result_tween = _pop_banner(result_title, _result_tween)
 

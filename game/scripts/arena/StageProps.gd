@@ -313,7 +313,7 @@ class EnergyPickup extends Area3D:
 		try_collect(body)
 
 	func try_collect(body: Node3D) -> bool:
-		if body == null or not is_instance_valid(body) or not (body is CharacterBody3D):
+		if is_queued_for_deletion() or not is_instance_valid(body) or not (body is CharacterBody3D):
 			return false
 		if body.get("is_dead") == true:
 			return false
@@ -332,7 +332,8 @@ class EnergyPickup extends Area3D:
 						body.set("mp", minf(float(body.get("max_mp")), float(body.get("mp")) + amount))
 		if is_inside_tree() and _halo:
 			StageProps.spawn_ring(get_parent(), _float_root.global_position, Color(_halo.albedo_color, 0.8 * _dim_factor), 0.52, 1.05, 0.22, Vector3.ZERO, 0.85)
-		AudioManager.play("pickup_orb", -1.5)
+		if DisplayServer.get_name() != "headless" and is_instance_valid(AudioManager):
+			AudioManager.play_pickup(kind)
 		collected.emit(body, kind, amount)
 		queue_free()
 		return true

@@ -16,6 +16,11 @@ var _outgoing: AudioStreamPlayer
 var _tracks: Dictionary = {}
 var _fade: Tween
 var _duck: Tween
+var _pitch_tween: Tween
+var _clash_echo: Tween
+var _ko_mix := 0.0
+var _ko_active := false
+var _base_pitch: Dictionary = {}
 var _gain: float = 0.0
 var _out_gain: float = 0.0
 
@@ -46,12 +51,55 @@ func play_perfect_dodge() -> void:
 	_play_sound("buff", -13.0, 0.0, 1.42)
 
 func play_round_start() -> void:
+	set_ko_slowmo(false)
 	_play_sound("shield", -2.0, 0.0, 0.86)
 	_play_sound("ui_click", -7.0, 0.0, 1.16)
 
 func play_ko_impact() -> void:
 	_play_sound("ko", -2.0, 0.0, 1.0)
 	_play_sound("hit_heavy", -5.0, 0.0, 0.68)
+	set_ko_slowmo(true)
+
+func set_ko_slowmo(active: bool) -> void:
+	if active == _ko_active or not is_inside_tree():
+		return
+	_ko_active = active
+	if _pitch_tween != null:
+		_pitch_tween.kill()
+	_pitch_tween = create_tween().set_ignore_time_scale(true).set_pause_mode(Tween.TWEEN_PAUSE_PROCESS)
+	_pitch_tween.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+	_pitch_tween.tween_method(_set_ko_mix, _ko_mix, 1.0 if active else 0.0, 0.14 if active else 0.15)
+
+func _set_ko_mix(value: float) -> void:
+	_ko_mix = value
+	var music_pitch := lerpf(1.0, 0.72, value)
+	if bgm_player != null:
+		bgm_player.pitch_scale = music_pitch
+		_outgoing.pitch_scale = music_pitch
+	for player in _players:
+		if _base_pitch.has(player):
+			player.pitch_scale = _base_pitch[player] * lerpf(1.0, 0.90, value)
+
+func play_pickup(kind: String = "mp") -> void:
+	if kind == "hp":
+		_play_sound("pickup_orb", -2.0, 0.0, 1.32)
+		_play_sound("ui_click", -14.0, 0.0, 1.48)
+	else:
+		_play_sound("pickup_orb", -2.5, 0.0, 1.08 if kind == "ult" else 0.96)
+		_play_sound("buff", -11.0, 0.0, 1.28 if kind == "ult" else 1.12)
+
+func play_projectile_clash() -> void:
+	if sfx_muted or not is_inside_tree():
+		return
+	_play_sound("hit_light", -3.0, 0.0, 1.36)
+	_cancel_clash_echo()
+	_clash_echo = create_tween().set_ignore_time_scale(true)
+	_clash_echo.tween_callback(_play_sound.bind("shield", -5.0, 0.0, 1.26)).set_delay(0.038)
+
+func _cancel_clash_echo() -> void:
+	if _clash_echo != null:
+		_clash_echo.kill()
+		_clash_echo = null
 
 func play_ui(kind: String) -> void:
 	var pitch := 1.0
@@ -63,7 +111,7 @@ func play_ui(kind: String) -> void:
 	_play_sound("ui_click", -9.0 if kind == "hover" else -1.5, 0.0, pitch)
 
 func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> void:
-	if sfx_muted or not _streams.has(sfx):
+	if sfx_muted or _players.is_empty() or not _streams.has(sfx):
 		return
 	var target: AudioStreamPlayer = null
 	for p in _players:
@@ -76,14 +124,19 @@ func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: floa
 	target.stream = _streams[sfx]
 	target.volume_db = volume_db + sfx_volume_db + linear_to_db(max(master_volume, 0.01))
 	if pitch_jitter > 0.0:
-		target.pitch_scale = 1.0 + randf_range(-pitch_jitter, pitch_jitter)
-	else:
+		pitch = 1.0 + randf_range(-pitch_jitter, pitch_jitter)
+	if sfx == "ui_click":
+		_base_pitch.erase(target)
 		target.pitch_scale = pitch
+	else:
+		_base_pitch[target] = pitch
+		target.pitch_scale = pitch * lerpf(1.0, 0.90, _ko_mix)
 	target.play()
 
 func set_sfx_muted(muted: bool) -> void:
 	sfx_muted = muted
 	if muted:
+		_cancel_clash_echo()
 		for player in _players:
 			player.stop()
 
@@ -156,6 +209,8 @@ func _swap_players() -> void:
 
 func play_bgm(track: String, fade_sec: float = 0.5) -> void:
 	var key := track.trim_prefix("bgm_").trim_suffix(".wav")
+	if key == "menu":
+		set_ko_slowmo(false)
 	if not _tracks.has(key) or (current_bgm == key and bgm_player.playing):
 		return
 	var music: AudioStreamWAV = _tracks[key]
@@ -195,12 +250,22 @@ func _set_duck(value: float) -> void:
 	_mix_bgm()
 
 func set_bgm_duck(active: bool) -> void:
+	# ArenaMain 在 KO 结束和提前离场时都会解除压低。
+	if not active:
+		set_ko_slowmo(false)
 	if _duck != null:
 		_duck.kill()
 	_duck = create_tween()
 	_duck.tween_method(_set_duck, _duck_factor, -7.0 if active else 0.0, 0.2)
 
 func stop_all_audio() -> void:
+	_cancel_clash_echo()
+	if _pitch_tween != null:
+		_pitch_tween.kill()
+		_pitch_tween = null
+	_ko_active = false
+	_set_ko_mix(0.0)
+	_base_pitch.clear()
 	if _fade != null:
 		_fade.kill()
 		_fade = null

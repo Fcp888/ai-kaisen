@@ -1564,7 +1564,7 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 		"chatgpt":
 			if slot == "Q":
 				AudioManager.play("whoosh_light", 1.0)
-				_spawn_proj("orb", spawn_pos, aim, 28.0, 102.0 * dmg_mul, 0.85, 2.5, 7.0, 2.0, 0.0, false, Color(0.86, 0.94, 1.0), 4.5)
+				_spawn_proj("orb", spawn_pos, aim, 28.0, 112.0 * dmg_mul, 0.85, 2.5, 7.0, 2.0, 0.0, false, Color(0.86, 0.94, 1.0), 4.5)
 			elif slot == "E":
 				dodge_clip = _skill_clip("E")
 				_play_anim(dodge_clip, 0.04, 1.35)

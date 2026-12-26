@@ -278,6 +278,7 @@ func _run() -> void:
 	# 12) 结算时由 HUD 收起速查卡，展示四项统计与单机操作。
 	temple.match_state = "over"
 	temple.hud.show_result("K.O.", "胜利", {
+		"winner_char_id": "whale",
 		"match_time": 18.4, "max_combo": 7, "damage_dealt": 1020.0, "domain_count": 2,
 	})
 	var result := temple.hud.result_panel

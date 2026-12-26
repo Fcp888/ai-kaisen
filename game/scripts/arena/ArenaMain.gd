@@ -1118,6 +1118,7 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 	_ko_started = Time.get_ticks_msec()
 	hitstop_timer = 0.0
 	Engine.time_scale = 0.22
+	AudioManager.set_ko_slowmo(true)
 	_duck_bgm(true)
 	add_screen_shake(0.45)
 	trigger_fov_punch(-10.0)
@@ -1148,6 +1149,10 @@ func _sync_score() -> void:
 		var stage: Dictionary = GameState.STAGE_META.get(arena_builder.current_stage_id, {})
 		hud.set_stage_label(stage.get("name", arena_builder.current_stage_id), "2v2  %d : %d" % [GameState.round_wins_p1, GameState.round_wins_p2])
 
+func _restore_normal_speed() -> void:
+	Engine.time_scale = 1.0
+	AudioManager.set_ko_slowmo(false)
+
 func _reset_field() -> void:
 	_clear_attacks()
 	_update_domain_gameplay(0.0)
@@ -1157,7 +1162,7 @@ func _reset_field() -> void:
 	hitstop_timer = 0.0
 	shake_amount = 0.0
 	fov_punch = 0.0
-	Engine.time_scale = 1.0
+	_restore_normal_speed()
 	arena_builder.build_stage(arena_builder.current_stage_id)
 	for prop in arena_builder.get_destructibles():
 		prop.prop_broken.connect(_on_stage_prop_broken)
@@ -1181,7 +1186,7 @@ func _tick_ko() -> void:
 	if elapsed < 1100:
 		Engine.time_scale = lerpf(0.22, 1.0, smoothstep(950.0, 1100.0, float(elapsed)))
 		return
-	Engine.time_scale = 1.0
+	_restore_normal_speed()
 	_duck_bgm(false)
 	if hud.has_method("set_cinematic_ko"):
 		hud.set_cinematic_ko(false)
@@ -1262,18 +1267,19 @@ func _show_match_result(title: String, sub: String, result: String = "") -> void
 		stats["damage_dealt"] = roundi(me.total_damage_dealt)
 		stats["domain_count"] = me.domains_cast_count
 		_queue_match_history(me, result)
+	stats["winner_char_id"] = _winner.char_id if result in ["胜", "负"] and is_instance_valid(_winner) else ""
 	hud.show_result(title, sub, stats)
 
 func _on_peer_left(_id: int) -> void:
 	_winner = null
-	Engine.time_scale = 1.0
+	_restore_normal_speed()
 	_duck_bgm(false)
 	settings_panel.close_panel()
 	_show_match_result("对手已断开连接", "点击返回大厅重新建房或单人开打")
 	match_state = "over"
 
 func _exit_tree() -> void:
-	Engine.time_scale = 1.0
+	_restore_normal_speed()
 	_duck_bgm(false)
 	get_tree().paused = false
 	if settings_panel and settings_panel.visible:
@@ -1281,7 +1287,7 @@ func _exit_tree() -> void:
 
 func _restart_match() -> void:
 	get_tree().paused = false
-	Engine.time_scale = 1.0
+	_restore_normal_speed()
 	if NetworkManager.is_lan_active() and NetworkManager.is_hosting:
 		NetworkManager.host_start_match()
 	get_tree().reload_current_scene()
@@ -1289,5 +1295,5 @@ func _restart_match() -> void:
 func _return_to_menu() -> void:
 	get_tree().paused = false
 	NetworkManager.close_connection()
-	Engine.time_scale = 1.0
+	_restore_normal_speed()
 	get_tree().change_scene_to_file("res://scenes/MainMenu.tscn")

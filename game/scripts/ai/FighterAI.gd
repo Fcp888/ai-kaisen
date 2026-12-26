@@ -151,6 +151,9 @@ var _ult_wait: float = 0.0            # 等硬直放大招已经等了多久
 var _counter_window: float = 0.0      # 闪避成功后的反击窗口
 var _was_stunned: bool = false
 var _clock: float = 0.0
+var _pickup_target: StageProps.EnergyPickup
+var _pickup_scan_at := 0.0
+var _domain_dodge_at := 0.0
 var _escape_pad: Node3D
 var _pad_ready_at := 0.0
 var _pad_until := 0.0
@@ -221,6 +224,9 @@ func reset_timers() -> void:
 	_counter_window = 0.0
 	_was_stunned = false
 	_clock = 0.0
+	_pickup_target = null
+	_pickup_scan_at = 0.0
+	_domain_dodge_at = 0.0
 	_escape_pad = null
 	_pad_ready_at = 0.0
 	_pad_until = 0.0
@@ -1088,7 +1094,13 @@ func _apply_movement(delta: float, busy: bool) -> void:
 	var enemy_domain: String = _enemy_domain_id()
 
 	var executing: bool = _opponent_execute()
-	var pk: Node3D = _find_needed_pickup() if (not executing and move_mode != "slide" and slide_timer <= 0.0 and combo_left <= 0 and pause_timer <= 0.0 and enemy_domain != STYLE_WHALE) else null
+	var spacing := (difficulty >= 3 and enemy_domain != "" and fighter.domain_buff_id == ""
+			and fighter.ult < 100.0 and not _clash_active())
+	var press := spacing and (_op.hp < _op.max_hp * 0.28 or fighter.hp * _op.max_hp > _op.hp * fighter.max_hp)
+	var pk: Node3D = null
+	if (not executing and not press and move_mode != "slide" and slide_timer <= 0.0
+			and combo_left <= 0 and pause_timer <= 0.0 and (difficulty >= 2 or enemy_domain != STYLE_WHALE)):
+		pk = _find_needed_pickup()
 	if _expect_domain() and not _cornered() and _dist_flat < 9.0 and combo_left <= 0 and slide_timer <= 0.0:
 		want = (-_dir + _side * strafe_dir * 0.45).normalized() * spd
 		anim = "Run"
@@ -1099,7 +1111,7 @@ func _apply_movement(delta: float, busy: bool) -> void:
 		want = (_dir + _side * strafe_dir * 0.12).normalized() * spd
 		accel = 24.0
 		anim = "Run"
-	elif _domain_kite_timer > 0.0 and enemy_domain != "" and not _clash_active() and move_mode != "slide" and combo_left <= 0:
+	elif not spacing and _domain_kite_timer > 0.0 and enemy_domain != "" and not _clash_active() and move_mode != "slide" and combo_left <= 0:
 		var retreat := _center_dir() if _cornered() else -_dir
 		var pace := 0.45 if enemy_domain == STYLE_WHALE else 0.85
 		want = (retreat * 0.65 + _side * strafe_dir).normalized() * spd * pace
@@ -1132,6 +1144,22 @@ func _apply_movement(delta: float, busy: bool) -> void:
 		# 对顶期间（clash）：地狱难度放弃距离带，直接抢攻推线压制
 		if _clash_active() and difficulty >= 2:
 			want = (_dir + _side * strafe_dir * 0.15).normalized() * spd
+		elif spacing:
+			# 血量占优或可收尾时斜向压进，否则在中距游走，受逼近才侧闪。
+			var lateral := _side * strafe_dir
+			if press:
+				want = (_dir + lateral * 0.35).normalized() * spd
+			else:
+				var gap := maxf(7.0, bmin)
+				var steer := lateral + _dir * clampf((_dist_flat - gap) * 0.45, -0.85, 1.0)
+				if _cornered() and steer.dot(_center_dir()) < 0.0:
+					steer = _center_dir() + lateral * 0.65
+				if _dist_flat < 5.5 and _clock >= _domain_dodge_at and _dodge_lock <= 0.0 and -_op.velocity.dot(_dir) > 2.5:
+					if fighter.try_dodge(steer.normalized()):
+						_domain_dodge_at = _clock + 1.8
+						_dodge_lock = DODGE_LOCK[difficulty]
+						return
+				want = steer.normalized() * spd * (0.45 if enemy_domain == STYLE_WHALE else 0.85)
 		elif enemy_domain == STYLE_CHATGPT and _dist_flat < 9.0:
 			# 身处敌方「算力碾压」：拉大距离避开近战连段，等待领域结束
 			var away2: Vector3 = _center_dir() if _cornered() else -_dir
@@ -1180,13 +1208,52 @@ func _apply_movement(delta: float, busy: bool) -> void:
 		else:
 			_play("Run", 0.12, 1.3 * spd / maxf(fighter.move_speed, 1.0))
 
-## v0.8：按难度距离阈值与缺口挑选掉落光球（简单不抢球，无逐帧随机抖动）
+func _needs_pickup(kind: String) -> bool:
+	match kind:
+		"hp": return fighter.hp < fighter.max_hp * 0.58
+		"mp": return fighter.mp < 38.0
+		"ult": return fighter.ult < 95.0
+	return false
+
+func _pickup_in_range(p: StageProps.EnergyPickup) -> bool:
+	if not is_instance_valid(p) or p.is_queued_for_deletion() or not p.is_visible_in_tree() or not _needs_pickup(p.kind):
+		return false
+	var offset := p.global_position - fighter.global_position
+	return absf(offset.y) <= 2.0 and Vector2(offset.x, offset.z).length_squared() <= 14.0 * 14.0
+
+## 困难以上只缓存最近目标，空扫描也限频。两次扫描间仍检查目标是否已被抢走。
+func _seek_pickup() -> Node3D:
+	if _dist_flat < 4.0 or _clash_active():
+		return null
+	if _clock < _pickup_scan_at:
+		return _pickup_target if _pickup_in_range(_pickup_target) else null
+	_pickup_scan_at = _clock + 0.35
+	_pickup_target = null
+	if not (_needs_pickup("hp") or _needs_pickup("mp") or _needs_pickup("ult")):
+		return null
+	var arena := fighter.arena_ref if is_instance_valid(fighter.arena_ref) else fighter.get_parent()
+	if not is_instance_valid(arena) or not arena.is_inside_tree():
+		return null
+	var nearest := INF
+	for node in arena.get_tree().get_nodes_in_group("pickup"):
+		var orb := node as StageProps.EnergyPickup
+		if not _pickup_in_range(orb) or not arena.is_ancestor_of(orb):
+			continue
+		var d := fighter.global_position.distance_squared_to(orb.global_position)
+		if d < nearest:
+			nearest = d
+			_pickup_target = orb
+	return _pickup_target
+
+## 新手不抢球，标准保留原有的 8 米范围与资源阈值。
 func _find_needed_pickup() -> Node3D:
 	if difficulty <= 0 or not is_inside_tree():
 		return null
+	if difficulty >= 2:
+		return _seek_pickup()
 	var me: Vector3 = fighter.global_position
 	var best: Node3D = null
-	var best_d: float = 8.0 if difficulty == 1 else 10.5
+	var best_d: float = 8.0
 	for n in get_tree().get_nodes_in_group("pickup"):
 		var p: Node3D = n as Node3D
 		if p == null or not is_instance_valid(p):

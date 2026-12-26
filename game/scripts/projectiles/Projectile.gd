@@ -575,7 +575,7 @@ func _spawn_impact_rings(pos: Vector3) -> void:
 	StageProps.spawn_ring(parent, pos, Color(outer, 0.86), 0.68, 3.45, 0.28, Vector3(0.32, 0, -0.14), 0.0, end_tint)
 
 func _resolve_clashes() -> void:
-	if not is_inside_tree():
+	if is_queued_for_deletion() or not is_inside_tree():
 		return
 	if not is_instance_valid(owner_fighter) or get_tree().get_node_count_in_group("projectiles") < 2:
 		return
@@ -605,6 +605,8 @@ func _resolve_clashes() -> void:
 		if is_instance_valid(arena_ref) and arena_ref.has_method("spawn_fx_burst"):
 			arena_ref.spawn_fx_burst(contact, _primary, 8, 0.34, 0.22)
 			arena_ref.spawn_fx_burst(contact, second.lightened(0.25), 6, 0.24, 0.16)
+		if is_instance_valid(AudioManager):
+			AudioManager.play_projectile_clash()
 		if not other._heavy_bolt:
 			other.queue_free()
 		if not _heavy_bolt:

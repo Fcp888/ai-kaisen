@@ -620,7 +620,7 @@ func _open_history() -> void:
 	card.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
 	card.grow_horizontal = Control.GROW_DIRECTION_BOTH
 	card.grow_vertical = Control.GROW_DIRECTION_BOTH
-	card.custom_minimum_size.x = 960
+	card.custom_minimum_size = Vector2(960, 704)
 	var frame := _style_box(Color("#101420"), Color("#ac8549"), 1, 16)
 	frame.set_content_margin_all(18)
 	card.add_theme_stylebox_override("panel", frame)
@@ -631,7 +631,7 @@ func _open_history() -> void:
 	var muted := Color("#adb7ca")
 	var header := HBoxContainer.new()
 	body.add_child(header)
-	_guide_label(header, "历史战绩", 24, gold).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_guide_label(header, "历史战绩 · 生涯统计", 24, gold).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var close := _history_button(header, "关闭   Esc", 108, _close_history)
 	var summary := HBoxContainer.new()
 	summary.add_theme_constant_override("separation", 10)
@@ -652,9 +652,14 @@ func _open_history() -> void:
 		_guide_label(column, values[i], 23, gold).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 
 	var entries := HistoryStore.load_entries()
-	_guide_label(body, "最近对局    ·    本地保留 20 场，展示最近 10 场", 15, muted)
+	var filters := HBoxContainer.new()
+	filters.add_theme_constant_override("separation", 8)
+	body.add_child(filters)
+	var hint := _guide_label(filters, "", 15, muted)
+	hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size.y = 340
+	scroll.custom_minimum_size.y = 320
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.focus_mode = Control.FOCUS_NONE
 	body.add_child(scroll)
@@ -662,12 +667,45 @@ func _open_history() -> void:
 	rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	rows.add_theme_constant_override("separation", 6)
 	scroll.add_child(rows)
-	if entries.is_empty():
-		var empty := _guide_label(rows, "暂无战绩", 18, muted)
-		empty.custom_minimum_size.y = 320
-		empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	for i in mini(10, entries.size()):
-		_history_row(rows, entries[i])
+	for entry in entries:
+		_history_row(rows, entry)
+	var empty := _guide_label(rows, "暂无战绩", 18, muted)
+	empty.custom_minimum_size.y = 320
+	empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	var group := ButtonGroup.new()
+	var pills: Array[Button] = []
+	for caption in ["全部", "1v1", "2v2", "4人"]:
+		var pill := Button.new()
+		pill.text = caption
+		pill.custom_minimum_size = Vector2(62, 30)
+		pill.toggle_mode = true
+		pill.button_group = group
+		pill.add_theme_font_size_override("font_size", 14)
+		pill.add_theme_color_override("font_pressed_color", gold)
+		_style_button(pill, Color("#191d29"), Color("#443421"), Color("#59482f"), gold, 15)
+		pill.add_theme_stylebox_override("pressed", _style_box(Color("#504021"), gold, 2, 15))
+		pill.add_theme_stylebox_override("hover_pressed", pill.get_theme_stylebox("pressed"))
+		var focus := _style_box(Color.TRANSPARENT, gold, 1, 15)
+		pill.add_theme_stylebox_override("focus", focus)
+		filters.add_child(pill)
+		pills.append(pill)
+	var refresh := func(selected: BaseButton):
+		var mode := (selected as Button).text
+		var count := 0
+		for i in entries.size():
+			var tag := str(entries[i].format_label)
+			var matches := mode == "全部" or mode == tag or (mode == "4人" and tag == "4P")
+			rows.get_child(i).visible = matches and count < 10
+			if matches:
+				count += 1
+		empty.visible = count == 0
+		hint.text = "最近对局  ·  本地保留 20 场  ·  匹配 %d 场，展示 %d 场" % [count, mini(count, 10)]
+		scroll.scroll_vertical = 0
+		rows.create_tween().tween_property(rows, "modulate:a", 1.0, 0.12).from(0.65)
+	group.pressed.connect(refresh)
+	var initial := pills[0]
+	initial.set_pressed_no_signal(true)
+	refresh.call(initial)
 
 	var footer := HBoxContainer.new()
 	body.add_child(footer)
@@ -675,10 +713,16 @@ func _open_history() -> void:
 	notice.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var clear := _history_button(footer, "清空战绩", 112, _request_clear_history.bind(notice))
 	clear.disabled = stats.total == 0
-	for btn in [close, clear]:
-		var other := clear if btn == close and not clear.disabled else close
-		for direction in ["next", "previous", "neighbor_left", "neighbor_right", "neighbor_top", "neighbor_bottom"]:
-			btn.set("focus_" + direction, btn.get_path_to(other))
+	var controls: Array[Button] = [close]
+	controls.append_array(pills)
+	if not clear.disabled:
+		controls.append(clear)
+	for i in controls.size():
+		var btn := controls[i]
+		btn.focus_next = btn.get_path_to(controls[(i + 1) % controls.size()])
+		btn.focus_previous = btn.get_path_to(controls[i - 1])
+		btn.focus_neighbor_left = btn.focus_previous
+		btn.focus_neighbor_right = btn.focus_next
 	close.grab_focus()
 
 func _request_clear_history(notice: Label) -> void:
@@ -932,7 +976,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.9.8"
+	sub.text = "AI 咒术回战 · v0.10.0"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))

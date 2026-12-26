@@ -71,7 +71,7 @@ const CHARACTERS := {
 			"collapse_dmg": 115.0,
 			"effect_tag": "按量计费 · 动即扣血蓝",
 		},
-		"max_hp": 1075.0,
+		"max_hp": 1050.0,
 		"move_speed": 8.4,
 		"skills": {
 			"Q": {"name": "思维水弹", "cd": 2.4, "cost": 16, "ult": 14, "desc": "瞄准射出三连高速蓝水弹"},
@@ -100,7 +100,7 @@ const CHARACTERS := {
 			"collapse_dmg": 115.0,
 			"effect_tag": "合规审查 · 缓冷禁连发",
 		},
-		"max_hp": 1135.0,
+		"max_hp": 1110.0,
 		"move_speed": 8.2,
 		"skills": {
 			"Q": {"name": "书页裁刃", "cd": 2.2, "cost": 15, "ult": 14, "desc": "连续发射两道高速精准书页光刃"},
@@ -129,7 +129,7 @@ const CHARACTERS := {
 			"collapse_dmg": 125.0,
 			"effect_tag": "算力碾压 · 过载缓速",
 		},
-		"max_hp": 1180.0,
+		"max_hp": 1215.0,
 		"move_speed": 8.3,
 		"skills": {
 			"Q": {"name": "星白龙弹", "cd": 2.5, "cost": 16, "ult": 14, "desc": "瞄准射出高爆发追踪星白龙炎球"},
