@@ -352,14 +352,10 @@ void fragment() {
 	float metal = clamp(rings + spokes + star_edge, 0.0, 1.0) * 0.80 + 0.15;
 	float rough = mix(0.34, 0.62, n2) - clamp(rings + spokes, 0.0, 1.0) * 0.18;
 
-	// ---- 无量空处领域：地板切换为黑洞星空 ----
+	// ---- 领域展开期间：地板沉为干净墨曜石底面，突出上层国漫修仙大阵锐利线框 ----
 	if (u_domain > 0.001) {
-		float wave = 0.5 + 0.5 * sin(r * 1.4 - u_time * 5.5 + sin(ang * 6.0) * 2.0);
-		vec3 void_base = mix(vec3(0.012, 0.010, 0.035), vec3(0.07, 0.10, 0.30), wave * 0.45);
-		float grid_v = 1.0 - smoothstep(0.0, 0.07, abs(fract(r * 0.42 - u_time * 0.8) - 0.5));
-		vec3 void_em = vec3(0.42, 0.85, 1.0) * grid_v * 1.5
-					 + vec3(0.85, 0.45, 1.0) * edge * 2.0
-					 + vec3(0.55, 0.35, 1.0) * (star_edge + runes) * 1.4;
+		vec3 void_base = mix(vec3(0.014, 0.018, 0.032), vec3(0.030, 0.038, 0.062), n1 * 0.55);
+		vec3 void_em = edge_col * edge * 0.30;
 		albedo = mix(albedo, void_base, u_domain);
 		emission = mix(emission, void_em, u_domain);
 	}
@@ -938,27 +934,34 @@ func _build_ambient_dust() -> void:
 # ============================================================
 # 对外契约：无量空处领域过渡（日光/雾气/地板/天空 → 黑洞星空）
 # ============================================================
-func set_domain_blend(blend: float) -> void:
+func set_domain_blend(blend: float, accent_color: Color = Color(0.32, 0.78, 1.0), ink_color: Color = Color(0.02, 0.03, 0.08)) -> void:
 	var b: float = clampf(blend, 0.0, 1.0)
 	if floor_mat:
 		floor_mat.set_shader_parameter("u_domain", b)
 	if sky_mat:
 		sky_mat.set_shader_parameter("u_domain", b)
 	if sun_light:
-		sun_light.light_energy = lerpf(1.45, 0.12, b)
-		var sc: Color = WARM_SUN.lerp(VOID_SUN, b)
-		sun_light.light_color = sc
+		sun_light.light_energy = lerpf(1.45, 0.42, b)
+		sun_light.light_specular = lerpf(1.0, 0.06, b)
+		sun_light.light_color = WARM_SUN.lerp(VOID_SUN.lerp(Color.WHITE, 0.65), b)
 	if rim_light:
-		rim_light.light_energy = lerpf(0.92, 0.40, b)
+		rim_light.light_energy = lerpf(0.92, 0.85, b)
+		rim_light.light_specular = lerpf(1.0, 0.045, b)
+		var rim_tint := Color(0.80, 0.90, 1.0).lerp(accent_color, 0.30)
+		rim_light.light_color = Color(0.46, 0.74, 1.0).lerp(rim_tint, b)
 	if fill_light:
-		fill_light.light_energy = lerpf(0.42, 0.08, b)
+		fill_light.light_energy = lerpf(0.42, 0.22, b)
 	if world_env and world_env.environment:
 		var env: Environment = world_env.environment
-		env.ambient_light_energy = lerpf(0.50, 0.20, b)
-		var fc: Color = DAY_FOG.lerp(VOID_FOG, b)
-		env.fog_light_color = fc
-		env.fog_density = lerpf(0.0036, 0.0085, b)
-		env.glow_strength = lerpf(0.80, 1.10, b)
+		# 天空变暗时补回中性环境色，防止角色暗部和地面融在一起。
+		env.ambient_light_sky_contribution = lerpf(1.0, 0.12, b)
+		env.ambient_light_color = Color.BLACK.lerp(Color(0.84, 0.88, 1.0), b)
+		env.ambient_light_energy = lerpf(0.50, 0.26, b)
+		env.fog_light_color = DAY_FOG.lerp(VOID_FOG.lerp(ink_color, 0.80), b)
+		env.fog_density = lerpf(0.0036, 0.0048, b)
+		env.glow_intensity = lerpf(0.48, 0.16, b)
+		env.glow_strength = lerpf(0.80, 0.32, b)
+		env.glow_bloom = lerpf(0.05, 0.0, b)
 
 
 func _process(delta: float) -> void:

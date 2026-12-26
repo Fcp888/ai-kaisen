@@ -1,10 +1,97 @@
 extends CanvasLayer
 class_name HUD
 ## 动漫格斗风 HUD（专业打磨版）：双血条（延迟残影掉血）/蓝条/大招能量/双手人体工学键位徽章/
-## 技能CD/准星/连击/状态警示/局域网Ping/结算弹窗/全屏氛围暗角（封禁·算力过载·大招闪光）
+## 技能CD/准星/连击/状态警示/局域网Ping/结算弹窗/领域对顶拉锯条/领域状态徽章/低光污染全屏氛围暗角
 
 signal rematch_pressed()
 signal menu_pressed()
+
+class DomainClashBar:
+	extends Control
+
+	var balance_value: float = 0.0
+	var left_color: Color = Color(0.14, 0.56, 1.0)
+	var right_color: Color = Color(0.28, 0.84, 1.0)
+	var title_label: Label = null
+	var left_label: Label = null
+	var right_label: Label = null
+
+	func _init() -> void:
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+		left_label = Label.new()
+		left_label.set_anchors_preset(Control.PRESET_TOP_LEFT)
+		left_label.offset_left = 10.0; left_label.offset_right = 196.0
+		left_label.offset_top = 1.0; left_label.offset_bottom = 20.0
+		left_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		left_label.add_theme_font_size_override("font_size", 13)
+		left_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.95))
+		left_label.add_theme_constant_override("outline_size", 3)
+		add_child(left_label)
+
+		right_label = Label.new()
+		right_label.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+		right_label.offset_left = -196.0; right_label.offset_right = -10.0
+		right_label.offset_top = 1.0; right_label.offset_bottom = 20.0
+		right_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		right_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		right_label.add_theme_font_size_override("font_size", 13)
+		right_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.95))
+		right_label.add_theme_constant_override("outline_size", 3)
+		add_child(right_label)
+
+		title_label = Label.new()
+		title_label.set_anchors_preset(Control.PRESET_CENTER_TOP)
+		title_label.offset_left = -150.0; title_label.offset_right = 150.0
+		title_label.offset_top = 0.0; title_label.offset_bottom = 20.0
+		title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		title_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		title_label.add_theme_font_size_override("font_size", 14)
+		title_label.add_theme_color_override("font_color", Color(1.0, 0.88, 0.56))
+		title_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.95))
+		title_label.add_theme_constant_override("outline_size", 3)
+		add_child(title_label)
+
+	func set_state(p1_txt: String, p2_txt: String, p1_col: Color, p2_col: Color, new_balance: float, time_left: float) -> void:
+		balance_value = clampf(new_balance, -1.0, 1.0)
+		left_color = p1_col
+		right_color = p2_col
+		left_label.text = p1_txt
+		right_label.text = p2_txt
+		left_label.add_theme_color_override("font_color", left_color.lightened(0.32))
+		right_label.add_theme_color_override("font_color", right_color.lightened(0.32))
+		title_label.text = "「阵法对顶 · %.1fs」" % maxf(time_left, 0.0)
+		queue_redraw()
+
+	func _draw() -> void:
+		var w: float = size.x
+		var h: float = size.y
+		if w <= 2.0 or h <= 2.0:
+			return
+
+		# 暗墨底 + 细金框，纯色硬边填充，无阴影与 Glow
+		var gold_frame := Color(0.88, 0.73, 0.34, 0.96)
+		draw_rect(Rect2(0.0, 0.0, w, h), Color(0.022, 0.030, 0.052, 0.95), true)
+		draw_rect(Rect2(0.5, 0.5, w - 1.0, h - 1.0), gold_frame, false, 1.0, false)
+
+		var track := Rect2(10.0, 23.0, w - 20.0, h - 28.0)
+		draw_rect(track.grow(1.0), Color(0.55, 0.44, 0.20, 0.95), true)
+		draw_rect(track, Color(0.04, 0.05, 0.08, 1.0), true)
+
+		# balance=+1 时 P1 满条；balance=-1 时 P2 满条；0 为五五开
+		var p1_ratio: float = (balance_value + 1.0) * 0.5
+		var p1_w: float = track.size.x * p1_ratio
+		if p1_w > 0.0:
+			draw_rect(Rect2(track.position.x, track.position.y, p1_w, track.size.y), left_color, true)
+		if track.size.x - p1_w > 0.0:
+			draw_rect(Rect2(track.position.x + p1_w, track.position.y, track.size.x - p1_w, track.size.y), right_color, true)
+
+		# 50% 中线刻度（暗金细线）与锋利的白色对撞刻线指针
+		var mid_x: float = track.position.x + track.size.x * 0.5
+		draw_line(Vector2(mid_x, track.position.y), Vector2(mid_x, track.end.y), Color(1.0, 0.88, 0.55, 0.35), 1.0, false)
+		var px: float = track.position.x + p1_w
+		draw_line(Vector2(px, track.position.y - 3.0), Vector2(px, track.end.y + 1.0), Color(0.0, 0.0, 0.0, 0.95), 5.0, false)
+		draw_line(Vector2(px, track.position.y - 3.0), Vector2(px, track.end.y + 1.0), Color(1.0, 1.0, 1.0, 1.0), 2.0, false)
 
 var p1: FighterController = null
 var p2: FighterController = null
@@ -32,6 +119,11 @@ var hint_line1: Label = null
 var hint_line2: Label = null
 var keybind_panel: KeybindPanel = null
 
+# 领域对顶拉锯条与当前生效领域徽章
+var domain_clash_bar: DomainClashBar = null
+var p1_domain_badge: PanelContainer = null
+var p2_domain_badge: PanelContainer = null
+
 # 延迟残影血条状态
 var p1_ghost_val: float = -1.0
 var p2_ghost_val: float = -1.0
@@ -44,7 +136,7 @@ const SLOT_ACTIONS := {"Q": "skill_q", "E": "skill_e", "R": "skill_r", "F": "ski
 # 全屏氛围暗角叠加层
 var fx_rect: ColorRect = null
 var fx_mat: ShaderMaterial = null
-var fx_mode: int = 0            # 0=无 1=封禁猩红警戒 2=算力过载青紫脉冲+扫描线 3=大招速度线闪烁
+var fx_mode: int = 0            # 0=无 1=封禁 2=算力过载 3=大招闪光 4=按量计费 5=合规审查
 var fx_intensity: float = 0.0
 var fx_time: float = 0.0
 var fx_flash_left: float = 0.0  # ult_flash 0.2s 自动衰减
@@ -99,6 +191,31 @@ func _stack_hp_bar(ghost: ProgressBar, main: ProgressBar) -> Control:
 	wrap.add_child(main)
 	return wrap
 
+func _make_domain_badge() -> PanelContainer:
+	var badge := PanelContainer.new()
+	badge.visible = false
+	badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	badge.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	var st := StyleBoxFlat.new()
+	st.bg_color = Color(0.04, 0.06, 0.10, 0.92)
+	st.border_color = Color(0.88, 0.73, 0.34, 0.95)
+	st.set_border_width_all(1)
+	st.set_corner_radius_all(3)
+	st.content_margin_left = 8
+	st.content_margin_right = 8
+	st.content_margin_top = 1
+	st.content_margin_bottom = 1
+	badge.add_theme_stylebox_override("panel", st)
+	var lb := Label.new()
+	lb.name = "DomainText"
+	lb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	lb.add_theme_font_size_override("font_size", 13)
+	lb.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
+	lb.add_theme_constant_override("outline_size", 3)
+	badge.add_child(lb)
+	return badge
+
 func _build_ui() -> void:
 	var root := Control.new()
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -115,10 +232,19 @@ func _build_ui() -> void:
 	# P1 信息（主血条立即缩短 + 暖黄残影延迟追上）
 	var left_box := VBoxContainer.new()
 	left_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var p1_name_row := HBoxContainer.new()
+	p1_name_row.add_theme_constant_override("separation", 10)
 	p1_name = Label.new()
 	p1_name.add_theme_font_size_override("font_size", 22)
 	p1_name.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
-	left_box.add_child(p1_name)
+	p1_name_row.add_child(p1_name)
+	p1_domain_badge = _make_domain_badge()
+	p1_name_row.add_child(p1_domain_badge)
+	var p1_name_spacer := Control.new()
+	p1_name_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	p1_name_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	p1_name_row.add_child(p1_name_spacer)
+	left_box.add_child(p1_name_row)
 	p1_hp_ghost = _make_ghost_bar(Color(1.0, 0.82, 0.35, 0.85))
 	p1_hp = _make_bar(Color(0.08, 0.1, 0.16, 0.55), Color(0.22, 0.82, 1.0), Vector2(0, 26))
 	left_box.add_child(_stack_hp_bar(p1_hp_ghost, p1_hp))
@@ -134,6 +260,7 @@ func _build_ui() -> void:
 	# 中央计时徽章（金边深色徽章：计时 + 角斗场状态/局域网 Ping，在任何特效下都清晰！）
 	var mid_panel := PanelContainer.new()
 	mid_panel.custom_minimum_size = Vector2(156, 66)
+	mid_panel.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
 	var mp_st := StyleBoxFlat.new()
 	mp_st.bg_color = Color(0.04, 0.06, 0.12, 0.86)
 	mp_st.border_color = Color(1.0, 0.84, 0.35, 0.65)
@@ -161,11 +288,20 @@ func _build_ui() -> void:
 	# P2 信息（主血条立即缩短 + 白红残影延迟追上）
 	var right_box := VBoxContainer.new()
 	right_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var p2_name_row := HBoxContainer.new()
+	p2_name_row.add_theme_constant_override("separation", 10)
+	var p2_name_spacer := Control.new()
+	p2_name_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	p2_name_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	p2_name_row.add_child(p2_name_spacer)
+	p2_domain_badge = _make_domain_badge()
+	p2_name_row.add_child(p2_domain_badge)
 	p2_name = Label.new()
 	p2_name.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	p2_name.add_theme_font_size_override("font_size", 22)
 	p2_name.add_theme_color_override("font_color", Color(1.0, 0.94, 0.94))
-	right_box.add_child(p2_name)
+	p2_name_row.add_child(p2_name)
+	right_box.add_child(p2_name_row)
 	p2_hp_ghost = _make_ghost_bar(Color(1.0, 0.60, 0.50, 0.85))
 	p2_hp_ghost.fill_mode = ProgressBar.FILL_END_TO_BEGIN
 	p2_hp = _make_bar(Color(0.08, 0.1, 0.16, 0.55), Color(1.0, 0.34, 0.38), Vector2(0, 26))
@@ -175,6 +311,14 @@ func _build_ui() -> void:
 	p2_ult.fill_mode = ProgressBar.FILL_END_TO_BEGIN
 	right_box.add_child(p2_ult)
 	top.add_child(right_box)
+
+	# 阵法对顶拉锯条：居中偏上，计时器正下方（top: 98..140px）
+	domain_clash_bar = DomainClashBar.new()
+	domain_clash_bar.set_anchors_preset(Control.PRESET_CENTER_TOP)
+	domain_clash_bar.offset_left = -320.0; domain_clash_bar.offset_right = 320.0
+	domain_clash_bar.offset_top = 98.0; domain_clash_bar.offset_bottom = 140.0
+	domain_clash_bar.visible = false
+	root.add_child(domain_clash_bar)
 
 	# 连击计数器
 	combo_label = Label.new()
@@ -329,7 +473,7 @@ func _build_ui() -> void:
 	rv.add_child(result_title); rv.add_child(result_sub); rv.add_child(btn_row)
 	result_panel.add_child(rv)
 
-	# 全屏氛围暗角叠加层（封禁猩红警戒 / 算力过载青紫脉冲扫描线 / 大招速度线闪烁）
+	# 全屏氛围暗角叠加层（低光污染：封禁 / 算力过载 / 大招闪光 / 按量计费 / 合规审查）
 	var fx_sh := Shader.new()
 	fx_sh.code = """
 shader_type canvas_item;
@@ -342,30 +486,50 @@ float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.545312
 void fragment() {
 	vec2 c = UV - 0.5;
 	float vig = smoothstep(0.30, 0.82, length(c * vec2(1.28, 1.0)));
+	vec2 edge_d2 = min(UV, vec2(1.0) - UV);
+	float edge_d = min(edge_d2.x, edge_d2.y);
 	vec3 col = vec3(0.0);
 	float a = 0.0;
 	if (u_mode == 1) {
-		// 封禁：四周淡淡猩红警戒边闪烁
-		float pulse = 0.6 + 0.4 * sin(u_time * 9.0);
+		// 封禁：克制的猩红警戒边闪烁
+		float pulse = 0.65 + 0.35 * sin(u_time * 8.0);
 		col = vec3(1.0, 0.08, 0.12);
-		a = vig * 0.55 * pulse * u_intensity;
+		a = vig * 0.34 * pulse * u_intensity;
 	} else if (u_mode == 2) {
-		// 算力过载：青紫脉冲色边 + 轻微扫描线
-		float pulse = 0.6 + 0.4 * sin(u_time * 6.0);
-		vec3 edge = mix(vec3(0.20, 0.85, 1.0), vec3(0.75, 0.35, 1.0), 0.5 + 0.5 * sin(u_time * 3.0));
+		// 算力过载：低亮度青紫边缘脉冲 + 极轻扫描线，不白屏不糊眼
+		float pulse = 0.65 + 0.35 * sin(u_time * 5.5);
+		vec3 edge = mix(vec3(0.20, 0.85, 1.0), vec3(0.75, 0.35, 1.0), 0.5 + 0.5 * sin(u_time * 2.5));
 		float scan = 0.5 + 0.5 * sin(UV.y * 420.0 + u_time * 14.0);
 		col = edge;
-		a = (vig * 0.50 * pulse + scan * 0.045 * vig) * u_intensity;
+		a = (vig * 0.28 * pulse + scan * 0.010 * vig) * u_intensity;
 	} else if (u_mode == 3) {
-		// 大招释放瞬间：柔和边缘速度线闪烁
+		// 大招释放瞬间：最大 alpha 限制为 0.28，保留大阵线条锐度
 		float ang = atan(c.y, c.x);
 		float seg = floor((ang / 6.28318 + 0.5) * 40.0);
 		float rnd = hash(vec2(seg, 1.0));
 		float lines = step(0.45, rnd) * pow(max(0.0, sin(ang * 40.0)), 3.0);
 		col = vec3(1.0, 0.96, 0.82);
-		a = vig * lines * 0.5 * u_intensity;
+		a = vig * lines * 0.28 * u_intensity;
+	} else if (u_mode == 4) {
+		// 按量计费：深青与暗金双层锐利细框脉动
+		float outer_line = 1.0 - smoothstep(0.0010, 0.0024, abs(edge_d - 0.007));
+		float inner_line = 1.0 - smoothstep(0.0008, 0.0018, abs(edge_d - 0.018));
+		float pulse = 0.65 + 0.35 * sin(u_time * 5.5);
+		vec3 gold = vec3(0.88, 0.72, 0.30);
+		vec3 teal = vec3(0.10, 0.76, 0.70);
+		col = mix(gold, teal, inner_line);
+		a = (outer_line * 0.50 + inner_line * 0.40 + vig * 0.055) * pulse * u_intensity;
+	} else if (u_mode == 5) {
+		// 合规审查：暗红与暗金双层锐利细框脉动
+		float outer_line = 1.0 - smoothstep(0.0010, 0.0024, abs(edge_d - 0.007));
+		float inner_line = 1.0 - smoothstep(0.0008, 0.0018, abs(edge_d - 0.018));
+		float pulse = 0.65 + 0.35 * sin(u_time * 6.5);
+		vec3 gold = vec3(0.86, 0.68, 0.28);
+		vec3 crimson = vec3(0.84, 0.12, 0.18);
+		col = mix(gold, crimson, inner_line);
+		a = (outer_line * 0.52 + inner_line * 0.42 + vig * 0.06) * pulse * u_intensity;
 	}
-	COLOR = vec4(col, a);
+	COLOR = vec4(col, clamp(a, 0.0, 0.56));
 }
 """
 	fx_mat = ShaderMaterial.new()
@@ -385,6 +549,10 @@ func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 	var c2 := GameState.get_char(p2.char_id)
 	p1_name.text = c1["name"]
 	p2_name.text = c2["name"]
+	set_domain_badge(0, "", Color.WHITE)
+	set_domain_badge(1, "", Color.WHITE)
+	if domain_clash_bar:
+		domain_clash_bar.visible = false
 	var me := p1 if p1.is_local_player else p2
 	me.combo_changed.connect(func(c): combo_label.text = ("%d COMBO!" % c) if c >= 2 else "")
 	_refresh_keybind_labels()
@@ -405,7 +573,7 @@ func _refresh_keybind_labels() -> void:
 			KeybindManager.format_action_compact("lock_toggle", 1),
 		]
 	if hint_line2:
-		hint_line2.text = "普攻 [%s] · 技能1 [%s] · 技能2 [%s] · 技能3(原U) [%s] · 大招 [%s]（点右下「键位设置」随时自定义）" % [
+		hint_line2.text = "普攻 [%s] · 技能1 [%s] · 技能2 [%s] · 技能3 [%s] · 大招[领域] [%s] · 右下改键" % [
 			KeybindManager.format_action_compact("attack", 3),
 			KeybindManager.format_action_compact("skill_q", 3),
 			KeybindManager.format_action_compact("skill_e", 3),
@@ -516,10 +684,39 @@ func show_result(title: String, sub: String) -> void:
 	result_sub.text = sub
 	result_panel.visible = true
 
-## 全屏氛围暗角（供主场景调用）：
+## 阵法对顶拉锯条：
+##   active=false 时隐藏；balance 范围 -1.0..+1.0（+1 为 P1 拉满，-1 为 P2 拉满，0 五五开）
+func update_domain_clash(active: bool, p1_name_txt: String, p2_name_txt: String, p1_col: Color, p2_col: Color, balance: float, time_left: float) -> void:
+	if domain_clash_bar == null:
+		return
+	domain_clash_bar.visible = active
+	if active:
+		domain_clash_bar.set_state(p1_name_txt, p2_name_txt, p1_col, p2_col, balance, time_left)
+
+## 当前生效领域状态徽章：slot=0 为 P1，slot=1 为 P2；text 为空字符串时隐藏
+func set_domain_badge(slot: int, text: String, col: Color) -> void:
+	var badge: PanelContainer = p1_domain_badge if slot == 0 else p2_domain_badge
+	if badge == null or slot < 0 or slot > 1:
+		return
+	if text.is_empty():
+		badge.visible = false
+		return
+	var st: StyleBoxFlat = badge.get_theme_stylebox("panel") as StyleBoxFlat
+	if st != null:
+		st.bg_color = Color(col.r * 0.16, col.g * 0.16, col.b * 0.16, 0.94)
+		st.border_color = Color(col.r, col.g, col.b, 0.95)
+	var lb := badge.get_node_or_null("DomainText") as Label
+	if lb != null:
+		lb.text = text
+		lb.add_theme_color_override("font_color", col.lightened(0.45))
+	badge.visible = true
+
+## 全屏氛围暗角（供主场景调用，均为低光污染边缘效果）：
 ##   "ban"       被封禁沉默时屏幕四周淡淡猩红警戒边闪烁
-##   "overload"  算力碾压信息过载时四周青紫脉冲色边 + 轻微扫描线
-##   "ult_flash" 大招释放瞬间 0.2s 柔和边缘速度线闪烁（自动衰减）
+##   "overload"  算力碾压信息过载时低亮度青紫边缘脉冲 + 极轻扫描线
+##   "ult_flash" 大招释放瞬间 0.2s 边缘速度线闪烁（最大 alpha 0.28，自动衰减）
+##   "billing"   按量计费：深青金双层细框边缘脉动
+##   "audit"     合规审查：暗红金双层细框边缘脉动
 ##   "none"      关闭
 func set_screen_fx(fx_type: String, intensity: float = 1.0) -> void:
 	match fx_type:
@@ -533,6 +730,12 @@ func set_screen_fx(fx_type: String, intensity: float = 1.0) -> void:
 			fx_mode = 3
 			fx_intensity = clampf(intensity, 0.0, 1.0)
 			fx_flash_left = 0.2
+		"billing":
+			fx_mode = 4
+			fx_intensity = clampf(intensity, 0.0, 1.0)
+		"audit":
+			fx_mode = 5
+			fx_intensity = clampf(intensity, 0.0, 1.0)
 		_:
 			fx_mode = 0
 			fx_intensity = 0.0

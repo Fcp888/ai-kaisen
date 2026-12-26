@@ -250,7 +250,7 @@ func _build_ui() -> void:
 	vb.add_child(title)
 
 	var sub := Label.new()
-	sub.text = "1:30 大圆形决斗场 · 巨型蓝鲸 / 3D封禁 / 算力碾压领域 / 紫星风暴 · 原生局域网联机"
+	sub.text = "1:30 大圆形决斗场 · 全员国漫修仙大阵 · 阵法对顶 · 原生局域网联机"
 	sub.add_theme_font_size_override("font_size", 14)
 	sub.add_theme_color_override("font_color", Color(0.55, 0.85, 1.0))
 	vb.add_child(sub)

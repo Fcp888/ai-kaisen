@@ -28,7 +28,9 @@ var cam_current_pos: Vector3 = Vector3(0, 5.5, 11.5)
 var cam_current_look: Vector3 = Vector3(0, 1.4, 0)
 var cam_user_yaw: float = 0.0
 var cam_user_pitch: float = -0.22
-var mouse_captured: bool = false
+var clash_tick_timer: float = 0.0
+var gemini_node_timer: float = 0.0
+var claude_pulse_timer: float = 0.0
 
 func _ready() -> void:
 	Projectile.preload_props()
@@ -143,15 +145,20 @@ func _process(delta: float) -> void:
 	_update_camera(delta)
 	_update_fx(delta)
 	_update_rain(delta)
+	_update_domain_gameplay(delta)
 
-	# 全屏氛围状态暗角反馈（封禁红边 / 算力过载青紫扫描边）
+	# 全屏氛围状态暗角反馈（克制不糊眼，保证阵法线条锐利可读）
 	if hud and hud.has_method("set_screen_fx"):
 		var me := get_local_fighter()
 		if me != null and is_instance_valid(me):
 			if me.silence_timer > 0.0:
-				hud.set_screen_fx("ban", clampf(me.silence_timer * 0.5, 0.25, 0.9))
+				hud.set_screen_fx("ban", clampf(me.silence_timer * 0.45, 0.20, 0.72))
 			elif me.overload_timer > 0.0:
-				hud.set_screen_fx("overload", 0.78)
+				hud.set_screen_fx("overload", 0.55)
+			elif me.domain_debuff_id == "whale":
+				hud.set_screen_fx("billing", 0.65)
+			elif me.domain_debuff_id == "claude":
+				hud.set_screen_fx("audit", 0.65)
 			else:
 				hud.set_screen_fx("none", 0.0)
 
@@ -169,7 +176,10 @@ func _update_camera(delta: float) -> void:
 	var desired_pos := Vector3.ZERO
 	var desired_look := me.global_position + Vector3(0, 1.4, 0)
 
-	if foe != null and is_instance_valid(foe) and me.lock_on:
+	var soft_locked: bool = me.lock_on
+	if me.has_method("is_soft_locked"):
+		soft_locked = bool(me.call("is_soft_locked"))
+	if foe != null and is_instance_valid(foe) and soft_locked:
 		var to_foe := foe.global_position - me.global_position
 		var dist := maxf(to_foe.length(), 1.0)
 		var back := Vector3(-to_foe.x, 0, -to_foe.z).normalized()
@@ -217,32 +227,198 @@ func spawn_projectile(params: Dictionary) -> Projectile:
 	p.setup(params)
 	return p
 
+func is_domain_active() -> bool:
+	return domain_overlay != null and domain_overlay.is_active
+
+func is_clash_active() -> bool:
+	return domain_overlay != null and domain_overlay.clash_active
+
+func get_domain_owner() -> Node:
+	if domain_overlay != null and domain_overlay.is_active:
+		return domain_overlay.owner_fighter
+	return null
+
 func activate_domain(caster: FighterController, center: Vector3) -> void:
-	domain_overlay.activate(caster, center, 5.5)
-	hud.show_banner("领域展开 · 算力碾压！", Color(0.50, 0.90, 1.0), 1.8)
-	add_screen_shake(0.58)
-	trigger_fov_punch(10.0)
+	var cid := caster.char_id
+	var d_info := GameState.get_domain(cid)
+	var d_col: Color = d_info.get("primary", Color(0.35, 0.85, 1.0))
+
+	# 若对方已经展开单人领域 → 触发「阵法对顶 / 双领域对抗」！
+	if domain_overlay.is_active and not domain_overlay.clash_active and domain_overlay.owner_fighter != null and is_instance_valid(domain_overlay.owner_fighter) and domain_overlay.owner_fighter != caster:
+		domain_overlay.start_clash(domain_overlay.owner_fighter, caster, 5.0)
+		clash_tick_timer = 0.0
+		hud.show_banner("阵法对顶 · 双领域展开！", Color(1.0, 0.90, 0.45), 1.6)
+		add_screen_shake(0.55)
+		trigger_fov_punch(8.0)
+		if hud.has_method("set_screen_fx"):
+			hud.set_screen_fx("ult_flash", 0.55)
+		spawn_shockwave(Vector3(0, 0.25, 0), Color(1.0, 0.92, 0.65), 24.0)
+		return
+
+	# 若已在对顶状态，忽略重复触发
+	if domain_overlay.clash_active:
+		return
+
+	domain_overlay.activate(caster, center, float(d_info.get("duration", 6.0)), cid)
+	gemini_node_timer = 0.0
+	claude_pulse_timer = 0.0
+	hud.show_banner(str(d_info.get("title", "领域展开！")), d_col, 1.6)
+	add_screen_shake(0.45)
+	trigger_fov_punch(7.5)
 	if hud.has_method("set_screen_fx"):
-		hud.set_screen_fx("ult_flash", 0.85)
-	spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.55, 0.92, 1.0), 22.0)
+		hud.set_screen_fx("ult_flash", 0.48)
+	spawn_shockwave(center + Vector3(0, 0.22, 0), d_col, 22.0)
 
-func apply_domain_tick(caster: Node, dmg: float, overload_dur: float) -> void:
+func report_clash_damage(attacker: Node, dmg: float) -> void:
+	if domain_overlay == null or not domain_overlay.clash_active or attacker == null or dmg <= 0.0:
+		return
+	var push := dmg / 160.0
+	if attacker == domain_overlay.owner_fighter:
+		domain_overlay.add_clash_pressure(push)
+	elif attacker == domain_overlay.challenger_fighter:
+		domain_overlay.add_clash_pressure(-push)
+
+func _update_domain_gameplay(delta: float) -> void:
+	# 重置双方领域 buff/debuff 标签
+	for f in get_fighters():
+		if f != null and is_instance_valid(f):
+			f.domain_buff_id = ""
+			f.domain_debuff_id = ""
+
+	if domain_overlay == null or not domain_overlay.is_active:
+		if hud and hud.has_method("update_domain_clash"):
+			hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
+		if hud and hud.has_method("set_domain_badge"):
+			hud.set_domain_badge(0, "", Color.WHITE)
+			hud.set_domain_badge(1, "", Color.WHITE)
+		return
+
+	var owner_f: FighterController = domain_overlay.owner_fighter as FighterController
+	var chal_f: FighterController = domain_overlay.challenger_fighter as FighterController
+
+	if domain_overlay.clash_active and owner_f != null and is_instance_valid(owner_f) and chal_f != null and is_instance_valid(chal_f):
+		var d1 := GameState.get_domain(owner_f.char_id)
+		var d2 := GameState.get_domain(chal_f.char_id)
+		# 对峙期间双方各自获得本阵增益，交锋压制分界线！
+		owner_f.domain_buff_id = owner_f.char_id
+		chal_f.domain_buff_id = chal_f.char_id
+		if hud and hud.has_method("update_domain_clash"):
+			hud.update_domain_clash(
+				true,
+				str(d1.get("name", "")),
+				str(d2.get("name", "")),
+				d1.get("primary", Color.CYAN),
+				d2.get("primary", Color.RED),
+				domain_overlay.clash_balance,
+				maxf(0.0, domain_overlay.clash_duration_left)
+			)
+		if hud and hud.has_method("set_domain_badge"):
+			hud.set_domain_badge(owner_f.fighter_slot, "【%s】" % str(d1.get("name", "")), d1.get("primary", Color.CYAN))
+			hud.set_domain_badge(chal_f.fighter_slot, "【%s】" % str(d2.get("name", "")), d2.get("primary", Color.RED))
+		clash_tick_timer += delta
+		if clash_tick_timer >= 0.35:
+			clash_tick_timer = 0.0
+			var split_x := lerpf(-20.0, 20.0, clampf(domain_overlay.clash_balance * 0.5 + 0.5, 0.0, 1.0))
+			spawn_fx_burst(Vector3(split_x, 0.8, randf_range(-8.0, 8.0)), Color(1.0, 0.92, 0.62), 4, 0.16, 0.25)
+		return
+
+	# 单人领域：施加己方 buff 与敌方 debuff
+	if hud and hud.has_method("update_domain_clash"):
+		hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
+	if owner_f != null and is_instance_valid(owner_f):
+		var cid := domain_overlay.active_char_id if domain_overlay.active_char_id != "" else owner_f.char_id
+		var dinfo := GameState.get_domain(cid)
+		owner_f.domain_buff_id = cid
+		var enemy: FighterController = owner_f.opponent
+		if enemy != null and is_instance_valid(enemy) and not enemy.is_dead:
+			enemy.domain_debuff_id = cid
+		if hud and hud.has_method("set_domain_badge"):
+			var p_col: Color = dinfo.get("primary", Color.CYAN)
+			hud.set_domain_badge(owner_f.fighter_slot, "【%s】阵主" % str(dinfo.get("name", "")), p_col)
+			if enemy != null and is_instance_valid(enemy):
+				hud.set_domain_badge(enemy.fighter_slot, str(dinfo.get("effect_tag", "")), dinfo.get("secondary", Color.WHITE))
+
+		# Gemini 阵法：周期从星图节点降下细锐紫星精准打击对手
+		if cid == "gemini" and enemy != null and is_instance_valid(enemy) and not enemy.is_dead:
+			gemini_node_timer += delta
+			if gemini_node_timer >= 0.85:
+				gemini_node_timer = 0.0
+				spawn_star_rain(owner_f, enemy.global_position, 2, 24.0)
+		# Claude 阵法：周期合规脉冲击退+短暂封技 0.45s
+		elif cid == "claude" and enemy != null and is_instance_valid(enemy) and not enemy.is_dead:
+			claude_pulse_timer += delta
+			if claude_pulse_timer >= 1.8:
+				claude_pulse_timer = 0.0
+				enemy.take_hit(22.0, Vector3(0, 1.0, 0), false, owner_f, 0.45)
+				spawn_shockwave(enemy.global_position + Vector3(0, 0.15, 0), Color(0.92, 0.18, 0.24), 4.2)
+
+func apply_domain_tick(caster: Node, char_id: String = "") -> void:
+	if caster == null or not is_instance_valid(caster):
+		return
+	var cid := char_id if char_id != "" else str(caster.get("char_id"))
+	var dinfo := GameState.get_domain(cid)
+	var pcol: Color = dinfo.get("primary", Color(0.45, 0.88, 1.0))
 	for f in get_fighters():
 		if f == caster or f == null or not is_instance_valid(f) or f.is_dead:
 			continue
-		f.apply_overload(overload_dur)
-		f.take_hit(dmg, Vector3(0, 0.5, 0), false, caster, 0.0)
-		spawn_fx_burst(f.global_position + Vector3(0, 1.2, 0), Color(0.48, 0.88, 1.0), 6, 0.32, 0.4)
+		match cid:
+			"chatgpt":
+				f.apply_overload(0.60)
+				f.take_hit(28.0, Vector3(0, 0.4, 0), false, caster, 0.0)
+				spawn_fx_burst(f.global_position + Vector3(0, 1.2, 0), pcol, 4, 0.18, 0.3)
+			"whale":
+				# 按量计费：除了行动扣费外，每周期稳定计收底费
+				if f.has_method("take_domain_drain"):
+					f.take_domain_drain(14.0, 6.0)
+				else:
+					f.take_hit(14.0, Vector3.ZERO, false, caster, 0.0)
+			"claude":
+				f.take_hit(12.0, Vector3.ZERO, false, caster, 0.0)
+			"gemini":
+				pass  # Gemini 主要靠星阵周期落星精准轰炸
 
-func apply_domain_collapse(caster: Node, dmg: float) -> void:
-	hud.show_banner("白洞坍缩！", Color(1.0, 1.0, 1.0), 0.9)
-	add_screen_shake(0.85)
-	spawn_shockwave(domain_overlay.center_pos + Vector3(0, 0.4, 0), Color(0.90, 0.96, 1.0), 25.0)
+func apply_domain_collapse(caster: Node, char_id: String = "") -> void:
+	if caster == null or not is_instance_valid(caster):
+		return
+	var cid := char_id if char_id != "" else str(caster.get("char_id"))
+	var dinfo := GameState.get_domain(cid)
+	var collapse_dmg: float = float(dinfo.get("collapse_dmg", 115.0))
+	var title_txt := "白洞坍缩！" if cid == "chatgpt" else ("账单结算！" if cid == "whale" else ("终审封禁！" if cid == "claude" else "星穹归寂！"))
+	hud.show_banner(title_txt, dinfo.get("secondary", Color.WHITE), 1.0)
+	add_screen_shake(0.62)
+	spawn_shockwave(domain_overlay.center_pos + Vector3(0, 0.3, 0), dinfo.get("primary", Color.CYAN), 24.0)
 	for f in get_fighters():
 		if f == caster or f == null or not is_instance_valid(f) or f.is_dead:
 			continue
-		var push: Vector3 = (f.global_position - domain_overlay.center_pos).normalized() * 16.0 + Vector3(0, 9.0, 0)
-		f.take_hit(dmg, push, true, caster, 0.0)
+		var push: Vector3 = (f.global_position - domain_overlay.center_pos).normalized() * 14.0 + Vector3(0, 7.0, 0)
+		var sil := 1.0 if cid == "claude" else 0.0
+		f.take_hit(collapse_dmg, push, true, caster, sil)
+
+func apply_domain_clash_result(defender: Node, challenger: Node, balance: float) -> void:
+	if hud and hud.has_method("update_domain_clash"):
+		hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
+	add_screen_shake(0.75)
+	if balance >= 0.15 and defender != null and is_instance_valid(defender) and challenger != null and is_instance_valid(challenger):
+		var d_win := GameState.get_domain(str(defender.get("char_id")))
+		hud.show_banner("阵法压制 · %s胜！" % str(d_win.get("name", "")), d_win.get("primary", Color.CYAN), 1.3)
+		var push: Vector3 = (challenger.global_position - defender.global_position).normalized() * 16.0 + Vector3(0, 8.0, 0)
+		challenger.take_hit(145.0, push, true, defender, 0.8 if str(defender.get("char_id")) == "claude" else 0.0)
+		spawn_shockwave(challenger.global_position + Vector3(0, 0.3, 0), d_win.get("primary", Color.CYAN), 22.0)
+	elif balance <= -0.15 and defender != null and is_instance_valid(defender) and challenger != null and is_instance_valid(challenger):
+		var c_win := GameState.get_domain(str(challenger.get("char_id")))
+		hud.show_banner("阵法反压 · %s胜！" % str(c_win.get("name", "")), c_win.get("primary", Color.RED), 1.3)
+		var push: Vector3 = (defender.global_position - challenger.global_position).normalized() * 16.0 + Vector3(0, 8.0, 0)
+		defender.take_hit(145.0, push, true, challenger, 0.8 if str(challenger.get("char_id")) == "claude" else 0.0)
+		spawn_shockwave(defender.global_position + Vector3(0, 0.3, 0), c_win.get("primary", Color.RED), 22.0)
+	else:
+		hud.show_banner("双阵抵消 · 崩解！", Color(1.0, 0.92, 0.55), 1.2)
+		spawn_shockwave(Vector3(0, 0.3, 0), Color(1.0, 0.92, 0.65), 24.0)
+		for f in [defender, challenger]:
+			if f != null and is_instance_valid(f) and not f.is_dead:
+				var away: Vector3 = f.global_position.normalized() * 12.0 + Vector3(0, 6.0, 0)
+				if away.length_squared() < 1.0:
+					away = Vector3(12.0, 6.0, 0.0)
+				f.take_hit(70.0, away, true, null, 0.0)
 
 func spawn_star_rain(caster: FighterController, target_pos: Vector3, count: int, dmg: float) -> void:
 	for i in range(count):

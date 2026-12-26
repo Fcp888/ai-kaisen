@@ -1,17 +1,26 @@
 extends Node
 class_name FighterAI
-## 升级版多风格智能 AI 格斗决策器（Godot 4.4.1 · 可直接替换 game/scripts/ai/FighterAI.gd）
+## v0.3 多风格智能 AI 格斗决策器（Godot 4.4 · 全员领域大阵版）
 ##
-## 【四套角色专属打法】
-##   小鲸鲸 whale   ：中远距水弹风筝；有 E（深度思考）先蓄力，再接 F 巨鲸冲击 / R 深海漩涡
-##   Claude claude  ：稳健防反；对手贴脸先 E 宪法护盾震开，再接 R 拒绝请求；满大招抓硬直砸「封禁」
-##   白龙娘 chatgpt ：游击压制；R 多模态环起手 → E 龙翼突进贴身 → 体术 4 连击 → 后撤滑步
-##   Gemini gemini  ：高机动刺客；高频 E 星轨瞬移绕侧 + Q 紫星连射 + R 四角星雨；满大招直接超新星
+## 【四套角色专属打法 · 新技能槽位】
+##   小鲸鲸 whale   ：Q 思维水弹风筝；E 巨鲸冲击（4m~22m 抓硬直/中距压制主力投射）；
+##                    R 深海漩涡拉人；F【领域】按量计费
+##   Claude claude  ：Q 书页裁刃；E 封禁制裁（中远距抓硬直/打断施法）；
+##                    R 拒绝请求（近中距防反击退）；F【领域】合规审查
+##   白龙娘 chatgpt ：游击压制；R 多模态环起手 → E 龙翼突进贴身 → 体术 4 连击 → 后撤滑步；F【领域】算力碾压
+##   Gemini gemini  ：Q 紫星五连射；E 超新星群（4m~18m 爆发齐射）；R 四角星雨封走位；F【领域】多模态星穹
+##
+## 【领域对抗 · 阵法对顶】检测对手领域展开后按难度概率开 F 对顶（25%/72%/95%）；
+##   对顶期间（is_clash_active）更积极抢攻压制推线；无法对顶时按敌方领域类型调整策略：
+##   - 敌方「按量计费」：减少无意义绕圈乱跑（省血省蓝），倾向中距精准点射/抓时机反打
+##   - 敌方「合规审查」：主动错开 Q/E/R，绝不连续两次释放同一槽位
+##   - 敌方「算力碾压」：拉大距离避开近战连段，等待领域结束
 ##
 ## 【拟人节奏】完整 2~4 段体术连招、连段后停顿 / 急停后撤滑步、绝不贴脸卡死
-## 【三档难度】简单（反应慢、少闪避、留破绽）/ 标准（有来有回、会躲巨鲸与封禁）/
-##             地狱（闪避 CANCEL、深度思考 + 大招连携、命中确认取消、预判瞄准）
-## 【安全】全程显式类型；opponent / arena / 弹体均做有效性检查
+## 【三档难度】简单（反应慢、少闪避、留破绽）/ 标准（有来有回）/
+##             地狱（闪避 CANCEL、领域强硬对顶、命中确认取消、预判瞄准）
+## 【安全】全程显式类型；opponent / arena / 弹体均做有效性检查；
+##         不确定存在的方法一律先 has_method，不确定存在的属性一律走 Object.get()
 ##
 ## 接口保持不变：setup(fighter, difficulty)
 
@@ -51,6 +60,8 @@ const AIM_LEAD: Array[float] = [0.0, 0.35, 0.85]
 const AIM_ERROR_DEG: Array[float] = [3.5, 1.6, 0.5]
 ## 大招等待「抓硬直」的耐心（秒）
 const ULT_PATIENCE: Array[float] = [0.0, 1.6, 3.2]
+## 对手开领域时开 F 对顶的概率（简单 / 标准 / 地狱）
+const DOMAIN_COUNTER: Array[float] = [0.25, 0.72, 0.95]
 
 # ═══════════════════════ 角色风格表 ═══════════════════════
 const STYLE_WHALE: String = "whale"
@@ -67,9 +78,13 @@ const MELEE_DRIVE: Dictionary = {"whale": 0.30, "claude": 0.45, "chatgpt": 0.85,
 const COMBO_CAP: Dictionary = {"whale": 3, "claude": 3, "chatgpt": 4, "gemini": 3}
 ## 大招释放距离上限（米）
 const ULT_RANGE: Dictionary = {"whale": 21.0, "claude": 16.0, "chatgpt": 22.0, "gemini": 22.0}
-## 弹体速度（用于预判瞄准）
+## Q 弹体速度（用于预判瞄准）
 const Q_SPEED: Dictionary = {"whale": 29.0, "claude": 32.0, "chatgpt": 28.0, "gemini": 31.0}
-const F_SPEED: Dictionary = {"whale": 23.0, "claude": 24.5, "chatgpt": 0.0, "gemini": 20.0}
+## v0.3 新 E 强力投射物速度：巨鲸冲击 / 封禁制裁 / 超新星群（chatgpt E 为突进，无需）
+const E_SPEED: Dictionary = {"whale": 23.0, "claude": 24.5, "gemini": 20.0}
+## v0.3 新 E 释放距离带 [最近, 最远]（米）
+const E_RANGE_MIN: Dictionary = {"whale": 4.0, "claude": 4.0, "gemini": 4.0}
+const E_RANGE_MAX: Dictionary = {"whale": 22.0, "claude": 16.0, "gemini": 18.0}
 
 # ═══════════════════════ 判定常量 ═══════════════════════
 const REACH_LIGHT: float = 2.85      # 第 1~3 段体术判定距离（与 FighterController 一致）
@@ -116,11 +131,15 @@ var _opp_step_seen: int = -1
 var _opp_dodge_go: bool = false
 
 # —— 角色专属 / 杂项 ——
-var _burst_timer: float = 0.0         # 小鲸鲸：深度思考后接大招的窗口
 var _ult_wait: float = 0.0            # 等硬直放大招已经等了多久
 var _counter_window: float = 0.0      # 闪避成功后的反击窗口
 var _was_stunned: bool = false
 var _clock: float = 0.0
+
+# —— 领域对抗 ——
+var _last_skill_slot: String = ""     # 上一次成功释放的技能槽位（合规审查内主动错开连发）
+var _domain_roll_done: bool = false   # 本轮敌方领域是否已掷过「对顶」骰子
+var _domain_roll_pass: bool = false   # 掷骰结果：是否对顶
 
 # —— 每帧几何缓存 ——
 var _op: FighterController = null
@@ -161,11 +180,13 @@ func reset_state() -> void:
 	_dodge_lock = 0.0
 	_opp_step_seen = -1
 	_opp_dodge_go = false
-	_burst_timer = 0.0
 	_ult_wait = 0.0
 	_counter_window = 0.0
 	_was_stunned = false
 	_clock = 0.0
+	_last_skill_slot = ""
+	_domain_roll_done = false
+	_domain_roll_pass = false
 	_op = null
 
 # ═══════════════════════ 主循环 ═══════════════════════
@@ -209,10 +230,8 @@ func _physics_process(delta: float) -> void:
 	if _try_evade(busy):
 		return
 
-	# —— 4. 不受思考间隔限制的连携：蓄力接招 / 闪避反击 / 连段续打 ——
+	# —— 4. 不受思考间隔限制的连携：闪避反击 / 连段续打 ——
 	if not busy:
-		if _burst_followup():
-			return
 		if _counter_window > 0.0 and _dist_flat < 4.2:
 			_counter_window = 0.0
 			_start_combo(randi_range(2, 3))
@@ -242,7 +261,7 @@ func _physics_process(delta: float) -> void:
 	# —— 7. 朝向与移动 ——
 	if not busy and _dist_flat > 0.05:
 		fighter.rotation.y = lerp_angle(fighter.rotation.y, atan2(-_dir.x, -_dir.z), minf(1.0, delta * TURN_SPEED[difficulty]))
-	_apply_movement(delta, busy)
+		_apply_movement(delta, busy)
 
 # ═══════════════════════ 计时与几何 ═══════════════════════
 func _tick_timers(delta: float) -> void:
@@ -252,7 +271,6 @@ func _tick_timers(delta: float) -> void:
 	scan_timer -= delta
 	pause_timer = maxf(0.0, pause_timer - delta)
 	slide_timer = maxf(0.0, slide_timer - delta)
-	_burst_timer = maxf(0.0, _burst_timer - delta)
 	_dodge_lock = maxf(0.0, _dodge_lock - delta)
 	_counter_window = maxf(0.0, _counter_window - delta)
 	if strafe_timer <= 0.0:
@@ -298,6 +316,43 @@ func _spawn_dust() -> void:
 func _play(aname: String, blend: float, speed_s: float) -> void:
 	fighter._play_anim(aname, blend, speed_s)
 
+# ═══════════════════════ 领域感知（阵法对顶）═══════════════════════
+## 对手当前是否是领域主（领域展开中且领域主不是我）
+func _opponent_domain_active() -> bool:
+	var arena: Node = fighter.arena_ref
+	if arena != null and is_instance_valid(arena):
+		if arena.has_method("is_domain_active") and arena.has_method("get_domain_owner"):
+			if bool(arena.call("is_domain_active")):
+				var owner: Variant = arena.call("get_domain_owner")
+				if owner != null and owner != fighter:
+					return true
+	# 兜底：自己身上挂着领域 debuff，说明正身处敌方领域内
+	return String(fighter.get("domain_debuff_id")) != ""
+
+## 返回敌方领域的属主 char_id（whale/claude/chatgpt/gemini），不在敌方领域内返回 ""
+func _enemy_domain_id() -> String:
+	var arena: Node = fighter.arena_ref
+	if arena != null and is_instance_valid(arena):
+		if arena.has_method("is_domain_active") and arena.has_method("get_domain_owner"):
+			if bool(arena.call("is_domain_active")):
+				var owner: Variant = arena.call("get_domain_owner")
+				if owner != null and owner != fighter:
+					var fc: FighterController = owner as FighterController
+					if fc != null:
+						return fc.char_id
+	# 兜底：debuff id 即施术者 char_id（与 GameState 角色 id 对齐时有效）
+	var debuff: String = String(fighter.get("domain_debuff_id"))
+	if debuff in [STYLE_WHALE, STYLE_CLAUDE, STYLE_CHATGPT, STYLE_GEMINI]:
+		return debuff
+	return ""
+
+## 领域对顶（clash）是否正在进行
+func _clash_active() -> bool:
+	var arena: Node = fighter.arena_ref
+	if arena != null and is_instance_valid(arena) and arena.has_method("is_clash_active"):
+		return bool(arena.call("is_clash_active"))
+	return false
+
 # ═══════════════════════ 技能可用性与释放 ═══════════════════════
 func _can_cast(slot: String) -> bool:
 	if fighter.silence_timer > 0.0 or fighter.hitstun_timer > 0.0:
@@ -319,7 +374,10 @@ func _f_cd_ready() -> bool:
 	return float(fighter.cooldowns.get("F", 0.0)) <= 0.0
 
 ## 释放技能；aim 非零时用预判方向覆盖瞄准（用完立刻还原，绝不残留）
+## v0.3：身处敌方「合规审查」领域时，主动错开 Q/E/R，绝不连续两次释放同一槽位
 func _cast(slot: String, aim: Vector3 = Vector3.ZERO) -> bool:
+	if slot in ["Q", "E", "R"] and slot == _last_skill_slot and _enemy_domain_id() == STYLE_CLAUDE:
+		return false
 	var use_aim: bool = aim.length_squared() > 0.01
 	if use_aim:
 		fighter.aim_dir_override = aim
@@ -327,6 +385,7 @@ func _cast(slot: String, aim: Vector3 = Vector3.ZERO) -> bool:
 	if use_aim:
 		fighter.aim_dir_override = Vector3.ZERO
 	if ok:
+		_last_skill_slot = slot
 		think_timer = maxf(think_timer, 0.18)
 	return ok
 
@@ -546,6 +605,19 @@ func _special_cancel() -> bool:
 
 # ═══════════════════════ 决策 ═══════════════════════
 func _decide() -> void:
+	# —— 领域对抗 · 阵法对顶（最高优先）：对手开领域且自己 F 就绪时按难度掷骰对顶 ——
+	if _opponent_domain_active():
+		if not _domain_roll_done:
+			_domain_roll_done = true
+			_domain_roll_pass = randf() < DOMAIN_COUNTER[difficulty]
+		if _domain_roll_pass and _can_cast("F"):
+			_ult_wait = 0.0
+			if _cast("F"):
+				return
+	else:
+		_domain_roll_done = false
+		_domain_roll_pass = false
+
 	if _try_ultimate():
 		return
 	if fighter.silence_timer > 0.0:
@@ -563,41 +635,22 @@ func _decide() -> void:
 		_:
 			_think_melee_and_space()
 
+## v0.3：全员 F 均为【领域展开】（自身为中心），无需预判瞄准
 func _try_ultimate() -> bool:
 	if not _can_cast("F"):
 		_ult_wait = 0.0
 		return false
+	# 对手已开领域时，F 一律交给「阵法对顶」掷骰裁决，不在这里抢开
+	if _opponent_domain_active():
+		_ult_wait = 0.0
+		return false
 	if _dist_flat > float(ULT_RANGE.get(style, 18.0)):
 		return false
-	# 小鲸鲸：先深度思考再放大招；地狱会算好 E 的 +18 能量，差一口气时提前蓄力
-	if style == STYLE_WHALE and difficulty >= 1 and fighter.deep_think_timer <= 0.0 and _can_cast("E"):
-		if _cast("E"):
-			_burst_timer = 4.3
-			return true
-	elif style == STYLE_WHALE and difficulty >= 2 and fighter.deep_think_timer <= 0.0 and _can_cast("E") and _f_cd_ready() and fighter.ult >= 82.0 and _dist_flat < 18.0:
-		if _cast("E"):
-			_burst_timer = 4.3
-			return true
 	var locked: bool = _opponent_locked()
 	if locked or style == STYLE_CHATGPT or style == STYLE_GEMINI or _ult_wait >= ULT_PATIENCE[difficulty]:
 		_ult_wait = 0.0
-		return _cast("F", _aim_at_opponent(float(F_SPEED.get(style, 0.0))))
+		return _cast("F")
 	_ult_wait += THINK_INTERVAL[difficulty]
-	return false
-
-## 小鲸鲸：深度思考生效期间，第一时间把强化打出去（F > R > Q）
-func _burst_followup() -> bool:
-	if _burst_timer <= 0.0 or fighter.deep_think_timer <= 0.0 or fighter.silence_timer > 0.0:
-		return false
-	if _can_cast("F") and _dist_flat < 20.0:
-		_burst_timer = 0.0
-		return _cast("F", _aim_at_opponent(23.0))
-	if _can_cast("R") and _dist_flat > 3.0:
-		_burst_timer = 0.0
-		return _cast("R")
-	if _can_cast("Q") and _dist_flat > 2.0:
-		_burst_timer = 0.0
-		return _cast("Q", _aim_at_opponent(29.0))
 	return false
 
 ## 被封禁：只能靠体术周旋
@@ -608,14 +661,13 @@ func _think_silenced() -> void:
 	if _dist_flat < 5.0 and difficulty >= 1 and randf() < 0.45:
 		_start_backslide()
 
-## 小鲸鲸：中远距水弹风筝 + 深度思考蓄力接大招
+## 小鲸鲸 v0.3：中远距水弹风筝 + E 巨鲸冲击抓硬直/中距压制
 func _think_whale() -> void:
 	var rate: float = SKILL_RATE[difficulty]
-	# 1) 深度思考：有大招 / 漩涡可用就蓄力（E 本身回 32 蓝）
-	if _can_cast("E") and fighter.deep_think_timer <= 0.0 and _dist_flat > 3.0:
-		var want: bool = _can_cast("R") or _f_cd_ready() or (difficulty == 0 and randf() < 0.3)
-		if want and randf() < 0.75 * rate and _cast("E"):
-			_burst_timer = 4.3
+	# 1) E 巨鲸冲击（4m~22m）：对手硬直/收招/施法时高意愿抓死，平时中距压制
+	if _can_cast("E") and _dist_flat > float(E_RANGE_MIN[STYLE_WHALE]) and _dist_flat < float(E_RANGE_MAX[STYLE_WHALE]):
+		var p: float = (0.9 if _opponent_locked() or _opponent_recovering() else 0.45) * rate
+		if randf() < p and _cast("E", _aim_at_opponent(float(E_SPEED[STYLE_WHALE]))):
 			return
 	# 2) 中远距思维水弹
 	if _can_cast("Q") and _dist_flat > 4.2 and _dist_flat < 24.0 and randf() < 0.80 * rate:
@@ -635,23 +687,19 @@ func _think_whale() -> void:
 		if randf() < 0.5:
 			_start_backslide()
 
-## Claude：稳健防反 —— 贴脸先护盾震开，再接拒绝请求
+## Claude v0.3：稳健防反 —— E 封禁制裁抓硬直/打断施法，R 拒绝请求防反击退
 func _think_claude() -> void:
 	var rate: float = SKILL_RATE[difficulty]
-	# 0) 对手是白龙娘且大招就绪 → 提前开盾硬吃领域（护盾减伤 75%）
-	if difficulty >= 1 and _op.char_id == STYLE_CHATGPT and _op.ult >= 100.0 and _dist_flat < 13.0 and _can_cast("E"):
-		if _cast("E"):
+	# 1) E 封禁制裁（4m~16m）：对手收招/施法时高意愿打断，平时中距压制
+	if _can_cast("E") and _dist_flat > float(E_RANGE_MIN[STYLE_CLAUDE]) and _dist_flat < float(E_RANGE_MAX[STYLE_CLAUDE]):
+		var p: float = (0.92 if _opponent_recovering() or _opponent_locked() else 0.38) * rate
+		if randf() < p and _cast("E", _aim_at_opponent(float(E_SPEED[STYLE_CLAUDE]))):
 			return
-	# 1) 对手贴脸 / 出招 / 冲过来 → 宪法护盾震开
-	if _can_cast("E") and _dist_flat < 4.9:
-		var closing: float = -_op.velocity.dot(_dir)
-		var danger: bool = _op.state_name == "attack" or _op.state_name == "cast" or closing > 3.5
-		var p: float = 0.22 if difficulty == 0 else (0.85 if danger else 0.30) * rate
-		if randf() < p and _cast("E"):
-			return
-	# 2) 护盾震开 / 对手硬直时接「拒绝请求」（判定半径 9.5m）
+	# 2) 对手贴脸 / 硬直时接「拒绝请求」震开（判定半径 9.5m）
 	if _can_cast("R") and _dist_flat < 8.8:
-		var p2: float = (0.9 if _op.hitstun_timer > 0.05 else 0.38) * rate
+		var closing: float = -_op.velocity.dot(_dir)
+		var danger: bool = _op.state_name == "attack" or closing > 3.5
+		var p2: float = (0.9 if _op.hitstun_timer > 0.05 or danger else 0.38) * rate
 		if randf() < p2 and _cast("R"):
 			return
 	# 3) 中远距书页刃
@@ -662,7 +710,7 @@ func _think_claude() -> void:
 	if _dist_flat < 4.0 and _opponent_recovering():
 		_start_combo(3)
 
-## 白龙娘：游击压制 —— 多模态环起手 → 龙翼突进贴身 → 4 连击
+## 白龙娘：游击压制 —— 多模态环起手 → 龙翼突进贴身 → 4 连击（保持原有逻辑）
 func _think_chatgpt() -> void:
 	var rate: float = SKILL_RATE[difficulty]
 	# 1) 多模态环（5 秒自动齐射）
@@ -683,13 +731,14 @@ func _think_chatgpt() -> void:
 		return
 	_think_melee_and_space()
 
-## Gemini：高机动刺客 —— 星轨瞬移绕侧 + 紫星连射 + 四角星雨
+## Gemini v0.3：Q 紫星五连射 + E 超新星群中距爆发 + R 四角星雨封走位
 func _think_gemini() -> void:
 	var rate: float = SKILL_RATE[difficulty]
-	# 1) 星轨瞬移绕侧（高频）
-	if _can_cast("E") and _dist_flat > 3.4 and _dist_flat < 16.0 and randf() < 0.72 * rate:
-		_cast("E")
-		return
+	# 1) E 超新星群（4m~18m）：对手被控/站桩时高意愿齐射，平时中距压制
+	if _can_cast("E") and _dist_flat > float(E_RANGE_MIN[STYLE_GEMINI]) and _dist_flat < float(E_RANGE_MAX[STYLE_GEMINI]):
+		var p: float = (0.88 if _opponent_locked() else 0.5) * rate
+		if randf() < p and _cast("E", _aim_at_opponent(float(E_SPEED[STYLE_GEMINI]))):
+			return
 	# 2) 紫星连射：越近扇形越集中，命中越多
 	if _can_cast("Q") and _dist_flat > 1.4 and _dist_flat < 13.0 and randf() < 0.82 * rate:
 		_cast("Q", _aim_at_opponent(31.0))
@@ -706,8 +755,14 @@ func _think_gemini() -> void:
 
 ## 通用：近身起体术连段，否则交给距离带走位
 func _think_melee_and_space() -> void:
+	# 身处敌方「算力碾压」领域：避免近战连段，交给走位拉距离等待领域结束
+	if _enemy_domain_id() == STYLE_CHATGPT:
+		return
 	if _dist_flat < REACH_LIGHT + ENGAGE_MARGIN + 0.5 and _op.global_position.y < 1.6:
 		var p: float = float(MELEE_DRIVE.get(style, 0.6)) * (0.75 if difficulty == 0 else 1.0)
+		# 对顶期间（clash）地狱难度抢攻压制，近身意愿拉满
+		if _clash_active() and difficulty >= 2:
+			p = 1.0
 		if fighter.hp < fighter.max_hp * 0.3:
 			p += 0.15
 		if randf() < p:
@@ -730,6 +785,8 @@ func _apply_movement(delta: float, busy: bool) -> void:
 	var want: Vector3 = Vector3.ZERO
 	var anim: String = "Idle"
 
+	var enemy_domain: String = _enemy_domain_id()
+
 	if move_mode == "slide":
 		if slide_timer <= 0.0:
 			_finish_slide()
@@ -745,7 +802,19 @@ func _apply_movement(delta: float, busy: bool) -> void:
 	else:
 		var bmin: float = float(BAND_MIN.get(style, 4.0))
 		var bmax: float = float(BAND_MAX.get(style, 8.0))
-		if _dist_flat > bmax:
+		# 对顶期间（clash）：地狱难度放弃距离带，直接抢攻推线压制
+		if _clash_active() and difficulty >= 2:
+			want = (_dir + _side * strafe_dir * 0.15).normalized() * spd
+		elif enemy_domain == STYLE_CHATGPT and _dist_flat < 9.0:
+			# 身处敌方「算力碾压」：拉大距离避开近战连段，等待领域结束
+			var away2: Vector3 = _center_dir() if _cornered() else -_dir
+			want = (away2 + _side * strafe_dir * 0.45).normalized() * spd
+		elif enemy_domain == STYLE_WHALE:
+			# 身处敌方「按量计费」：减少无意义乱跑绕圈（省血省蓝），稳守中距带
+			var mid2: float = (bmin + bmax) * 0.5
+			var radial2: float = clampf((_dist_flat - mid2) * 0.6, -0.8, 0.8)
+			want = (_side * strafe_dir * 0.3 + _dir * radial2).normalized() * spd * 0.8
+		elif _dist_flat > bmax:
 			want = (_dir + _side * strafe_dir * 0.28).normalized() * spd
 		elif _dist_flat < bmin:
 			var away: Vector3 = _center_dir() if _cornered() else -_dir

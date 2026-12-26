@@ -144,7 +144,7 @@ void fragment() {
 	float flow2 = sin(UV.y * 11.0 - u_time * 6.0 + UV.x * 6.0) * 0.5 + 0.5;
 	vec3 col = mix(vec3(0.30, 0.85, 1.0), vec3(0.88, 0.98, 1.0), flow * 0.7 + flow2 * 0.3);
 	float a = (0.14 + flow * 0.22 + flow2 * 0.08) * (1.0 - UV.y * 0.45);
-	ALBEDO = col * 1.6;
+	ALBEDO = col * 0.96;
 	ALPHA = a;
 }
 """
@@ -256,8 +256,8 @@ void fragment() {
 	float tw = 0.85 + 0.15 * sin(u_time * 10.0);
 	float a = clamp((core * 1.1 + flare * 0.9) * tw, 0.0, 1.0);
 	vec3 col = mix(u_col.rgb, vec3(1.0, 0.85, 1.0), core * 0.7);
-	ALBEDO = col * (1.3 + core * 1.5);
-	ALPHA = a * u_col.a * 0.85;
+	ALBEDO = col * (0.95 + core * 0.35);
+	ALPHA = a * u_col.a * 0.82;
 }
 """
 			star_flare_mat = ShaderMaterial.new()

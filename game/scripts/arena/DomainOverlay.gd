@@ -1,404 +1,603 @@
 extends Node3D
 class_name DomainOverlay
-## ChatGPT 白龙娘「算力碾压」—— 类似《咒术回战》五条悟「无量空处」的震撼领域展开效果（终极打磨版）！
-## 升级点：白芯→冰蓝→紫罗兰扭曲吸积盘 / 向奇点聚拢的二进制 Token 脉冲光带穹顶 / 双层贴地数据阵法光环 /
-##         外圈稀疏细长流光雨线（半径 > 9.5m 绝不糊镜头）/ 收束时白洞瞬时膨胀发光后坍缩消散！
+## 场心固定在世界原点。施法点决定展开前沿，阵盘、穹顶和争夺边界共用世界坐标。
 
-var is_active: bool = false
-var blend: float = 0.0
-var dome: MeshInstance3D = null
-var dome_mat: ShaderMaterial = null
-var rings: Array[MeshInstance3D] = []
-var black_hole: MeshInstance3D = null
-var white_ring: MeshInstance3D = null
-var accretion_disk: MeshInstance3D = null
-var accretion_mat: ShaderMaterial = null
-var ground_circles: Array[MeshInstance3D] = []
-var ground_mats: Array[ShaderMaterial] = []
-var rain_lines: Array[MeshInstance3D] = []
-var rain_data: Array[Vector3] = []  # x: 角度, y: 半径, z: 当前高度
-var collapse_flash: MeshInstance3D = null
-var collapse_flash_mat: StandardMaterial3D = null
-var collapse_t: float = -1.0
-var orbit_root: Node3D = null
-var shard_root: Node3D = null
-var shards: Array[MeshInstance3D] = []
-var center_pos: Vector3 = Vector3.ZERO
-var duration_left: float = 0.0
-var total_duration: float = 5.5
-var owner_fighter: Node = null
-var tick_timer: float = 0.0
-var time_acc: float = 0.0
+const EXPAND_SECONDS := 0.42
+const SHATTER_SECONDS := 0.55
+const TICK_SECONDS := 0.45
+const MERIDIANS := 12
+const NODE_RADIUS := 25.0
+
 var arena_ref: ArenaBuilder = null
+var owner_fighter: Node = null
+var challenger_fighter: Node = null
+var center_pos: Vector3 = Vector3.ZERO
+var is_active: bool = false
+var clash_active: bool = false
+var clash_balance: float = 0.0
+var clash_duration_left: float = 0.0
+var duration_left: float = 0.0
+var total_duration: float = 6.0
+var active_char_id: String = "chatgpt"
+var challenger_char_id: String = ""
+
+var domain_title: String = ""
+var challenger_title: String = ""
+var expand: float = 0.0
+var _elapsed := 0.0
+var _tick_time := 0.0
+var _shatter := -1.0
+var _accent: Color
+var _ink: Color
+var _materials: Array[ShaderMaterial] = []
+var _floor_mat: ShaderMaterial
+var _curtain: MeshInstance3D
+var _canopy: Node3D
+
+# 共享接缝函数，地面、天盘、经线和幕墙不会错位。
+const COMMON := """
+shader_type spatial;
+render_mode unshaded, blend_mix, depth_draw_never, fog_disabled;
+uniform float u_time;
+uniform float u_expand;
+uniform float u_clash;
+uniform float u_split_x;
+uniform vec4 u_primary_a : source_color;
+uniform vec4 u_secondary_a : source_color;
+uniform vec4 u_primary_b : source_color;
+uniform vec4 u_secondary_b : source_color;
+varying vec3 world;
+
+float ripple(float z) {
+	return 0.25 * sin(1.45 * z) * cos(u_time * 3.8);
+}
+float border(vec2 p) {
+	return p.x - u_split_x - ripple(p.y);
+}
+bool side_b(vec2 p) {
+	return u_clash > 0.5 && border(p) > 0.0;
+}
+"""
+
+const VERTEX_WORLD := """
+void vertex() {
+	world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
+"""
+
+# 距离和笔画半宽都用米。先求像素足迹，再分支选择阵法，避免跨分界求导。
+const DIAL := """
+vec2 rotate2(vec2 p, float a) {
+	float c = cos(a), s = sin(a);
+	return vec2(c*p.x - s*p.y, s*p.x + c*p.y);
+}
+float stroke(float d, float w, float aa) {
+	return (1.0 - smoothstep(max(0.0, w-aa), w+aa, abs(d))) * min(1.0, w/aa);
+}
+float box_dist(vec2 p, vec2 half_size) {
+	vec2 q = abs(p) - half_size;
+	return max(q.x, q.y);
+}
+// 折叠到单个扇区，x 沿经线，y 为切向距离。
+vec2 sector(float r, float a, float n) {
+	float span = TAU / n;
+	float t = mod(a + 0.5*span, span) - 0.5*span;
+	return r * vec2(cos(t), sin(t));
+}
+float ticks(float r, float a, float n, float radius, float h, float aa) {
+	float d = abs(fract(a*n/TAU + 0.5)-0.5) * (TAU*radius/n);
+	return stroke(d, 0.048, aa) * (1.0 - smoothstep(h-aa, h+aa, abs(r-radius)));
+}
+float node(vec2 p, float size, float aa) {
+	float d = length(p);
+	return max(stroke(d-size, 0.052, aa), stroke(d, 0.105, aa));
+}
+"""
+
+const GROUND := """
+uniform int u_mode_a;
+uniform int u_mode_b;
+uniform vec4 u_ink_a : source_color;
+uniform vec4 u_ink_b : source_color;
+uniform vec2 u_origin;
+uniform float u_shatter = -1.0;
+
+float segment(vec2 p, vec2 a, vec2 b) {
+	vec2 v = b-a;
+	return length(p-a-v*clamp(dot(p-a,v)/dot(v,v), 0.0, 1.0));
+}
+float star4(vec2 p, float size) {
+	vec2 q = abs(p);
+	return segment(vec2(max(q.x,q.y), min(q.x,q.y)), vec2(size,0.0), vec2(0.20*size));
+}
+
+// 返回主线、金属镶边的覆盖率，交叉处取并集，避免叠亮。
+vec2 ledger(vec2 p, float r, float a, float aa) {
+	float square = max(abs(p.x), abs(p.y));
+	float gold = stroke(min(abs(square-1.75),abs(square-2.12)), 0.066, aa);
+	float blue = stroke(min(abs(r-3.24),abs(r-3.65)), 0.072, aa);
+	vec2 q = sector(r,a,8.0);
+	blue = max(blue, stroke(segment(q, vec2(3.65,0.0), vec2(21.1,0.0)), 0.047, aa));
+	gold = max(gold, node(q-vec2(11.5,0.0), 0.46, aa));
+	blue = max(blue, stroke(min(abs(r-6.6),abs(r-16.3)), 0.065, aa));
+	gold = max(gold, ticks(r, a+0.15*u_time, 64.0, 6.0, 0.34, aa));
+	gold = max(gold, ticks(r, a-0.09*u_time, 128.0, 17.0, 0.42, aa));
+	// 算珠穿杆，内外盘逆向拨动。
+	vec2 rod = sector(r, a+0.105*u_time, 32.0);
+	blue = max(blue, stroke(segment(rod,vec2(8.1,0.0),vec2(10.6,0.0)), 0.038, aa));
+	float bead = abs(rod.x-9.35) + 0.48*abs(rod.y);
+	gold = max(gold, 1.0-smoothstep(0.31-aa,0.31+aa,bead));
+	vec2 abacus = sector(r,a-0.07*u_time,64.0);
+	float dash = box_dist(vec2(abs(abacus.x-19.4)-0.35, abacus.y), vec2(0.11,0.53));
+	gold = max(gold, 1.0-smoothstep(-aa,aa,dash));
+	return vec2(blue,gold);
+}
+
+vec2 decree(vec2 p, float r, float a, float aa) {
+	vec2 q = abs(rotate2(p,0.075*u_time));
+	float d = max(q.x,q.y);
+	float red = stroke(min(abs(d-12.65),abs(d-13.1)), 0.073, aa);
+	red = max(red, stroke(box_dist(rotate2(p, PI*0.25-0.11*u_time),vec2(8.6)),0.057,aa));
+	float gold = stroke(sector(r,a-0.06*u_time,8.0).x-18.8,0.067,aa);
+	gold = max(gold, stroke(d-11.7,0.104,aa)*smoothstep(8.6,8.8,min(q.x,q.y)));
+	// 朱印内的秤杆、吊索与两只对称秤盘。
+	vec2 s = abs(p);
+	red = max(red, stroke(box_dist(p,vec2(1.35,2.25)),0.085,aa));
+	float crossbar = min(box_dist(s,vec2(7.8,0.045)),box_dist(s,vec2(0.045,7.8)));
+	gold = max(gold, 1.0-smoothstep(-aa,aa,crossbar));
+	float marks = abs(fract(s.x/0.7+0.5)-0.5)*0.7;
+	gold = max(gold, stroke(marks,0.04,aa)*step(s.y,0.31)*step(s.x,7.5));
+	vec2 pan = vec2(abs(s.x-5.9),p.y);
+	float chain = segment(pan,vec2(0.0),vec2(1.65,3.65));
+	float bowl = segment(pan,vec2(0.0,4.33),vec2(1.65,3.65));
+	red = max(red, stroke(min(chain,bowl),0.065,aa));
+	gold = max(gold, stroke(segment(pan,vec2(0.0,3.65),vec2(1.65,3.65)),0.063,aa));
+	vec2 link = sector(r,a+u_time*0.08,48.0)-vec2(22.0,0.0);
+	gold = max(gold, stroke(box_dist(link,vec2(0.32,1.05)),0.055,aa));
+	red = max(red, ticks(r,a-0.09*u_time,64.0,20.85,0.22,aa));
+	return vec2(red,gold);
+}
+
+vec2 astrolabe(vec2 p, float r, float a, float aa) {
+	vec2 q = sector(r,a+0.12*u_time,8.0);
+	float rays = segment(abs(q),vec2(18.2,0.0),vec2(6.1,2.527));
+	float cyan = stroke(rays,0.068,aa);
+	vec2 inner = sector(r,a-0.17*u_time+PI/8.0,8.0);
+	float star = segment(abs(inner),vec2(9.5,0.0),vec2(3.9,1.616));
+	cyan = max(cyan, stroke(star,0.052,aa));
+	vec2 lat = rotate2(p,u_time*0.19);
+	vec2 lon = rotate2(p,-u_time*0.19);
+	float orbit = min(abs(length(lat*vec2(1.0,2.45))-15.4),abs(length(lon*vec2(2.45,1.0))-15.4));
+	float silver = stroke(orbit,0.071,aa);
+	silver = max(silver, node(q-vec2(18.2,0.0),0.38,aa));
+	silver = max(silver, stroke(min(abs(r-1.0),abs(r-1.44)),0.064,aa));
+	cyan = max(cyan,ticks(r,a+u_time*0.3,32.0,2.2,0.28,aa));
+	float scan = a-u_time*0.085;
+	float bit = step(0.0,cos(floor(scan*128.0/TAU+0.5)*PI));
+	float bits = ticks(r,scan,128.0,20.3,0.26+bit*0.42,aa);
+	silver = max(silver,bits*step(-0.6,cos(scan*8.0)));
+	cyan = max(cyan,stroke(min(abs(r-19.35),abs(r-21.3)),0.055,aa));
+	return vec2(cyan,silver);
+}
+
+vec2 twins(vec2 p, float r, float a, float aa) {
+	vec2 axis = rotate2(p,0.09*u_time);
+	// 两星绕各自焦点反向公转，始终镜像，轨道与弦端随星心移动。
+	vec2 focus = vec2(7.0,0.0) + rotate2(vec2(1.15,0.0),0.64*u_time);
+	vec2 first = axis-focus;
+	vec2 second = axis-vec2(-focus.x,focus.y);
+	float violet = stroke(star4(rotate2(first,0.48*u_time),5.35),0.088,aa);
+	float rose = stroke(star4(rotate2(second,-0.48*u_time),5.35),0.088,aa);
+	violet = max(violet,node(second,1.05,aa));
+	rose = max(rose,node(first,1.05,aa));
+	vec2 q = vec2(abs(axis.x),axis.y);
+	violet = max(violet,stroke(length(q-focus)-9.28,0.052,aa));
+	rose = max(rose,stroke(length(q-focus)-8.85,0.045,aa));
+	float chords = min(segment(q,focus,vec2(0.0,17.5)),segment(q,focus,vec2(0.0,-17.5)));
+	chords = min(chords,segment(abs(q),vec2(17.5,0.0),vec2(0.0,17.5)));
+	rose = max(rose,stroke(chords,0.048,aa));
+	violet = max(violet,stroke(star4(axis,17.5),0.054,aa));
+	vec2 sky = sector(r,a-u_time*0.12,12.0);
+	rose = max(rose,stroke(star4(sky-vec2(20.1,0.0),1.15),0.058,aa));
+	violet = max(violet, ticks(r,a-u_time*0.12,96.0,21.85,0.32,aa));
+	return vec2(violet,rose);
+}
+
+void fragment() {
+	vec2 p = world.xz;
+	float aa = clamp(0.38*length(fwidth(p)),0.012,0.105);
+	float r = length(p);
+	float a = atan(p.y,p.x+0.00001);
+	bool b = side_b(p);
+	vec3 primary = b ? u_primary_b.rgb : u_primary_a.rgb;
+	vec3 secondary = b ? u_secondary_b.rgb : u_secondary_a.rgb;
+	vec3 ink = b ? u_ink_b.rgb : u_ink_a.rgb;
+	int mode = b ? u_mode_b : u_mode_a;
+	float edge = 1.0-smoothstep(25.5-aa,25.5+aa,r);
+	if (edge <= 0.0) { discard; }
+	if (u_shatter >= 0.0) {
+		float wave = length(p-u_origin*(1.0-u_shatter))-25.5*u_shatter;
+		float chip = fract(a*72.0/TAU);
+		float gap = 0.48 + 1.4*fract(floor(a*72.0/TAU)*0.618);
+		float shards = stroke(wave+gap,0.05,aa)*step(0.42,chip);
+		float ring = stroke(wave,0.10,aa);
+		float veil = 1.0-smoothstep(0.58,1.0,u_shatter);
+		vec3 pigment = mix(ink,primary,shards);
+		ALBEDO = min(mix(pigment,secondary,ring),vec3(0.95));
+		ALPHA = 0.985*edge*veil;
+	} else {
+		float front = length(p-u_origin*(1.0-u_expand))-25.5*u_expand;
+		float reveal = 1.0-smoothstep(-aa,aa,front);
+		float lead = stroke(front,0.09,aa)*(1.0-smoothstep(0.94,1.0,u_expand));
+		if (front > 0.09+aa) { discard; }
+		vec2 lines;
+		if (mode == 0) {
+			lines = ledger(p,r,a,aa);
+		} else if (mode == 1) {
+			lines = decree(p,r,a,aa);
+		} else if (mode == 2) {
+			lines = astrolabe(p,r,a,aa);
+		} else {
+			lines = twins(p,r,a,aa);
+		}
+		// 十二定桩，先点亮节点，再接通径向线路和外圈刻度。
+		vec2 q = sector(r,a,12.0);
+		float anchor = node(q-vec2(25.0,0.0),0.32,aa);
+		float trace = stroke(segment(q,vec2(22.75,0.0),vec2(24.68,0.0)),0.059,aa);
+		float dial = stroke(min(abs(r-22.75),abs(r-24.46)),0.062,aa);
+		float scale_marks = ticks(r,a-0.045*u_time,192.0,23.55,0.29,aa);
+		// 先从经线交点沿两侧合拢，避免整条同心圆瞬时跳亮。
+		float sweep = smoothstep(0.0,0.32,-front-0.38*abs(q.y));
+		dial *= mix(sweep,1.0,smoothstep(0.96,1.0,u_expand));
+		lines.x = max(lines.x,max(dial,trace));
+		lines.y = max(lines.y,max(scale_marks,ticks(r,a-0.045*u_time,24.0,23.55,0.64,aa)));
+		float seam = stroke(border(p),0.115,aa)*u_clash;
+		vec3 color = mix(ink,primary,lines.x);
+		color = mix(color,secondary,lines.y);
+		color = mix(color,mode == 0 ? vec3(0.04,0.74,0.55) : secondary,anchor);
+		vec3 alloy = mix(vec3(0.96,0.69,0.24),vec3(0.93,0.95,0.96),stroke(border(p),0.045,aa));
+		color = mix(color,alloy,seam);
+		ALBEDO = min(mix(color,secondary,lead),vec3(0.96));
+		// 墨底透出石纹和接触阴影，笔画仍接近实色。
+		float coverage = max(max(lines.x,lines.y),max(anchor,seam));
+		float base_alpha = mix(0.95,0.68,smoothstep(0.62,0.95,u_expand));
+		float opacity = mix(base_alpha,0.985,coverage);
+		ALPHA = edge*max(reveal*opacity,lead)*smoothstep(0.0,0.035,u_expand);
+	}
+}
+"""
+
+const HALO := """
+uniform float u_radius;
+uniform float u_sides;
+uniform float u_speed;
+
+void fragment() {
+	vec2 p = world.xz;
+	float aa = clamp(0.38*length(fwidth(p)),0.015,0.12);
+	float r = length(p);
+	float a = atan(p.y,p.x+0.00001);
+	float angle = a+u_time*u_speed;
+	bool b = side_b(p);
+	vec3 primary = b ? u_primary_b.rgb : u_primary_a.rgb;
+	vec3 secondary = b ? u_secondary_b.rgb : u_secondary_a.rgb;
+	float outer = stroke(r-u_radius+0.25,0.06,aa);
+	float inner = stroke(r-u_radius*0.57,0.052,aa);
+	float poly = sector(r,angle,u_sides).x-u_radius*0.72;
+	float frame = stroke(abs(poly)-0.16,0.044,aa);
+	float marks = ticks(r,angle,u_sides*16.0,u_radius-1.04,0.32,aa);
+	float runes = ticks(r,a-u_time*u_speed,u_sides*4.0,u_radius*0.615,0.34,aa);
+	vec2 q = sector(r,angle,u_sides*2.0)-vec2(u_radius-1.07,0.0);
+	float jewel = stroke(dot(abs(q),vec2(0.7071))-0.51,0.065,aa);
+	float metal = max(jewel,max(marks,runes));
+	ALBEDO = min(mix(primary,secondary,metal),vec3(0.90));
+	ALPHA = max(metal,max(frame,max(outer,inner)))*0.55*smoothstep(0.38,1.0,u_expand);
+}
+"""
+
+const WIRE := """
+uniform bool u_pillar;
+void vertex() {
+	if (u_pillar) {
+		VERTEX.y = (VERTEX.y+9.0)*smoothstep(0.56,1.0,u_expand)-9.0;
+	}
+	world = (MODEL_MATRIX * vec4(VERTEX,1.0)).xyz;
+}
+void fragment() {
+	bool b = side_b(world.xz);
+	vec3 primary = b ? u_primary_b.rgb : u_primary_a.rgb;
+	vec3 secondary = b ? u_secondary_b.rgb : u_secondary_a.rgb;
+	float rise = smoothstep(0.56,1.0,u_expand);
+	float h = world.y-0.09;
+	if (h < 0.0 || (!u_pillar && h > rise*25.1)) { discard; }
+	float cap = step(18.0*rise-0.62,h);
+	float joint = step(0.88,fract(h/3.0));
+	ALBEDO = min(mix(primary,secondary,u_pillar ? max(cap,joint) : 0.32),vec3(0.85));
+	ALPHA = u_pillar ? 0.78 : 0.38;
+}
+"""
+
+const WALL := """
+void vertex() {
+	world = (MODEL_MATRIX * vec4(VERTEX,1.0)).xyz;
+	world.x += ripple(world.z);
+	POSITION = PROJECTION_MATRIX * VIEW_MATRIX * vec4(world,1.0);
+}
+void fragment() {
+	float h = world.y-0.09;
+	float z = world.z;
+	float radius = length(world.xz);
+	float aa = clamp(0.38*length(fwidth(vec2(h,z))),0.015,0.09);
+	float edge = min(min(h,14.0-h),25.5-radius);
+	float seam_bot = stroke(h,0.10,aa);
+	float seam_top = stroke(14.0-h,0.06,aa)*0.6;
+	float edge_rim = stroke(edge,0.055,aa)*0.7;
+	float thread = stroke(mod(z+2.0,4.0)-2.0,0.025,aa)*0.30*(1.0-smoothstep(0.0,14.0,h)*0.55);
+	float line = max(max(seam_bot,seam_top),max(edge_rim,thread));
+	ALBEDO = mix(vec3(0.04,0.05,0.08),vec3(0.95,0.85,0.58),line);
+	ALPHA = clamp(mix(0.06,0.68,line)*step(0.0,edge),0.0,0.72);
+}
+"""
 
 func _ready() -> void:
-	_build_domain_visuals()
+	_floor_mat = _material(_shader(VERTEX_WORLD + DIAL + GROUND))
+	_floor_mat.render_priority = -10
+	_disc("Formation", 53.0, 0.09, _floor_mat, self)
+	_canopy = Node3D.new()
+	_canopy.name = "Canopy"
+	add_child(_canopy)
+	var halo_shader := _shader(VERTEX_WORLD + DIAL + HALO, true)
+	_halo(halo_shader, 22.0, 11.5, 8, 0.095)
+	_halo(halo_shader, 16.0, 18.0, 6, -0.135)
+	_build_cage()
+	_build_curtain()
 	visible = false
+	set_process(false)
 
-func _build_domain_visuals() -> void:
-	# 1. 吞没全场的巨大黑洞星空穹顶（无量空处核心视觉 + 向奇点聚拢的二进制 Token 脉冲光带 + 深空星云层次！）
-	var sh := Shader.new()
-	sh.code = """
-shader_type spatial;
-render_mode cull_front, unshaded, depth_draw_never;
-uniform float u_time = 0.0;
-uniform float u_blend = 0.0;
 
-float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+func _shader(body: String, double_sided: bool = false) -> Shader:
+	var shader := Shader.new()
+	var header := COMMON
+	if double_sided:
+		header = header.replace("fog_disabled;", "fog_disabled, cull_disabled;")
+	shader.code = header + body
+	return shader
 
-void fragment() {
-	vec3 d = normalize(VERTEX);
-	float phi = atan(d.z, d.x);
-	float theta = acos(clamp(d.y, -1.0, 1.0));
 
-	// 无限拉伸的星轨与极速 Token 光流！
-	float streak1 = pow(max(0.0, sin(phi * 28.0 + u_time * 3.5 + sin(theta * 9.0) * 2.0)), 14.0);
-	float streak2 = pow(max(0.0, cos(phi * 46.0 - u_time * 5.2 + theta * 5.0)), 18.0);
-	float spiral = sin(theta * 14.0 - u_time * 4.5 + phi * 4.0) * 0.5 + 0.5;
-	// 第二层缓慢流动的深空星云（丰富层次）
-	float nebula2 = sin(theta * 7.0 + u_time * 1.6 - phi * 6.0) * sin(phi * 5.0 + u_time * 0.9) * 0.5 + 0.5;
+func _material(shader: Shader) -> ShaderMaterial:
+	var mat := ShaderMaterial.new()
+	mat.shader = shader
+	_materials.append(mat)
+	return mat
 
-	// 星点闪烁
-	vec2 star_uv = floor(vec2(phi * 45.0, theta * 45.0));
-	float st = step(0.968, hash(star_uv)) * (0.5 + 0.5 * sin(u_time * 9.0 + hash(star_uv + 3.1) * 25.0));
 
-	// 高速向奇点聚拢的二进制 Token 脉冲光带（theta 方向不断上移 = 向顶部奇点汇聚！）
-	float band = pow(max(0.0, sin(theta * 22.0 + u_time * 7.0)), 22.0);
-	vec2 cell = vec2(floor(phi * 60.0), floor(theta * 26.0 + u_time * 4.2));
-	float digit = step(0.55, hash(cell));            // 0/1 二进制跳变
-	float digit_tw = 0.6 + 0.4 * sin(u_time * 12.0 + hash(cell + 7.7) * 20.0);
-	vec3 token_pulse = vec3(0.45, 0.95, 1.0) * band * digit * digit_tw * 2.6;
-	vec3 token_pulse2 = vec3(0.85, 0.55, 1.0) * pow(max(0.0, sin(theta * 15.0 + u_time * 5.0 + 2.1)), 24.0) * digit * 1.8;
+func _disc(label: String, diameter: float, height: float, mat: ShaderMaterial, parent: Node3D) -> void:
+	var plane := PlaneMesh.new()
+	plane.size = Vector2.ONE * diameter
+	var disc := MeshInstance3D.new()
+	disc.name = label
+	disc.mesh = plane
+	disc.position.y = height
+	disc.material_override = mat
+	disc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(disc)
 
-	vec3 void_col = vec3(0.01, 0.012, 0.045);
-	vec3 cyan_flow = vec3(0.28, 0.86, 1.0) * streak1 * 2.2;
-	vec3 violet_flow = vec3(0.76, 0.44, 1.0) * streak2 * 1.9;
-	vec3 nebula = vec3(0.12, 0.25, 0.58) * spiral * 0.42 + vec3(0.20, 0.10, 0.42) * nebula2 * 0.35;
-	vec3 stars = vec3(0.95, 0.98, 1.0) * st * 2.6;
 
-	// 赤道处强烈事件视界光带
-	float horizon = exp(-pow(d.y * 5.5, 2.0));
-	vec3 hglow = mix(vec3(0.35, 0.85, 1.0), vec3(0.95, 0.72, 1.0), 0.5 + 0.5 * sin(phi * 3.0 + u_time * 2.0)) * horizon * 1.45;
+func _halo(shader: Shader, radius: float, height: float, sides: int, speed: float) -> void:
+	var mat := _material(shader)
+	mat.set_shader_parameter("u_radius", radius)
+	mat.set_shader_parameter("u_sides", float(sides))
+	mat.set_shader_parameter("u_speed", speed)
+	_disc("Halo%d" % sides, radius * 2.0, height, mat, _canopy)
 
-	ALBEDO = (void_col + cyan_flow + violet_flow + nebula + stars + hglow + token_pulse + token_pulse2) * u_blend;
-	ALPHA = u_blend;
-}
-"""
-	dome_mat = ShaderMaterial.new()
-	dome_mat.shader = sh
-	dome = MeshInstance3D.new()
-	var sp := SphereMesh.new()
-	sp.radius = 48.0
-	sp.height = 96.0
-	sp.radial_segments = 64
-	sp.rings = 32
-	dome.mesh = sp
-	dome.material_override = dome_mat
-	add_child(dome)
 
-	# 2. 悬停于空中的漆黑奇点 + 耀眼吸积白环 + 扭曲吸积盘（白芯 → 冰蓝 → 紫罗兰 → 透明渐变！）
-	black_hole = MeshInstance3D.new()
-	var bhm := SphereMesh.new()
-	bhm.radius = 3.2
-	bhm.height = 6.4
-	var bmat := StandardMaterial3D.new()
-	bmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	bmat.albedo_color = Color(0.0, 0.0, 0.0)
-	black_hole.mesh = bhm
-	black_hole.position = Vector3(0, 9.0, 0)
-	black_hole.material_override = bmat
-	add_child(black_hole)
+func _build_cage() -> void:
+	var shader := _shader(WIRE)
+	var lance := BoxMesh.new()
+	lance.size = Vector3(0.08, 18.0, 0.08)
+	var arc := TorusMesh.new()
+	arc.outer_radius = NODE_RADIUS + 0.03
+	arc.inner_radius = NODE_RADIUS - 0.03
+	arc.rings = 128
+	arc.ring_segments = 6
+	# 一次批绘阵柱，一次批绘经线。整圆立起后裁掉地下半圈。
+	for pillar in [true, false]:
+		var batch := MultiMesh.new()
+		batch.transform_format = MultiMesh.TRANSFORM_3D
+		batch.mesh = lance if pillar else arc
+		batch.instance_count = MERIDIANS
+		for i in range(MERIDIANS):
+			var angle := TAU * i / MERIDIANS
+			var pose := Transform3D.IDENTITY
+			if pillar:
+				pose.origin = Vector3(NODE_RADIUS, 9.09, 0.0).rotated(Vector3.UP, angle)
+			else:
+				pose.basis = Basis(Vector3.UP, angle * 0.5) * Basis(Vector3.RIGHT, PI * 0.5)
+				pose.origin.y = 0.09
+			batch.set_instance_transform(i, pose)
+		var mat := _material(shader)
+		mat.set_shader_parameter("u_pillar", pillar)
+		var geometry := MultiMeshInstance3D.new()
+		geometry.name = "Pillars" if pillar else "Meridians"
+		geometry.multimesh = batch
+		geometry.material_override = mat
+		geometry.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_canopy.add_child(geometry)
 
-	white_ring = MeshInstance3D.new()
-	var wrm := TorusMesh.new()
-	wrm.inner_radius = 3.35
-	wrm.outer_radius = 4.6
-	wrm.rings = 64
-	wrm.ring_segments = 16
-	var wmat := StandardMaterial3D.new()
-	wmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	wmat.albedo_color = Color(0.85, 0.96, 1.0)
-	white_ring.mesh = wrm
-	white_ring.position = Vector3(0, 9.0, 0)
-	white_ring.material_override = wmat
-	add_child(white_ring)
 
-	# 扭曲吸积盘：径向环形渐变 Shader（告别单调纯白圆环！）
-	var ash := Shader.new()
-	ash.code = """
-shader_type spatial;
-render_mode unshaded, cull_disabled, depth_draw_never;
-uniform float u_time = 0.0;
-uniform float u_blend = 0.0;
+func _build_curtain() -> void:
+	var sheet := QuadMesh.new()
+	sheet.size = Vector2(51.0, 14.0)
+	sheet.subdivide_width = 191
+	_curtain = MeshInstance3D.new()
+	_curtain.name = "Territory"
+	_curtain.mesh = sheet
+	_curtain.position.y = 7.09
+	_curtain.rotation.y = PI * 0.5
+	_curtain.extra_cull_margin = 0.3
+	_curtain.material_override = _material(_shader(DIAL + WALL, true))
+	_curtain.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_curtain.visible = false
+	_canopy.add_child(_curtain)
 
-void fragment() {
-	vec2 c = UV - 0.5;
-	float r = length(c) * 2.0;
-	float ang = atan(c.y, c.x);
-	// 扭曲旋涡流纹（越靠内旋转越快，模拟吸积剪切）
-	float swirl = sin(ang * 6.0 - u_time * 5.0 + (1.0 - r) * 14.0) * 0.5 + 0.5;
-	float swirl2 = sin(ang * 11.0 + u_time * 8.0 + r * 9.0) * 0.5 + 0.5;
-	// 环形渐变：冰白芯 -> 冰蓝 -> 紫罗兰 -> 透明（克制 HDR 防止过曝白屏）
-	vec3 col = vec3(0.76, 0.94, 1.0);
-	col = mix(col, vec3(0.32, 0.78, 1.0), smoothstep(0.30, 0.56, r));
-	col = mix(col, vec3(0.62, 0.30, 0.96), smoothstep(0.56, 0.86, r));
-	float ring = smoothstep(0.28, 0.38, r) * (1.0 - smoothstep(0.78, 1.0, r));
-	float energy = 0.50 + 0.35 * swirl + 0.18 * swirl2;
-	ALBEDO = col * energy * 1.08;
-	ALPHA = ring * energy * u_blend * 0.86;
-}
-"""
-	accretion_mat = ShaderMaterial.new()
-	accretion_mat.shader = ash
-	accretion_disk = MeshInstance3D.new()
-	var apm := PlaneMesh.new()
-	apm.size = Vector2(15.0, 15.0)
-	accretion_disk.mesh = apm
-	accretion_disk.rotation_degrees = Vector3(76.0, 0.0, 0.0)
-	accretion_disk.position = Vector3(0, 9.0, 0)
-	accretion_disk.material_override = accretion_mat
-	add_child(accretion_disk)
 
-	# 收束白洞瞬时膨胀闪光球（平时隐藏）
-	collapse_flash = MeshInstance3D.new()
-	var cfm := SphereMesh.new()
-	cfm.radius = 1.0
-	cfm.height = 2.0
-	collapse_flash_mat = StandardMaterial3D.new()
-	collapse_flash_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	collapse_flash_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	collapse_flash_mat.albedo_color = Color(0.92, 0.98, 1.0, 0.0)
-	collapse_flash.mesh = cfm
-	collapse_flash.position = Vector3(0, 9.0, 0)
-	collapse_flash.material_override = collapse_flash_mat
-	collapse_flash.visible = false
-	add_child(collapse_flash)
+func _fighter_id(fighter: Node) -> String:
+	if is_instance_valid(fighter) and "char_id" in fighter:
+		var id: String = str(fighter.get("char_id"))
+		if GameState.CHARACTERS.has(id):
+			return id
+	return "chatgpt"
 
-	# 3. 3 条高速倾斜旋转的算力轨道光环（挂在 orbit_root 上，激活时随领域中心移动）
-	orbit_root = Node3D.new()
-	add_child(orbit_root)
-	for i in range(3):
-		var rm := MeshInstance3D.new()
-		var t := TorusMesh.new()
-		t.inner_radius = 8.5 + i * 5.2
-		t.outer_radius = 8.75 + i * 5.2
-		t.rings = 72
-		t.ring_segments = 8
-		var rmat := StandardMaterial3D.new()
-		rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		rmat.albedo_color = Color(0.45, 0.90, 1.0) if i % 2 == 0 else Color(0.88, 0.52, 1.0)
-		rm.mesh = t
-		rm.position = Vector3(0, 4.5 + i * 2.1, 0)
-		rm.rotation_degrees = Vector3(18 * (i - 1), i * 35, 22 * (1 - i))
-		rm.material_override = rmat
-		orbit_root.add_child(rm)
-		rings.append(rm)
 
-	# 4. 失重悬浮的精致算力晶体碎片（保持外环通透不遮挡镜头！）
-	shard_root = Node3D.new()
-	add_child(shard_root)
-	for i in range(34):
-		var sm := MeshInstance3D.new()
-		var bm := BoxMesh.new()
-		var sz := randf_range(0.18, 0.48)
-		bm.size = Vector3(sz, sz * randf_range(0.5, 2.0), sz * 0.20)
-		var smat := StandardMaterial3D.new()
-		smat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		smat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		smat.albedo_color = Color(0.38, 0.88, 1.0, 0.82) if i % 2 == 0 else Color(0.88, 0.56, 1.0, 0.80)
-		sm.mesh = bm
-		var ang := randf() * TAU
-		var dist := randf_range(11.0, 24.5)
-		sm.position = Vector3(cos(ang) * dist, randf_range(2.2, 13.0), sin(ang) * dist)
-		sm.rotation = Vector3(randf() * TAU, randf() * TAU, randf() * TAU)
-		sm.material_override = smat
-		shard_root.add_child(sm)
-		shards.append(sm)
-
-	# 5. 贴地旋转的「数据阵法光环」×2（y=0.12，内外两圈反向旋转的符文刻度阵！）
-	for i in range(2):
-		var gsh := Shader.new()
-		gsh.code = """
-shader_type spatial;
-render_mode unshaded, cull_disabled, depth_draw_never;
-uniform float u_time = 0.0;
-uniform float u_blend = 0.0;
-uniform float u_dir = 1.0;
-uniform vec4 u_col : source_color = vec4(0.40, 0.90, 1.0, 1.0);
-
-float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
-
-void fragment() {
-	vec2 c = UV - 0.5;
-	float r = length(c) * 2.0;
-	float ang = atan(c.y, c.x) + u_time * u_dir;
-	// 多重同心刻度环
-	float ring_a = 1.0 - smoothstep(0.0, 0.020, abs(r - 0.62) - 0.012);
-	float ring_b = 1.0 - smoothstep(0.0, 0.020, abs(r - 0.86) - 0.010);
-	float ring_c = 1.0 - smoothstep(0.0, 0.016, abs(r - 0.40) - 0.008);
-	// 旋转符文刻度块（数据阵法感）
-	float seg = floor((ang / 6.28318 + 0.5) * 48.0);
-	float tick = step(0.35, hash(vec2(seg, floor(r * 8.0))));
-	float tick_band = smoothstep(0.55, 0.60, r) * (1.0 - smoothstep(0.80, 0.86, r));
-	// 放射状细线
-	float spokes = pow(max(0.0, sin(ang * 12.0)), 18.0) * smoothstep(0.30, 0.45, r) * (1.0 - smoothstep(0.86, 0.95, r)) * 0.6;
-	float glow = ring_a + ring_b + ring_c + tick * tick_band * (0.6 + 0.4 * sin(u_time * 6.0 + seg)) + spokes;
-	ALBEDO = u_col.rgb * (1.2 + glow);
-	ALPHA = clamp(glow, 0.0, 1.0) * u_blend * 0.9;
-}
-"""
-		var gmat := ShaderMaterial.new()
-		gmat.shader = gsh
-		gmat.set_shader_parameter("u_dir", 1.0 if i == 0 else -0.7)
-		gmat.set_shader_parameter("u_col", Color(0.40, 0.90, 1.0) if i == 0 else Color(0.82, 0.48, 1.0))
-		var gc := MeshInstance3D.new()
-		var gpm := PlaneMesh.new()
-		gpm.size = Vector2(26.0 + i * 9.0, 26.0 + i * 9.0)
-		gc.mesh = gpm
-		gc.position = Vector3(0, 0.12 + i * 0.025, 0)
-		gc.material_override = gmat
-		add_child(gc)
-		ground_circles.append(gc)
-		ground_mats.append(gmat)
-
-	# 6. 外圈稀疏细长的 3D 垂直流光雨线（半径 > 9.5m，绝不糊在相机脸上！）
-	for i in range(26):
-		var lm := MeshInstance3D.new()
-		var lb := BoxMesh.new()
-		lb.size = Vector3(0.055, randf_range(1.8, 3.6), 0.055)
-		var lmat := StandardMaterial3D.new()
-		lmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		lmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		lmat.albedo_color = Color(0.42, 0.90, 1.0, 0.55) if i % 2 == 0 else Color(0.85, 0.55, 1.0, 0.50)
-		lm.mesh = lb
-		lm.material_override = lmat
-		var ang := randf() * TAU
-		var dist := randf_range(9.6, 23.5)
-		var h := randf_range(0.5, 14.0)
-		lm.position = Vector3(cos(ang) * dist, h, sin(ang) * dist)
-		add_child(lm)
-		rain_lines.append(lm)
-		rain_data.append(Vector3(ang, dist, h))
-
-func activate(caster: Node, center: Vector3, duration: float = 5.5) -> void:
+func activate(caster: Node, center: Vector3, duration: float = 6.0, char_id: String = "") -> void:
 	owner_fighter = caster
+	challenger_fighter = null
+	active_char_id = char_id if not char_id.is_empty() else _fighter_id(caster)
+	challenger_char_id = ""
 	center_pos = Vector3(center.x, 0.0, center.z)
-	global_position = Vector3.ZERO
-	black_hole.position = Vector3(center_pos.x, 9.5, center_pos.z)
-	white_ring.position = Vector3(center_pos.x, 9.5, center_pos.z)
-	accretion_disk.position = Vector3(center_pos.x, 9.5, center_pos.z)
-	collapse_flash.position = Vector3(center_pos.x, 9.5, center_pos.z)
-	orbit_root.position = Vector3(center_pos.x, 0.0, center_pos.z)
-	shard_root.position = Vector3(center_pos.x, 0.0, center_pos.z)
-	for i in range(ground_circles.size()):
-		ground_circles[i].position = Vector3(center_pos.x, 0.12 + i * 0.025, center_pos.z)
-	for i in range(rain_lines.size()):
-		var rd := rain_data[i]
-		rain_lines[i].position = Vector3(center_pos.x + cos(rd.x) * rd.y, rd.z, center_pos.z + sin(rd.x) * rd.y)
-	duration_left = duration
-	total_duration = duration
-	tick_timer = 0.0
-	collapse_t = -1.0
-	collapse_flash.visible = false
+	clash_active = false
+	expand = 0.0
+	_elapsed = 0.0
+	_begin(duration)
+
+
+func start_clash(defender: Node, challenger: Node, duration: float = 5.0) -> void:
+	owner_fighter = defender
+	challenger_fighter = challenger
+	active_char_id = _fighter_id(defender)
+	challenger_char_id = _fighter_id(challenger)
+	center_pos = Vector3.ZERO
+	clash_active = true
+	expand = 1.0
+	_begin(duration)
+
+
+func _begin(duration: float) -> void:
 	is_active = true
+	total_duration = maxf(duration, 0.0)
+	duration_left = total_duration
+	clash_duration_left = total_duration if clash_active else 0.0
+	clash_balance = 0.0
+	_tick_time = 0.0
+	_shatter = -1.0
+	var a := GameState.get_domain(active_char_id)
+	var b := GameState.get_domain(challenger_char_id) if clash_active else a
+	domain_title = a["title"]
+	challenger_title = b["title"] if clash_active else ""
+	_accent = a["primary"]
+	_ink = a["ink"]
+	if clash_active:
+		_accent = _accent.lerp(b["primary"], 0.5)
+		_ink = _ink.lerp(b["ink"], 0.5)
+	for mat in _materials:
+		mat.set_shader_parameter("u_primary_a", a["primary"])
+		mat.set_shader_parameter("u_secondary_a", a["secondary"])
+		mat.set_shader_parameter("u_primary_b", b["primary"])
+		mat.set_shader_parameter("u_secondary_b", b["secondary"])
+		mat.set_shader_parameter("u_clash", 1.0 if clash_active else 0.0)
+	_floor_mat.set_shader_parameter("u_mode_a", a["mode"])
+	_floor_mat.set_shader_parameter("u_mode_b", b["mode"])
+	_floor_mat.set_shader_parameter("u_ink_a", a["ink"])
+	_floor_mat.set_shader_parameter("u_ink_b", b["ink"])
+	_floor_mat.set_shader_parameter("u_origin", Vector2(center_pos.x, center_pos.z).limit_length(GameState.ARENA_RADIUS))
+	_floor_mat.set_shader_parameter("u_shatter", -1.0)
+	_curtain.visible = clash_active
+	_canopy.visible = true
 	visible = true
+	set_process(true)
+	_update_visuals()
+
+
+func add_clash_pressure(delta_balance: float) -> void:
+	if not clash_active:
+		return
+	clash_balance = clampf(clash_balance + delta_balance, -1.0, 1.0)
+	if absf(clash_balance) >= 0.99 and clash_duration_left > 0.2:
+		clash_duration_left = 0.0
+
+
+func cancel_all() -> void:
+	is_active = false
+	clash_active = false
+	clash_balance = 0.0
+	duration_left = 0.0
+	clash_duration_left = 0.0
+	owner_fighter = null
+	challenger_fighter = null
+	challenger_char_id = ""
+	challenger_title = ""
+	domain_title = ""
+	expand = 0.0
+	_shatter = -1.0
+	_elapsed = 0.0
+	_tick_time = 0.0
+	visible = false
+	set_process(false)
+	if is_instance_valid(arena_ref):
+		arena_ref.set_domain_blend(0.0)
+
+
+func _update_visuals() -> void:
+	var split_x := lerpf(-20.0, 20.0, clampf(clash_balance * 0.5 + 0.5, 0.0, 1.0))
+	_curtain.position.x = split_x
+	for mat in _materials:
+		mat.set_shader_parameter("u_time", _elapsed)
+		mat.set_shader_parameter("u_expand", expand)
+		mat.set_shader_parameter("u_split_x", split_x)
+	if is_instance_valid(arena_ref):
+		arena_ref.set_domain_blend(smoothstep(0.0, 0.85, expand), _accent, _ink)
+
 
 func _process(delta: float) -> void:
-	if not is_active and blend <= 0.001 and collapse_t < 0.0:
+	if not is_active:
+		if _shatter >= 0.0:
+			_shatter += delta / SHATTER_SECONDS
+			if _shatter >= 1.0:
+				cancel_all()
+			else:
+				_floor_mat.set_shader_parameter("u_shatter", _shatter)
+				if is_instance_valid(arena_ref):
+					var fade := 1.0 - smoothstep(0.0, 0.82, _shatter)
+					arena_ref.set_domain_blend(smoothstep(0.0, 0.85, expand) * fade, _accent, _ink)
 		return
-	time_acc += delta
-	if is_active:
-		duration_left -= delta
-		blend = minf(1.0, blend + delta * 3.8)
-		tick_timer += delta
-		if tick_timer >= 0.45:
-			tick_timer = 0.0
-			_apply_domain_pressure()
-		if duration_left <= 0.0:
-			_collapse_white_hole()
+	if not is_instance_valid(owner_fighter) or (clash_active and not is_instance_valid(challenger_fighter)):
+		cancel_all()
+		return
+
+	_elapsed += delta
+	if clash_active:
+		clash_duration_left = maxf(0.0, clash_duration_left - delta)
+		duration_left = clash_duration_left
 	else:
-		blend = maxf(0.0, blend - delta * 2.5)
-		if blend <= 0.001 and collapse_t < 0.0:
-			visible = false
+		expand = minf(1.0, _elapsed / EXPAND_SECONDS)
+		_tick_time += minf(delta, maxf(duration_left, 0.0))
+		duration_left = maxf(0.0, duration_left - delta)
+		var arena := get_parent()
+		while _tick_time + 0.000001 >= TICK_SECONDS:
+			_tick_time -= TICK_SECONDS
+			if arena and arena.has_method("apply_domain_tick"):
+				arena.apply_domain_tick(owner_fighter, active_char_id)
+				if not is_active or clash_active:
+					return
+	_update_visuals()
+	if duration_left <= 0.000001:
+		duration_left = 0.0
+		clash_duration_left = 0.0
+		_finish()
 
-	if dome_mat:
-		dome_mat.set_shader_parameter("u_time", time_acc)
-		dome_mat.set_shader_parameter("u_blend", blend)
-	if accretion_mat:
-		accretion_mat.set_shader_parameter("u_time", time_acc)
-		accretion_mat.set_shader_parameter("u_blend", blend)
-	for i in range(ground_mats.size()):
-		ground_mats[i].set_shader_parameter("u_time", time_acc)
-		ground_mats[i].set_shader_parameter("u_blend", blend)
-	if arena_ref:
-		arena_ref.set_domain_blend(blend)
 
-	# 吸积盘与白环持续旋涡
-	white_ring.rotation.x += delta * 2.4
-	white_ring.rotation.y += delta * 1.7
-	accretion_disk.rotation.y += delta * 0.8
-	for i in range(rings.size()):
-		rings[i].rotation.y += delta * (1.2 + i * 0.45) * (1.0 if i % 2 == 0 else -1.0)
-		rings[i].rotation.x += delta * 0.45
-	for i in range(shards.size()):
-		var s := shards[i]
-		s.position.y += delta * (0.9 + float(i % 5) * 0.25)
-		if s.position.y > 16.0:
-			s.position.y = 0.6
-		s.rotation.x += delta * 1.1
-		s.rotation.y += delta * 1.4
-	# 流光雨线缓慢上升循环 + 呼吸闪烁
-	for i in range(rain_lines.size()):
-		var rd := rain_data[i]
-		rd.z += delta * (1.6 + float(i % 4) * 0.5)
-		if rd.z > 15.5:
-			rd.z = 0.4
-		rain_data[i] = rd
-		var lm := rain_lines[i]
-		lm.position = Vector3(center_pos.x + cos(rd.x) * rd.y, rd.z, center_pos.z + sin(rd.x) * rd.y)
-		var lmat := lm.material_override as StandardMaterial3D
-		if lmat:
-			var base_a := 0.55 if i % 2 == 0 else 0.50
-			lmat.albedo_color.a = base_a * blend * (0.6 + 0.4 * sin(time_acc * 5.0 + float(i) * 1.7))
-
-	# 收束白洞：瞬时膨胀发光后坍缩消散！
-	if collapse_t >= 0.0:
-		collapse_t += delta
-		var t := collapse_t
-		if t <= 0.35:
-			# 膨胀发光阶段
-			var k := t / 0.35
-			collapse_flash.visible = true
-			collapse_flash.scale = Vector3.ONE * (1.0 + k * 13.0)
-			collapse_flash_mat.albedo_color.a = 0.95 * blend
-			white_ring.scale = Vector3.ONE * (1.0 + k * 0.9)
-			black_hole.scale = Vector3.ONE * (1.0 - k * 0.55)
-		elif t <= 0.75:
-			# 坍缩消散阶段
-			var k2 := (t - 0.35) / 0.4
-			collapse_flash.scale = Vector3.ONE * (14.0 * (1.0 - k2) + 0.05)
-			collapse_flash_mat.albedo_color.a = 0.95 * (1.0 - k2)
-			white_ring.scale = Vector3.ONE * maxf(0.05, 1.9 * (1.0 - k2))
-			black_hole.scale = Vector3.ONE * maxf(0.02, 0.45 * (1.0 - k2))
-		else:
-			collapse_t = -1.0
-			collapse_flash.visible = false
-			white_ring.scale = Vector3.ONE
-			black_hole.scale = Vector3.ONE
-			if not is_active and blend <= 0.001:
-				visible = false
-
-func _apply_domain_pressure() -> void:
-	if owner_fighter == null or not is_instance_valid(owner_fighter):
-		return
-	var arena := get_parent()
-	if arena and arena.has_method("apply_domain_tick"):
-		arena.apply_domain_tick(owner_fighter, 38.0, 0.55)
-
-func _collapse_white_hole() -> void:
+func _finish() -> void:
+	# 先退出判定，再回调。结算引发的伤害、重开或取消不能重复结算。
+	var was_clash := clash_active
 	is_active = false
-	collapse_t = 0.0  # 触发白洞瞬时膨胀发光 -> 坍缩消散动画
+	clash_active = false
+	_canopy.visible = false
+	_shatter = 0.0
+	_floor_mat.set_shader_parameter("u_shatter", _shatter)
 	AudioManager.play("impact_domain", 2.0, 0.04)
 	var arena := get_parent()
-	if arena and arena.has_method("apply_domain_collapse") and owner_fighter != null and is_instance_valid(owner_fighter):
-		arena.apply_domain_collapse(owner_fighter, 145.0)
+	if was_clash:
+		if arena and arena.has_method("apply_domain_clash_result"):
+			arena.apply_domain_clash_result(owner_fighter, challenger_fighter, clash_balance)
+	elif arena and arena.has_method("apply_domain_collapse"):
+		arena.apply_domain_collapse(owner_fighter, active_char_id)
