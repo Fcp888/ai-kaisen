@@ -14,6 +14,8 @@ signal match_config_changed(stage_id: String, fmt: int)
 var last_error_msg: String = ""
 var _netmasks: Dictionary = {}
 var peer: ENetMultiplayerPeer = null
+const ROOM_TTL_MS := 3500
+var _discovery_until_ms: int = 0
 var _udp_listen: PacketPeerUDP = null
 var _udp_send: PacketPeerUDP = null
 var _broadcast_timer: float = 0.0
@@ -50,7 +52,7 @@ func _prune_rooms() -> bool:
 	var now := Time.get_ticks_msec()
 	var before := discovered_rooms.size()
 	for ip in discovered_rooms.keys():
-		if now - int(discovered_rooms[ip]["time"]) > 3500:
+		if now - int(discovered_rooms[ip]["time"]) > ROOM_TTL_MS:
 			discovered_rooms.erase(ip)
 	return before != discovered_rooms.size()
 
@@ -65,6 +67,8 @@ func get_discovered_rooms_sorted() -> Array:
 
 func refresh_discovery() -> void:
 	_setup_udp_listener()
+	# UDP 常驻监听，主动刷新后才显示一个房间有效期的搜寻提示。
+	_discovery_until_ms = Time.get_ticks_msec() + ROOM_TTL_MS if _udp_listen.is_bound() else 0
 	_prune_rooms()
 	rooms_updated.emit(discovered_rooms.values())
 
@@ -166,6 +170,7 @@ func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 	return OK
 
 func close_connection() -> void:
+	_discovery_until_ms = 0
 	var had_lobby: bool = not lobby_peers.is_empty()
 	if peer != null:
 		peer.close()
@@ -184,6 +189,29 @@ func close_connection() -> void:
 	if had_lobby:
 		GameState.sync_lan_peers(lobby_peers, 1)
 		_emit_lobby()
+
+func get_ping_tier() -> Dictionary:
+	# 已收到回包的 0ms 也属于有效测量。
+	var ms := current_ping_ms
+	if not is_client_connected or ms < 0 or (ms == 0 and not peer_pings.has(remote_peer_id)):
+		return {"ms": 0, "bars": 0, "label": "离线", "color": Color("#64748B")}
+	if ms < 30:
+		return {"ms": ms, "bars": 4, "label": "极佳", "color": Color("#2ED5A8")}
+	if ms < 80:
+		return {"ms": ms, "bars": 3, "label": "流畅", "color": Color("#A3E635")}
+	if ms < 150:
+		return {"ms": ms, "bars": 2, "label": "一般", "color": Color("#F59E0B")}
+	return {"ms": ms, "bars": 1, "label": "延迟", "color": Color("#EF4444")}
+
+func get_status_badge_text() -> String:
+	if is_hosting:
+		return "房主 · %d/%d 人" % [lobby_peers.size(), GameState.get_expected_fighter_count()]
+	if is_client_connected:
+		var bars: int = get_ping_tier().bars
+		return "已连接 · %dms" % current_ping_ms + (" " + "▂▄▆█".left(bars) if bars > 0 else "")
+	if Time.get_ticks_msec() < _discovery_until_ms or (peer != null and peer.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTING):
+		return "正在搜寻房间"
+	return "未联机"
 
 func is_lan_active() -> bool:
 	return (GameState.mode == GameState.GameMode.LAN_HOST or GameState.mode == GameState.GameMode.LAN_CLIENT) and multiplayer.multiplayer_peer != null

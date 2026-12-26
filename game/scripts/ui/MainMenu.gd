@@ -19,6 +19,15 @@ var current_page: Page = Page.HOME
 var roster_mode: GameState.GameMode = GameState.GameMode.VS_AI
 
 # ---- 3D 展示台 ----
+const SHOWCASE_COLORS := {
+	"whale": Color("#38B6FF"),
+	"claude": Color("#E8824A"),
+	"chatgpt": Color("#2ED5A8"),
+	"gemini": Color("#9E7BFF"),
+}
+var rim: DirectionalLight3D
+var ring_mat: StandardMaterial3D
+var accent_tween: Tween
 var camera: Camera3D = null
 var turntable: Node3D = null
 var preview_node: Node3D = null
@@ -126,6 +135,9 @@ var settings_panel: SettingsPanel = null
 var world_env: WorldEnvironment = null
 var bgm_btn: Button = null
 var settings_btn: Button = null
+const HistoryStore = preload("res://scripts/autoload/MatchHistory.gd")
+var history_overlay: ColorRect
+var history_btn: Button
 var guide_overlay: ColorRect
 var guide_btn: Button
 var guide_close: Button
@@ -251,10 +263,10 @@ void sky() {
 	sun.light_energy = 1.68
 	add_child(sun)
 
-	var rim := DirectionalLight3D.new()
+	rim = DirectionalLight3D.new()
 	rim.rotation_degrees = Vector3(-18, -148, 0)
 	rim.light_color = Color(0.45, 0.78, 1.0)
-	rim.light_energy = 1.28
+	rim.light_energy = 0.78
 	add_child(rim)
 
 	camera = Camera3D.new()
@@ -289,10 +301,10 @@ void sky() {
 	var gold_ring := MeshInstance3D.new()
 	var gtm := TorusMesh.new()
 	gtm.inner_radius = 1.03; gtm.outer_radius = 1.09; gtm.rings = 64; gtm.ring_segments = 12
-	var gmat := StandardMaterial3D.new()
-	gmat.albedo_color = Color(0.95, 0.78, 0.34); gmat.metallic = 0.92; gmat.roughness = 0.25
-	gmat.emission_enabled = true; gmat.emission = Color(0.92, 0.72, 0.28); gmat.emission_energy_multiplier = 0.60
-	gold_ring.mesh = gtm; gold_ring.position.y = -0.01; gold_ring.material_override = gmat
+	ring_mat = StandardMaterial3D.new()
+	ring_mat.albedo_color = Color(0.95, 0.78, 0.34); ring_mat.metallic = 0.92; ring_mat.roughness = 0.25
+	ring_mat.emission_enabled = true; ring_mat.emission_energy_multiplier = 0.52
+	gold_ring.mesh = gtm; gold_ring.position.y = -0.01; gold_ring.material_override = ring_mat
 	turntable.add_child(gold_ring)
 
 	var rune_ring := MeshInstance3D.new()
@@ -322,6 +334,17 @@ void sky() {
 	dust.position = Vector3(0.0, 0.05, 0.0)
 	turntable.add_child(dust)
 
+func _tint_showcase(tint: Color) -> void:
+	if not is_inside_tree() or not is_instance_valid(rim) or not (ring_mat and rune_mat and ped_mat):
+		return
+	if accent_tween and accent_tween.is_valid():
+		accent_tween.kill()
+	accent_tween = create_tween().set_parallel().set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+	accent_tween.tween_property(rim, "light_color", tint, 0.36)
+	accent_tween.tween_property(ring_mat, "emission", tint, 0.36)
+	accent_tween.tween_property(rune_mat, "albedo_color", tint.darkened(0.18), 0.36)
+	accent_tween.tween_property(ped_mat, "emission", tint, 0.36)
+
 func _refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
 	if preview_node != null:
 		preview_node.queue_free()
@@ -331,10 +354,7 @@ func _refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
 	var info := GameState.get_char(char_id)
 	var col: Color = info.get("color", Color(0.4, 0.8, 1.0))
 	var acc: Color = info.get("accent", col)
-	if ped_mat:
-		ped_mat.emission = col
-	if rune_mat:
-		rune_mat.albedo_color = acc
+	_tint_showcase(SHOWCASE_COLORS.get(char_id, acc))
 	if dust_mat:
 		dust_mat.albedo_color = acc.lightened(0.35)
 
@@ -410,6 +430,11 @@ func _process(delta: float) -> void:
 				_play_showcase("Idle")
 
 func _input(event: InputEvent) -> void:
+	if history_overlay != null:
+		if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+			_close_history()
+			get_viewport().set_input_as_handled()
+		return
 	if guide_overlay != null and guide_overlay.visible:
 		if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
 			_toggle_guide()
@@ -554,6 +579,172 @@ func _build_top_bar(root: Control) -> void:
 	_style_button(guide_btn, Color("#102039"), Color("#173a56"), Color("#417491"), Color("#86dcff"), 6)
 	guide_btn.pressed.connect(_toggle_guide)
 	top_bar.add_child(guide_btn)
+	history_btn = _history_button(top_bar, "战绩", 66, _open_history)
+	history_btn.name = "HistoryButton"
+
+func _history_button(parent: Control, caption: String, width: int, callback: Callable, radius: int = 6) -> Button:
+	var btn := Button.new()
+	btn.text = caption
+	btn.custom_minimum_size = Vector2(width, 34)
+	btn.add_theme_font_size_override("font_size", 14)
+	btn.add_theme_color_override("font_color", Color("#ffdf98"))
+	_style_button(btn, Color("#241f1c"), Color("#443421"), Color("#907043"), Color("#ffda80"), radius)
+	btn.pressed.connect(callback)
+	parent.add_child(btn)
+	return btn
+
+func _close_history() -> void:
+	AudioManager.play("ui_click", -1.5)
+	history_overlay.hide()
+	history_overlay.queue_free()
+	history_overlay = null
+	history_btn.grab_focus()
+
+func _open_history() -> void:
+	if history_overlay != null:
+		return
+	is_dragging_stage = false
+	AudioManager.play("ui_click", -1.5)
+	history_overlay = ColorRect.new()
+	history_overlay.name = "HistoryOverlay"
+	history_overlay.color = Color("#030611cc")
+	history_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	top_bar.get_parent().add_child(history_overlay)
+	history_overlay.gui_input.connect(func(event: InputEvent):
+		if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+			_close_history()
+	)
+	var card := PanelContainer.new()
+	history_overlay.add_child(card)
+	card.mouse_filter = Control.MOUSE_FILTER_STOP
+	card.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+	card.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	card.grow_vertical = Control.GROW_DIRECTION_BOTH
+	card.custom_minimum_size.x = 960
+	var frame := _style_box(Color("#101420"), Color("#ac8549"), 1, 16)
+	frame.set_content_margin_all(18)
+	card.add_theme_stylebox_override("panel", frame)
+	var body := VBoxContainer.new()
+	body.add_theme_constant_override("separation", 10)
+	card.add_child(body)
+	var gold := Color("#ffdb83")
+	var muted := Color("#adb7ca")
+	var header := HBoxContainer.new()
+	body.add_child(header)
+	_guide_label(header, "历史战绩", 24, gold).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var close := _history_button(header, "关闭   Esc", 108, _close_history)
+	var summary := HBoxContainer.new()
+	summary.add_theme_constant_override("separation", 10)
+	body.add_child(summary)
+	var stats := HistoryStore.get_career_summary()
+	var titles := ["总场次", "胜场", "胜率", "最高连击", "单局最高伤害"]
+	var values := [str(stats.total), str(stats.wins), "%.1f%%" % stats.win_rate, str(stats.best_combo), "%.1f" % stats.best_damage]
+	for i in titles.size():
+		var tile := PanelContainer.new()
+		tile.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var style := _style_box(Color("#201f24"), Color("#59482f"), 1, 8)
+		style.set_content_margin_all(6)
+		tile.add_theme_stylebox_override("panel", style)
+		summary.add_child(tile)
+		var column := VBoxContainer.new()
+		tile.add_child(column)
+		_guide_label(column, titles[i], 14, muted).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_guide_label(column, values[i], 23, gold).horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+
+	var entries := HistoryStore.load_entries()
+	_guide_label(body, "最近对局    ·    本地保留 20 场，展示最近 10 场", 15, muted)
+	var scroll := ScrollContainer.new()
+	scroll.custom_minimum_size.y = 340
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.focus_mode = Control.FOCUS_NONE
+	body.add_child(scroll)
+	var rows := VBoxContainer.new()
+	rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	rows.add_theme_constant_override("separation", 6)
+	scroll.add_child(rows)
+	if entries.is_empty():
+		var empty := _guide_label(rows, "暂无战绩", 18, muted)
+		empty.custom_minimum_size.y = 320
+		empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	for i in mini(10, entries.size()):
+		_history_row(rows, entries[i])
+
+	var footer := HBoxContainer.new()
+	body.add_child(footer)
+	var notice := _guide_label(footer, "", 14, gold)
+	notice.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var clear := _history_button(footer, "清空战绩", 112, _request_clear_history.bind(notice))
+	clear.disabled = stats.total == 0
+	for btn in [close, clear]:
+		var other := clear if btn == close and not clear.disabled else close
+		for direction in ["next", "previous", "neighbor_left", "neighbor_right", "neighbor_top", "neighbor_bottom"]:
+			btn.set("focus_" + direction, btn.get_path_to(other))
+	close.grab_focus()
+
+func _request_clear_history(notice: Label) -> void:
+	if notice.text.is_empty():
+		notice.text = "再次点击「清空战绩」将删除全部记录和生涯统计。"
+		return
+	if HistoryStore.clear_history() != OK:
+		notice.text = "清空失败，请检查本地存储后重试。"
+		return
+	_close_history()
+	_open_history()
+
+func _history_row(rows: Control, entry: Dictionary) -> void:
+	var tint: Color = {"胜": Color("#81e4bc"), "负": Color("#ff958d"), "平": Color("#ffdb83")}[entry.result]
+	var panel := PanelContainer.new()
+	var style := _style_box(Color("#192032"), tint, 0, 6, 3)
+	style.set_content_margin_all(10)
+	panel.add_theme_stylebox_override("panel", style)
+	rows.add_child(panel)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	panel.add_child(row)
+	var ink := Color("#e8edf8")
+	var muted := Color("#abb9d0")
+	_guide_label(row, entry.result, 19, tint)
+	var info := VBoxContainer.new()
+	info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(info)
+	var duel := _guide_label(info, "%s   VS   %s" % [entry.player_char, entry.enemy_char], 16, ink)
+	var detail := _guide_label(info, "%s    ·    %s    %s    %s" % [entry.time_str, entry.stage_name, entry.format_label, entry.diff_name], 13, muted)
+	for label in [duel, detail]:
+		label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		label.clip_text = true
+		label.max_lines_visible = 1
+	var seconds := int(entry.duration_sec)
+	_guide_label(row, "%02d:%02d     连击 %d     伤害 %.1f     领域 %d" % [floori(seconds / 60.0), seconds % 60, entry.max_combo, entry.damage_dealt, entry.domains], 14, ink)
+
+	var practice := _history_button(row, "练招", 64, _train_from_history.bind(entry), 22)
+	practice.custom_minimum_size.y = 30
+	practice.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+
+func _history_char_id(names: String, fallback: String) -> String:
+	# 多人战绩用顿号分隔，单挑训练取首个可识别的对手。
+	for display_name in names.split("、", false):
+		for cid in GameState.CHAR_ORDER:
+			var info := GameState.get_char(cid)
+			if display_name.strip_edges() in [cid, info.name, info.short]:
+				return cid
+	return fallback
+
+func _train_from_history(entry: Dictionary) -> void:
+	_close_history()
+	NetworkManager.close_connection()
+	GameState.mode = GameState.GameMode.TRAINING
+	GameState.match_format = GameState.MatchFormat.DUEL_1V1
+	GameState.local_char_id = _history_char_id(entry.player_char, "whale")
+	GameState.remote_char_id = _history_char_id(entry.enemy_char, "chatgpt")
+	var stages := GameState.get_stage_order()
+	GameState.selected_stage_id = stages[0]
+	for sid in stages:
+		if entry.stage_name in [sid, GameState.STAGE_META[sid].name]:
+			GameState.selected_stage_id = sid
+			break
+	GameState.set_best_of(1)
+	GameState.reset_round_scores()
+	get_tree().change_scene_to_file("res://scenes/Arena.tscn")
 
 func _toggle_guide() -> void:
 	AudioManager.play("ui_click", -1.5)
@@ -741,7 +932,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.9.4"
+	sub.text = "AI 咒术回战 · v0.9.8"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -876,7 +1067,26 @@ func _make_stage_button(stage_name: String, height: int) -> Button:
 	btn.add_theme_font_size_override("font_size", 12)
 	return btn
 
+func _pick_other(ids: Array, current: String) -> String:
+	var choices := ids.duplicate()
+	choices.erase(current)
+	return current if choices.is_empty() else choices.pick_random()
+
+func _randomize_roster(pair: bool) -> void:
+	AudioManager.play("ui_click", -2.0)
+	if pair:
+		GameState.local_char_id = _pick_other(GameState.CHAR_ORDER, GameState.local_char_id)
+		GameState.remote_char_id = _pick_other(GameState.CHAR_ORDER, GameState.remote_char_id)
+		NetworkManager.send_char_choice(GameState.local_char_id)
+		_refresh_preview(GameState.local_char_id)
+		_refresh_enemy_cards()
+	GameState.selected_stage_id = _pick_other(GameState.get_stage_order(), GameState.selected_stage_id)
+	NetworkManager.set_match_config(GameState.selected_stage_id, int(GameState.match_format))
+	_refresh_stage_fmt_btns()
+
 func _build_page_roster(root: Control) -> void:
+	# 标准布局最小高度 669，加上顶部 80 和底部 28。
+	var compact := get_viewport().get_visible_rect().size.y < 777
 	page_roster = PanelContainer.new()
 	page_roster.set_anchors_preset(Control.PRESET_LEFT_WIDE)
 	page_roster.offset_left = 44; page_roster.offset_top = 80; page_roster.offset_right = 620; page_roster.offset_bottom = -28
@@ -884,25 +1094,41 @@ func _build_page_roster(root: Control) -> void:
 	root.add_child(page_roster)
 
 	var mg := MarginContainer.new()
-	mg.add_theme_constant_override("margin_left", 20); mg.add_theme_constant_override("margin_right", 20)
-	mg.add_theme_constant_override("margin_top", 12); mg.add_theme_constant_override("margin_bottom", 12)
+	# 左右边框分别占 4px 和 1px，留出完整的 534px 内容区。
+	mg.add_theme_constant_override("margin_left", 18); mg.add_theme_constant_override("margin_right", 19)
+	mg.add_theme_constant_override("margin_top", 8 if compact else 12)
+	mg.add_theme_constant_override("margin_bottom", 8 if compact else 12)
 	page_roster.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 4)
+	vb.add_theme_constant_override("separation", 3 if compact else 4)
 	mg.add_child(vb)
 
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 8)
+	vb.add_child(header)
 	var sec1 := Label.new()
 	sec1.text = "选择出战角色"
 	sec1.add_theme_font_size_override("font_size", 14)
 	sec1.add_theme_color_override("font_color", Color(0.98, 0.82, 0.44))
-	vb.add_child(sec1)
+	sec1.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	header.add_child(sec1)
+	for pair in [true, false]:
+		var roll := Button.new()
+		roll.text = "随机配对" if pair else "随机场地"
+		roll.tooltip_text = "更换出战角色、对手和场地，保留难度与赛制" if pair else "只更换场地，保留双方角色"
+		roll.custom_minimum_size = Vector2(72, 20)
+		roll.add_theme_font_size_override("font_size", 11)
+		roll.add_theme_color_override("font_color", Color("#ffdf98"))
+		_style_button(roll, Color("#241f1c"), Color("#443421"), Color("#907043"), Color("#ffda80"), 10)
+		roll.pressed.connect(_randomize_roster.bind(pair))
+		header.add_child(roll)
 
 	# 4 张带真实立绘缩略图的角色选择卡
 	var crow := HBoxContainer.new()
 	crow.add_theme_constant_override("separation", 10)
 	for cid in GameState.CHAR_ORDER:
-		var card := _make_portrait_card(cid, 126, 114, true, func():
+		var card := _make_portrait_card(cid, 126, 100 if compact else 114, true, func():
 			AudioManager.play("ui_click")
 			GameState.local_char_id = cid
 			NetworkManager.send_char_choice(cid)
@@ -917,7 +1143,8 @@ func _build_page_roster(root: Control) -> void:
 	info_panel.add_theme_stylebox_override("panel", _style_box(Color(0.07, 0.10, 0.19, 0.76), Color(0.32, 0.48, 0.72, 0.38), 1, 8))
 	var img := MarginContainer.new()
 	img.add_theme_constant_override("margin_left", 14); img.add_theme_constant_override("margin_right", 14)
-	img.add_theme_constant_override("margin_top", 10); img.add_theme_constant_override("margin_bottom", 10)
+	img.add_theme_constant_override("margin_top", 5 if compact else 10)
+	img.add_theme_constant_override("margin_bottom", 5 if compact else 10)
 	info_panel.add_child(img)
 	var ivb := VBoxContainer.new()
 	ivb.add_theme_constant_override("separation", 6)
@@ -963,7 +1190,7 @@ func _build_page_roster(root: Control) -> void:
 			card.add_child(row)
 		else:
 			var tb := Button.new()
-			tb.custom_minimum_size.y = 25
+			tb.custom_minimum_size.y = 22 if compact else 25
 			var sl: String = slot
 			tb.pressed.connect(func():
 				AudioManager.play("ui_click", -2.0)

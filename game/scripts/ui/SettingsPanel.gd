@@ -84,6 +84,7 @@ func _build_ui() -> void:
 	volume_value_label = _make_readout(volume_slider)
 	sfx_toggle = _make_toggle(vb, "音效开关", "SfxToggle", _on_sfx_toggled)
 	sfx_slider = _make_slider(vb, "音效音量", "SfxVolumeSlider", 6.0, _on_sfx_volume_changed)
+	sfx_slider.drag_ended.connect(_on_sfx_drag_ended)
 	sfx_value_label = _make_readout(sfx_slider)
 	glow_toggle = _make_toggle(vb, "辉光特效开关", "GlowToggle", _on_glow_toggled)
 	shake_toggle = _make_toggle(vb, "镜头震动", "ShakeToggle", _on_shake_toggled)
@@ -96,6 +97,9 @@ func _build_ui() -> void:
 	_close_btn = _make_button(actions, "CloseButton", "关闭", close_panel, true)
 	_restart_btn = _make_button(actions, "RestartButton", "重新开局", _request_restart)
 	_menu_btn = _make_button(actions, "ReturnMenuButton", "返回大厅", _request_menu)
+	var footer := _label("F1 操作帮助  ·  F2 训练重置  ·  F3 切换站位  ·  Esc 关闭设置", 12, Color(0.68, 0.78, 0.92, 0.82))
+	footer.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(footer)
 	set_in_match_mode(in_match_mode, _lan_live)
 
 func set_in_match_mode(enabled: bool, is_lan_live: bool = false) -> void:
@@ -232,6 +236,10 @@ func _on_sfx_volume_changed(value: float) -> void:
 	AudioManager.set_sfx_volume_db(value)
 	_update_volume_label(sfx_slider, sfx_value_label)
 	save_settings()
+
+func _on_sfx_drag_ended(value_changed: bool) -> void:
+	if value_changed and not AudioManager.sfx_muted:
+		_play_ui("confirm")
 
 func _on_shake_toggled(enabled: bool) -> void:
 	AudioManager.camera_shake_enabled = enabled

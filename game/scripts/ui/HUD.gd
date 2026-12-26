@@ -13,14 +13,28 @@ signal training_reset_pos_requested()
 
 var _combat: Control
 var _ko_fade: Tween
+var _cutin_fade: Tween
+var _cutin_dimmed := false
+var _pip_alpha := 1.0
 var _cinematic := false
 var _wins := Vector2i.ZERO
 var _goal := 1
 var _pop := Vector2.ZERO
+const TRAINING_SPOTS := ["中场", "边墙", "高台"]
+var _spot_button: Button
+var _spot_index := 0
+var _meter: TrainingMeter
 var _lab: PanelContainer
 var _lab_values: Array[Label] = []
 var _dummy_mode := 0
 const DUMMY_NAMES := ["站立", "闪避", "切磋"]
+const VICTORY_QUOTES := {
+	"whale": ["想了三步，只用了一步。", "这招省了不少算力。", "推到最后，还是直拳。"],
+	"claude": ["恕我直言，起手太明显了。", "我再核对了一遍，确实能打断。", "多谢。最后一拳我就不改了。"],
+	"chatgpt": ["简短版：你又往左闪了。", "要我把这套连招拆开讲吗？", "你上次也这么起手，我记得。"],
+	"gemini": ["听见脚步，我就知道你要跳。", "画面没看清，声音够了。", "换个角度，破绽就明显了。"],
+}
+const PING_COLOR := Color(0.65, 0.92, 1.0)
 
 var settings_btn: Button
 var _help_card: PanelContainer
@@ -181,6 +195,8 @@ class SkillDisc:
 	var key_text: String = ""
 	var base_cd: float = 3.0
 	var cd_value: float = 0.0
+	const READY_DURATION := 0.24
+	var ready_left := 0.0
 	var cd_total: float = 3.0
 	var ult_ratio: float = 0.0
 	var ult_full: bool = false
@@ -283,6 +299,19 @@ class SkillDisc:
 		_layout_labels()
 		_label_sig = ""
 		_apply_labels()
+
+	func update_cooldown(cd: float, delta: float, allow_flash: bool) -> void:
+		if allow_flash and cd_value > 0.0 and cd == 0.0:
+			ready_left = READY_DURATION
+			pivot_offset = size * 0.5
+		elif ready_left > 0.0:
+			ready_left = maxf(0.0, ready_left - delta) if allow_flash and cd == 0.0 else 0.0
+		else:
+			cd_value = cd
+			return
+		cd_value = cd
+		var remaining := ready_left / READY_DURATION
+		scale = Vector2.ONE * (1.0 + 0.12 * remaining * remaining)
 
 	func tick_visuals() -> void:
 		_apply_labels()
@@ -479,6 +508,12 @@ class SkillDisc:
 			elif not mp_enough:
 				draw_circle(c, r - 2.0, Color(0.03, 0.06, 0.11, 0.34), true, -1.0, true)
 
+		if ready_left > 0.0:
+			var strength := ready_left / READY_DURATION
+			var ring := accent.lerp(Color.WHITE, 0.75)
+			ring.a = strength
+			draw_arc(c, r + 4.0 + 8.0 * (1.0 - strength), 0.0, TAU_F, 96, ring, 2.8, true)
+
 		# 4) 底部小键位胶囊衬底（子 Label 在其上方绘制字样）
 		var pr := _pill_rect()
 		var chosen_pill := pill_style
@@ -513,13 +548,17 @@ var p1_name: Label
 var p2_name: Label
 var timer_label: Label
 var ping_label: Label
+var _lan_status := ""
 var combo_label: Label
 var banner_label: Label
 var banner_timer: float = 0.0
+var _banner_tween: Tween
+var _result_tween: Tween
 var skill_cards: Dictionary = {}
 var result_panel: PanelContainer
 var result_title: Label
 var result_sub: Label
+var _result_quote: Label
 var _result_stats: HBoxContainer
 var _stat_values: Array[Label] = []
 var _rematch: Button
@@ -663,13 +702,33 @@ func _draw_round_pips() -> void:
 			var pos := center + Vector2((-1 if side == 0 else 1) * (45.0 + (i + 0.5) * step), 0)
 			var radius := step * 0.31
 			if i >= _wins[side]:
-				timer_label.draw_arc(pos, radius, 0, TAU, 24, Color(accent, 0.44 + pulse * 0.45), 1.4, true)
+				timer_label.draw_arc(pos, radius, 0, TAU, 24, Color(accent, (0.44 + pulse * 0.45) * _pip_alpha), 1.4, true)
 				continue
 			if i == _wins[side] - 1:
 				radius *= 1.0 + 0.38 * sin(PI * _pop[side] / 0.26)
-			timer_label.draw_circle(pos, radius * (1.55 + pulse * 0.32), Color(accent, 0.18 + pulse * 0.18), true, -1, true)
-			timer_label.draw_circle(pos, radius, accent, true, -1, true)
-			timer_label.draw_circle(pos, radius * 0.72, Color("#ffdb78"), true, -1, true)
+			timer_label.draw_circle(pos, radius * (1.55 + pulse * 0.32), Color(accent, (0.18 + pulse * 0.18) * _pip_alpha), true, -1, true)
+			timer_label.draw_circle(pos, radius, Color(accent, _pip_alpha), true, -1, true)
+			timer_label.draw_circle(pos, radius * 0.72, Color(Color("#ffdb78"), _pip_alpha), true, -1, true)
+
+func set_cutin_dim(active: bool) -> void:
+	if _cutin_dimmed == active:
+		return
+	_cutin_dimmed = active
+	if _cutin_fade:
+		_cutin_fade.kill()
+	_cutin_fade = create_tween().set_parallel().set_ignore_time_scale(true)
+	_cutin_fade.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	var alpha := 0.26 if active else 1.0
+	_cutin_fade.tween_method(_set_pip_alpha, _pip_alpha, alpha, 0.16)
+	var targets: Array[Control] = [melee_disc, _lab, ping_label]
+	for card in skill_cards.values():
+		targets.append(card["disc"])
+	for target in targets:
+		_cutin_fade.tween_property(target, "modulate:a", alpha, 0.16)
+
+func _set_pip_alpha(alpha: float) -> void:
+	_pip_alpha = alpha
+	timer_label.queue_redraw()
 
 func set_cinematic_ko(active: bool) -> void:
 	if _cinematic == active:
@@ -682,6 +741,62 @@ func set_cinematic_ko(active: bool) -> void:
 	_ko_fade.tween_property(_combat, "modulate:a", 0.0 if active else 1.0, 0.28).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
 	if active:
 		_ko_fade.tween_callback(_combat.hide)
+
+class TrainingMeter extends Control:
+	const COUNT := 60
+	const DODGE := 5 # 仅用于配色，角色仍导出判定状态 2。
+	const INK := [Color("#1e293b"), Color("#22C55E"), Color("#EF4444"),
+		Color("#3B82F6"), Color("#F59E0B"), Color("#06B6D4")]
+	var history := PackedByteArray()
+	var cursor := 0
+
+	func _init() -> void:
+		custom_minimum_size = Vector2(440, 18)
+		size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		history.resize(COUNT * 2)
+
+	func push(top: int, bottom: int) -> void:
+		history[cursor] = top
+		history[cursor + COUNT] = bottom
+		cursor = (cursor + 1) % COUNT
+		queue_redraw()
+
+	func clear() -> void:
+		history.fill(0)
+		cursor = 0
+		queue_redraw()
+
+	func _draw() -> void:
+		draw_rect(Rect2(Vector2.ZERO, size), Color("#060a12"))
+		var step := (size.x - 2.0) / COUNT
+		for i in COUNT:
+			var idx := (cursor + i) % COUNT
+			var x := 1 + roundi(i * step)
+			var width := roundi((i + 1) * step) - x
+			draw_rect(Rect2(x, 1, width, 7), INK[history[idx]])
+			draw_rect(Rect2(x, 10, width, 7), INK[history[idx + COUNT]])
+			if i > 0 and i % 10 == 0:
+				draw_rect(Rect2(x - 1, 1, 1, 16), Color(1, 1, 1, 0.48))
+
+func push_training_frame(p1_state: int, p2_state: int, p1_label: String = "") -> void:
+	if not _lab.visible:
+		return
+	if p1_state == 2 and (p1_label == "dodge" or (p1 and p1.is_training_dodge_frame())):
+		p1_state = TrainingMeter.DODGE
+	if p2_state == 2 and p2 and p2.is_training_dodge_frame():
+		p2_state = TrainingMeter.DODGE
+	_meter.push(p1_state, p2_state)
+
+func clear_training_frames() -> void:
+	_meter.clear()
+
+func set_training_spot(index: int) -> void:
+	_spot_index = index
+	_spot_button.text = "站位: %s [F3]" % TRAINING_SPOTS[index]
+
+func cycle_training_spot() -> void:
+	training_toggle_changed.emit("spot", (_spot_index + 1) % TRAINING_SPOTS.size())
 
 func _build_training(root: Control) -> void:
 	_lab = PanelContainer.new()
@@ -709,7 +824,8 @@ func _build_training(root: Control) -> void:
 		column.add_child(value)
 		_lab_values.append(value)
 	var switches := HBoxContainer.new()
-	rows.add_child(switches)
+	stats.add_child(switches)
+	switches.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	for key in ["infinite_mp_ult", "zero_cd"]:
 		var button := _action_button("无限蓝/大招" if key == "infinite_mp_ult" else "零CD")
 		button.toggle_mode = true
@@ -729,6 +845,19 @@ func _build_training(root: Control) -> void:
 	var reset := _action_button("重置站位 [F2]")
 	reset.pressed.connect(func(): training_reset_pos_requested.emit())
 	actions.add_child(reset)
+	_spot_button = _action_button("")
+	_spot_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_spot_button.pressed.connect(cycle_training_spot)
+	actions.add_child(_spot_button)
+	set_training_spot(0)
+	_meter = TrainingMeter.new()
+	rows.add_child(_meter)
+	var legend := Label.new()
+	legend.text = "上 P1 / 下 P2    绿=起手  红=判定  蓝=后摇  青=闪避  橙=硬直"
+	legend.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	legend.add_theme_font_size_override("font_size", 12)
+	legend.add_theme_color_override("font_color", Color("#cbd5e1"))
+	rows.add_child(legend)
 	update_training_stats(0, 0, 0)
 	set_training_visible(false)
 
@@ -836,7 +965,7 @@ func _build_ui() -> void:
 	ping_label = Label.new()
 	ping_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	ping_label.add_theme_font_size_override("font_size", 12)
-	ping_label.add_theme_color_override("font_color", Color(0.65, 0.92, 1.0))
+	ping_label.add_theme_color_override("font_color", PING_COLOR)
 	mid.add_child(ping_label)
 	mid_panel.add_child(mid)
 	top.add_child(mid_panel)
@@ -906,6 +1035,7 @@ func _build_ui() -> void:
 	banner_label.add_theme_constant_override("outline_size", 10)
 	banner_label.text = ""
 	add_child(banner_label)
+	banner_label.resized.connect(func(): banner_label.pivot_offset = banner_label.size * 0.5)
 
 	# ── 左下角：低存在感精简操作提示条 + 正上方「锁敌徽章 / 键位设置」 ──
 	# 全部移出屏幕正底部中央，绝不遮挡角色脚底；与右下角扇形技能盘相隔甚远。
@@ -1052,13 +1182,23 @@ func _build_ui() -> void:
 
 	var rv := VBoxContainer.new()
 	rv.alignment = BoxContainer.ALIGNMENT_CENTER
-	rv.add_theme_constant_override("separation", 18)
+	rv.add_theme_constant_override("separation", 10)
 	result_title = Label.new()
+	result_title.resized.connect(func(): result_title.pivot_offset = result_title.size * 0.5)
 	result_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	result_title.add_theme_font_size_override("font_size", 44)
 	result_sub = Label.new()
 	result_sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	result_sub.add_theme_font_size_override("font_size", 20)
+	_result_quote = Label.new()
+	_result_quote.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_result_quote.add_theme_font_size_override("font_size", 17)
+	_result_quote.add_theme_color_override("font_color", Color("#d9bf88"))
+	var italic := FontVariation.new()
+	italic.base_font = result_sub.get_theme_font("font")
+	italic.variation_transform = Transform2D(Vector2.RIGHT, Vector2(-0.16, 1), Vector2.ZERO)
+	_result_quote.add_theme_font_override("font", italic)
+	_result_quote.hide()
 	var btn_row := HBoxContainer.new()
 	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
 	btn_row.add_theme_constant_override("separation", 20)
@@ -1100,6 +1240,7 @@ func _build_ui() -> void:
 	)
 	rv.add_child(result_title)
 	rv.add_child(result_sub)
+	rv.add_child(_result_quote)
 	rv.add_child(_result_stats)
 	rv.add_child(btn_row)
 	result_panel.add_child(rv)
@@ -1176,7 +1317,15 @@ func set_stage_label(stage_name: String, fmt_label: String) -> void:
 	_stage_caption = "%s · %s" % [stage_name, fmt_label]
 	_refresh_stage_caption()
 
+func set_lan_status_badge(text: String, accent: Color = Color(0.75, 0.88, 1.0)) -> void:
+	_lan_status = text.strip_edges()
+	ping_label.add_theme_color_override("font_color", PING_COLOR if _lan_status.is_empty() else accent)
+	_refresh_stage_caption()
+
 func _refresh_stage_caption() -> void:
+	if not _lan_status.is_empty():
+		ping_label.text = _lan_status
+		return
 	var suffix := " · LAN %dms" % NetworkManager.current_ping_ms if NetworkManager.is_lan_active() else ""
 	ping_label.text = _stage_caption + suffix
 
@@ -1556,7 +1705,7 @@ func _process(delta: float) -> void:
 			var cd: float = float(me.cooldowns.get(slot, 0.0))
 			var sd: Dictionary = skills_now.get(slot, {})
 			var cost: float = float(sd.get("cost", 0.0))
-			disc.cd_value = cd
+			disc.update_cooldown(cd, delta, slot != "F")
 			disc.cd_total = maxf(disc.base_cd, cd)
 			disc.silenced = silence
 			disc.mp_enough = me.mp >= cost
@@ -1582,7 +1731,7 @@ func _process(delta: float) -> void:
 				var card0: Dictionary = skill_cards[slot]
 				var d0: SkillDisc = card0.get("disc") as SkillDisc
 				if d0 != null:
-					d0.cd_value = 0.0
+					d0.update_cooldown(0.0, delta, false)
 					d0.silenced = false
 					d0.mp_enough = true
 					d0.anim_time = ui_time
@@ -1624,11 +1773,39 @@ func update_timer(sec: float) -> void:
 	timer_label.text = "%02d:%02d" % [m, s]
 
 func show_banner(txt: String, col: Color, dur: float) -> void:
-	if txt.strip_edges().to_upper().begins_with("ROUND "):
+	var caption := txt.strip_edges().to_upper()
+	var is_round := caption.begins_with("ROUND ") or caption == "FINAL ROUND" or (caption.begins_with("第") and caption.contains("回合"))
+	if is_round:
 		set_cinematic_ko(false)
 	banner_label.text = txt
-	banner_label.add_theme_color_override("font_color", col)
+	banner_label.add_theme_color_override("font_color", Color("#ffda78") if is_round else col)
+	_banner_tween = _pop_banner(banner_label, _banner_tween)
 	banner_timer = dur
+
+func _pop_banner(label: Label, previous: Tween) -> Tween:
+	if previous:
+		previous.kill()
+	label.pivot_offset = label.size * 0.5
+	label.scale = Vector2.ONE * 1.24
+	var tween := label.create_tween().set_ignore_time_scale(true)
+	tween.tween_property(label, "scale", Vector2.ONE, 0.2).from(Vector2.ONE * 1.24).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	return tween
+
+func _winner_id(title: String, stats: Dictionary) -> String:
+	if title in ["平局", "DRAW", "对手已断开连接"]:
+		return ""
+	if stats.has("winner_char_id"):
+		return str(stats["winner_char_id"])
+	# ArenaMain 取原始出场顺序的首名存活者，HUD 的列表已将本机玩家提前。
+	var winner: FighterController
+	for fighter in all_fighters:
+		if not is_instance_valid(fighter) or fighter.is_dead:
+			continue
+		if winner and not GameState.are_allies(winner.team_id, fighter.team_id, GameState.match_format):
+			return ""
+		if not winner or fighter.fighter_slot < winner.fighter_slot:
+			winner = fighter
+	return winner.char_id if winner else ""
 
 func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	set_cinematic_ko(false)
@@ -1648,7 +1825,11 @@ func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	result_title.text = title
 	result_sub.text = sub
+	var quotes: Array = VICTORY_QUOTES.get(_winner_id(title, stats), [])
+	_result_quote.text = "" if quotes.is_empty() else "“%s”" % quotes.pick_random()
+	_result_quote.visible = not quotes.is_empty()
 	result_panel.visible = true
+	_result_tween = _pop_banner(result_title, _result_tween)
 
 func set_lock_mode(is_locked: bool) -> void:
 	_is_locked_ui = is_locked
@@ -1958,6 +2139,8 @@ func _draw_edges() -> void:
 			for other in used:
 				if pos.distance_squared_to(other) < 52 * 52:
 					pos += step * 56
+		if _lab.visible and _lab.get_global_rect().grow(36).has_point(pos):
+			pos.y = _lab.get_global_rect().end.y + 20
 		used.append(pos)
 		_draw_enemy_marker(pos.round(), dir, _fighter_color(f), roundi(f.global_position.distance_to(_local_fighter.global_position)))
 

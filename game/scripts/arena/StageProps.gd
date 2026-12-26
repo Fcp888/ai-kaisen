@@ -52,6 +52,30 @@ static func _ring(inner: float, outer: float) -> TorusMesh:
 	mesh.ring_segments = 6
 	return mesh
 
+## 短效环挂在场地上，动画随环销毁，不持有弹体或拾取物。
+static func spawn_ring(parent: Node3D, pos: Vector3, tint: Color, start: float, finish: float, duration: float, tilt := Vector3.ZERO, rise := 0.0, end_tint := Color.TRANSPARENT) -> void:
+	if not is_instance_valid(parent) or not parent.is_inside_tree() or parent.is_queued_for_deletion():
+		return
+	var mesh := _ring(0.95, 1.0)
+	mesh.rings = 32
+	mesh.ring_segments = 5
+	var mat := _material(tint.clamp(Color.TRANSPARENT, Color(0.95, 0.95, 0.95, 0.86)), 0.0, 1.0)
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	var ring := _part(parent, mesh, mat, parent.to_local(pos))
+	ring.rotation = tilt
+	ring.scale = Vector3.ONE * start
+	var tw := ring.create_tween().set_parallel()
+	tw.tween_property(ring, "scale", Vector3.ONE * finish, duration).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	if rise > 0.0:
+		tw.tween_property(ring, "position:y", ring.position.y + rise, duration)
+	if end_tint.a > 0.0:
+		tw.tween_property(mat, "albedo_color", Color(end_tint, tint.a * 0.7), duration * 0.55)
+		tw.tween_property(mat, "albedo_color:a", 0.0, duration * 0.45).set_delay(duration * 0.55)
+	else:
+		tw.tween_property(mat, "albedo_color:a", 0.0, duration).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	tw.chain().tween_callback(ring.queue_free)
+
 static func _sphere(radius: float) -> SphereMesh:
 	var mesh := SphereMesh.new()
 	mesh.radius = radius
@@ -306,6 +330,8 @@ class EnergyPickup extends Area3D:
 				_:
 					if body.get("mp") != null and body.get("max_mp") != null:
 						body.set("mp", minf(float(body.get("max_mp")), float(body.get("mp")) + amount))
+		if is_inside_tree() and _halo:
+			StageProps.spawn_ring(get_parent(), _float_root.global_position, Color(_halo.albedo_color, 0.8 * _dim_factor), 0.52, 1.05, 0.22, Vector3.ZERO, 0.85)
 		AudioManager.play("pickup_orb", -1.5)
 		collected.emit(body, kind, amount)
 		queue_free()
@@ -325,6 +351,7 @@ class DestructibleProp extends StaticBody3D:
 	var _visual: Node3D = null
 	var _mat: StandardMaterial3D = null
 	const RECOIL_TIME := 0.12
+	const FLASH_TIME := 0.08
 	var _shake: float = 0.0
 	var _base_pos: Vector3 = Vector3.ZERO
 	var _col_shape: CollisionShape3D = null
@@ -473,6 +500,8 @@ class DestructibleProp extends StaticBody3D:
 			_mat.emission_energy_multiplier = 0.32 * factor
 			_accent.emission = _accent.albedo_color
 			_accent.emission_energy_multiplier = (0.48 + (0.32 * wave if _frost else 0.0)) * factor
+		if hp > 0.0 and _shake > RECOIL_TIME - FLASH_TIME:
+			_mat.emission_energy_multiplier = minf(2.0, _mat.emission_energy_multiplier + 0.35 * factor)
 
 	func _process(delta: float) -> void:
 		var critical := hp < max_hp * 0.3
@@ -480,7 +509,10 @@ class DestructibleProp extends StaticBody3D:
 			_pulse += delta * (14.0 if critical else 3.2)
 			_update_glow()
 		if _shake > 0.0:
+			var flashing := _shake > RECOIL_TIME - FLASH_TIME
 			_shake = maxf(0.0, _shake - delta)
+			if flashing and _shake <= RECOIL_TIME - FLASH_TIME:
+				_update_glow()
 			var remaining := _shake / RECOIL_TIME
 			_visual.rotation.z = 0.065 * remaining * sin(TAU * (1.0 - remaining))
 
@@ -510,7 +542,9 @@ class DestructibleProp extends StaticBody3D:
 				_visual.visible = false
 			AudioManager.play("pillar_break", -1.0)
 			var parent := get_parent()
-			if parent != null:
+			if parent != null and parent.is_inside_tree() and not parent.is_queued_for_deletion():
+				var tint := Color(0.95, 0.58, 0.12) if prop_kind == "cooling_core" or _bamboo else Color(0.22, 0.87, 0.95)
+				StageProps.spawn_ring(parent, global_position + Vector3.UP * 0.08, Color(tint, 0.84 * lerpf(1.0, 0.12, _domain_dim)), prop_radius * 0.65, prop_radius + 1.85, 0.26)
 				var orb := EnergyPickup.new()
 				_drop = orb
 				parent.add_child(orb)

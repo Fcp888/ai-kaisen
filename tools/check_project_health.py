@@ -429,7 +429,7 @@ def check_code_hygiene() -> int:
 
 def check_stage_and_ai() -> int:
     print("=" * 76)
-    print("[6/6] v0.9.4 五张舞台、六首 BGM、镜影 AI 与 UI 回归场景")
+    print("[6/6] v0.9.5 五张舞台、六首 BGM、镜影 AI、历史战绩与 UI 回归场景")
     print("=" * 76)
     errors = 0
     scripts = GAME_DIR / "scripts"
@@ -439,6 +439,14 @@ def check_stage_and_ai() -> int:
             (r'\bSTAGE_ORDER\b[^\n]*\[[^\]]*"bamboo_valley"', "青竹林谷舞台顺序"),
             (r'"frost_citadel"\s*:\s*return\s+_frost_citadel\(\)', "舞台配置分派"),
             (r'"bamboo_valley"\s*:\s*return\s+_bamboo_valley\(\)', "青竹林谷舞台配置分派"),
+        ),
+        "autoload/MatchHistory.gd": (
+            (r'(?m)^const\s+PATH\s*:?=\s*"user://match_history\.json"', "战绩存档路径"),
+            (r'(?m)^const\s+LIMIT\s*:?=\s*20\b', "最近 20 场"),
+            (r'(?m)^static\s+func\s+record_match\s*\(', "record_match"),
+            (r'(?m)^static\s+func\s+load_entries\s*\(', "load_entries"),
+            (r'(?m)^static\s+func\s+get_career_summary\s*\(', "get_career_summary"),
+            (r'(?m)^static\s+func\s+clear_history\s*\(', "clear_history"),
         ),
         "autoload/GameState.gd": (
             (r'(?m)^func\s+set_best_of\s*\(', "set_best_of"),

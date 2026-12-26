@@ -10,6 +10,28 @@ class TestSettings extends SettingsPanel:
 	func save_settings() -> void:
 		pass
 
+const History = preload("res://scripts/autoload/MatchHistory.gd")
+
+# Keep the original bytes off the write path. The callback must never await.
+static func with_empty_history(run_test: Callable) -> bool:
+	const BACKUP := History.PATH + ".qa-backup"
+	if FileAccess.file_exists(BACKUP) or FileAccess.file_exists(History.PATH + ".tmp"):
+		push_error("战绩备份或临时文件已存在，跳过写入")
+		return false
+	var original := FileAccess.file_exists(History.PATH)
+	if original and DirAccess.rename_absolute(History.PATH, BACKUP) != OK:
+		push_error("无法备份战绩，跳过写入")
+		return false
+	var passed: Variant = run_test.call()
+	if original:
+		if DirAccess.rename_absolute(BACKUP, History.PATH) != OK:
+			push_error("战绩恢复失败，原件保留在 " + BACKUP)
+			return false
+	elif FileAccess.file_exists(History.PATH) and DirAccess.remove_absolute(History.PATH) != OK:
+		push_error("无法移除测试战绩")
+		return false
+	return passed == true
+
 var failures := 0
 var checks := 0
 var rematches := 0
@@ -34,6 +56,7 @@ func _run() -> void:
 	arena.hud.add_child(arena.settings_panel)
 	arena.settings_panel.closed.connect(arena._on_settings_closed)
 	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+	check(with_empty_history(_match_history), "history fixture and cleanup")
 	_audio()
 	_settings(arena)
 	_keys(arena.hud.keybind_panel)
@@ -47,6 +70,37 @@ func _run() -> void:
 	print("UI checks=", checks, " failures=", failures)
 	print("UI_SYSTEMS_QA=PASS" if failures == 0 else "UI_SYSTEMS_QA=FAIL")
 	get_tree().quit(0 if failures == 0 else 1)
+
+func _match_history() -> bool:
+	check(History.load_entries().is_empty(), "empty history on first run")
+	for i in range(21):
+		var entry := {"result": ["胜", "负", "平"][i % 3], "player_char": "QA%d" % i,
+			"max_combo": 25 - i, "damage_dealt": 800.5 - i, "domains": 2}
+		check(History.record_match(entry) == OK, "record match %d" % i)
+	var rows := History.load_entries()
+	check(rows.size() == 20, "retain 20 matches")
+	if rows.size() == 20:
+		check(rows.front().player_char == "QA20" and rows.back().player_char == "QA1", "newest first, oldest evicted")
+		check(rows.front().domains == 2 and not rows.front().time_str.is_empty(), "persist stats and timestamp")
+	var stats := History.get_career_summary()
+	check(stats.total == 21 and stats.wins == 7 and stats.losses == 7, "career includes draws and evicted matches")
+	check(is_equal_approx(stats.win_rate, 100.0 / 3.0), "career win percentage")
+	check(stats.best_combo == 25 and stats.best_damage == 800.5, "evicted personal bests survive")
+
+	var file := FileAccess.open(History.PATH, FileAccess.WRITE)
+	if file == null:
+		return false
+	var written := file.store_string('{"entries":[')
+	file.close()
+	check(written and History.load_entries().is_empty() and History.get_career_summary().total == 0, "corrupt JSON fallback")
+	check(History.record_match({"result": "胜", "max_combo": 5, "damage_dealt": 90}) == OK, "record after corruption")
+	stats = History.get_career_summary()
+	check(History.load_entries().size() == 1 and stats.total == 1 and stats.wins == 1, "fresh history after recovery")
+	check(History.clear_history() == OK and History.load_entries().is_empty(), "clear matches")
+	stats = History.get_career_summary()
+	check(stats.total == 0 and stats.wins == 0 and stats.losses == 0 and stats.win_rate == 0.0
+		and stats.best_combo == 0 and stats.best_damage == 0.0, "clear career")
+	return true
 
 func _match_features(hud: HUD) -> void:
 	GameState.set_best_of(3)

@@ -15,6 +15,8 @@ var _banner_sub: Label = null
 var _banner_title: Label = null
 var _banner_rule: Label
 var _brackets: Array[ColorRect] = []
+var _speedlines: Array[ColorRect] = []
+const STREAK_OFFSETS := [0.0, 0.018, 0.17, 0.36, 0.39, 0.61, 0.78, 0.796]
 const RULES := {
 	"whale": "敌方动即扣血扣蓝 · 自身回蓝加速",
 	"claude": "全域合规沉默脉冲 · 强封对手技能",
@@ -77,7 +79,17 @@ func _ready() -> void:
 	_banner_bar.anchor_top = 0.5
 	_banner_bar.anchor_bottom = 0.5
 	_banner_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_banner_bar.clip_contents = true
 	_banner_wrap.add_child(_banner_bar)
+
+	# 先画斜线，让边框、角标和文字始终在上层。
+	for i in STREAK_OFFSETS.size():
+		var streak := ColorRect.new()
+		streak.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		streak.size = Vector2(3 if i % 3 == 0 else 1.5, 200)
+		streak.rotation_degrees = 32.0
+		_banner_bar.add_child(streak)
+		_speedlines.append(streak)
 
 	_banner_line_top = ColorRect.new()
 	_banner_line_top.set_anchors_preset(Control.PRESET_TOP_WIDE)
@@ -181,6 +193,12 @@ func _play_banner_sound() -> void:
 				return
 	AudioManager.play("skill_domain", -3.0)
 
+func _move_speedlines(progress: float) -> void:
+	var span := _banner_bar.size.x + 120.0
+	for i in _speedlines.size():
+		var phase := fposmod(STREAK_OFFSETS[i] + progress, 1.0)
+		_speedlines[i].position = Vector2(phase * span, -18.0)
+
 func _play_banner_cutin(char_id: String) -> void:
 	if _banner_wrap == null:
 		return
@@ -204,6 +222,9 @@ func _play_banner_cutin(char_id: String) -> void:
 	_banner_title.add_theme_color_override("font_color", Color("#f1dfc3"))
 	_banner_line_top.color = pri
 	_banner_line_bot.color = sec
+	for i in _speedlines.size():
+		_speedlines[i].color = Color(pri if i % 2 == 0 else sec, 0.18 if i % 3 == 0 else 0.26)
+	_move_speedlines(0.0)
 	_backdrop.visible = false
 	_player.visible = false
 	_skip_label.visible = false
@@ -221,7 +242,8 @@ func _play_banner_cutin(char_id: String) -> void:
 	_banner_tween.tween_property(_banner_bar, "scale:y", 1.0, 0.16).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 	for bar in _brackets:
 		_banner_tween.tween_property(bar, "scale:x", 1.0, 0.21).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	_banner_tween.chain().tween_interval(0.50)
+	# 与角标展开并行，保留原来的 0.21 秒展开和 0.50 秒停留。
+	_banner_tween.tween_method(_move_speedlines, 0.0, 1.0, 0.71)
 	_banner_tween.chain().set_parallel(true)
 	_banner_tween.tween_property(_banner_wrap, "modulate:a", 0.0, 0.24).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 	_banner_tween.tween_property(_banner_bar, "scale:y", 0.08, 0.24).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
@@ -237,6 +259,8 @@ func _stop_banner_only() -> void:
 		visible = false
 
 func stop_cutin() -> void:
+	if _banner_active:
+		_stop_banner_only()
 	if not _active:
 		return
 	var done_char := _active_char

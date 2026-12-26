@@ -1,5 +1,5 @@
 extends Node
-## v0.9.4 真实 GPU 多场地 & 攀岩跑酷 & 4 槽位大厅截图验收器（常驻根节点，不使用 change_scene_to_file）
+## v0.9.5 真实 GPU 多场地 & 攀岩跑酷 & 4 槽位大厅截图验收器（常驻根节点，不使用 change_scene_to_file）
 
 var out_dir: String = ""
 var cur_scene: Node = null
@@ -8,6 +8,8 @@ var _failed: bool = false
 var _finished: bool = false
 var _elapsed_total: float = 0.0
 
+const HistoryQA = preload("res://scripts/qa/UiSystemsQA.gd")
+const History = preload("res://scripts/autoload/MatchHistory.gd")
 const TIMEOUT_SEC: float = 120.0
 
 func _ready() -> void:
@@ -247,12 +249,12 @@ func _run() -> void:
 		_fail("关闭设置后战斗仍暂停")
 		return
 
-	# 复用剑阁机位，双方均处于赛点。
+	# 9) 复用剑阁机位，双方均处于赛点。
 	frost.hud.set_round_score(1, 1, 2)
 	if not await _capture("v094_bo3_round_pips.png"):
 		return
 
-	# 9) 星庙战斗中的 F1 速查卡。
+	# 10) 星庙训练面板。
 	var temple := await _swap_to_arena("star_temple", GameState.MatchFormat.DUEL_1V1, "whale", "chatgpt")
 	if temple == null or _failed:
 		return
@@ -265,6 +267,7 @@ func _run() -> void:
 		return
 	temple.hud.set_training_visible(false)
 	temple.set_process(true)
+	# 11) 星庙战斗中的 F1 速查卡。
 	temple.hud.toggle_help_card()
 	if not temple.hud.help_card_visible():
 		_fail("星庙战斗速查卡未打开")
@@ -272,7 +275,7 @@ func _run() -> void:
 	if not await _capture("v09_hud_help_card.png"):
 		return
 
-	# 10) 结算时由 HUD 收起速查卡，展示四项统计与单机操作。
+	# 12) 结算时由 HUD 收起速查卡，展示四项统计与单机操作。
 	temple.match_state = "over"
 	temple.hud.show_result("K.O.", "胜利", {
 		"match_time": 18.4, "max_combo": 7, "damage_dealt": 1020.0, "domain_count": 2,
@@ -291,7 +294,7 @@ func _run() -> void:
 	if not await _capture("v09_hud_result_card.png"):
 		return
 
-	# 11) 青竹林谷双人对战，装饰尚未接入时仍可检查基础场景。
+	# 13) 青竹林谷双人对战，装饰尚未接入时仍可检查基础场景。
 	if GameState.get_stage_order().has("bamboo_valley"):
 		var bamboo := await _swap_to_arena("bamboo_valley", GameState.MatchFormat.DUEL_1V1, "whale", "chatgpt")
 		if bamboo == null or _failed:
@@ -312,6 +315,21 @@ func _run() -> void:
 	else:
 		print("[STAGE_VQA] SKIP bamboo_valley 尚未注册")
 
+	# 14) The menu builds all labels synchronously. Restore before waiting for a frame.
+	var home := await _swap_to_menu() as MainMenu
+	if home == null or _failed:
+		_fail("无法加载战绩菜单")
+		return
+	if not HistoryQA.with_empty_history(_open_sample_history.bind(home)):
+		_fail("战绩样例写入、弹窗或存档恢复失败")
+		return
+	await get_tree().create_timer(0.8).timeout
+	if not is_instance_valid(home.history_overlay) or not home.history_overlay.is_visible_in_tree():
+		_fail("历史战绩板不可见")
+		return
+	if not await _capture("v095_match_history_modal.png"):
+		return
+
 	await _free_cur_scene()
 	NetworkManager.close_connection()
 	GameState.mode = GameState.GameMode.VS_AI
@@ -320,6 +338,25 @@ func _run() -> void:
 	_finished = true
 	print("[STAGE_VQA] DONE")
 	get_tree().quit(0)
+
+func _open_sample_history(home: MainMenu) -> bool:
+	var samples := [
+		{"result": "平", "time_str": "2026-12-26 19:12:40", "enemy_char": "Gemini · 双子星",
+			"stage_name": "霓虹算力塔", "diff_name": "困难", "duration_sec": 90, "max_combo": 6, "damage_dealt": 712, "domains": 1},
+		{"result": "负", "time_str": "2026-12-26 19:16:02", "enemy_char": "Claude · 克劳德",
+			"stage_name": "浮空仙岛", "diff_name": "宗师", "duration_sec": 62, "max_combo": 4, "damage_dealt": 586, "domains": 1},
+		{"result": "胜", "time_str": "2026-12-26 19:20:18", "enemy_char": "ChatGPT · 白龙娘",
+			"stage_name": "星海神殿", "diff_name": "镜影", "duration_sec": 48, "max_combo": 9, "damage_dealt": 1080, "domains": 2},
+	]
+	for entry in samples:
+		entry.player_char = "小鲸鲸 · DeepSeek"
+		entry.format_label = "1v1"
+		if History.record_match(entry) != OK:
+			return false
+	if History.load_entries().size() != 3 or not home.history_btn.is_visible_in_tree():
+		return false
+	home.history_btn.pressed.emit()
+	return is_instance_valid(home.history_overlay)
 
 func _refresh_menu_state(menu: Node) -> void:
 	if menu.has_method("_refresh_stage_fmt_btns"):

@@ -25,7 +25,6 @@ var match_time: float = 0.0
 var fx_particles: Array[Dictionary] = []
 var shockwaves: Array[Dictionary] = []
 var slash_arcs: Array[Dictionary] = []
-var afterimages: Array[Dictionary] = []
 var dmg_labels: Array[Dictionary] = []
 var rain_timers: Array[Dictionary] = []
 
@@ -46,9 +45,14 @@ const GEMINI_DOMAIN_STAR_DAMAGE := 24.0
 var gemini_node_timer: float = 0.0
 var claude_pulse_timer: float = 0.0
 
+const HistoryStore := preload("res://scripts/autoload/MatchHistory.gd")
+var _history_queued := false
+var _format_label := "1v1"
 var _to_win := 1
 var _ko_started := 0
 var _bgm_ducked := false
+var _last_cutin_dim := false
+var _next_lan_badge_ms := 0
 var _winner: FighterController
 var _orbit_angle := 0.0
 var _combo_age := 0.0
@@ -56,6 +60,7 @@ var _combo_idle := 0.0
 var _current_combo_dmg := 0.0
 var _max_combo_dmg := 0.0
 var _dummy_hp := 0.0
+var _training_spot := 0
 
 func _ready() -> void:
 	GameState.reset_round_scores()
@@ -87,14 +92,13 @@ func _ready() -> void:
 	if GameState.mode == GameState.GameMode.TRAINING:
 		_setup_training()
 	var stage: Dictionary = GameState.STAGE_META.get(arena_builder.current_stage_id, {})
-	var fmt := "1v1"
 	if GameState.match_format == GameState.MatchFormat.TEAM_2V2:
-		fmt = "2v2"
+		_format_label = "2v2"
 	elif GameState.match_format == GameState.MatchFormat.FFA_4P:
-		fmt = "4P"
+		_format_label = "4P"
 	elif GameState.mode == GameState.GameMode.TRAINING:
-		fmt = "训练"
-	hud.set_stage_label(stage.get("name", arena_builder.current_stage_id), fmt)
+		_format_label = "训练"
+	hud.set_stage_label(stage.get("name", arena_builder.current_stage_id), _format_label)
 	_sync_score()
 	domain_cutin = DomainCutin.new()
 	add_child(domain_cutin)
@@ -282,8 +286,12 @@ func _unhandled_input(event: InputEvent) -> void:
 	if match_state == "ko":
 		return
 	if GameState.mode == GameState.GameMode.TRAINING and event is InputEventKey and event.pressed and not event.echo:
-		if event.keycode == KEY_F2 or event.physical_keycode == KEY_F2 or event.keycode == KEY_BACKSPACE:
-			if not KeybindManager.is_rebind_open and not settings_panel.visible and not hud.help_card_visible():
+		if not KeybindManager.is_rebind_open and not settings_panel.visible and not hud.help_card_visible():
+			if event.keycode == KEY_F3 or event.physical_keycode == KEY_F3:
+				get_viewport().set_input_as_handled()
+				hud.cycle_training_spot()
+				return
+			if event.keycode == KEY_F2 or event.physical_keycode == KEY_F2 or event.keycode == KEY_BACKSPACE:
 				get_viewport().set_input_as_handled()
 				_reset_training()
 				return
@@ -312,7 +320,21 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo and (event.physical_keycode == KEY_G or event.physical_keycode == KEY_KP_ADD):
 		cycle_local_target()
 
+func _set_cutin_dim(playing: bool) -> void:
+	if playing == _last_cutin_dim:
+		return
+	_last_cutin_dim = playing
+	if hud != null and hud.has_method("set_cutin_dim"):
+		hud.call("set_cutin_dim", playing)
+
 func _process(delta: float) -> void:
+	_set_cutin_dim(match_state == "fighting" and domain_cutin != null and domain_cutin.is_playing_cutin())
+	if NetworkManager.is_hosting or NetworkManager.is_client_connected:
+		var now := Time.get_ticks_msec()
+		if now >= _next_lan_badge_ms:
+			_next_lan_badge_ms = now + 500
+			if hud != null and hud.has_method("set_lan_status_badge"):
+				hud.call("set_lan_status_badge", NetworkManager.get_status_badge_text())
 	if match_state == "ko":
 		_tick_ko()
 		if match_state == "over":
@@ -323,7 +345,7 @@ func _process(delta: float) -> void:
 		_update_fx(delta)
 		return
 	elif hitstop_timer > 0.0:
-		hitstop_timer -= delta
+		hitstop_timer -= delta / Engine.time_scale
 		Engine.time_scale = 0.08
 		if hitstop_timer <= 0.0:
 			Engine.time_scale = 1.0
@@ -337,6 +359,7 @@ func _process(delta: float) -> void:
 			for f in fighters:
 				f.set_physics_process(true)
 			if GameState.mode != GameState.GameMode.TRAINING or match_time == 0.0:
+				AudioManager.play_round_start()
 				hud.show_banner("FIGHT!", Color(1.0, 0.86, 0.25), 0.9)
 	elif match_state == "fighting":
 		match_time += delta
@@ -375,7 +398,13 @@ func _process(delta: float) -> void:
 	if GameState.mode == GameState.GameMode.TRAINING:
 		_tick_training(delta)
 
+func _physics_process(_delta: float) -> void:
+	if GameState.mode == GameState.GameMode.TRAINING and match_state == "fighting":
+		hud.push_training_frame(p1.get_training_frame_state(), p2.get_training_frame_state())
+
 func _setup_training() -> void:
+	# 在双方完成本帧的动作和受击结算后采样。
+	process_physics_priority = 1
 	if hud.has_method("set_training_visible"):
 		hud.set_training_visible(true)
 	if hud.has_signal("training_toggle_changed"):
@@ -401,6 +430,11 @@ func _training_option(key: String, value: Variant) -> void:
 			GameState.training_infinite_mp = bool(value)
 		"zero_cd":
 			GameState.training_zero_cd = bool(value)
+		"spot":
+			if match_state in ["intro", "fighting"]:
+				_training_spot = clampi(int(value), 0, HUD.TRAINING_SPOTS.size() - 1)
+				hud.set_training_spot(_training_spot)
+				_reset_training()
 		"dummy_mode":
 			GameState.training_dummy_mode = clampi(int(value), 0, 2)
 
@@ -428,14 +462,48 @@ func _tick_training(delta: float) -> void:
 	if hud.has_method("update_training_stats"):
 		hud.update_training_stats(_current_combo_dmg / maxf(1.0, _combo_age), _current_combo_dmg, _max_combo_dmg)
 
+func _apply_training_spot(spawns: Array[Vector3]) -> void:
+	if _training_spot == 0 or spawns.size() < 2:
+		return
+	if _training_spot == 2:
+		for platform in arena_builder.stage_info.get("platforms", []):
+			var box: Vector3 = platform["size"]
+			var center: Vector3 = platform["pos"]
+			if box.x < 7.0 or box.z < 3.0 or center.y + box.y * 0.5 <= 0.5:
+				continue
+			# 靠近台沿，给台心的风垫留出空间。
+			var edge := center + Vector3(0, box.y * 0.5 + 0.15, 1.2 - box.z * 0.5)
+			spawns[0] = edge + Vector3.LEFT * 2.5
+			spawns[1] = edge + Vector3.RIGHT * 2.5
+			return
+	# 场界只是坐标限位。优先选外圈可攀墙，让木桩背靠墙面。
+	for platform in arena_builder.stage_info.get("platforms", []):
+		var center: Vector3 = platform["pos"]
+		var box: Vector3 = platform["size"]
+		if not platform.get("climbable", true) or absf(center.x) > 0.1 or center.z >= 0:
+			continue
+		var wall := center.z - box.z * 0.5
+		if -wall < arena_builder.arena_radius * 0.6 or -wall + 4.1 > arena_builder.arena_radius:
+			continue
+		spawns[0] = Vector3(0, 0.15, wall - 3.2)
+		spawns[1] = Vector3(0, 0.15, wall - 0.7)
+		return
+	# 无合适墙面时沿外圈切线排开。
+	var outward := Vector3(1, 0, -1).normalized()
+	var rim := outward * (arena_builder.arena_radius - 1.5) + Vector3.UP * 0.15
+	var tangent := outward.cross(Vector3.UP) * 1.8
+	spawns[0] = rim - tangent
+	spawns[1] = rim + tangent
+
 func _reset_training() -> void:
 	if match_state not in ["intro", "fighting"]:
 		return
 	_current_combo_dmg = 0.0
 	_combo_age = 0.0
 	_combo_idle = 0.0
+	hud.clear_training_frames()
 	_reset_field()
-	# R 同时是技能键，跳过本次按键所在的物理帧。
+	# 跳过重置按键所在的物理帧。
 	match_state = "intro"
 	intro_timer = 0.05
 
@@ -594,8 +662,17 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		_reticle_ring.rotate_z(-delta * 0.75)
 
 # ====================== 技能与特效工厂 ======================
+# 只在招牌弹实际扣血后顿帧，避开无敌、闪避、致死慢镜头和普通重击。
+class SignatureProjectile extends Projectile:
+	func _on_hit(target: Node) -> void:
+		var before: float = target.hp
+		super._on_hit(target)
+		if target.hp < before and arena_ref.match_state == "fighting" and GameState.mode != GameState.GameMode.TRAINING:
+			arena_ref.trigger_hitstop(0.07)
+
 func spawn_projectile(params: Dictionary) -> Projectile:
-	var p := Projectile.new()
+	var signature: bool = params.get("type", "") in ["giant_whale", "fengjin", "dragon_surge", "gemini_super_star"]
+	var p: Projectile = SignatureProjectile.new() if signature else Projectile.new()
 	add_child(p)
 	p.setup(params)
 	return p
@@ -924,18 +1001,6 @@ func spawn_slash_arc(pos: Vector3, yaw: float, color: Color, heavy: bool) -> voi
 	add_child(m)
 	slash_arcs.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.20})
 
-func spawn_afterimage(f: FighterController, color: Color) -> void:
-	var m := MeshInstance3D.new()
-	var cap := CapsuleMesh.new(); cap.radius = 0.42; cap.height = 1.68
-	var mat := StandardMaterial3D.new()
-	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mat.albedo_color = Color(color.r, color.g, color.b, 0.42)
-	m.mesh = cap; m.material_override = mat
-	m.position = f.global_position + Vector3(0, 0.86, 0)
-	add_child(m)
-	afterimages.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.26})
-
 func spawn_status_text(pos: Vector3, message: String, tint: Color) -> void:
 	var lb := Label3D.new()
 	lb.text = message
@@ -1014,12 +1079,6 @@ func _update_fx(delta: float) -> void:
 		if t >= 1.0: m.queue_free(); slash_arcs.remove_at(i); continue
 		m.scale = Vector3(1.0 + t * 0.85, 0.14, 1.0 + t * 0.85)
 		a["mat"].albedo_color.a = (1.0 - t) * 0.9
-	for i in range(afterimages.size() - 1, -1, -1):
-		var af := afterimages[i]
-		af["age"] = float(af["age"]) + delta
-		var t := float(af["age"]) / float(af["dur"])
-		if t >= 1.0: af["node"].queue_free(); afterimages.remove_at(i); continue
-		af["mat"].albedo_color.a = (1.0 - t) * 0.42
 	for i in range(dmg_labels.size() - 1, -1, -1):
 		var d := dmg_labels[i]
 		d["age"] = float(d["age"]) + delta
@@ -1046,7 +1105,7 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 	settings_panel.close_panel()
 	if alive.is_empty():
 		match_state = "over"
-		_show_match_result("平局", "")
+		_show_match_result("平局", "", "平")
 		return
 	_winner = alive[0]
 	if _winner.team_id == p1.team_id:
@@ -1055,6 +1114,7 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 		GameState.round_wins_p2 += 1
 	_sync_score()
 	match_state = "ko"
+	AudioManager.play_ko_impact()
 	_ko_started = Time.get_ticks_msec()
 	hitstop_timer = 0.0
 	Engine.time_scale = 0.22
@@ -1077,6 +1137,7 @@ func _clear_attacks() -> void:
 	rain_timers.clear()
 	domain_overlay.cancel_all()
 	domain_cutin.stop_cutin()
+	_set_cutin_dim(false)
 	domain_cutin._stop_banner_only()
 
 func _sync_score() -> void:
@@ -1101,6 +1162,8 @@ func _reset_field() -> void:
 	for prop in arena_builder.get_destructibles():
 		prop.prop_broken.connect(_on_stage_prop_broken)
 	var spawns := arena_builder.get_spawn_points()
+	if GameState.mode == GameState.GameMode.TRAINING:
+		_apply_training_spot(spawns)
 	for f in fighters:
 		f.set_physics_process(false)
 		f.global_position = spawns[f.fighter_slot % spawns.size()]
@@ -1149,7 +1212,7 @@ func _tick_ko() -> void:
 		sub_txt = "队伍 %d 获胜！" % (winner.team_id + 1)
 	if _to_win > 1:
 		sub_txt += "  %d : %d" % [GameState.round_wins_p1, GameState.round_wins_p2]
-	_show_match_result(win_text, sub_txt)
+	_show_match_result(win_text, sub_txt, "胜" if won else "负")
 
 func _orbit_winner(delta: float) -> void:
 	_orbit_angle += deg_to_rad(22.0) * delta
@@ -1162,13 +1225,43 @@ func _orbit_winner(delta: float) -> void:
 	camera.look_at(cam_current_look, Vector3.UP)
 	camera.fov = lerpf(camera.fov, 43.0, blend)
 
-func _show_match_result(title: String, sub: String) -> void:
+func _queue_match_history(me: FighterController, result: String) -> void:
+	if _history_queued or result.is_empty() or match_state != "over":
+		return
+	if Engine.is_editor_hint() or get_tree().current_scene != self or scene_file_path != "res://scenes/Arena.tscn":
+		return
+	if GameState.mode not in [GameState.GameMode.VS_AI, GameState.GameMode.LAN_HOST, GameState.GameMode.LAN_CLIENT]:
+		return
+	var enemies := PackedStringArray()
+	for f in fighters:
+		if f != me and not GameState.are_allies(f.team_id, me.team_id, GameState.match_format):
+			enemies.append(GameState.get_char(f.char_id)["name"])
+	var stage_id := arena_builder.current_stage_id
+	var diff := "局域网"
+	if GameState.mode == GameState.GameMode.VS_AI:
+		diff = MainMenu.ROSTER_DIFF_NAMES[clampi(GameState.ai_difficulty, 0, MainMenu.ROSTER_DIFF_NAMES.size() - 1)]
+	var entry := {
+		"result": result, "player_char": GameState.get_char(me.char_id)["name"],
+		"enemy_char": "、".join(enemies), "stage_name": GameState.STAGE_META.get(stage_id, {}).get("name", stage_id),
+		"format_label": _format_label, "diff_name": diff, "duration_sec": match_time,
+		"max_combo": me.max_combo_reached, "damage_dealt": me.total_damage_dealt, "domains": me.domains_cast_count,
+	}
+	_history_queued = true
+	_save_match.call_deferred(entry)
+
+static func _save_match(entry: Dictionary) -> void:
+	var err := HistoryStore.record_match(entry)
+	if err != OK:
+		push_warning("战绩保存失败 %s" % error_string(err))
+
+func _show_match_result(title: String, sub: String, result: String = "") -> void:
 	var me := get_local_fighter()
 	var stats := {"match_time": match_time}
 	if is_instance_valid(me):
 		stats["max_combo"] = me.max_combo_reached
 		stats["damage_dealt"] = roundi(me.total_damage_dealt)
 		stats["domain_count"] = me.domains_cast_count
+		_queue_match_history(me, result)
 	hud.show_result(title, sub, stats)
 
 func _on_peer_left(_id: int) -> void:

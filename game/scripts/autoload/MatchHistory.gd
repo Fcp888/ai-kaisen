@@ -1,0 +1,112 @@
+class_name MatchHistory
+extends RefCounted
+
+const PATH := "user://match_history.json"
+const LIMIT := 20
+const TEXT_FIELDS := ["time_str", "player_char", "enemy_char", "stage_name", "format_label", "diff_name"]
+const STAT_FIELDS := ["duration_sec", "max_combo", "damage_dealt", "domains"]
+
+static func _number(value: Variant) -> float:
+	if (value is float or value is int) and is_finite(float(value)):
+		return maxf(0.0, float(value))
+	return 0.0
+
+static func _normalize(entry: Dictionary) -> Dictionary:
+	if entry.get("result") not in ["胜", "负", "平"]:
+		return {}
+	var row := {"result": entry.result}
+	for key in TEXT_FIELDS:
+		row[key] = entry[key] if entry.get(key) is String else ""
+	for key in STAT_FIELDS:
+		row[key] = _number(entry.get(key))
+	row.max_combo = int(row.max_combo)
+	row.domains = int(row.domains)
+	return row
+
+static func _empty() -> Dictionary:
+	return {"entries": [], "career": {"total": 0, "wins": 0, "losses": 0, "best_combo": 0, "best_damage": 0.0}}
+
+static func _count(stats: Dictionary, row: Dictionary) -> void:
+	stats.total += 1
+	stats.wins += int(row.result == "胜")
+	stats.losses += int(row.result == "负")
+	stats.best_combo = maxi(stats.best_combo, row.max_combo)
+	stats.best_damage = maxf(stats.best_damage, row.damage_dealt)
+
+static func _read() -> Dictionary:
+	var data := _empty()
+	if not FileAccess.file_exists(PATH):
+		return data
+	var file := FileAccess.open(PATH, FileAccess.READ)
+	if file == null:
+		data.error = FileAccess.get_open_error()
+		return data
+	var json := JSON.new()
+	if json.parse(file.get_as_text()) != OK:
+		return data
+	var parsed: Variant = json.data
+	if not parsed is Dictionary or not parsed.get("entries") is Array:
+		return data
+	for item in parsed.entries:
+		if not item is Dictionary:
+			continue
+		var row := _normalize(item)
+		if not row.is_empty():
+			data.entries.append(row)
+			_count(data.career, row)
+			if data.entries.size() == LIMIT:
+				break
+	# Lifetime counters survive eviction of the oldest detail.
+	if parsed.get("career") is Dictionary:
+		var stats: Dictionary = parsed.career
+		for key in data.career:
+			if _number(stats.get(key)) < data.career[key]:
+				return data
+		if _number(stats.get("wins")) + _number(stats.get("losses")) <= _number(stats.get("total")):
+			for key in data.career:
+				var value := _number(stats.get(key))
+				data.career[key] = value if key == "best_damage" else int(value)
+	return data
+
+static func _save(data: Dictionary) -> Error:
+	var temp := PATH + ".tmp"
+	var file := FileAccess.open(temp, FileAccess.WRITE)
+	if file == null:
+		return FileAccess.get_open_error()
+	var written := file.store_string(JSON.stringify(data))
+	file.flush()
+	var err := file.get_error()
+	file.close()
+	if not written or err != OK:
+		DirAccess.remove_absolute(temp)
+		return ERR_FILE_CANT_WRITE
+	err = DirAccess.rename_absolute(temp, PATH)
+	if err != OK:
+		DirAccess.remove_absolute(temp)
+	return err
+
+static func record_match(entry: Dictionary) -> Error:
+	var row := _normalize(entry)
+	if row.is_empty():
+		return ERR_INVALID_PARAMETER
+	if row.time_str.is_empty():
+		row.time_str = Time.get_datetime_string_from_system(false, true)
+	var data := _read()
+	if data.has("error"):
+		return data.error
+	_count(data.career, row)
+	data.entries.push_front(row)
+	if data.entries.size() > LIMIT:
+		data.entries.pop_back()
+	return _save(data)
+
+static func load_entries() -> Array:
+	return _read().entries
+
+static func get_career_summary() -> Dictionary:
+	var stats: Dictionary = _read().career
+	stats.win_rate = 100.0 * stats.wins / stats.total if stats.total else 0.0
+	return stats
+
+static func clear_history() -> Error:
+	return _save(_empty())

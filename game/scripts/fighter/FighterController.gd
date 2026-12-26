@@ -41,6 +41,7 @@ var state_timer: float = 0.0
 var anim_cur: String = ""
 var invuln_timer: float = 0.0
 var _dodge_invulnerable := false
+var _training_release_frame := -1
 var _perfect_dodge_cd := 0.0
 var hitstun_timer: float = 0.0
 var silence_timer: float = 0.0
@@ -60,6 +61,11 @@ var domains_cast_count: int = 0
 var combo_decay: float = 0.0
 var flash_timer: float = 0.0
 var ghost_timer: float = 0.0
+const GHOST_LIFE := 0.24
+const GHOST_LIMIT := 3
+var _ghosts: Array[MeshInstance3D] = []
+var _ghost_next := 0
+var _perfect_trail := 0.0
 var orbit_orbs: Array[MeshInstance3D] = []
 var orbit_timer: float = 0.0
 var orbit_fire_timer: float = 0.0
@@ -257,6 +263,7 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	lock_changed.emit(lock_on)
 
 func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
+	_training_release_frame = -1
 	is_dead = false
 	hp = max_hp
 	mp = max_mp
@@ -268,6 +275,9 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	invuln_timer = 0.0
 	_dodge_invulnerable = false
 	_perfect_dodge_cd = 0.0
+	_perfect_trail = 0.0
+	for ghost in _ghosts:
+		ghost.hide()
 	dodge_elapsed = 0.0
 	dodge_dir = Vector3.ZERO
 	ghost_timer = 0.0
@@ -394,6 +404,21 @@ func _play_anim(aname: String, blend: float = 0.12, speed_s: float = 1.0) -> voi
 	else:
 		anim_player.speed_scale = speed_s
 
+func is_training_dodge_frame() -> bool:
+	return state_name == "dodge" or (_dodge_invulnerable and invuln_timer > 0.0)
+
+func get_training_frame_state() -> int:
+	if hitstun_timer > 0.0 or silence_timer > 0.0 or state_name == "hit":
+		return 4
+	# 普攻和施法只结算一次，命中停顿期间也只标记实际触发帧。
+	if _training_release_frame == Engine.get_physics_frames() or is_training_dodge_frame():
+		return 2
+	if state_name == "attack":
+		return 3 if attack_hit_done else 1
+	if state_name == "cast":
+		return 3 if cast_fired else 1
+	return 0
+
 func _physics_process(delta: float) -> void:
 	var dt: float = minf(delta, 0.04)
 	if dt <= 0.0:
@@ -414,6 +439,11 @@ func _physics_process(delta: float) -> void:
 		return
 
 	_tick_timers(dt)
+	_perfect_trail = maxf(0.0, _perfect_trail - dt)
+	if _perfect_trail > 0.0 or (state_name == "dodge" and ghost_count < 4):
+		ghost_timer -= dt
+		if ghost_timer <= 0.0:
+			_spawn_dodge_ghost()
 	_update_visual_status(dt)
 	if orbit_timer > 0.0:
 		_update_orbit_orbs(dt)
@@ -811,10 +841,6 @@ func _update_dodge(dt: float) -> void:
 	var dash_speed: float = move_speed * lerpf(2.65, 0.72, smoothstep(0.0, 1.0, p))
 	velocity.x = dodge_dir.x * dash_speed
 	velocity.z = dodge_dir.z * dash_speed
-	ghost_timer -= dt
-	if ghost_count < 4 and ghost_timer <= 0.0:
-		_spawn_dodge_ghost()
-		ghost_timer = dodge_duration / 4.0
 	_play_anim(dodge_clip, 0.04, lerpf(1.65, 0.88, smoothstep(0.55, 1.0, p)))
 	if p >= 1.0:
 		state_name = "idle"
@@ -826,9 +852,43 @@ func _update_dodge(dt: float) -> void:
 		velocity.z = dodge_dir.z * move_speed * 0.62
 
 func _spawn_dodge_ghost() -> void:
+	if _ghosts.is_empty():
+		var cap := CapsuleMesh.new()
+		cap.radius = 0.42
+		cap.height = 1.68
+		cap.radial_segments = 12
+		cap.rings = 4
+		for i in GHOST_LIMIT:
+			var ghost := MeshInstance3D.new()
+			ghost.mesh = cap
+			ghost.top_level = true
+			ghost.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			var mat := StandardMaterial3D.new()
+			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			ghost.material_override = mat
+			ghost.hide()
+			add_child(ghost)
+			_ghosts.append(ghost)
+	var echo := _ghosts[_ghost_next]
+	_ghost_next = (_ghost_next + 1) % GHOST_LIMIT
+	var tint := _character_color()
+	if _perfect_trail > 0.0:
+		tint = Color("#30efff") if ghost_count % 2 == 0 else Color("#ffda65")
+	(echo.material_override as StandardMaterial3D).albedo_color = Color(tint, 0.38)
+	echo.global_position = global_position + Vector3.UP * 0.86
+	echo.show()
 	ghost_count += 1
-	if arena_ref != null and arena_ref.has_method("spawn_afterimage"):
-		arena_ref.spawn_afterimage(self, _character_color())
+	ghost_timer = GHOST_LIFE / GHOST_LIMIT
+
+# KO 时角色物理暂停，残影仍需淡出。
+func _process(delta: float) -> void:
+	for ghost in _ghosts:
+		if ghost.visible:
+			var mat := ghost.material_override as StandardMaterial3D
+			mat.albedo_color.a = maxf(0.0, mat.albedo_color.a - 0.38 * delta / GHOST_LIFE)
+			if mat.albedo_color.a <= 0.0:
+				ghost.hide()
 
 func _attack_duration(step: int) -> float:
 	match step:
@@ -1036,10 +1096,6 @@ func _tick_remote_action(dt: float) -> void:
 	elif state_name == "dodge":
 		dodge_elapsed += dt
 		state_timer = maxf(0.0, dodge_duration - dodge_elapsed)
-		ghost_timer -= dt
-		if ghost_count < 4 and ghost_timer <= 0.0:
-			_spawn_dodge_ghost()
-			ghost_timer = dodge_duration / 4.0
 		if dodge_elapsed >= dodge_duration:
 			state_name = "idle"
 			dodge_recovery_timer = 0.22
@@ -1349,6 +1405,7 @@ func try_attack() -> bool:
 	return true
 
 func _resolve_melee_hit() -> void:
+	_training_release_frame = Engine.get_physics_frames()
 	var reach: float = 3.45 if attack_step == 4 else 2.85
 	var fwd: Vector3 = -global_transform.basis.z
 	var dmg: float = 42.0 if attack_step == 1 else (54.0 if attack_step == 2 else (68.0 if attack_step == 3 else 98.0))
@@ -1439,6 +1496,7 @@ func _activate_domain() -> void:
 		arena_ref.activate_domain(self, global_position)
 
 func _execute_skill(slot: String, aim: Vector3) -> void:
+	_training_release_frame = Engine.get_physics_frames()
 	var dmg_mul: float = 1.20 if domain_buff_id == "whale" else 1.0
 	if deep_think_timer > 0.0:
 		dmg_mul *= 1.65
@@ -1638,6 +1696,8 @@ func _blocks_hit(attacker: Node) -> bool:
 
 func _on_perfect_dodge(_attacker: Node) -> void:
 	_perfect_dodge_cd = 1.0
+	_perfect_trail = 0.45
+	_spawn_dodge_ghost()
 	mp = minf(max_mp, mp + 18.0)
 	ult = minf(max_ult, ult + 10.0)
 	mp_changed.emit(mp, max_mp)
@@ -1649,7 +1709,7 @@ func _on_perfect_dodge(_attacker: Node) -> void:
 			arena_ref.spawn_status_text(global_position, "极限闪避!", gold)
 		elif arena_ref.has_method("spawn_status_popup"):
 			arena_ref.spawn_status_popup(global_position, "极限闪避!", gold)
-	AudioManager.play("dodge", 2.0, 0.02)
+	AudioManager.play_perfect_dodge()
 
 func _flash_body(duration: float, tint: Color, energy: float) -> void:
 	flash_timer = duration

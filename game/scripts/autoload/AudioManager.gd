@@ -39,13 +39,21 @@ func _ready() -> void:
 		_players.append(p)
 
 func play(sfx: String, volume_db: float = 0.0, pitch_jitter: float = 0.06) -> void:
-	if sfx_muted:
-		return
 	_play_sound(sfx, volume_db, pitch_jitter, 1.0)
 
+func play_perfect_dodge() -> void:
+	_play_sound("dodge", -1.5, 0.0, 1.28)
+	_play_sound("buff", -13.0, 0.0, 1.42)
+
+func play_round_start() -> void:
+	_play_sound("shield", -2.0, 0.0, 0.86)
+	_play_sound("ui_click", -7.0, 0.0, 1.16)
+
+func play_ko_impact() -> void:
+	_play_sound("ko", -2.0, 0.0, 1.0)
+	_play_sound("hit_heavy", -5.0, 0.0, 0.68)
+
 func play_ui(kind: String) -> void:
-	if sfx_muted:
-		return
 	var pitch := 1.0
 	match kind:
 		"hover": pitch = 1.12
@@ -55,7 +63,7 @@ func play_ui(kind: String) -> void:
 	_play_sound("ui_click", -9.0 if kind == "hover" else -1.5, 0.0, pitch)
 
 func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> void:
-	if not _streams.has(sfx):
+	if sfx_muted or not _streams.has(sfx):
 		return
 	var target: AudioStreamPlayer = null
 	for p in _players:

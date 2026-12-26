@@ -555,7 +555,28 @@ func _find_anim_player(node: Node) -> AnimationPlayer:
 			return found
 	return null
 
+func _spawn_impact_rings(pos: Vector3) -> void:
+	var parent := get_parent() as Node3D
+	var outer := Color(0.32, 0.83, 0.95)
+	var end_tint := Color.TRANSPARENT
+	match proj_type:
+		"fengjin":
+			outer = Color(0.95, 0.61, 0.12)
+		"gemini_super_star":
+			outer = Color(0.72, 0.36, 0.95)
+			end_tint = Color(0.95, 0.78, 0.34)
+		"giant_whale":
+			pass
+		_:
+			StageProps.spawn_ring(parent, pos, Color(_primary, 0.84), 0.24, 1.32, 0.23)
+			return
+	var snap := outer.lerp(Color.WHITE, 0.82)
+	StageProps.spawn_ring(parent, pos, Color(snap, 0.82), 0.42, 2.15, 0.22, Vector3(-0.48, 0, 0.19))
+	StageProps.spawn_ring(parent, pos, Color(outer, 0.86), 0.68, 3.45, 0.28, Vector3(0.32, 0, -0.14), 0.0, end_tint)
+
 func _resolve_clashes() -> void:
+	if not is_inside_tree():
+		return
 	if not is_instance_valid(owner_fighter) or get_tree().get_node_count_in_group("projectiles") < 2:
 		return
 	for node in get_tree().get_nodes_in_group("projectiles"):
@@ -573,9 +594,15 @@ func _resolve_clashes() -> void:
 		if owner_fighter is FighterController and enemy is FighterController:
 			if GameState.are_allies(owner_fighter.team_id, enemy.team_id, GameState.match_format):
 				continue
+		var contact := global_position.lerp(other.global_position, radius / maxf(reach, 0.001))
+		var second := other._primary if other._primary != _primary else other._accent
+		if _heavy_bolt or other._heavy_bolt:
+			var heavy := self if _heavy_bolt else other
+			heavy._spawn_impact_rings(contact)
+		else:
+			StageProps.spawn_ring(get_parent(), contact, Color(_primary, 0.86), 0.28, 1.85, 0.26)
+			StageProps.spawn_ring(get_parent(), contact, Color(second, 0.86), 0.28, 1.65, 0.24, Vector3(PI / 2.0, 0, 0))
 		if is_instance_valid(arena_ref) and arena_ref.has_method("spawn_fx_burst"):
-			var contact := global_position.lerp(other.global_position, radius / maxf(reach, 0.001))
-			var second := other._primary if other._primary != _primary else other._accent
 			arena_ref.spawn_fx_burst(contact, _primary, 8, 0.34, 0.22)
 			arena_ref.spawn_fx_burst(contact, second.lightened(0.25), 6, 0.24, 0.16)
 		if not other._heavy_bolt:
@@ -703,6 +730,8 @@ func _impact(pos: Vector3, wave_pos: Vector3, wave_size: float, count: int, stre
 		arena_ref.add_screen_shake(shake)
 
 func _on_hit(target: Node) -> void:
+	if is_inside_tree():
+		_spawn_impact_rings(target.global_position + Vector3.UP)
 	var kb_dir := Vector3(direction.x, 0.0, direction.z).normalized()
 	if kb_dir.length_squared() < 0.01:
 		kb_dir = Vector3.FORWARD
@@ -725,7 +754,7 @@ func _on_hit(target: Node) -> void:
 ## 封禁命中特效：面向相机的红色十字封条，瞬时展开后碎散
 func _spawn_fengjin_cross(pos: Vector3) -> void:
 	var parent := get_parent()
-	if parent == null:
+	if parent == null or not parent.is_inside_tree() or parent.is_queued_for_deletion():
 		return
 	var cross := Node3D.new()
 	parent.add_child(cross)
@@ -757,6 +786,9 @@ func _spawn_fengjin_cross(pos: Vector3) -> void:
 	tw.chain().tween_callback(cross.queue_free)
 
 func _spawn_expire_burst() -> void:
+	if not is_inside_tree():
+		return
+	_spawn_impact_rings(global_position)
 	if arena_ref == null:
 		return
 	if proj_type in ["giant_whale", "fengjin"]:

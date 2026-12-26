@@ -3,6 +3,7 @@ class_name DomainOverlay
 ## 场心固定在世界原点。施法点决定展开前沿，阵盘、穹顶和争夺边界共用世界坐标。
 
 const EXPAND_SECONDS := 0.42
+const EXPIRY_SECONDS := 1.2
 const SHATTER_SECONDS := 0.55
 const TICK_SECONDS := 0.45
 const MERIDIANS := 12
@@ -257,10 +258,20 @@ void fragment() {
 		ALBEDO = min(mix(pigment,secondary,ring),vec3(0.95));
 		ALPHA = 0.985*edge*veil;
 	} else {
-		float front = length(p-u_origin*(1.0-u_expand))-25.5*u_expand;
+		vec2 radial = p-u_origin*(1.0-u_expand);
+		float distance_from_center = length(radial);
+		float front = distance_from_center-25.5*u_expand;
 		float reveal = 1.0-smoothstep(-aa,aa,front);
 		float lead = stroke(front,0.09,aa)*(1.0-smoothstep(0.94,1.0,u_expand));
 		if (front > 0.09+aa) { discard; }
+		// 内环跟随移动的展开圆心，十二道短刻线只在波前附近计算。
+		float echo = 0.0;
+		if (u_expand < 1.0 && abs(front+1.55) < 0.45) {
+			float angle = atan(radial.y,radial.x+0.00001);
+			float marks = ticks(distance_from_center,angle,12.0,25.5*u_expand-1.55,0.32,aa);
+			echo = max(stroke(front+1.55,0.068,aa),marks)
+				*smoothstep(0.08,0.16,u_expand)*(1.0-smoothstep(0.86,1.0,u_expand));
+		}
 		vec2 lines;
 		if (mode == 0) {
 			lines = ledger(p,r,a,aa);
@@ -309,13 +320,22 @@ void fragment() {
 			float rim = max(sparks,stroke(d-0.26,0.062,aa)*0.85);
 			float gold = stroke(d,0.155,aa);
 			color = mix(color,primary,rim);
-			color = mix(color,vec3(0.96,0.62,0.16),gold);
-			color = mix(color,vec3(0.96,0.95,0.88),stroke(d,0.067,aa));
+			color = mix(color,vec3(0.95,0.62,0.16),gold);
+			color = mix(color,vec3(0.95,0.92,0.78),stroke(d,0.067,aa));
+			// 沿锯齿中线交替走金青短节，暗边也限制在金线内。
+			if (d < 0.155) {
+				float phase = p.y-6.0*u_time;
+				float along = mod(phase,3.44)-1.72;
+				float tick = max(d,abs(along)-0.20);
+				vec3 tint = mod(phase,6.88) < 3.44 ? vec3(0.95,0.55,0.08) : vec3(0.12,0.90,0.84);
+				color = mix(color,vec3(0.035,0.05,0.09),gold*stroke(tick,0.15,aa));
+				color = mix(color,tint,gold*stroke(tick,0.078,aa));
+			}
 			seam = max(rim,gold);
 		}
-		ALBEDO = min(mix(color,secondary,lead),vec3(0.96));
+		ALBEDO = min(mix(color,secondary,max(lead,echo)),vec3(0.95));
 		// 墨底透出石纹和接触阴影，笔画仍接近实色。
-		float coverage = max(max(lines.x,lines.y),max(anchor,seam));
+		float coverage = max(echo,max(max(lines.x,lines.y),max(anchor,seam)));
 		float base_alpha = mix(0.95,0.68,smoothstep(0.62,0.95,u_expand));
 		float opacity = mix(base_alpha,0.985,coverage);
 		ALPHA = edge*max(reveal*opacity,lead)*smoothstep(0.0,0.035,u_expand);
@@ -450,7 +470,7 @@ void fragment() {
 	float aa = max(fwidth(d) * 0.5, 0.04);
 	float core = 1.0 - smoothstep(0.62 - aa, 0.62 + aa, d);
 	float glow = 1.0 - smoothstep(0.0, 1.0, length(p));
-	ALBEDO = min(tint + vec3(0.10 * core), vec3(0.96));
+	ALBEDO = min(tint + vec3(0.10 * core), vec3(0.95));
 	ALPHA = visibility_gain * (0.68 * core + 0.26 * glow);
 }
 """
@@ -691,11 +711,14 @@ func _update_visuals() -> void:
 	var split_x := lerpf(-20.0, 20.0, clampf(clash_balance * 0.5 + 0.5, 0.0, 1.0))
 	_curtain.position.x = split_x
 	var pulse := 0.0
-	_expiry_ring.visible = not clash_active and duration_left > 0.0 and duration_left <= 1.2
+	_expiry_ring.visible = not clash_active and duration_left > 0.0 and duration_left <= EXPIRY_SECONDS
 	if _expiry_ring.visible:
-		pulse = (0.55 + 0.25 * sin(_elapsed * 18.0)) * smoothstep(0.0, 0.12, 1.2 - duration_left)
+		var closing := EXPIRY_SECONDS - duration_left
+		var radius_scale := lerpf(1.0, 0.91, smoothstep(0.0, EXPIRY_SECONDS, closing))
+		_expiry_ring.scale = Vector3(radius_scale, 1.0, radius_scale)
+		pulse = (0.55 + 0.25 * sin(_elapsed * 18.0)) * smoothstep(0.0, 0.12, closing)
 		var rim := _expiry_ring.material_override as StandardMaterial3D
-		rim.albedo_color = Color(0.96, 0.85, 0.58, pulse)
+		rim.albedo_color = Color(0.95, 0.85, 0.58, pulse)
 	_floor_mat.set_shader_parameter("u_expiry", pulse)
 	for mat in _materials:
 		mat.set_shader_parameter("u_time", _elapsed)

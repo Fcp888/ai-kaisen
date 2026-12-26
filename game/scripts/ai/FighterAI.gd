@@ -897,6 +897,12 @@ func _decide() -> void:
 	if fighter.silence_timer > 0.0:
 		_think_silenced()
 		return
+	# 每次常规决策只额外尝试一次对空，未出手则沿用角色策略。
+	if (not clashing and difficulty >= DIFF_MASTER and _dist_flat >= 7.0 and _dist_flat <= 18.0
+			and _op.global_position.y - fighter.global_position.y > 2.8 and not _op.is_on_floor()
+			and _can_cast("Q") and randf() < 0.20):
+		if _cast("Q", _aim_at_opponent(float(Q_SPEED.get(style, 30.0)))):
+			return
 	match style:
 		STYLE_WHALE:
 			_think_whale()

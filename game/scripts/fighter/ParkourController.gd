@@ -27,6 +27,7 @@ var mantle_elapsed: float = 0.0
 var mantle_start: Vector3 = Vector3.ZERO
 var mantle_target: Vector3 = Vector3.ZERO
 var _wall_grace := 0.0
+var _wall_contact := Vector3.ZERO
 var _wall_jump_anim_timer: float = 0.0
 var _step_sfx_timer: float = 0.0
 
@@ -132,6 +133,7 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 		if was_climbing:
 			climb_ended.emit()
 		wall_jumped.emit()
+		_spawn_traversal_fx(true)
 		return true
 
 	_wall_grace = 0.0 if body.is_on_floor() else maxf(0.0, _wall_grace - dt)
@@ -150,6 +152,7 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 			return false
 
 		wall_normal = (hit["normal"] as Vector3).normalized()
+		_wall_contact = hit["position"]
 		var ledge := _probe_ledge_top(wall_normal, hit["position"] as Vector3)
 		if not ledge.is_empty():
 			is_climbing = false
@@ -161,6 +164,7 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 			AudioManager.play("mantle", -1.5)
 			climb_ended.emit()
 			mantle_started.emit()
+			_spawn_traversal_fx(false)
 			return true
 
 		var tangent := Vector3.UP.cross(wall_normal).normalized()
@@ -203,10 +207,71 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 		mantle_target = Vector3(lp.x, lp.y + 0.08, lp.z)
 		AudioManager.play("mantle", -1.5)
 		mantle_started.emit()
+		_spawn_traversal_fx(false)
 		return true
 
 	wall_normal = wn
+	_wall_contact = hit["position"]
 	is_climbing = true
 	_step_sfx_timer = 0.05
 	climb_started.emit()
 	return true
+
+func _fx_mesh(parent: Node3D, mesh: Mesh, tint: Color, tween: Tween, duration: float) -> MeshInstance3D:
+	var material := StandardMaterial3D.new()
+	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	material.albedo_color = tint
+	var instance := MeshInstance3D.new()
+	instance.mesh = mesh
+	instance.material_override = material
+	instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(instance)
+	tween.tween_property(material, "albedo_color:a", 0.0, duration)
+	return instance
+
+func _spawn_traversal_fx(wall_jump: bool) -> void:
+	if not is_instance_valid(body) or not body.is_inside_tree() or body.is_queued_for_deletion():
+		return
+	var parent := body.get_parent()
+	if not is_instance_valid(parent) or not parent.is_inside_tree() or parent.is_queued_for_deletion():
+		return
+
+	var origin := mantle_target + Vector3.UP * 0.04
+	var normal := Vector3.UP
+	if wall_jump:
+		# 复用最近一次命中的墙面，宽限期内也能将蹬脚点投影回墙上。
+		normal = wall_normal
+		var foot := body.global_position + Vector3.UP * 0.36
+		origin = foot + normal * ((_wall_contact - foot).dot(normal) + 0.018)
+
+	var fx := Node3D.new()
+	fx.top_level = true
+	fx.transform = Transform3D(Basis(Quaternion(Vector3.UP, normal)), origin)
+	parent.add_child(fx)
+	var duration := 0.24 if wall_jump else 0.22
+	var tween := fx.create_tween().set_parallel()
+	var torus := TorusMesh.new()
+	torus.outer_radius = 0.30
+	torus.inner_radius = 0.28
+	torus.rings = 32
+	torus.ring_segments = 6
+	var tint := Color(0.78, 0.85, 0.88, 0.74) if wall_jump else Color(0.72, 0.86, 0.88, 0.56)
+	var ring := _fx_mesh(fx, torus, tint, tween, duration)
+	ring.scale = Vector3.ONE * 0.36
+	var end_scale := 1.55 if wall_jump else 0.94
+	tween.tween_property(ring, "scale", Vector3.ONE * end_scale, duration).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+
+	if wall_jump:
+		var dust := SphereMesh.new()
+		dust.radial_segments = 8
+		dust.rings = 4
+		for i in range(3):
+			var puff := _fx_mesh(fx, dust, Color(0.86, 0.82, 0.75, 0.38), tween, duration)
+			var spread := Vector3.RIGHT.rotated(Vector3.UP, TAU * i / 3.0)
+			puff.position = spread * 0.08
+			puff.scale = Vector3.ONE * (0.055 + i * 0.012)
+			var drift := spread * 0.21 + Vector3.UP * (0.32 - i * 0.06)
+			tween.tween_property(puff, "position", drift, duration)
+			tween.tween_property(puff, "scale", puff.scale * 1.8, duration)
+	tween.chain().tween_callback(fx.queue_free)
