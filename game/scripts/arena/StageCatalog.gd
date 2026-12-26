@@ -1,8 +1,8 @@
 extends RefCounted
 class_name StageCatalog
-## 多场地立体战斗配置真源：3 张差异化交互舞台（每张含 4 人出生点、高台、索桥、攀岩面、弹跳风柱与可破坏掩体）
+## 多场地立体战斗配置真源：4 张差异化交互舞台（每张含 4 人出生点、高台、索桥、攀岩面、弹跳风柱与可破坏掩体）
 
-const STAGE_ORDER: Array[String] = ["star_temple", "sky_islands", "cyber_tower"]
+const STAGE_ORDER: Array[String] = ["star_temple", "sky_islands", "cyber_tower", "frost_citadel"]
 
 static func get_all_ids() -> Array[String]:
 	return STAGE_ORDER.duplicate()
@@ -13,6 +13,8 @@ static func get_stage(stage_id: String) -> Dictionary:
 			return _sky_islands()
 		"cyber_tower":
 			return _cyber_tower()
+		"frost_citadel":
+			return _frost_citadel()
 		_:
 			return _star_temple()
 
@@ -139,5 +141,48 @@ static func _cyber_tower() -> Dictionary:
 			{"pos": Vector3(4.5, 0.0, -4.5), "radius": 1.05, "height": 2.9, "hp": 115.0, "kind": "cooling_core", "drop_kind": "ult"},
 			{"pos": Vector3(0.0, 0.0, -10.5), "radius": 1.05, "height": 2.9, "hp": 100.0, "kind": "cooling_core", "drop_kind": "mp"},
 			{"pos": Vector3(0.0, 0.0, 10.5), "radius": 1.05, "height": 2.9, "hp": 100.0, "kind": "cooling_core", "drop_kind": "hp"},
+		],
+	}
+
+static func _frost_citadel() -> Dictionary:
+	return {
+		"id": "frost_citadel",
+		"name": "玄冰剑阁",
+		"tag": "寒峰剑阵 · 冰晶高台",
+		"desc": "霜雪悬崖剑阁 + 冰晶攀爬石柱 + 双层寒玉剑桥 + 4 座破冰灵晶 + 3 座寒风跃迁阵",
+		"arena_radius": 27.0,
+		"accent": Color(0.54, 0.88, 1.0),
+		"sky_top": Color(0.05, 0.14, 0.28),
+		"sky_horizon": Color(0.56, 0.78, 0.92),
+		"sun_color": Color(0.88, 0.96, 1.0),
+		"floor_base": Color(0.11, 0.17, 0.24),
+		"floor_accent": Color(0.50, 0.88, 1.0),
+		"spawns": [
+			Vector3(-7.5, 0.15, -7.5),
+			Vector3(7.5, 0.15, 7.5),
+			Vector3(7.5, 0.15, -7.5),
+			Vector3(-7.5, 0.15, 7.5),
+		],
+		"platforms": [
+			{"pos": Vector3(0.0, 2.3, 0.0), "size": Vector3(12.0, 4.6, 6.0), "climbable": true, "theme": "frost"},
+			{"pos": Vector3(-17.0, 1.2, 0.0), "size": Vector3(6.0, 2.4, 8.0), "climbable": true, "theme": "frost"},
+			{"pos": Vector3(17.0, 1.2, 0.0), "size": Vector3(6.0, 2.4, 8.0), "climbable": true, "theme": "frost"},
+			{"pos": Vector3(0.0, 1.7, -17.0), "size": Vector3(9.0, 3.4, 6.0), "climbable": true, "theme": "frost"},
+			{"pos": Vector3(0.0, 1.7, 17.0), "size": Vector3(9.0, 3.4, 6.0), "climbable": true, "theme": "frost"},
+		],
+		"bridges": [
+			{"from": Vector3(-14.1, 2.2, 0.0), "to": Vector3(-5.9, 4.44, 0.0), "width": 3.2, "theme": "frost"},
+			{"from": Vector3(14.1, 2.2, 0.0), "to": Vector3(5.9, 4.44, 0.0), "width": 3.2, "theme": "frost"},
+		],
+		"jump_pads": [
+			{"pos": Vector3(0.0, 0.05, -9.0), "radius": 1.7, "launch_velocity": 18.5, "color": Color(0.45, 0.90, 1.0)},
+			{"pos": Vector3(0.0, 0.05, 9.0), "radius": 1.7, "launch_velocity": 18.5, "color": Color(0.45, 0.90, 1.0)},
+			{"pos": Vector3(0.0, 4.65, 0.0), "radius": 1.4, "launch_velocity": 16.0, "color": Color(0.78, 0.96, 1.0)},
+		],
+		"destructibles": [
+			{"pos": Vector3(-12.0, 0.0, -10.0), "radius": 1.0, "height": 3.6, "hp": 105.0, "kind": "crystal_pillar", "drop_kind": "ult"},
+			{"pos": Vector3(12.0, 0.0, 10.0), "radius": 1.0, "height": 3.6, "hp": 105.0, "kind": "crystal_pillar", "drop_kind": "ult"},
+			{"pos": Vector3(12.0, 0.0, -10.0), "radius": 1.0, "height": 3.6, "hp": 105.0, "kind": "crystal_pillar", "drop_kind": "hp"},
+			{"pos": Vector3(-12.0, 0.0, 10.0), "radius": 1.0, "height": 3.6, "hp": 105.0, "kind": "crystal_pillar", "drop_kind": "mp"},
 		],
 	}

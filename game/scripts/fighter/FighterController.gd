@@ -111,6 +111,9 @@ var brake_dir: Vector3 = Vector3.ZERO
 var brake_dust_done: bool = false
 var takeoff_timer: float = 0.0
 var landing_timer: float = 0.0
+var _squash_left: float = 0.0
+var _step_elapsed: float = 0.0
+var _hit_light: OmniLight3D
 var landing_impact: float = 0.0
 var start_dust_cooldown: float = 0.0
 var dodge_recovery_timer: float = 0.0
@@ -264,6 +267,11 @@ func _reset_feel_state() -> void:
 	brake_timer = 0.0
 	takeoff_timer = 0.0
 	landing_timer = 0.0
+	_squash_left = 0.0
+	_step_elapsed = 0.0
+	flash_timer = 0.0
+	if is_instance_valid(_hit_light):
+		_hit_light.visible = false
 	dodge_recovery_timer = 0.0
 	input_buffer.clear()
 
@@ -319,6 +327,11 @@ func _physics_process(delta: float) -> void:
 	var dt: float = minf(delta, 0.04)
 	if dt <= 0.0:
 		return
+	if flash_timer > 0.0:
+		flash_timer = maxf(0.0, flash_timer - dt)
+		if is_instance_valid(_hit_light):
+			_hit_light.light_energy *= flash_timer / (flash_timer + dt)
+			_hit_light.visible = flash_timer > 0.0
 	if is_dead:
 		if not is_on_floor():
 			velocity.y -= gravity * dt
@@ -394,6 +407,7 @@ func _physics_process(delta: float) -> void:
 	if is_on_floor():
 		jumps_left = 2
 	_clamp_to_arena()
+	_update_step_dust(dt)
 	_update_domain_billing(dt)
 	_measure_motion(dt)
 	_update_procedural_body_lean(dt)
@@ -427,7 +441,6 @@ func _tick_timers(dt: float) -> void:
 	overload_timer = maxf(0.0, overload_timer - dt)
 	shield_timer = maxf(0.0, shield_timer - dt)
 	deep_think_timer = maxf(0.0, deep_think_timer - dt)
-	flash_timer = maxf(0.0, flash_timer - dt)
 	brake_timer = maxf(0.0, brake_timer - dt)
 	takeoff_timer = maxf(0.0, takeoff_timer - dt)
 	landing_timer = maxf(0.0, landing_timer - dt)
@@ -672,13 +685,27 @@ func _start_brake(from_velocity: Vector3) -> void:
 	spring_stretch_vel -= 1.5
 	_spawn_dust(global_position + Vector3(0, 0.07, 0), _character_accent(), 1.35)
 
+func _update_step_dust(dt: float) -> void:
+	if not is_on_floor() or Vector2(velocity.x, velocity.z).length() <= 5.0:
+		_step_elapsed = 0.0
+		return
+	_step_elapsed += dt
+	if _step_elapsed >= 0.26:
+		_step_elapsed -= 0.26
+		if is_instance_valid(arena_ref) and arena_ref.has_method("spawn_fx_burst"):
+			arena_ref.spawn_fx_burst(global_position + Vector3(0, 0.08, 0), Color(0.76, 0.82, 0.90), 2, 0.14, 0.22)
+
 func _on_landed(impact_speed: float) -> void:
 	landing_impact = clampf(impact_speed / 15.0, 0.18, 1.0)
 	landing_timer = 0.28
 	spring_stretch_vel -= 3.2 * landing_impact
 	spring_y_vel -= 2.0 * landing_impact
 	spring_pitch_vel -= 1.2 * landing_impact
-	_spawn_dust(global_position + Vector3(0, 0.07, 0), _character_accent(), 0.9 + landing_impact * 1.6)
+	if impact_speed >= 5.5:
+		_squash_left = 0.14
+		_spawn_dust(global_position, Color(0.80, 0.86, 0.95), 1.6)
+	else:
+		_spawn_dust(global_position + Vector3(0, 0.07, 0), _character_accent(), 0.9 + landing_impact * 1.6)
 
 func _current_gravity_scale(dt: float) -> float:
 	if state_name == "attack" and attack_step == 4 and attack_duration > 0.0:
@@ -1126,6 +1153,10 @@ func _update_procedural_body_lean(dt: float) -> void:
 	model_root.position.y = spring_y
 	var width: float = 1.0 - spring_stretch * 0.42
 	model_root.scale = Vector3(width, maxf(0.76, 1.0 + spring_stretch), width)
+	if _squash_left > 0.0:
+		var recovery: float = smoothstep(0.0, 0.14, 0.14 - _squash_left)
+		model_root.scale *= Vector3(1.09, 0.90, 1.09).lerp(Vector3.ONE, recovery)
+		_squash_left = maxf(0.0, _squash_left - dt)
 
 func _update_domain_billing(dt: float) -> void:
 	var flat_speed: float = Vector2(velocity.x, velocity.z).length()
@@ -1346,7 +1377,7 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 			elif slot == "E":
 				AudioManager.play("skill_whale", 3.5)
 				var w_pos: Vector3 = global_position + Vector3(0, 2.0, 0) + aim * 3.1
-				_spawn_proj("giant_whale", w_pos, aim, 23.0, 125.0 * dmg_mul, 2.15, 2.4, 14.0, 5.5, 0.0, true, Color(0.25, 0.86, 1.0), 2.2)
+				_spawn_proj("giant_whale", w_pos, aim, 23.0, 114.0 * dmg_mul, 2.15, 2.4, 14.0, 5.5, 0.0, true, Color(0.25, 0.86, 1.0), 2.2)
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(0.22, 0.85, 1.0), 8.0)
 					arena_ref.add_screen_shake(0.45)
@@ -1376,7 +1407,7 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 			elif slot == "E":
 				AudioManager.play("skill_fengjin", 3.5)
 				var fj_pos: Vector3 = global_position + Vector3(0, 2.0, 0) + aim * 3.0
-				_spawn_proj("fengjin", fj_pos, aim, 24.5, 118.0 * dmg_mul, 2.15, 2.4, 14.5, 4.5, 1.25, true, Color(1.0, 0.12, 0.16), 2.0)
+				_spawn_proj("fengjin", fj_pos, aim, 24.5, 118.0 * dmg_mul, 2.15, 2.4, 14.5, 4.5, 1.28, true, Color(1.0, 0.12, 0.16), 2.0)
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(1.0, 0.10, 0.16), 8.2)
 					arena_ref.add_screen_shake(0.50)
@@ -1424,12 +1455,12 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				AudioManager.play("skill_star", 1.5)
 				for i in range(-2, 3):
 					var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 6.5))
-					_spawn_proj("gemini_star", spawn_pos + Vector3(0, absi(i) * 0.08, 0), d, 31.0, 38.0 * dmg_mul, 0.65, 2.2, 4.0, 0.8, 0.0, false, Color(0.76, 0.42, 1.0), 2.8)
+					_spawn_proj("gemini_star", spawn_pos + Vector3(0, absi(i) * 0.08, 0), d, 31.0, 40.0 * dmg_mul, 0.65, 2.2, 4.0, 0.8, 0.0, false, Color(0.76, 0.42, 1.0), 2.8)
 			elif slot == "E":
 				AudioManager.play("skill_supernova", 3.5)
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(0.78, 0.42, 1.0), 7.5)
-					arena_ref.spawn_gemini_supernova(self, aim, 7, 20.0 * dmg_mul)
+					arena_ref.spawn_gemini_supernova(self, aim, 7, 21.0 * dmg_mul)
 					if is_local_player and arena_ref.has_method("trigger_fov_punch"):
 						arena_ref.trigger_fov_punch(3.5)
 					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
@@ -1525,6 +1556,14 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 		silence_timer = maxf(silence_timer, silence_dur)
 		state_badge_changed.emit("封禁中！", Color(1.0, 0.16, 0.22))
 	flash_timer = 0.14
+	if not is_instance_valid(_hit_light):
+		_hit_light = OmniLight3D.new()
+		_hit_light.position = Vector3(0, 1.1, -0.65)
+		_hit_light.light_color = Color(1.0, 0.85, 0.74)
+		_hit_light.omni_range = 1.8
+		add_child(_hit_light)
+	_hit_light.light_energy = 1.35 if heavy else 0.8
+	_hit_light.visible = true
 	if arena_ref != null and arena_ref.has_method("spawn_damage_text"):
 		arena_ref.spawn_damage_text(global_position + Vector3(0, 2.05, 0), int(round(final_dmg)), heavy, silence_dur > 0.0)
 	hp_changed.emit(hp, max_hp)

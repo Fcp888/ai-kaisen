@@ -39,3 +39,14 @@ public/css/
 # Python 字节码缓存
 __pycache__/
 *.pyc
+
+# 候选 3D 模型预览与本地离线查看器（不上传仓库）
+assets/candidates_va_vrm/
+assets/candidates_cc0/
+assets/model_viewer/
+
+assets/candidates_dora/
+assets/candidates_iswhater/
+
+assets/candidates_deepseek/
+

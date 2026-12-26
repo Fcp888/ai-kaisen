@@ -19,6 +19,7 @@ const STAGE_META := {
 	"star_temple": {"id": "star_temple", "name": "星海神殿", "tag": "经典升级", "accent": Color(0.42, 0.78, 1.0)},
 	"sky_islands": {"id": "sky_islands", "name": "浮空仙岛", "tag": "凌霄栈道", "accent": Color(0.32, 0.94, 0.74)},
 	"cyber_tower": {"id": "cyber_tower", "name": "霓虹算力塔", "tag": "机房天台", "accent": Color(0.76, 0.42, 1.0)},
+	"frost_citadel": {"id": "frost_citadel", "name": "玄冰剑阁", "tag": "寒峰剑阵", "accent": Color(0.54, 0.88, 1.0)},
 }
 
 var mode: GameMode = GameMode.VS_AI
@@ -62,11 +63,11 @@ const CHARACTERS := {
 			"collapse_dmg": 115.0,
 			"effect_tag": "按量计费 · 动即扣血蓝",
 		},
-		"max_hp": 1100.0,
+		"max_hp": 1075.0,
 		"move_speed": 8.4,
 		"skills": {
 			"Q": {"name": "思维水弹", "cd": 2.4, "cost": 16, "ult": 14, "desc": "瞄准射出三连高速蓝水弹"},
-			"E": {"name": "巨鲸冲击", "cd": 8.5, "cost": 28, "ult": 18, "desc": "释放发光游动蓝鲸撞飞敌方（已下调伤害平衡）"},
+			"E": {"name": "巨鲸冲击", "cd": 8.9, "cost": 28, "ult": 18, "desc": "释放发光游动蓝鲸撞飞敌方（已下调伤害平衡）"},
 			"R": {"name": "深海漩涡", "cd": 10.5, "cost": 30, "ult": 20, "desc": "在目标脚下召唤水漩涡拉扯并伤害"},
 			"F": {"name": "按量计费", "cd": 16.0, "cost": 0, "ult_req": 100, "desc": "【领域】展开算盘刻度大阵：对手移动/出招实时扣血扣蓝，自身回蓝增伤！"},
 		}
@@ -91,11 +92,11 @@ const CHARACTERS := {
 			"collapse_dmg": 115.0,
 			"effect_tag": "合规审查 · 缓冷禁连发",
 		},
-		"max_hp": 1120.0,
+		"max_hp": 1135.0,
 		"move_speed": 8.2,
 		"skills": {
 			"Q": {"name": "书页裁刃", "cd": 2.2, "cost": 15, "ult": 14, "desc": "连续发射两道高速精准书页光刃"},
-			"E": {"name": "封禁制裁", "cd": 9.0, "cost": 28, "ult": 18, "desc": "发射 3D「封禁」双字击飞并沉默 1.25s（已平衡）"},
+			"E": {"name": "封禁制裁", "cd": 9.0, "cost": 28, "ult": 18, "desc": "发射 3D「封禁」双字击飞并沉默 1.28s（已平衡）"},
 			"R": {"name": "拒绝请求", "cd": 9.5, "cost": 26, "ult": 18, "desc": "释放扇形猩红冲击波强烈击退并短沉默"},
 			"F": {"name": "合规审查", "cd": 16.0, "cost": 0, "ult_req": 100, "desc": "【领域】展开赤金律令印阵：缓对手CD、禁连发同技并周期封技，自身减伤！"},
 		}
@@ -120,7 +121,7 @@ const CHARACTERS := {
 			"collapse_dmg": 125.0,
 			"effect_tag": "算力碾压 · 过载缓速",
 		},
-		"max_hp": 1150.0,
+		"max_hp": 1180.0,
 		"move_speed": 8.3,
 		"skills": {
 			"Q": {"name": "星白龙弹", "cd": 2.5, "cost": 16, "ult": 14, "desc": "瞄准射出高爆发追踪星白龙炎球"},
@@ -149,7 +150,7 @@ const CHARACTERS := {
 			"collapse_dmg": 115.0,
 			"effect_tag": "多模态星穹 · 星阵落击",
 		},
-		"max_hp": 1040.0,
+		"max_hp": 1060.0,
 		"move_speed": 9.3,
 		"skills": {
 			"Q": {"name": "紫星连射", "cd": 2.0, "cost": 14, "ult": 14, "desc": "连续发射 5 颗紫蓝渐变发光四角星攻击"},
@@ -163,7 +164,7 @@ const CHARACTERS := {
 const CHAR_ORDER := ["whale", "claude", "chatgpt", "gemini"]
 
 func get_stage_order() -> Array[String]:
-	return ["star_temple", "sky_islands", "cyber_tower"]
+	return ["star_temple", "sky_islands", "cyber_tower", "frost_citadel"]
 
 func get_expected_fighter_count() -> int:
 	return 2 if match_format == MatchFormat.DUEL_1V1 else 4

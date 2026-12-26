@@ -12,7 +12,7 @@ const ROSTER_DIFF_DESCS: Array[String] = [
 	"炼狱：无作弊极致反应、第三拳取消技能与领域对顶",
 	"宗师：零数值作弊读招压制，抓闪避落地与 28% 残血斩杀",
 	"魔王：带+22%血/+12%速/减CD 与 +20% 回蓝的 Boss 数值加成",
-	"镜影：读本地习惯档案 user://ai_profile.json（缺档按宗师运行）",
+	"镜影：单机对战仅在本机记录习惯，镜影据此反制",
 ]
 
 var current_page: Page = Page.HOME
@@ -79,6 +79,7 @@ var roster_char_cards: Dictionary = {}
 var roster_enemy_cards: Dictionary = {}
 var roster_diff_btns: Dictionary = {}
 var roster_diff_row: Control = null
+var reset_habits: Button
 var roster_diff_hint: Label = null
 var roster_stage_btns: Dictionary = {}
 var roster_fmt_btns: Dictionary = {}
@@ -935,6 +936,15 @@ func _build_page_roster(root: Control) -> void:
 		)
 		roster_diff_row.add_child(db)
 		roster_diff_btns[i] = db
+	reset_habits = Button.new()
+	reset_habits.text = "清空学习档案"
+	reset_habits.add_theme_font_size_override("font_size", 11)
+	reset_habits.visible = GameState.ai_difficulty == 6
+	reset_habits.pressed.connect(func():
+		var err := preload("res://scripts/ai/PlayerHabitTracker.gd").reset_profile()
+		roster_diff_hint.text = "已清空本机学习档案" if err == OK else "清空失败 " + error_string(err)
+	)
+	roster_diff_row.add_child(reset_habits)
 	vb.add_child(roster_diff_row)
 
 	roster_diff_hint = Label.new()
@@ -1531,6 +1541,8 @@ func _refresh_enemy_cards() -> void:
 			st.bg_color = Color(0.24, 0.08, 0.10, 0.92) if sel else Color(0.08, 0.10, 0.19, 0.88)
 
 func _refresh_diff_btns() -> void:
+	if reset_habits:
+		reset_habits.visible = GameState.ai_difficulty == 6
 	for i in roster_diff_btns.keys():
 		var btn: Button = roster_diff_btns[i]
 		var idx: int = int(i)

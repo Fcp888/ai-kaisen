@@ -18,7 +18,7 @@ class_name FighterAI
 ##
 ## 【拟人节奏】完整 2~4 段体术连招、连段后停顿 / 急停后撤滑步、绝不贴脸卡死
 ## 【七档难度】0 新手 / 1 标准 / 2 困难 / 3 炼狱 / 4 宗师（0~4 公平操作，无属性光环）/
-##             5 魔王（宗师脑子 + 明标 Boss 数值光环）/ 6 镜影（宗师脑子 + 本地档案预留钩子）
+##             5 魔王（宗师脑子 + 明标 Boss 数值光环）/ 6 镜影（宗师脑子 + 本地习惯反制）
 ## 【安全】全程显式类型；opponent / arena / 弹体均做有效性检查；
 ##         不确定存在的方法一律先 has_method，不确定存在的属性一律走 Object.get()
 ##
@@ -68,7 +68,7 @@ const DIFF_MAX: int = 6
 const DIFF_MASTER: int = 4
 const DIFF_BOSS: int = 5
 const DIFF_MIRROR: int = 6
-const AI_PROFILE_PATH: String = "user://ai_profile.json"
+const Habits = preload("res://scripts/ai/PlayerHabitTracker.gd")
 const BOSS_CD_TIME_MUL: float = 0.85
 const BOSS_MP_REGEN_BONUS: float = 0.20
 
@@ -109,11 +109,10 @@ const BIG_TYPES: Array[String] = ["giant_whale", "fengjin", "gemini_super_star"]
 var fighter: FighterController = null
 var difficulty: int = 1  # 0 新手 / 1 标准 / 2 困难 / 3 炼狱 / 4 宗师 / 5 魔王 / 6 镜影
 
-# —— 镜影：本地习惯档案预留微调（无档案时保持宗师行为）——
-var _profile_active: bool = false
-var _profile_aim_side_m: float = 0.0
-var _profile_counter_bias: float = 0.0
-var _profile_counter_override: float = -1.0
+# 镜影只用上一局结束时的统计，局内不读取按键。
+var _dodge_bias := Vector2.ZERO
+var _finisher := 0
+var _domain_hp := -1.0
 var style: String = STYLE_CHATGPT
 
 # —— 节奏 ——
@@ -176,6 +175,12 @@ func setup(f: FighterController, diff: int) -> void:
 			f.move_speed = f.move_speed * 1.12
 			f.set_meta("boss_buffed", true)
 			f.hp_changed.emit(f.hp, f.max_hp)
+		if GameState.mode == GameState.GameMode.VS_AI and is_instance_valid(f.arena_ref) and f.arena_ref.has_method("get_local_fighter"):
+			var player: FighterController = f.arena_ref.get_local_fighter()
+			if is_instance_valid(player) and player.is_local_player and not player.is_ai and not player.has_node("PlayerHabitTracker"):
+				var tracker := Habits.new()
+				tracker.name = "PlayerHabitTracker"
+				player.add_child(tracker)
 	reset_state()
 
 func reset_state() -> void:
@@ -290,8 +295,7 @@ func _physics_process(delta: float) -> void:
 	if not busy:
 		if _counter_window > 0.0 and _dist_flat < 4.2:
 			_counter_window = 0.0
-			if difficulty != DIFF_MIRROR or not _profile_active or randf() < _counter_probability(1.0):
-				_start_combo(randi_range(2, 3))
+			_start_combo(randi_range(2, 3))
 		if _continue_combo(delta):
 			return
 	if _after_combo_timer > 0.0:
@@ -454,8 +458,10 @@ func _aim_at_opponent(proj_speed: float) -> Vector3:
 	if lead > 0.0 and proj_speed > 1.0:
 		var t: float = from.distance_to(to) / proj_speed
 		to += Vector3(_op.velocity.x, 0.0, _op.velocity.z) * t * lead
-	if difficulty == DIFF_MIRROR and _profile_active and absf(_profile_aim_side_m) > 0.001:
-		to += _side * _profile_aim_side_m
+	if _mirroring_player() and (_dist_flat < 6.0 or _opponent_locked() or _op.dodge_recovery_timer > 0.0):
+		# 对手面向我方时，其左侧是我方的右侧。后闪沿射线向远处偏移。
+		var anticipation := clampf(_dist_flat / maxf(proj_speed, 1.0) * 5.0, 0.0, 1.0)
+		to += (_side * _dodge_bias.x + _dir * _dodge_bias.y) * anticipation
 	var d: Vector3 = to - from
 	if d.length_squared() < 0.01:
 		return Vector3.ZERO
@@ -555,9 +561,14 @@ func _try_evade(busy: bool) -> bool:
 	if _op.state_name == "attack" and not _op.attack_hit_done and _dist < REACH_HEAVY + 0.8:
 		if _op.attack_step != _opp_step_seen:
 			_opp_step_seen = _op.attack_step
-			var p: float = _counter_probability(CANCEL_DODGE[difficulty])
+			var p: float = CANCEL_DODGE[difficulty]
 			if _op.attack_step < 3:
 				p *= 0.5
+			if _mirroring_player() and _finisher > 0:
+				if _op.attack_step == _finisher:
+					p = 0.99
+				elif _op.attack_step < _finisher:
+					p *= 0.35 # 留闪避给惯用收尾，沿用原有反击窗口
 			_opp_dodge_go = randf() < p
 		if _opp_dodge_go and ((not busy) or difficulty >= 2):
 			var remain: float = _op.state_timer - MELEE_HIT_AT
@@ -655,8 +666,7 @@ func _on_recovered_from_hit() -> void:
 	if _dist_flat > 4.5:
 		return
 	if difficulty >= 2 and _opponent_recovering():
-		if difficulty != DIFF_MIRROR or not _profile_active or randf() < _counter_probability(1.0):
-			_start_combo(randi_range(2, 3))
+		_start_combo(randi_range(2, 3))
 		return
 	if randf() < SLIDE_AFTER_HIT[difficulty]:
 		_start_backslide()
@@ -698,8 +708,6 @@ func _try_punish_dodge_end() -> bool:
 	var remain: float = clampf(minf(_op.state_timer, _op.invuln_timer), 0.0, 0.32)
 	var flat_vel := Vector3(_op.velocity.x, 0.0, _op.velocity.z)
 	var landing: Vector3 = _op.global_position + flat_vel * remain * 0.75 + Vector3(0.0, 1.0, 0.0)
-	if difficulty == DIFF_MIRROR and _profile_active:
-		landing += _side * _profile_aim_side_m
 	var from: Vector3 = fighter.global_position + Vector3(0.0, 1.1, 0.0)
 
 	var order: Array[String] = ["E", "Q"] if _dist_flat >= 6.0 else ["Q", "E"]
@@ -803,7 +811,7 @@ func _try_ultimate() -> bool:
 	if _opponent_domain_active():
 		_ult_wait = 0.0
 		return false
-	if _dist_flat > float(ULT_RANGE.get(style, 18.0)):
+	if _expect_domain() or _dist_flat > float(ULT_RANGE.get(style, 18.0)):
 		return false
 	var locked: bool = _opponent_locked()
 	if locked or style == STYLE_CHATGPT or style == STYLE_GEMINI or _ult_wait >= ULT_PATIENCE[difficulty]:
@@ -948,7 +956,10 @@ func _apply_movement(delta: float, busy: bool) -> void:
 
 	var executing: bool = _opponent_execute()
 	var pk: Node3D = _find_needed_pickup() if (not executing and move_mode != "slide" and slide_timer <= 0.0 and combo_left <= 0 and pause_timer <= 0.0 and enemy_domain != STYLE_WHALE) else null
-	if executing:
+	if _expect_domain() and not _cornered() and _dist_flat < 9.0 and combo_left <= 0 and slide_timer <= 0.0:
+		want = (-_dir + _side * strafe_dir * 0.45).normalized() * spd
+		anim = "Run"
+	elif executing:
 		slide_timer = 0.0
 		move_mode = "approach"
 		pause_timer = 0.0
@@ -1058,7 +1069,7 @@ func _finish_slide() -> void:
 	_spawn_dust()
 	_play("Idle", 0.08, 1.0)
 
-# ═══════════════════════ 魔王光环 / 镜影档案钩子 ═══════════════════════
+# ═══════════════════════ 魔王光环 / 镜影习惯反制 ═══════════════════════
 ## 魔王 Boss 光环：冷却时长缩短 15%（等价恢复速率 1/0.85），非训练模式回蓝 +20%
 func _apply_boss_aura(dt: float) -> void:
 	if dt <= 0.0:
@@ -1076,39 +1087,29 @@ func _apply_boss_aura(dt: float) -> void:
 		var mp_regen: float = 26.0 if fighter.domain_buff_id == "whale" else 11.5
 		fighter.mp = minf(fighter.max_mp, fighter.mp + dt * mp_regen * BOSS_MP_REGEN_BONUS)
 
-## 镜影安全钩子：仅读存在的合法数值字段；文件缺失/损坏/字段缺失时静默退回纯宗师逻辑
-func _load_local_profile() -> void:
-	_profile_active = false
-	_profile_aim_side_m = 0.0
-	_profile_counter_bias = 0.0
-	_profile_counter_override = -1.0
-	if difficulty != DIFF_MIRROR or not FileAccess.file_exists(AI_PROFILE_PATH):
-		return
-	var file := FileAccess.open(AI_PROFILE_PATH, FileAccess.READ)
-	if file == null:
-		return
-	var raw: String = file.get_as_text()
-	file.close()
-	var json := JSON.new()
-	if json.parse(raw) != OK or not (json.data is Dictionary):
-		return
-	var data: Dictionary = json.data
-	if data.has("dodge_left_ratio") and typeof(data["dodge_left_ratio"]) in [TYPE_FLOAT, TYPE_INT]:
-		var ratio: float = clampf(float(data["dodge_left_ratio"]), 0.0, 1.0)
-		# 对手越常向其左侧闪（面对我方时对应 _side 方向），瞄准点向该侧微偏，最多 ±0.6m
-		_profile_aim_side_m = (ratio - 0.5) * 1.2
-		# 闪避方向越固定越容易预判反制，幅度限制在约 ±3% 内
-		_profile_counter_bias = clampf((absf(ratio - 0.5) - 0.25) * 0.12, -0.03, 0.03)
-		_profile_active = true
-	for key in ["combo_counter_rate", "counter_rate"]:
-		if data.has(key) and typeof(data[key]) in [TYPE_FLOAT, TYPE_INT]:
-			_profile_counter_override = clampf(float(data[key]), 0.0, 1.0)
-			_profile_active = true
-			break
+func _mirroring_player() -> bool:
+	return difficulty == DIFF_MIRROR and GameState.mode == GameState.GameMode.VS_AI \
+		and is_instance_valid(_op) and _op.is_local_player and not _op.is_ai
 
-func _counter_probability(base: float) -> float:
-	if difficulty != DIFF_MIRROR or not _profile_active:
-		return base
-	if _profile_counter_override >= 0.0:
-		return clampf(_profile_counter_override, 0.0, 1.0)
-	return clampf(base + _profile_counter_bias, 0.0, 1.0)
+func _expect_domain() -> bool:
+	if _domain_hp < 0.0 or not _mirroring_player() or _op.max_hp <= 0.0 or _opponent_domain_active():
+		return false
+	var hp_pct := 100.0 * _op.hp / _op.max_hp
+	return absf(hp_pct - _domain_hp) <= 8.0 and (_op.ult >= _op.max_ult * 0.9 or (_op.state_name == "cast" and _op.cast_slot == "F"))
+
+func _load_local_profile() -> void:
+	_dodge_bias = Vector2.ZERO
+	_finisher = 0
+	_domain_hp = -1.0
+	if difficulty != DIFF_MIRROR or GameState.mode != GameState.GameMode.VS_AI:
+		return
+	var data := Habits.load_profile()
+	# 两个中性样本抑制首局过拟合。收尾样本不足或并列时保留宗师节奏。
+	var total: float = data.dodge_left_count + data.dodge_right_count + data.dodge_back_count
+	_dodge_bias = Vector2(data.dodge_left_count - data.dodge_right_count, data.dodge_back_count) / (total + 2.0)
+	var hist: Array = data.combo_len_hist
+	var peak: int = hist.max()
+	if peak >= 2 and hist.count(peak) == 1:
+		_finisher = hist.find(peak) + 1
+	if data.domain_count > 0:
+		_domain_hp = data.domain_hp_sum / data.domain_count

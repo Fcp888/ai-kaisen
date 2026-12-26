@@ -66,7 +66,22 @@ func setup(params: Dictionary) -> void:
 	global_position = params.get("pos", Vector3.ZERO)
 	visual_root = Node3D.new()
 	add_child(visual_root)
+	_primary = _safe_color(tint_color)
+	_accent = _primary.lerp(Color(0.94, 0.88, 0.82), 0.52)
+	match proj_type:
+		"giant_whale", "water", "whale", "vortex", "whirlpool":
+			_primary = Color(0.16, 0.68, 0.96)
+			_accent = Color(0.55, 0.92, 0.96)
+		"fengjin":
+			_primary = Color(0.96, 0.1, 0.16)
+			_accent = Color(0.96, 0.69, 0.18)
+		"gemini_star", "gemini_super_star":
+			_primary = Color(0.65, 0.32, 0.96)
+			_accent = Color(0.24, 0.88, 0.96)
+		"dragon", "chatgpt":
+			_accent = Color(0.96, 0.49, 0.13)
 	_build_visual()
+	_build_wake()
 	_orient_to_dir()
 
 func _orient_to_dir() -> void:
@@ -105,11 +120,192 @@ func _make_arc_band(r_in: float, r_out: float, arc_deg: float, segments: int, co
 	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	mat.vertex_color_use_as_albedo = true
 	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	mat.albedo_color = Color(1, 1, 1, 1)
+	mat.albedo_color = Color(0.96, 0.96, 0.96, 1)
 	var mi := MeshInstance3D.new()
 	mi.mesh = am
 	mi.material_override = mat
 	return mi
+
+var _wake: MultiMesh
+var _seal: Node3D
+var _orbit: Node3D
+var _ripples: Array[Node3D] = []
+var _accent: Color
+var _primary: Color
+var _prop_fx_ready := 0.0
+
+func _safe_color(c: Color) -> Color:
+	return Color(minf(c.r, 0.96), minf(c.g, 0.96), minf(c.b, 0.96), c.a)
+
+func _piece(parent: Node3D, mesh: Mesh, color: Color, pos := Vector3.ZERO) -> MeshInstance3D:
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = _safe_color(color)
+	var piece := MeshInstance3D.new()
+	piece.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	piece.mesh = mesh
+	piece.material_override = mat
+	parent.add_child(piece)
+	piece.position = pos
+	return piece
+
+func _ball(parent: Node3D, pos: Vector3, size: Vector3, color: Color) -> MeshInstance3D:
+	var sphere := SphereMesh.new()
+	sphere.radial_segments = 12
+	sphere.rings = 6
+	var ball := _piece(parent, sphere, color, pos)
+	ball.scale = size
+	return ball
+
+func _build_bolt() -> void:
+	var r := maxf(radius, 0.08)
+	var core := _ball(visual_root, Vector3.FORWARD * r * 0.24, Vector3(0.78, 0.78, 2.1) * r, Color(_accent, 0.91))
+	var mat := core.material_override as StandardMaterial3D
+	mat.emission_enabled = true
+	mat.emission = _primary
+	mat.emission_energy_multiplier = 0.24
+	var cone := CylinderMesh.new()
+	cone.radial_segments = 16
+	cone.top_radius = 0.0
+	cone.bottom_radius = r * 0.62
+	cone.height = r * 2.8
+	cone.cap_bottom = false
+	_piece(visual_root, cone, Color(_primary, 0.28), Vector3.BACK * r * 1.12).rotation.x = PI * 0.5
+	for side in [-1.0, 1.0]:
+		var x := float(side)
+		if proj_type in ["dragon", "chatgpt"]:
+			var flame := CylinderMesh.new()
+			flame.radial_segments = 5
+			flame.top_radius = 0.0
+			flame.bottom_radius = r * 0.24
+			flame.height = r * 2.2
+			_piece(visual_root, flame, Color(_accent, 0.8), Vector3(x * 0.48, 0, 0.54) * r).rotation = Vector3(PI * 0.5, x * 0.45, 0)
+		elif proj_type in ["water", "whale"]:
+			_ball(visual_root, Vector3(x * 0.49, 0, 0.46) * r, Vector3(0.56, 0.56, 0.95) * r, Color(_primary, 0.78))
+
+func _build_seal() -> void:
+	_seal = Node3D.new()
+	visual_root.add_child(_seal)
+	_seal.position.z = -0.48
+	for i in range(4):
+		var horizontal := i < 2
+		var sign_side := -1.0 if i % 2 == 0 else 1.0
+		var bar := BoxMesh.new()
+		bar.size = Vector3(5.86, 0.055, 0.04) if horizontal else Vector3(0.055, 3.7, 0.04)
+		var offset := Vector3.UP * 1.85 if horizontal else Vector3.RIGHT * 2.93
+		_piece(_seal, bar, Color(_accent, 0.46), offset * sign_side)
+
+func _build_orbit() -> void:
+	_orbit = Node3D.new()
+	visual_root.add_child(_orbit)
+	var ring := TorusMesh.new()
+	ring.rings = 64
+	ring.ring_segments = 6
+	ring.inner_radius = 1.68
+	ring.outer_radius = 1.72
+	_piece(_orbit, ring, Color(_accent, 0.66)).rotation.x = 1.12
+	for i in range(3):
+		var pos := Vector3.RIGHT.rotated(Vector3.UP, TAU * i / 3.0).rotated(Vector3.RIGHT, 1.12)
+		_ball(_orbit, pos * 1.7, Vector3.ONE * 0.15, Color(_accent, 0.9))
+
+func _build_vortex() -> void:
+	for i in range(3):
+		var layer := Node3D.new()
+		add_child(layer)
+		layer.position.y = i * 0.1
+		_ripples.append(layer)
+		var r := radius * (1.0 - i * 0.25)
+		for j in range(2):
+			var arc := _make_arc_band(r * 0.89, r, 166.0, 28, Color(_primary.lerp(_accent, i * 0.45), 0.63))
+			layer.add_child(arc)
+			arc.rotation.x = PI * 0.5
+			arc.rotate_y(j * PI)
+
+# 单次绘制的微网格池。飞行尾迹保留世界坐标，漩涡水滴跟随中心。
+func _build_wake() -> void:
+	var batch := MultiMeshInstance3D.new()
+	batch.top_level = _ripples.is_empty()
+	add_child(batch)
+	batch.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.vertex_color_use_as_albedo = true
+	mat.albedo_color = Color(0.96, 0.96, 0.96)
+	batch.material_override = mat
+	_wake = MultiMesh.new()
+	_wake.transform_format = MultiMesh.TRANSFORM_3D
+	_wake.use_colors = true
+	_wake.instance_count = 36 if proj_type in ["giant_whale", "fengjin", "gemini_super_star", "vortex", "whirlpool"] else 16
+	if proj_type.begins_with("gemini_"):
+		var star := SurfaceTool.new()
+		star.begin(Mesh.PRIMITIVE_TRIANGLES)
+		for i in range(8):
+			star.add_vertex(Vector3.ZERO)
+			for j in [i, i + 1]:
+				star.add_vertex(Vector3.RIGHT.rotated(Vector3.BACK, j * PI / 4.0) * (1.0 if j % 2 == 0 else 0.24))
+		_wake.mesh = star.commit()
+		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+		mat.billboard_keep_scale = true
+	elif proj_type == "fengjin":
+		var slip := BoxMesh.new()
+		slip.size = Vector3(0.64, 1.8, 0.24)
+		_wake.mesh = slip
+	else:
+		var drop := SphereMesh.new()
+		drop.radial_segments = 6
+		drop.rings = 3
+		_wake.mesh = drop
+	batch.multimesh = _wake
+	_wake.visible_instance_count = 0
+
+func _update_wake(delta: float) -> void:
+	var duration := 0.46 if _wake.instance_count > 16 else 0.32
+	var count := _wake.instance_count
+	var vortex := not _ripples.is_empty()
+	for i in range(_ripples.size()):
+		_ripples[i].rotation.y = age * (2.4 + i) * (1.0 if i % 2 == 0 else -1.0)
+	if _seal:
+		_seal.rotation.z = 0.17 * sin(age * 3.2)
+	if _orbit:
+		_orbit.rotation.z = -age * 12.0
+	var visible_count := count if vortex else mini(count, 1 + int(age / duration * count))
+	_wake.visible_instance_count = visible_count
+	for i in range(visible_count):
+		var t := fposmod(age / duration - float(i) / count, 1.0)
+		var angle := i * 2.4
+		var size := (0.08 + 0.055 * sin(i * 4.1) + 0.045) * (1.0 - t * 0.68)
+		var col := _primary.lerp(_accent, t)
+		var pose := _wake.get_instance_transform(i)
+		if vortex:
+			var radial := Vector3.RIGHT.rotated(Vector3.UP, angle + t * 5.6)
+			pose.origin = radial * radius * (1.0 - t) + Vector3.UP * (0.32 - t * 0.42)
+		else:
+			var spread := radius * 0.42
+			var tail := radius * 0.68
+			if proj_type == "giant_whale":
+				spread = 1.24
+				tail = 2.3
+				size *= 1.65
+			elif proj_type == "fengjin":
+				spread = 1.95
+				col = _primary if i % 3 else _accent
+			elif proj_type.begins_with("gemini_"):
+				var pink := Color(0.96, 0.26, 0.7)
+				col = _primary.lerp(pink, t * 2.0) if t < 0.5 else pink.lerp(_accent, t * 2.0 - 1.0)
+				size *= 0.74 + 0.35 * sin(age * 27.0 + i)
+			var drift := global_basis * Vector3(cos(angle), sin(angle), 0.0)
+			if t * duration <= delta or i >= _previous_count:
+				pose.origin = global_position - direction * (tail + speed * t * duration) + drift * spread * (0.72 + 0.28 * cos(i * 1.7))
+			pose.origin += (drift * spread * 1.7 + Vector3.UP * 0.42) * delta
+		pose.basis = Basis(Vector3.BACK, angle + t * 4.0).scaled(Vector3.ONE * size)
+		_wake.set_instance_transform(i, pose)
+		_wake.set_instance_color(i, Color(col, (1.0 - t) * 0.82))
+	_previous_count = visible_count
+
+var _previous_count := 0
 
 func _build_visual() -> void:
 	match proj_type:
@@ -172,7 +368,9 @@ void fragment() {
 				var rmat := StandardMaterial3D.new()
 				rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 				rmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-				rmat.albedo_color = Color(0.32, 0.88, 1.0, 0.72) if i == 0 else Color(0.75, 0.96, 1.0, 0.55)
+				rmat.albedo_color = Color(_primary.lerp(_accent, i * 0.6), 0.4)
+				tm.rings = 48
+				tm.ring_segments = 6
 				ring.mesh = tm
 				ring.rotation_degrees.x = 90.0
 				ring.position.z = 1.0 + i * 1.4
@@ -182,7 +380,7 @@ void fragment() {
 				whale_ring_mats.append(rmat)
 			var light := OmniLight3D.new()
 			light.light_color = Color(0.25, 0.82, 1.0)
-			light.light_energy = 5.0
+			light.light_energy = 1.15
 			light.omni_range = 10.5
 			visual_root.add_child(light)
 
@@ -194,6 +392,7 @@ void fragment() {
 				fj.scale = Vector3.ONE * 1.02  # 5.3m 宽 × 3.05m 高 ≈ 2.6× 人物体量!
 				fj.rotation.y = 0.0
 				visual_root.add_child(fj)
+			_build_seal()
 			var halo := MeshInstance3D.new()
 			var hm := TorusMesh.new()
 			hm.inner_radius = 2.95
@@ -201,7 +400,7 @@ void fragment() {
 			var hmat := StandardMaterial3D.new()
 			hmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 			hmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-			hmat.albedo_color = Color(1.0, 0.12, 0.18, 0.85)
+			hmat.albedo_color = Color(_primary, 0.48)
 			halo.mesh = hm
 			halo.rotation_degrees.x = 90.0
 			halo.position.z = 0.0
@@ -216,12 +415,14 @@ void fragment() {
 				fengjin_arc_root.add_child(arc)
 			var light := OmniLight3D.new()
 			light.light_color = Color(1.0, 0.12, 0.16)
-			light.light_energy = 4.2
+			light.light_energy = 1.1
 			light.omni_range = 11.0
 			visual_root.add_child(light)
 
 		"gemini_star", "gemini_super_star":
 			var is_big := proj_type == "gemini_super_star"
+			if is_big:
+				_build_orbit()
 			if _star_scene != null:
 				var st := _star_scene.instantiate()
 				st.scale = Vector3.ONE * (1.25 if is_big else 0.56)
@@ -256,7 +457,7 @@ void fragment() {
 	float tw = 0.85 + 0.15 * sin(u_time * 10.0);
 	float a = clamp((core * 1.1 + flare * 0.9) * tw, 0.0, 1.0);
 	vec3 col = mix(u_col.rgb, vec3(1.0, 0.85, 1.0), core * 0.7);
-	ALBEDO = col * (0.95 + core * 0.35);
+	ALBEDO = col * 0.94;
 	ALPHA = a * u_col.a * 0.82;
 }
 """
@@ -264,23 +465,24 @@ void fragment() {
 			star_flare_mat.shader = fsh
 			star_flare_mat.set_shader_parameter("u_col", Color(0.82, 0.48, 1.0) if is_big else Color(0.70, 0.55, 1.0))
 			var flare := MeshInstance3D.new()
-			var fpm := PlaneMesh.new()
+			var fpm := QuadMesh.new()
 			fpm.size = Vector2(4.4, 4.4) if is_big else Vector2(2.0, 2.0)
 			flare.mesh = fpm
 			flare.material_override = star_flare_mat
 			visual_root.add_child(flare)
 			var glow := OmniLight3D.new()
 			glow.light_color = Color(0.75, 0.42, 1.0)
-			glow.light_energy = 3.2 if is_big else 1.5
+			glow.light_energy = 1.1 if is_big else 0.55
 			glow.omni_range = 7.0 if is_big else 3.5
 			visual_root.add_child(glow)
 
-		"blade":
+		"blade", "page", "claude":
+			_build_bolt()
 			# Claude 书页光刃：弯弧新月能量刃造型（主刃弧 + 多片渐变拖尾弧片）
 			var main_blade := _make_arc_band(0.55, 1.12, 150.0, 18, Color(tint_color.r, tint_color.g, tint_color.b, 0.98))
 			visual_root.add_child(main_blade)
 			# 刃口内侧亮白芯
-			var core_blade := _make_arc_band(0.55, 0.78, 150.0, 18, Color(1.0, 1.0, 1.0, 0.9))
+			var core_blade := _make_arc_band(0.55, 0.78, 150.0, 18, Color(_accent, 0.9))
 			core_blade.position.z = -0.02
 			visual_root.add_child(core_blade)
 			# 渐变拖尾弧片（错位跟随，层层衰减）
@@ -292,23 +494,10 @@ void fragment() {
 				visual_root.add_child(trail)
 				blade_trail_mats.append(trail.material_override as StandardMaterial3D)
 
+		"vortex", "whirlpool":
+			_build_vortex()
 		_:
-			# 通用能量球（思维水弹 / 白龙星辉弹）
-			var m := MeshInstance3D.new()
-			var sp := SphereMesh.new()
-			sp.radius = radius * 0.62
-			sp.height = radius * 1.24
-			var mat := StandardMaterial3D.new()
-			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-			mat.albedo_color = tint_color
-			m.mesh = sp
-			m.material_override = mat
-			visual_root.add_child(m)
-			var gl := OmniLight3D.new()
-			gl.light_color = tint_color
-			gl.light_energy = 2.0
-			gl.omni_range = 4.0
-			visual_root.add_child(gl)
+			_build_bolt()
 
 func _find_anim_player(node: Node) -> AnimationPlayer:
 	if node is AnimationPlayer:
@@ -368,36 +557,17 @@ func _process(delta: float) -> void:
 			bow_shield_mat.set_shader_parameter("u_time", age)
 		# 尾流波纹环脉动扩张呼吸
 		for i in range(whale_rings.size()):
-			var pulse := 1.0 + 0.16 * sin(age * 8.0 + float(i) * 1.9)
-			whale_rings[i].scale = Vector3.ONE * pulse
-			whale_ring_mats[i].albedo_color.a = (0.72 if i == 0 else 0.55) * (0.7 + 0.3 * sin(age * 6.0 + float(i) * 2.3))
-	elif proj_type == "blade":
+			var phase := fposmod(age * 1.65 + i * 0.5, 1.0)
+			whale_rings[i].position.z = 1.1 + phase * 3.7
+			whale_rings[i].scale = Vector3.ONE * (0.55 + phase * 0.66)
+			whale_ring_mats[i].albedo_color.a = 0.44 * sin(phase * PI)
+		visual_root.rotation.y = sin(age * 8.0) * 0.09
+		visual_root.rotation.x = cos(age * 8.0) * 0.055
+	elif proj_type in ["blade", "page", "claude"]:
 		# 新月能量刃绕飞行轴凌厉滚转
 		visual_root.rotation.z += delta * 9.0
 
-	# 拖尾粒子
-	trail_timer += delta
-	var trail_gap := 0.032 if proj_type in ["giant_whale", "fengjin"] else 0.055
-	if proj_type == "giant_whale":
-		trail_gap = 0.026  # 更细腻的青白泡沫尾迹
-	if trail_timer >= trail_gap and arena_ref != null and arena_ref.has_method("spawn_fx_burst"):
-		trail_timer = 0.0
-		var col := tint_color
-		var sc := 0.28
-		var cnt := 1
-		if proj_type == "giant_whale":
-			# 青白泡沫交替，质感更细腻
-			col = Color(0.32, 0.88, 1.0) if int(age * 40.0) % 2 == 0 else Color(0.82, 0.97, 1.0)
-			sc = 0.5; cnt = 2
-		elif proj_type == "fengjin":
-			col = Color(1.0, 0.12, 0.18); sc = 0.24; cnt = 2
-		elif proj_type == "gemini_star" or proj_type == "gemini_super_star":
-			# 晶莹紫蓝渐变尾迹
-			var g := 0.5 + 0.5 * sin(age * 9.0)
-			col = Color(0.76, 0.40, 1.0).lerp(Color(0.38, 0.58, 1.0), g)
-			sc = 0.22
-		var tpos := global_position - direction * (0.9 if proj_type == "fengjin" else 0.0)
-		arena_ref.spawn_fx_burst(tpos, col, cnt, sc, 0.30)
+	_update_wake(delta)
 
 	# 边界检测（使用当前舞台动态半径，支持浮空仙岛/算力塔等更大舞台）
 	var stage_r: float = GameState.ARENA_RADIUS
@@ -412,8 +582,11 @@ func _process(delta: float) -> void:
 	# 可破坏掩体 / 散热核心命中判定
 	if arena_ref != null and arena_ref.get("arena_builder") != null and arena_ref.arena_builder.has_method("query_hit_destructibles"):
 		var hit_cnt: int = arena_ref.arena_builder.query_hit_destructibles(global_position, radius, damage)
+		if hit_cnt > 0 and age >= _prop_fx_ready:
+			_prop_fx_ready = age + 0.12
+			var heavy := proj_type in ["giant_whale", "fengjin", "gemini_super_star"]
+			_impact(global_position, global_position, 6.0 if heavy else 1.6, 18 if heavy else 8, 0.42, 0.38, 0.0)
 		if hit_cnt > 0 and not pierce:
-			_spawn_expire_burst()
 			queue_free()
 			return
 
@@ -435,6 +608,15 @@ func _process(delta: float) -> void:
 					queue_free()
 					return
 
+func _impact(pos: Vector3, wave_pos: Vector3, wave_size: float, count: int, strength: float, duration: float, shake: float) -> void:
+	if arena_ref.has_method("spawn_shockwave"):
+		arena_ref.spawn_shockwave(wave_pos, _primary, wave_size)
+	if arena_ref.has_method("spawn_fx_burst"):
+		arena_ref.spawn_fx_burst(pos, _primary, count, strength, duration)
+		arena_ref.spawn_fx_burst(pos - direction * 0.12, _accent, 4, strength * 0.58, 0.26)
+	if shake > 0.0 and arena_ref.has_method("add_screen_shake"):
+		arena_ref.add_screen_shake(shake)
+
 func _on_hit(target: Node) -> void:
 	var kb_dir := Vector3(direction.x, 0.0, direction.z).normalized()
 	if kb_dir.length_squared() < 0.01:
@@ -443,24 +625,17 @@ func _on_hit(target: Node) -> void:
 	if arena_ref != null:
 		if proj_type == "giant_whale":
 			AudioManager.play("impact_whale", 3.0)
-			arena_ref.spawn_shockwave(target.global_position + Vector3(0, 0.2, 0), Color(0.25, 0.85, 1.0), 8.5)
-			arena_ref.spawn_fx_burst(target.global_position + Vector3(0, 1.2, 0), Color(0.45, 0.94, 1.0), 28, 0.65, 0.75)
-			arena_ref.add_screen_shake(0.65)
+			_impact(target.global_position + Vector3.UP * 1.2, target.global_position + Vector3.UP * 0.2, 8.5, 28, 0.65, 0.75, 0.65)
 		elif proj_type == "fengjin":
 			AudioManager.play("impact_fengjin", 3.0)
-			arena_ref.spawn_shockwave(target.global_position + Vector3(0, 0.3, 0), Color(1.0, 0.10, 0.16), 9.0)
-			arena_ref.spawn_fx_burst(target.global_position + Vector3(0, 1.2, 0), Color(1.0, 0.18, 0.22), 28, 0.62, 0.75)
-			arena_ref.add_screen_shake(0.72)
+			_impact(target.global_position + Vector3.UP * 1.2, target.global_position + Vector3.UP * 0.3, 9.0, 28, 0.62, 0.75, 0.72)
 			# 命中瞬间：红色十字封条冲击波！
 			_spawn_fengjin_cross(target.global_position + Vector3(0, 1.2, 0))
 		elif proj_type == "gemini_super_star":
 			AudioManager.play("hit_heavy", 1.5)
-			arena_ref.spawn_shockwave(target.global_position + Vector3(0, 0.4, 0), Color(0.78, 0.38, 1.0), 5.0)
-			arena_ref.spawn_fx_burst(target.global_position + Vector3(0, 1.0, 0), Color(0.88, 0.48, 1.0), 16, 0.45, 0.55)
-			arena_ref.add_screen_shake(0.35)
+			_impact(target.global_position + Vector3.UP * 1.0, target.global_position + Vector3.UP * 0.4, 5.0, 16, 0.45, 0.55, 0.35)
 		else:
-			arena_ref.spawn_fx_burst(target.global_position + Vector3(0, 1.0, 0), tint_color, 10, 0.30, 0.35)
-			arena_ref.add_screen_shake(0.16)
+			_impact(target.global_position + Vector3.UP * 1.0, target.global_position + Vector3.UP * 0.3, 1.6, 10, 0.30, 0.35, 0.16)
 
 ## 封禁命中特效：面向相机的红色十字封条，瞬时展开后碎散
 func _spawn_fengjin_cross(pos: Vector3) -> void:
@@ -478,7 +653,7 @@ func _spawn_fengjin_cross(pos: Vector3) -> void:
 		var mat := StandardMaterial3D.new()
 		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		mat.albedo_color = Color(1.0, 0.10, 0.14, 0.95)
+		mat.albedo_color = Color(_primary, 0.86)
 		bar.mesh = bm
 		bar.material_override = mat
 		bar.rotation.z = deg_to_rad(45.0 if i == 0 else -45.0)
@@ -499,9 +674,5 @@ func _spawn_fengjin_cross(pos: Vector3) -> void:
 func _spawn_expire_burst() -> void:
 	if arena_ref == null:
 		return
-	if proj_type == "giant_whale":
-		arena_ref.spawn_shockwave(global_position, Color(0.25, 0.85, 1.0), 7.0)
-		arena_ref.spawn_fx_burst(global_position, Color(0.45, 0.94, 1.0), 20, 0.55, 0.65)
-	elif proj_type == "fengjin":
-		arena_ref.spawn_shockwave(global_position, Color(1.0, 0.10, 0.16), 7.5)
-		arena_ref.spawn_fx_burst(global_position, Color(1.0, 0.18, 0.22), 20, 0.55, 0.65)
+	if proj_type in ["giant_whale", "fengjin"]:
+		_impact(global_position, global_position, 7.0 if proj_type == "giant_whale" else 7.5, 20, 0.55, 0.65, 0.0)

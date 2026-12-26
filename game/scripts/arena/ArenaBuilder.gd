@@ -124,6 +124,11 @@ func _make_stage_mat(theme: String, accent: Color) -> StandardMaterial3D:
 			m.roughness = 0.26; m.metallic = 0.78
 			m.emission_enabled = true; m.emission = accent * 0.22
 			m.emission_energy_multiplier = 0.50
+		"frost":
+			m.albedo_color = Color(0.18, 0.30, 0.42)
+			m.roughness = 0.20; m.metallic = 0.42
+			m.emission_enabled = true; m.emission = accent * 0.20
+			m.emission_energy_multiplier = 0.48
 		_:
 			m.albedo_color = Color(0.13, 0.15, 0.24)
 			m.roughness = 0.48; m.metallic = 0.32
@@ -144,6 +149,8 @@ func _stage_mode_for(stage_id: String) -> int:
 			return 1
 		"cyber_tower":
 			return 2
+		"frost_citadel":
+			return 3
 		_:
 			return 0
 
@@ -558,6 +565,21 @@ void sky() {
 		col += mix(vec3(0.18, 0.78, 1.0), vec3(0.72, 0.28, 1.0), 0.5 + 0.5 * cos(dir.x * 4.0)) * beams * 0.20;
 		col += vec3(0.84, 0.90, 1.0) * star * tw * smoothstep(0.12, 0.42, th) * 0.95;
 		col = min(col, vec3(0.95));
+	} else if (u_stage_mode == 3) {
+		// ---- 玄冰剑阁：寒夜冰穹 + 冰青剑光极光 + 高山雪雾 ----
+		vec3 horizon_f = vec3(0.62, 0.80, 0.92);
+		vec3 mid_f     = vec3(0.16, 0.38, 0.58);
+		vec3 zenith_f  = vec3(0.040, 0.095, 0.220);
+		col = mix(horizon_f, mid_f, smoothstep(0.0, 0.28, th));
+		col = mix(col, zenith_f, smoothstep(0.18, 0.78, th));
+		col = mix(vec3(0.08, 0.14, 0.22), col, smoothstep(-0.20, 0.02, h));
+		float f_aur = smoothstep(-0.15, 0.85, sin(dir.x * 3.8 + u_time * 0.14) * cos(dir.z * 2.9 - u_time * 0.10));
+		float f_curtain = f_aur * smoothstep(0.08, 0.32, th) * (1.0 - smoothstep(0.50, 0.94, th));
+		col += mix(vec3(0.28, 0.88, 0.96), vec3(0.66, 0.84, 1.0), 0.5 + 0.5 * sin(dir.x * 2.2)) * f_curtain * 0.34;
+		col += vec3(0.90, 0.96, 1.0) * star * tw * smoothstep(0.14, 0.45, th) * 0.90;
+		float sun_f = clamp(dot(dir, normalize(vec3(-0.42, 0.42, -0.80))), 0.0, 1.0);
+		col += vec3(0.84, 0.94, 1.0) * (pow(sun_f, 40.0) * 0.36 + pow(sun_f, 320.0) * 0.65);
+		col = min(col, vec3(0.95));
 	} else {
 		// ---- 星海神殿：黄昏星穹 + 蓝紫极光 + 星环皓月 ----
 		vec3 horizon_c = vec3(0.98, 0.50, 0.20);
@@ -754,6 +776,26 @@ void fragment() {
 		emission = pcb + vec3(0.32, 0.72, 1.0) * ring_c * 0.28 + edge_col * edge * 0.45;
 		metal = 0.72 - grid_line * 0.18;
 		rough = mix(0.24, 0.44, ch);
+	} else if (u_stage_mode == 3) {
+		// ---- 玄冰剑阁：寒玉冰面石板 + 冰裂纹 + 八方霜剑法阵 ----
+		float tile_r = abs(fract(r * 0.30) - 0.5);
+		float tile_a = abs(fract((ang + 3.14159) * 16.0 / 6.28318) - 0.5);
+		float seam = (1.0 - smoothstep(0.0, 0.026, tile_r)) * 0.42
+				   + (1.0 - smoothstep(0.0, 0.022, tile_a)) * smoothstep(2.6, 5.8, r) * 0.30;
+		vec3 base = mix(vec3(0.12, 0.19, 0.27), vec3(0.26, 0.38, 0.50), n1 * 0.46 + n3 * 0.38 + n2 * 0.16);
+		base -= vec3(seam * 0.032);
+		float crack = 1.0 - smoothstep(0.0, 0.028, abs(fbm(p * 0.62 + 2.1) - 0.5));
+		vec3 frost_vein = vec3(0.48, 0.88, 1.0) * crack * 0.28;
+		float sr1 = 1.0 - smoothstep(0.0, 0.09, abs(r - 4.8));
+		float sr2 = 1.0 - smoothstep(0.0, 0.08, abs(r - 12.8));
+		float sr3 = 1.0 - smoothstep(0.0, 0.09, abs(r - 20.6));
+		float blade = (1.0 - smoothstep(0.0, 0.014, abs(sin(ang * 4.0)))) * smoothstep(4.8, 5.6, r) * (1.0 - smoothstep(19.8, 20.8, r)) * 0.38;
+		vec3 inlay = vec3(0.76, 0.92, 1.0) * (sr1 + sr2 * 0.8 + sr3 * 0.85 + blade);
+		edge_col = vec3(0.50, 0.90, 1.0);
+		albedo = base + frost_vein * 0.55 + inlay * 0.34;
+		emission = frost_vein * 0.40 + inlay * 0.28 + edge_col * edge * 0.44;
+		metal = 0.46 + clamp(sr1 + sr2 + sr3, 0.0, 1.0) * 0.22;
+		rough = mix(0.18, 0.40, n2);
 	} else {
 		// ---- 星海神殿：深曜石蓝灰大理石 + 暖金青铜罗盘法阵 ----
 		float tile_r = abs(fract(r * 0.32) - 0.5);

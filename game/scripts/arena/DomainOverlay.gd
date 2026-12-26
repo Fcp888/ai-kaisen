@@ -49,7 +49,11 @@ uniform vec4 u_secondary_b : source_color;
 varying vec3 world;
 
 float ripple(float z) {
-	return 0.25 * sin(1.45 * z) * cos(u_time * 3.8);
+	// Match the curtain mesh pitch.
+	float cell = z*(192.0/51.0);
+	float tooth = 4.0*abs(fract(cell*0.5)-0.5)-1.0;
+	float bend = 4.0*abs(fract(cell/6.0)-0.5)-1.0;
+	return 0.17*bend + tooth*(0.085+0.035*sin(3.8*u_time+z));
 }
 float border(vec2 p) {
 	return p.x - u_split_x - ripple(p.y);
@@ -102,6 +106,9 @@ uniform vec4 u_ink_b : source_color;
 uniform vec2 u_origin;
 uniform float u_shatter = -1.0;
 
+float rail(float r, vec2 cell, float radius, float gap, float aa) {
+	return stroke(r-radius,0.061,aa)*smoothstep(gap-aa,gap+aa,abs(cell.y));
+}
 float segment(vec2 p, vec2 a, vec2 b) {
 	vec2 v = b-a;
 	return length(p-a-v*clamp(dot(p-a,v)/dot(v,v), 0.0, 1.0));
@@ -130,6 +137,11 @@ vec2 ledger(vec2 p, float r, float a, float aa) {
 	vec2 abacus = sector(r,a-0.07*u_time,64.0);
 	float dash = box_dist(vec2(abs(abacus.x-19.4)-0.35, abacus.y), vec2(0.11,0.53));
 	gold = max(gold, 1.0-smoothstep(-aa,aa,dash));
+	vec2 tally = sector(r,a+0.085*u_time,24.0);
+	blue = max(blue,rail(r,tally,21.45,1.13,aa));
+	blue = max(blue,stroke(segment(tally,vec2(20.68,0.0),vec2(22.22,0.0)),0.058,aa));
+	float beads = abs(abs(tally.x-21.45)-0.31)+0.36*abs(tally.y);
+	gold = max(gold,1.0-smoothstep(0.21-aa,0.21+aa,beads));
 	return vec2(blue,gold);
 }
 
@@ -152,7 +164,12 @@ vec2 decree(vec2 p, float r, float a, float aa) {
 	float bowl = segment(pan,vec2(0.0,4.33),vec2(1.65,3.65));
 	red = max(red, stroke(min(chain,bowl),0.065,aa));
 	gold = max(gold, stroke(segment(pan,vec2(0.0,3.65),vec2(1.65,3.65)),0.063,aa));
-	vec2 link = sector(r,a+u_time*0.08,48.0)-vec2(22.0,0.0);
+	vec2 seal = sector(r,a+u_time*0.08,24.0);
+	red = max(red,rail(r,seal,22.0,1.25,aa));
+	vec2 link = seal-vec2(22.0,0.0);
+	float bars = box_dist(vec2(link.x,abs(link.y)-0.61),vec2(0.23,0.065));
+	bars = min(bars,box_dist(link,vec2(0.53,0.084)));
+	red = max(red,1.0-smoothstep(-aa,aa,bars));
 	gold = max(gold, stroke(box_dist(link,vec2(0.32,1.05)),0.055,aa));
 	red = max(red, ticks(r,a-0.09*u_time,64.0,20.85,0.22,aa));
 	return vec2(red,gold);
@@ -177,6 +194,12 @@ vec2 astrolabe(vec2 p, float r, float a, float aa) {
 	float bits = ticks(r,scan,128.0,20.3,0.26+bit*0.42,aa);
 	silver = max(silver,bits*step(-0.6,cos(scan*8.0)));
 	cyan = max(cyan,stroke(min(abs(r-19.35),abs(r-21.3)),0.055,aa));
+	vec2 code = sector(r,a+0.10*u_time,8.0);
+	cyan = max(cyan,rail(r,code,22.0,1.52,aa));
+	vec2 hub = code-vec2(22.0,0.0);
+	silver = max(silver,node(hub,0.43,aa));
+	cyan = max(cyan,stroke(star4(rotate2(hub,PI*0.25),0.90),0.054,aa));
+	silver = max(silver,1.0-smoothstep(-aa,aa,box_dist(vec2(hub.x,abs(hub.y)-1.20),vec2(0.32,0.065))));
 	return vec2(cyan,silver);
 }
 
@@ -197,7 +220,12 @@ vec2 twins(vec2 p, float r, float a, float aa) {
 	chords = min(chords,segment(abs(q),vec2(17.5,0.0),vec2(0.0,17.5)));
 	rose = max(rose,stroke(chords,0.048,aa));
 	violet = max(violet,stroke(star4(axis,17.5),0.054,aa));
-	vec2 sky = sector(r,a-u_time*0.12,12.0);
+	vec2 sky = sector(r,a+u_time*0.092,12.0);
+	vec2 satellite = vec2(21.05,2.28);
+	float chain = segment(abs(sky),vec2(20.1,0.0),satellite);
+	chain = min(chain,segment(abs(sky),satellite,vec2(19.32,5.177)));
+	violet = max(violet,stroke(chain,0.065,aa));
+	rose = max(rose,node(abs(sky)-satellite,0.28,aa));
 	rose = max(rose,stroke(star4(sky-vec2(20.1,0.0),1.15),0.058,aa));
 	violet = max(violet, ticks(r,a-u_time*0.12,96.0,21.85,0.32,aa));
 	return vec2(violet,rose);
@@ -245,18 +273,39 @@ void fragment() {
 		float anchor = node(q-vec2(25.0,0.0),0.32,aa);
 		float trace = stroke(segment(q,vec2(22.75,0.0),vec2(24.68,0.0)),0.059,aa);
 		float dial = stroke(min(abs(r-22.75),abs(r-24.46)),0.062,aa);
-		float scale_marks = ticks(r,a-0.045*u_time,192.0,23.55,0.29,aa);
+		// 2, 10 and 30 degree divisions share the same outer edge.
+		float compass = a-0.045*u_time;
+		float scale_marks = ticks(r,compass,180.0,24.01,0.21,aa);
+		scale_marks = max(scale_marks,ticks(r,compass,36.0,23.79,0.43,aa));
+		vec2 major = sector(r,compass,12.0)-vec2(23.59,0.0);
+		float needle = abs(major.x)+3.1*abs(major.y);
+		scale_marks = max(scale_marks,1.0-smoothstep(0.63-aa,0.63+aa,needle));
 		// 先从经线交点沿两侧合拢，避免整条同心圆瞬时跳亮。
 		float sweep = smoothstep(0.0,0.32,-front-0.38*abs(q.y));
 		dial *= mix(sweep,1.0,smoothstep(0.96,1.0,u_expand));
 		lines.x = max(lines.x,max(dial,trace));
-		lines.y = max(lines.y,max(scale_marks,ticks(r,a-0.045*u_time,24.0,23.55,0.64,aa)));
-		float seam = stroke(border(p),0.115,aa)*u_clash;
+		lines.y = max(lines.y,scale_marks);
+		float seam = 0.0;
 		vec3 color = mix(ink,primary,lines.x);
 		color = mix(color,secondary,lines.y);
 		color = mix(color,mode == 0 ? vec3(0.04,0.74,0.55) : secondary,anchor);
-		vec3 alloy = mix(vec3(0.96,0.69,0.24),vec3(0.93,0.95,0.96),stroke(border(p),0.045,aa));
-		color = mix(color,alloy,seam);
+		if (u_clash > 0.5 && abs(p.x-u_split_x) < 1.6) {
+			float d = abs(border(p));
+			// Positive pressure expands A (left). Lengthen its sparks as it advances.
+			float advantage = (b ? -1.0 : 1.0)*u_split_x/20.0;
+			float z = p.y + (b ? 0.86 : 0.0);
+			float pulse = 0.5+0.5*sin(5.4*u_time+floor(z/1.72)*2.4);
+			vec2 spark = vec2(d-0.54,mod(z,1.72)-0.86);
+			float reach = 0.19+0.13*pulse+0.11*advantage;
+			float fleck = abs(spark.x)+2.2*abs(spark.y-0.48*spark.x);
+			float sparks = (1.0-smoothstep(reach-aa,reach+aa,fleck))*(0.48+0.50*pulse);
+			float rim = max(sparks,stroke(d-0.26,0.062,aa)*0.85);
+			float gold = stroke(d,0.155,aa);
+			color = mix(color,primary,rim);
+			color = mix(color,vec3(0.96,0.62,0.16),gold);
+			color = mix(color,vec3(0.96,0.95,0.88),stroke(d,0.067,aa));
+			seam = max(rim,gold);
+		}
 		ALBEDO = min(mix(color,secondary,lead),vec3(0.96));
 		// 墨底透出石纹和接触阴影，笔画仍接近实色。
 		float coverage = max(max(lines.x,lines.y),max(anchor,seam));

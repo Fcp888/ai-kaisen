@@ -499,11 +499,15 @@ func _update_domain_gameplay(delta: float) -> void:
 			f.domain_debuff_id = ""
 
 	if domain_overlay == null or not domain_overlay.is_active:
+		if AudioManager.has_method("set_bgm_duck"):
+			AudioManager.set_bgm_duck(false)
 		if hud and hud.has_method("update_domain_clash"):
 			hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
 		if hud:
 			hud.clear_domain_badges()
 		return
+	if AudioManager.has_method("set_bgm_duck"):
+		AudioManager.set_bgm_duck(true)
 
 	var owner_f: FighterController = domain_overlay.owner_fighter as FighterController
 	var chal_f: FighterController = domain_overlay.challenger_fighter as FighterController
@@ -561,7 +565,7 @@ func _update_domain_gameplay(delta: float) -> void:
 			claude_pulse_timer += delta
 			if claude_pulse_timer >= 1.8:
 				claude_pulse_timer = 0.0
-				enemy.take_hit(22.0, Vector3(0, 1.0, 0), false, owner_f, 0.45)
+				enemy.take_hit(23.0, Vector3(0, 1.0, 0), false, owner_f, 0.45)
 				spawn_shockwave(enemy.global_position + Vector3(0, 0.15, 0), Color(0.92, 0.18, 0.24), 4.2)
 
 func apply_domain_tick(caster: Node, char_id: String = "") -> void:
@@ -584,9 +588,9 @@ func apply_domain_tick(caster: Node, char_id: String = "") -> void:
 			"whale":
 				# 按量计费：除了行动扣费外，每周期稳定计收底费
 				if f.has_method("take_domain_drain"):
-					f.take_domain_drain(14.0, 6.0)
+					f.take_domain_drain(11.0, 4.0)
 				else:
-					f.take_hit(14.0, Vector3.ZERO, false, caster, 0.0)
+					f.take_hit(11.0, Vector3.ZERO, false, caster, 0.0)
 			"claude":
 				f.take_hit(12.0, Vector3.ZERO, false, caster, 0.0)
 			"gemini":
