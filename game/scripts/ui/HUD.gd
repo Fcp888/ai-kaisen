@@ -128,6 +128,339 @@ class DomainClashBar:
 		draw_line(Vector2(px, track.position.y - 3.0), Vector2(px, track.end.y + 1.0), Color(0.0, 0.0, 0.0, 0.95), 5.0, false)
 		draw_line(Vector2(px, track.position.y - 3.0), Vector2(px, track.end.y + 1.0), Color(1.0, 1.0, 1.0, 1.0), 2.0, false)
 
+## 右下角圆形扇形技能盘单元：StyleBoxFlat(999) 圆底 + 抗锯齿 draw_arc 双环/冷却弧/能量弧，纯锐利线条无光晕
+class SkillDisc:
+	extends Control
+
+	const TAU_F: float = 6.28318530718
+
+	var diameter: float = 68.0
+	var slot_id: String = "Q"
+	var is_melee: bool = false
+	var is_ult: bool = false
+	var accent: Color = Color(0.4, 0.85, 1.0)
+	var accent2: Color = Color(0.4, 0.85, 1.0)
+
+	var style: StyleBoxFlat = null
+	var pill_style: StyleBoxFlat = null
+	var pill_gold_style: StyleBoxFlat = null
+	var pill_silence_style: StyleBoxFlat = null
+	var title: Label = null
+	var sub: Label = null
+	var key_label: Label = null
+
+	var skill_name: String = ""
+	var key_text: String = ""
+	var base_cd: float = 3.0
+	var cd_value: float = 0.0
+	var cd_total: float = 3.0
+	var ult_ratio: float = 0.0
+	var ult_full: bool = false
+	var silenced: bool = false
+	var mp_enough: bool = true
+	var attack_flash: float = 0.0
+	var melee_active: bool = false
+	var melee_step: int = 0
+	var anim_time: float = 0.0
+
+	var _label_sig: String = ""
+
+	func _init(d: float = 68.0, acc: Color = Color(0.4, 0.85, 1.0), acc2: Color = Color(0.4, 0.85, 1.0), bg: Color = Color(0.05, 0.14, 0.22, 0.93)) -> void:
+		diameter = d
+		accent = acc
+		accent2 = acc2
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		clip_contents = false
+		custom_minimum_size = Vector2(d, d)
+		size = Vector2(d, d)
+
+		style = StyleBoxFlat.new()
+		style.set_corner_radius_all(999)
+		style.anti_aliasing = true
+		style.set_border_width_all(2)
+		style.border_color = accent
+		style.bg_color = bg
+		style.shadow_size = 0
+
+		pill_style = _make_pill_style(Color(0.025, 0.04, 0.075, 0.95), Color(accent.r, accent.g, accent.b, 0.85))
+		pill_gold_style = _make_pill_style(Color(0.05, 0.07, 0.06, 0.95), Color(0.88, 0.73, 0.35, 0.92))
+		pill_silence_style = _make_pill_style(Color(0.20, 0.03, 0.06, 0.95), Color(0.96, 0.32, 0.34, 0.88))
+
+		title = _make_label(14, 2)
+		sub = _make_label(22, 3)
+		key_label = _make_label(11, 0)
+		key_label.add_theme_color_override("font_color", Color(0.90, 0.96, 1.0))
+		add_child(title)
+		add_child(sub)
+		add_child(key_label)
+		resized.connect(_layout_labels)
+		_layout_labels()
+
+	func _make_pill_style(bg: Color, border: Color) -> StyleBoxFlat:
+		var sb := StyleBoxFlat.new()
+		sb.set_corner_radius_all(999)
+		sb.anti_aliasing = true
+		sb.set_border_width_all(1)
+		sb.bg_color = bg
+		sb.border_color = border
+		sb.shadow_size = 0
+		return sb
+
+	func _make_label(fs: int, outline: int) -> Label:
+		var lb := Label.new()
+		lb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		lb.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		lb.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		lb.add_theme_font_size_override("font_size", fs)
+		lb.add_theme_color_override("font_color", Color(0.94, 0.98, 1.0))
+		lb.add_theme_color_override("font_outline_color", Color(0.01, 0.02, 0.045, 0.95))
+		lb.add_theme_constant_override("outline_size", outline)
+		lb.text = ""
+		return lb
+
+	func _pill_rect() -> Rect2:
+		var c := size * 0.5
+		var r := diameter * 0.5
+		var pw := 78.0 if is_melee else 52.0
+		var ph := 20.0 if is_melee else 16.0
+		var yc := (r - 5.0) if is_melee else (r - 2.0)
+		return Rect2(c.x - pw * 0.5, c.y + yc - ph * 0.5, pw, ph)
+
+	func _layout_labels() -> void:
+		if title == null or sub == null or key_label == null:
+			return
+		var c := size * 0.5
+		if is_melee:
+			title.position = Vector2(c.x - 44.0, c.y - 27.0)
+			title.size = Vector2(88.0, 44.0)
+		elif is_ult:
+			title.position = Vector2(c.x - 30.0, c.y - 24.5)
+			title.size = Vector2(60.0, 17.0)
+		else:
+			title.position = Vector2(c.x - 31.0, c.y - 26.0)
+			title.size = Vector2(62.0, 44.0)
+		sub.position = Vector2(c.x - 31.0, c.y - 23.0)
+		sub.size = Vector2(maxf(diameter - 6.0, 62.0), 44.0)
+		var pr := _pill_rect()
+		key_label.position = pr.position
+		key_label.size = pr.size
+
+	func _cd_text(cd: float) -> String:
+		var v := maxf(cd, 0.1)
+		if v >= 10.0:
+			return str(int(ceil(v)))
+		return "%.1f" % v
+
+	func sync_now() -> void:
+		_layout_labels()
+		_label_sig = ""
+		_apply_labels()
+
+	func tick_visuals() -> void:
+		_apply_labels()
+		queue_redraw()
+
+	func _apply_labels() -> void:
+		if title == null or sub == null or key_label == null:
+			return
+		var mode := "ready"
+		var cd_txt := ""
+		var pct_txt := ""
+		if silenced:
+			mode = "silence"
+		elif is_melee:
+			mode = "melee"
+		elif is_ult:
+			if ult_full and cd_value <= 0.01:
+				mode = "ult_ready"
+			elif cd_value > 0.05 and ult_full:
+				mode = "cd"
+				cd_txt = _cd_text(cd_value)
+			else:
+				mode = "ult_charge"
+				pct_txt = "%d%%" % clampi(int(floor(ult_ratio * 100.0)), 0, 99)
+		elif cd_value > 0.05:
+			mode = "cd"
+			cd_txt = _cd_text(cd_value)
+
+		var sig := "%s|%s|%s|%s|%s" % [mode, cd_txt, pct_txt, skill_name, key_text]
+		if sig == _label_sig:
+			return
+		_label_sig = sig
+
+		key_label.text = key_text
+		key_label.modulate = Color(1.0, 1.0, 1.0, 0.66 if (mode == "cd" or mode == "silence") else 0.98)
+
+		match mode:
+			"melee":
+				title.visible = true
+				title.text = "普攻"
+				title.add_theme_font_size_override("font_size", 25)
+				title.add_theme_color_override("font_color", Color(0.88, 1.0, 0.95))
+				title.add_theme_constant_override("outline_size", 3)
+				title.position.y = size.y * 0.5 - 27.0
+				sub.visible = false
+			"ready":
+				title.visible = true
+				title.text = skill_name
+				title.add_theme_font_size_override("font_size", 14 if skill_name.length() > 3 else 15)
+				var ncol := accent.lightened(0.55).lerp(Color(1.0, 1.0, 1.0), 0.30)
+				if not mp_enough:
+					ncol = Color(0.58, 0.68, 0.80)
+				title.add_theme_color_override("font_color", ncol)
+				title.add_theme_constant_override("outline_size", 2)
+				title.position.y = size.y * 0.5 - 26.0
+				sub.visible = false
+			"cd":
+				title.visible = false
+				sub.visible = true
+				sub.text = cd_txt
+				sub.add_theme_font_size_override("font_size", 22)
+				sub.add_theme_color_override("font_color", Color(0.94, 0.98, 1.0))
+				sub.add_theme_constant_override("outline_size", 3)
+				sub.position = Vector2(size.x * 0.5 - sub.size.x * 0.5, size.y * 0.5 - 23.0)
+			"ult_charge":
+				title.visible = true
+				title.text = "领域"
+				title.add_theme_font_size_override("font_size", 11)
+				title.add_theme_color_override("font_color", Color(0.86, 0.73, 0.42))
+				title.add_theme_constant_override("outline_size", 2)
+				title.position.y = size.y * 0.5 - 24.5
+				sub.visible = true
+				sub.text = pct_txt
+				sub.add_theme_font_size_override("font_size", 20)
+				sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.52))
+				sub.add_theme_constant_override("outline_size", 3)
+				sub.position = Vector2(size.x * 0.5 - sub.size.x * 0.5, size.y * 0.5 - 3.5)
+			"ult_ready":
+				title.visible = false
+				sub.visible = true
+				sub.text = "领域!"
+				sub.add_theme_font_size_override("font_size", 21)
+				sub.add_theme_color_override("font_color", Color(1.0, 0.96, 0.78))
+				sub.add_theme_constant_override("outline_size", 4)
+				sub.position = Vector2(size.x * 0.5 - sub.size.x * 0.5, size.y * 0.5 - 19.0)
+			"silence":
+				title.visible = false
+				sub.visible = true
+				sub.text = "封"
+				sub.add_theme_font_size_override("font_size", 28)
+				sub.add_theme_color_override("font_color", Color(1.0, 0.89, 0.85))
+				sub.add_theme_constant_override("outline_size", 4)
+				sub.position = Vector2(size.x * 0.5 - sub.size.x * 0.5, size.y * 0.5 - 24.0)
+
+	func _draw() -> void:
+		if style == null or pill_style == null:
+			return
+		var c := size * 0.5
+		var d := diameter
+		var r := d * 0.5
+		var rect := Rect2(Vector2.ZERO, Vector2(d, d))
+
+		# 1) 深色锐利外托底 + StyleBoxFlat(999) 主圆盘
+		draw_circle(c, r + 3.2, Color(0.01, 0.018, 0.03, 0.92), true, -1.0, true)
+		draw_style_box(style, rect)
+
+		# 2) 主题双环与方位刻度（纯细线抗锯齿圆弧）
+		if is_melee:
+			var flash := clampf(attack_flash, 0.0, 1.0)
+			if flash > 0.01:
+				draw_circle(c, r - 2.5, Color(0.14, 0.50, 0.44, 0.62 * flash), true, -1.0, true)
+			var gold := Color(0.88, 0.74, 0.36).lerp(Color(1.0, 0.94, 0.62), flash)
+			draw_arc(c, r + 2.6, 0.0, TAU_F, 128, Color(gold.r, gold.g, gold.b, 0.94), 2.2, true)
+			draw_arc(c, r - 5.5, 0.0, TAU_F, 96, Color(0.88, 0.74, 0.36, 0.48 + 0.36 * flash), 1.2, true)
+			for a0 in [-168.0, -78.0, 12.0, 102.0]:
+				var start_a := deg_to_rad(float(a0))
+				draw_arc(c, r + 2.6, start_a, start_a + deg_to_rad(24.0), 12, Color(1.0, 0.88, 0.48, 0.80), 2.8, true)
+			if flash > 0.01:
+				draw_arc(c, r + 4.5 + (1.0 - flash) * 9.0, 0.0, TAU_F, 96, Color(1.0, 0.90, 0.52, 0.82 * flash), 2.0, true)
+			var pip_y := c.y - r * 0.62
+			var lit_n := melee_step if melee_active else 0
+			for i in range(4):
+				var px := c.x - 15.0 + float(i) * 10.0
+				var pts := PackedVector2Array([
+					Vector2(px, pip_y - 3.0), Vector2(px + 3.0, pip_y),
+					Vector2(px, pip_y + 3.0), Vector2(px - 3.0, pip_y)
+				])
+				var pcol := Color(1.0, 0.84, 0.36, 0.96) if i < lit_n else Color(0.32, 0.62, 0.60, 0.40)
+				draw_colored_polygon(pts, pcol)
+		elif is_ult:
+			draw_arc(c, r + 2.5, 0.0, TAU_F, 112, Color(0.24, 0.19, 0.08, 0.95), 4.4, true)
+			draw_arc(c, r - 5.5, 0.0, TAU_F, 96, Color(0.82, 0.66, 0.30, 0.45), 1.2, true)
+		elif slot_id == "E":
+			draw_arc(c, r + 2.0, 0.0, TAU_F, 96, Color(0.40, 0.84, 1.0, 0.34), 1.2, true)
+			draw_arc(c, r + 2.0, deg_to_rad(-162.0), deg_to_rad(-18.0), 56, accent2, 2.8, true)
+			draw_arc(c, r + 2.0, deg_to_rad(18.0), deg_to_rad(162.0), 56, accent, 2.4, true)
+		elif slot_id == "R":
+			draw_arc(c, r + 2.0, 0.0, TAU_F, 96, Color(0.72, 0.52, 1.0, 0.45), 1.2, true)
+			draw_arc(c, r + 2.0, deg_to_rad(-155.0), deg_to_rad(-105.0), 20, accent2, 2.6, true)
+			draw_arc(c, r + 2.0, deg_to_rad(-75.0), deg_to_rad(-25.0), 20, accent2, 2.6, true)
+			draw_arc(c, r + 2.0, deg_to_rad(25.0), deg_to_rad(155.0), 48, Color(0.74, 0.54, 1.0, 0.88), 2.0, true)
+		else:
+			draw_arc(c, r + 2.0, 0.0, TAU_F, 96, Color(accent.r, accent.g, accent.b, 0.36), 1.2, true)
+			draw_arc(c, r + 2.0, deg_to_rad(-210.0), deg_to_rad(-130.0), 28, accent, 2.4, true)
+			draw_arc(c, r + 2.0, deg_to_rad(30.0), deg_to_rad(110.0), 28, accent, 2.4, true)
+
+		if not silenced:
+			draw_arc(c, r - 3.5, deg_to_rad(-218.0), deg_to_rad(-142.0), 24, Color(1.0, 1.0, 1.0, 0.12), 1.4, true)
+
+		# 3) 状态遮罩 / 充能弧 / 冷却弧
+		var pulse := 0.5 + 0.5 * sin(anim_time * 5.6)
+		if not is_melee:
+			if silenced:
+				draw_circle(c, r - 1.0, Color(0.44, 0.04, 0.08, 0.82), true, -1.0, true)
+				draw_arc(c, r - 3.0, 0.0, TAU_F, 96, Color(1.0, 0.28, 0.30, 0.96), 2.4, true)
+				draw_arc(c, r - 8.5, 0.0, TAU_F, 96, Color(1.0, 0.62, 0.52, 0.34), 1.0, true)
+			elif is_ult:
+				if ult_full and cd_value <= 0.01:
+					draw_circle(c, r - 2.0, Color(0.36, 0.25, 0.07, 0.94), true, -1.0, true)
+					draw_arc(c, r - 5.5, 0.0, TAU_F, 96, Color(1.0, 0.86, 0.42, 0.75), 1.4, true)
+					draw_arc(c, r + 2.5, 0.0, TAU_F, 128, Color(1.0, 0.85, 0.40, 0.98), 3.2, true)
+					draw_arc(c, r + 5.2 + pulse * 1.5, 0.0, TAU_F, 128, Color(1.0, 0.97, 0.82, 0.70 + 0.30 * pulse), 2.0, true)
+					var spin := fposmod(anim_time * 34.0, 360.0)
+					for k in range(4):
+						var a_start := deg_to_rad(spin + float(k) * 90.0 - 8.0)
+						draw_arc(c, r - 1.5, a_start, a_start + deg_to_rad(16.0), 10, Color(1.0, 0.96, 0.80, 0.92), 2.2, true)
+				else:
+					var ratio := clampf(ult_ratio, 0.0, 1.0)
+					draw_circle(c, r - 2.0, Color(0.02, 0.018, 0.03, 0.40 * (1.0 - ratio)), true, -1.0, true)
+					draw_arc(c, r + 2.5, 0.0, TAU_F, 112, Color(0.28, 0.22, 0.10, 0.96), 4.2, true)
+					if ratio > 0.004:
+						var end_a := -PI * 0.5 + TAU_F * ratio
+						draw_arc(c, r + 2.5, -PI * 0.5, end_a, maxi(16, int(112.0 * ratio)), Color(1.0, 0.80, 0.32, 0.98), 4.0, true)
+						var tip := c + Vector2(cos(end_a), sin(end_a)) * (r + 2.5)
+						draw_circle(tip, 2.2, Color(1.0, 0.95, 0.76, 1.0), true, -1.0, true)
+					if cd_value > 0.05:
+						var fcdr := clampf(cd_value / maxf(cd_total, 0.1), 0.0, 1.0)
+						draw_arc(c, r - 5.5, -PI * 0.5, -PI * 0.5 + TAU_F * fcdr, maxi(12, int(72.0 * fcdr)), Color(0.45, 0.80, 1.0, 0.70), 1.8, true)
+			elif cd_value > 0.05:
+				var cdr := clampf(cd_value / maxf(cd_total, 0.1), 0.0, 1.0)
+				draw_circle(c, r - 1.5, Color(0.015, 0.025, 0.05, 0.56), true, -1.0, true)
+				if cdr > 0.01 and cdr < 0.995:
+					var segs := maxi(8, int(64.0 * cdr))
+					var poly := PackedVector2Array()
+					poly.append(c)
+					var a_end := -PI * 0.5 + TAU_F * cdr
+					for s in range(segs + 1):
+						var a := lerpf(-PI * 0.5, a_end, float(s) / float(segs))
+						poly.append(c + Vector2(cos(a), sin(a)) * (r - 1.5))
+					draw_colored_polygon(poly, Color(0.01, 0.015, 0.03, 0.34))
+				draw_arc(c, r - 4.5, -PI * 0.5, -PI * 0.5 + TAU_F * maxf(cdr, 0.02), maxi(12, int(84.0 * maxf(cdr, 0.05))), accent.lightened(0.22), 3.0, true)
+				draw_arc(c, r + 1.5, 0.0, TAU_F, 96, Color(accent.r, accent.g, accent.b, 0.42), 1.2, true)
+			elif not mp_enough:
+				draw_circle(c, r - 2.0, Color(0.03, 0.06, 0.11, 0.34), true, -1.0, true)
+
+		# 4) 底部小键位胶囊衬底（子 Label 在其上方绘制字样）
+		var pr := _pill_rect()
+		var chosen_pill := pill_style
+		if silenced:
+			chosen_pill = pill_silence_style
+		elif is_ult:
+			chosen_pill = pill_gold_style if (ult_full and cd_value <= 0.01) else pill_style
+		elif is_melee:
+			chosen_pill = pill_gold_style
+		draw_style_box(chosen_pill, pr)
+
 var p1: FighterController = null
 var p2: FighterController = null
 var all_fighters: Array[FighterController] = []
@@ -164,7 +497,14 @@ var hint_line2: Label = null
 var keybind_panel: KeybindPanel = null
 var lock_badge: PanelContainer = null
 var lock_badge_label: Label = null
+var keybind_btn: Button = null
+var melee_disc: SkillDisc = null
+var _hint_bg: PanelContainer = null
 var _is_locked_ui: bool = true
+var _melee_flash: float = 0.0
+var _melee_prev_state: String = ""
+var _melee_prev_step: int = 0
+var _bound_char_id: String = ""
 
 # 领域对顶拉锯条与当前生效领域徽章
 var domain_clash_bar: DomainClashBar = null
@@ -283,11 +623,12 @@ func _build_ui() -> void:
 	extra_cards_box.visible = false
 	root.add_child(extra_cards_box)
 
-	# 攀岩体力细条（满体力时自动隐藏）
-	stamina_bar = _make_bar(Color(0.04, 0.06, 0.12, 0.78), Color(0.32, 0.94, 0.72), Vector2(220, 8))
+	# 攀岩体力细条（满体力时自动隐藏；中下方低存在感贴底位置，不挡人物与左右操作区）
+	stamina_bar = _make_bar(Color(0.04, 0.06, 0.12, 0.62), Color(0.32, 0.94, 0.72), Vector2(200, 8))
 	stamina_bar.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
-	stamina_bar.offset_left = -110; stamina_bar.offset_right = 110
-	stamina_bar.offset_top = -170; stamina_bar.offset_bottom = -162
+	stamina_bar.offset_left = -100; stamina_bar.offset_right = 100
+	stamina_bar.offset_top = -36; stamina_bar.offset_bottom = -28
+	stamina_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	stamina_bar.max_value = 100.0; stamina_bar.value = 100.0
 	stamina_bar.visible = false
 	root.add_child(stamina_bar)
@@ -410,123 +751,128 @@ func _build_ui() -> void:
 	banner_label.text = ""
 	root.add_child(banner_label)
 
-	# 底部技能栏（双手舒适键位徽章 + 操作速查）
-	var bottom := VBoxContainer.new()
-	bottom.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
-	bottom.offset_left = 36; bottom.offset_right = -36; bottom.offset_bottom = -16; bottom.offset_top = -148
-	bottom.add_theme_constant_override("separation", 9)
-	bottom.alignment = BoxContainer.ALIGNMENT_END
-	root.add_child(bottom)
-
-	var skill_row := HBoxContainer.new()
-	skill_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	skill_row.add_theme_constant_override("separation", 12)
-	bottom.add_child(skill_row)
-
-	# 普攻徽章（动态显示当前键位，默认小键盘4 / 左键 / J）
-	var melee_card := PanelContainer.new()
-	melee_card.custom_minimum_size = Vector2(168, 72)
-	var melee_st := StyleBoxFlat.new()
-	melee_st.bg_color = Color(0.08, 0.14, 0.16, 0.88)
-	melee_st.border_color = Color(0.45, 0.90, 0.80, 0.75)
-	melee_st.set_border_width_all(2)
-	melee_st.set_corner_radius_all(10)
-	melee_card.add_theme_stylebox_override("panel", melee_st)
-	var melee_vb := VBoxContainer.new()
-	melee_vb.alignment = BoxContainer.ALIGNMENT_CENTER
-	melee_title_label = Label.new()
-	melee_title_label.text = "[%s] 体术4连击" % KeybindManager.format_action_compact("attack", 3)
-	melee_title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	melee_title_label.add_theme_font_size_override("font_size", 15)
-	var melee_sub := Label.new()
-	melee_sub.text = "近身连段"
-	melee_sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	melee_sub.add_theme_font_size_override("font_size", 13)
-	melee_sub.add_theme_color_override("font_color", Color(0.75, 0.95, 0.88))
-	melee_vb.add_child(melee_title_label); melee_vb.add_child(melee_sub)
-	melee_card.add_child(melee_vb)
-	skill_row.add_child(melee_card)
-
-	# Q / E / R / F 技能徽章（动态读取自定义键位）
-	for slot in ["Q", "E", "R", "F"]:
-		var card := PanelContainer.new()
-		card.custom_minimum_size = Vector2(210 if slot == "F" else 174, 72)
-		var st := StyleBoxFlat.new()
-		st.bg_color = Color(0.10, 0.12, 0.20, 0.86) if slot != "F" else Color(0.18, 0.08, 0.22, 0.90)
-		st.border_color = Color(0.45, 0.78, 1.0, 0.75) if slot != "F" else Color(1.0, 0.82, 0.25, 0.95)
-		st.set_border_width_all(2)
-		st.set_corner_radius_all(10)
-		card.add_theme_stylebox_override("panel", st)
-		var vb := VBoxContainer.new()
-		vb.alignment = BoxContainer.ALIGNMENT_CENTER
-		var k_lb := Label.new()
-		k_lb.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		k_lb.add_theme_font_size_override("font_size", 15)
-		var cd_lb := Label.new()
-		cd_lb.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		cd_lb.add_theme_font_size_override("font_size", 14)
-		cd_lb.add_theme_color_override("font_color", Color(0.75, 0.88, 1.0))
-		vb.add_child(k_lb); vb.add_child(cd_lb)
-		card.add_child(vb)
-		skill_row.add_child(card)
-		skill_cards[slot] = {"panel": card, "style": st, "title": k_lb, "sub": cd_lb}
-
-	# 底部操作提示条（动态显示当前键位）
-	var hint_bg := PanelContainer.new()
+	# ── 左下角：低存在感精简操作提示条 + 正上方「锁敌徽章 / 键位设置」 ──
+	# 全部移出屏幕正底部中央，绝不遮挡角色脚底；与右下角扇形技能盘相隔甚远。
+	_hint_bg = PanelContainer.new()
+	_hint_bg.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	_hint_bg.offset_left = 24.0; _hint_bg.offset_right = 520.0
+	_hint_bg.offset_top = -66.0; _hint_bg.offset_bottom = -20.0
+	_hint_bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var hst := StyleBoxFlat.new()
-	hst.bg_color = Color(0.04, 0.06, 0.12, 0.78)
-	hst.set_corner_radius_all(8)
-	hst.content_margin_left = 14; hst.content_margin_right = 14
-	hst.content_margin_top = 4; hst.content_margin_bottom = 4
-	hint_bg.add_theme_stylebox_override("panel", hst)
-	hint_bg.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	hst.bg_color = Color(0.03, 0.05, 0.09, 0.56)
+	hst.border_color = Color(0.55, 0.72, 0.90, 0.14)
+	hst.set_border_width_all(1)
+	hst.set_corner_radius_all(6)
+	hst.content_margin_left = 10; hst.content_margin_right = 10
+	hst.content_margin_top = 3; hst.content_margin_bottom = 3
+	_hint_bg.add_theme_stylebox_override("panel", hst)
 	var hint_vb := VBoxContainer.new()
-	hint_vb.add_theme_constant_override("separation", 1)
+	hint_vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hint_vb.alignment = BoxContainer.ALIGNMENT_CENTER
+	hint_vb.add_theme_constant_override("separation", 2)
 	hint_line1 = Label.new()
-	hint_line1.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hint_line1.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hint_line1.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 	hint_line1.add_theme_font_size_override("font_size", 11)
-	hint_line1.add_theme_color_override("font_color", Color(0.88, 0.93, 1.0, 0.95))
+	hint_line1.add_theme_color_override("font_color", Color(0.80, 0.87, 0.95, 0.78))
+	hint_line1.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.55))
+	hint_line1.add_theme_constant_override("outline_size", 2)
 	hint_line2 = Label.new()
-	hint_line2.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hint_line2.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hint_line2.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 	hint_line2.add_theme_font_size_override("font_size", 11)
-	hint_line2.add_theme_color_override("font_color", Color(0.72, 0.82, 0.95, 0.85))
+	hint_line2.add_theme_color_override("font_color", Color(0.68, 0.79, 0.91, 0.70))
+	hint_line2.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.50))
+	hint_line2.add_theme_constant_override("outline_size", 2)
 	hint_vb.add_child(hint_line1); hint_vb.add_child(hint_line2)
-	hint_bg.add_child(hint_vb)
-	bottom.add_child(hint_bg)
+	_hint_bg.add_child(hint_vb)
+	root.add_child(_hint_bg)
 
-	# 右下角：锁敌模式切换指示徽章 + 快捷「键位设置」按钮
+	# 左下角提示条正上方：锁敌模式徽章 + 键位设置按钮（横向并排，互不相撞）
 	lock_badge = PanelContainer.new()
-	lock_badge.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
-	lock_badge.offset_left = -212; lock_badge.offset_top = -92; lock_badge.offset_right = -24; lock_badge.offset_bottom = -60
+	lock_badge.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	lock_badge.offset_left = 24; lock_badge.offset_top = -108; lock_badge.offset_right = 204; lock_badge.offset_bottom = -78
 	lock_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var lbs := StyleBoxFlat.new()
-	lbs.bg_color = Color(0.14, 0.10, 0.03, 0.90)
-	lbs.border_color = Color(1.0, 0.84, 0.30, 0.92)
+	lbs.bg_color = Color(0.14, 0.10, 0.03, 0.88)
+	lbs.border_color = Color(1.0, 0.84, 0.30, 0.88)
 	lbs.set_border_width_all(1); lbs.set_corner_radius_all(6)
+	lbs.content_margin_left = 8; lbs.content_margin_right = 8
 	lock_badge.add_theme_stylebox_override("panel", lbs)
 	lock_badge_label = Label.new()
+	lock_badge_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	lock_badge_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	lock_badge_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	lock_badge_label.add_theme_font_size_override("font_size", 13)
+	lock_badge_label.add_theme_font_size_override("font_size", 12)
+	lock_badge_label.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.85))
+	lock_badge_label.add_theme_constant_override("outline_size", 2)
 	lock_badge.add_child(lock_badge_label)
 	root.add_child(lock_badge)
 
-	var kb_btn := Button.new()
-	kb_btn.text = "键位设置"
-	kb_btn.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
-	kb_btn.offset_left = -126; kb_btn.offset_top = -54; kb_btn.offset_right = -24; kb_btn.offset_bottom = -18
-	kb_btn.mouse_filter = Control.MOUSE_FILTER_STOP
+	keybind_btn = Button.new()
+	keybind_btn.text = "键位设置"
+	keybind_btn.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	keybind_btn.offset_left = 214; keybind_btn.offset_top = -108; keybind_btn.offset_right = 308; keybind_btn.offset_bottom = -78
+	keybind_btn.mouse_filter = Control.MOUSE_FILTER_STOP
+	keybind_btn.focus_mode = Control.FOCUS_NONE
+	keybind_btn.add_theme_font_size_override("font_size", 12)
+	keybind_btn.add_theme_color_override("font_color", Color(0.80, 0.92, 1.0))
+	keybind_btn.add_theme_color_override("font_hover_color", Color(0.92, 0.99, 1.0))
+	keybind_btn.add_theme_color_override("font_pressed_color", Color(1.0, 0.90, 0.60))
 	var kbs := StyleBoxFlat.new()
-	kbs.bg_color = Color(0.06, 0.10, 0.18, 0.88)
+	kbs.bg_color = Color(0.04, 0.09, 0.15, 0.88)
 	kbs.border_color = Color(0.45, 0.80, 1.0, 0.72)
-	kbs.set_border_width_all(1); kbs.set_corner_radius_all(8)
-	kb_btn.add_theme_stylebox_override("normal", kbs)
-	kb_btn.pressed.connect(func():
+	kbs.set_border_width_all(1); kbs.set_corner_radius_all(6)
+	var kbs_hover := kbs.duplicate() as StyleBoxFlat
+	kbs_hover.bg_color = Color(0.08, 0.18, 0.28, 0.94)
+	kbs_hover.border_color = Color(0.55, 0.90, 1.0, 0.96)
+	var kbs_pressed := kbs.duplicate() as StyleBoxFlat
+	kbs_pressed.bg_color = Color(0.06, 0.15, 0.22, 0.96)
+	keybind_btn.add_theme_stylebox_override("normal", kbs)
+	keybind_btn.add_theme_stylebox_override("hover", kbs_hover)
+	keybind_btn.add_theme_stylebox_override("pressed", kbs_pressed)
+	keybind_btn.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	keybind_btn.pressed.connect(func():
 		AudioManager.play("ui_click")
 		if keybind_panel:
 			keybind_panel.open_panel()
 	)
-	root.add_child(kb_btn)
+	root.add_child(keybind_btn)
+
+	# ── 右下角：火影 / 异人之下风「普攻大圆盘 + 扇形卫星圆盘 + 上方领域盘」 ──
+	# 以普攻圆心为扇形圆心，Q/E/R 沿 -175° / -132° / -90°（半径 140px）扇形展开；
+	# E 位于 -132°，领域盘 F 位于 E 的外上方（-112°，半径 228px），形成「招牌大招在上方、下放技 E」层次。
+	# 所有圆盘 MOUSE_FILTER_IGNORE，不吞任何鼠标普攻/右键/视角输入，保持 PC 键鼠零干扰。
+	skill_cards.clear()
+	var fan_base := Vector2(-84.0, -86.0)
+	var orbit := 140.0
+
+	# 大招 · 领域圆盘（直径 78px，金环双层边框；位于 E 正上方偏外）
+	var f_center := fan_base + Vector2(cos(deg_to_rad(-112.0)), sin(deg_to_rad(-112.0))) * 228.0
+	_make_fan_disc(root, "F", 78.0, f_center, Color(0.94, 0.76, 0.32), Color(1.0, 0.92, 0.66), Color(0.13, 0.10, 0.06, 0.93))
+
+	# Q / E / R 三枚中号技能圆盘（直径 68px）
+	var slot_specs := [
+		{"slot": "Q", "deg": -175.0, "acc": Color(0.38, 0.86, 1.0), "acc2": Color(0.38, 0.86, 1.0), "bg": Color(0.05, 0.16, 0.25, 0.93)},
+		{"slot": "E", "deg": -132.0, "acc": Color(0.44, 0.86, 1.0), "acc2": Color(1.0, 0.56, 0.46), "bg": Color(0.07, 0.16, 0.23, 0.93)},
+		{"slot": "R", "deg": -90.0, "acc": Color(0.73, 0.53, 1.0), "acc2": Color(0.34, 0.92, 0.90), "bg": Color(0.11, 0.08, 0.22, 0.93)},
+	]
+	for spec_v in slot_specs:
+		var spec: Dictionary = spec_v
+		var skey := str(spec["slot"])
+		var sdeg := float(spec["deg"])
+		var scenter := fan_base + Vector2(cos(deg_to_rad(sdeg)), sin(deg_to_rad(sdeg))) * orbit
+		_make_fan_disc(root, skey, 68.0, scenter, spec["acc"], spec["acc2"], spec["bg"])
+
+	# 普攻大圆盘（直径 96px，深青金双环，置于扇形圆心基准位）
+	melee_disc = SkillDisc.new(96.0, Color(0.34, 0.88, 0.79), Color(0.88, 0.74, 0.36), Color(0.05, 0.17, 0.19, 0.94))
+	melee_disc.name = "MeleeDisc"
+	melee_disc.slot_id = "attack"
+	melee_disc.is_melee = true
+	melee_disc.style.set_border_width_all(3)
+	_place_fan_disc(root, melee_disc, fan_base, 96.0)
+	melee_disc.sync_now()
+	melee_title_label = melee_disc.key_label
 
 	# 胜负结算弹窗
 	result_panel = PanelContainer.new()
@@ -663,6 +1009,8 @@ func _bind_top_bar(f: FighterController, label: Label, hp: ProgressBar) -> void:
 
 func _on_combo_changed(count: int) -> void:
 	combo_label.text = ("%d COMBO!" % count) if count >= 2 else ""
+	if count >= 1:
+		_melee_flash = 1.0
 
 func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 	bind_all_fighters([fp1, fp2])
@@ -774,17 +1122,101 @@ func _update_plates() -> void:
 		plate.update_health()
 		plate.show()
 
+func _place_fan_disc(parent_ctrl: Control, disc: SkillDisc, center_off_from_br: Vector2, d: float) -> void:
+	if disc.get_parent() != parent_ctrl:
+		parent_ctrl.add_child(disc)
+	disc.custom_minimum_size = Vector2(d, d)
+	disc.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
+	disc.offset_left = center_off_from_br.x - d * 0.5
+	disc.offset_right = center_off_from_br.x + d * 0.5
+	disc.offset_top = center_off_from_br.y - d * 0.5
+	disc.offset_bottom = center_off_from_br.y + d * 0.5
+	disc._layout_labels()
+
+func _make_fan_disc(parent_ctrl: Control, slot: String, d: float, center_off: Vector2, acc: Color, acc2: Color, bg: Color) -> SkillDisc:
+	var disc := SkillDisc.new(d, acc, acc2, bg)
+	disc.name = "SkillDisc_%s" % slot
+	disc.slot_id = slot
+	disc.is_ult = (slot == "F")
+	_place_fan_disc(parent_ctrl, disc, center_off, d)
+	skill_cards[slot] = {
+		"panel": disc,
+		"style": disc.style,
+		"title": disc.title,
+		"sub": disc.sub,
+		"key_label": disc.key_label,
+		"disc": disc,
+		"full_name": "",
+	}
+	return disc
+
+## 小键位胶囊紧凑文本：动态读取 KeybindManager，如 [小4/左]、小5、小7、小6
+func _format_disc_keys(action: String, max_items: int = 1) -> String:
+	var s := KeybindManager.format_action_compact(action, max_items)
+	return s.replace("左键", "左").replace("右键", "右").replace("中键", "中")
+
+## 技能短名排版：4 字技能名按 2×2 对称两行排布（如「思维 / 水弹」），过长名自动截断保护不越出圆盘
+func _format_skill_name(raw: String) -> String:
+	var s := raw.strip_edges()
+	if s.length() <= 3:
+		return s
+	if s.length() <= 6:
+		var cut := 2 if s.length() == 4 else int(ceil(float(s.length()) * 0.5))
+		return s.substr(0, cut) + "\n" + s.substr(cut)
+	return s.substr(0, 2) + "\n" + s.substr(2, 3)
+
+func _fit_hint_bg() -> void:
+	if _hint_bg == null or hint_line1 == null or hint_line2 == null:
+		return
+	var tw := maxf(hint_line1.get_minimum_size().x, hint_line2.get_minimum_size().x)
+	var w := clampf(tw + 24.0, 240.0, 552.0)
+	_hint_bg.offset_left = 24.0
+	_hint_bg.offset_right = 24.0 + w
+
 func _refresh_keybind_labels() -> void:
+	var atk_key_txt := "[%s]" % _format_disc_keys("attack", 2)
 	if melee_title_label:
-		melee_title_label.text = "[%s] 体术4连击" % KeybindManager.format_action_compact("attack", 3)
+		melee_title_label.text = atk_key_txt
+	if melee_disc != null:
+		melee_disc.key_text = atk_key_txt
+		melee_disc.sync_now()
+
 	var me := _local_fighter
+	var char_info: Dictionary = {}
 	if me and is_instance_valid(me):
-		var mc := GameState.get_char(me.char_id)
-		for slot in ["Q", "E", "R", "F"]:
-			if skill_cards.has(slot):
-				skill_cards[slot]["title"].text = "[%s] %s" % [KeybindManager.format_action_compact(SLOT_ACTIONS[slot], 3), mc["skills"][slot]["name"]]
+		char_info = GameState.get_char(me.char_id)
+		_bound_char_id = me.char_id
+
+	var fallback_names := {"Q": "技能一", "E": "技能二", "R": "技能三", "F": "领域"}
+	for slot in ["Q", "E", "R", "F"]:
+		if not skill_cards.has(slot):
+			continue
+		var card: Dictionary = skill_cards[slot]
+		var action: String = str(SLOT_ACTIONS.get(slot, ""))
+		var key_txt := _format_disc_keys(action, 1)
+		var disc: SkillDisc = card.get("disc") as SkillDisc
+		if disc != null:
+			disc.key_text = key_txt
+		var key_lb: Label = card.get("key_label") as Label
+		if key_lb != null:
+			key_lb.text = key_txt
+
+		var full_name := str(fallback_names.get(slot, slot))
+		var cd_max := 8.0
+		if not char_info.is_empty():
+			var skills: Dictionary = char_info.get("skills", {})
+			var sd: Dictionary = skills.get(slot, {})
+			full_name = str(sd.get("name", full_name))
+			cd_max = float(sd.get("cd", 8.0))
+		card["full_name"] = full_name
+		if disc != null:
+			disc.skill_name = "领域" if slot == "F" else _format_skill_name(full_name)
+			disc.base_cd = maxf(cd_max, 0.5)
+			disc.cd_total = maxf(disc.base_cd, disc.cd_value)
+			disc.sync_now()
+
 	if hint_line1:
-		hint_line1.text = "移动 %s%s%s%s  ·  跳/蹬墙 %s  ·  闪避 %s  ·  锁敌 %s  ·  切换 G/小+  ·  视角 Alt+鼠标" % [
+		hint_line1.text = "移动 %s%s%s%s · 跳/蹬墙 %s · 闪避 %s · 锁敌 %s · 切换 G/小+ · 视角 Alt+鼠标" % [
 			KeybindManager.format_action_compact("move_forward", 1),
 			KeybindManager.format_action_compact("move_left", 1),
 			KeybindManager.format_action_compact("move_back", 1),
@@ -795,13 +1227,14 @@ func _refresh_keybind_labels() -> void:
 		]
 	_refresh_lock_badge_text()
 	if hint_line2:
-		hint_line2.text = "普攻 %s  ·  技能 %s   %s   %s  ·  领域 %s" % [
-			KeybindManager.format_action_compact("attack", 3),
-			KeybindManager.format_action_compact("skill_q", 3),
-			KeybindManager.format_action_compact("skill_e", 3),
-			KeybindManager.format_action_compact("skill_r", 3),
-			KeybindManager.format_action_compact("skill_f", 3),
+		hint_line2.text = "普攻 %s · 技能 %s  %s  %s · 领域 %s" % [
+			_format_disc_keys("attack", 2),
+			_format_disc_keys("skill_q", 2),
+			_format_disc_keys("skill_e", 2),
+			_format_disc_keys("skill_r", 2),
+			_format_disc_keys("skill_f", 2),
 		]
+	_fit_hint_bg()
 
 ## 残影血条驱动：主血条立即缩短，残影延迟 GHOST_DELAY 后丝滑追上
 func _update_ghost_bar(fighter: FighterController, ghost: ProgressBar, ghost_val: float, delay_acc: float, delta: float) -> Vector2:
@@ -853,29 +1286,66 @@ func _process(delta: float) -> void:
 			var targeted := _is_locked_ui and is_instance_valid(me) and me.opponent == ef and not ef.is_dead
 			eb["style"].border_color = LOCK_COLOR if targeted else eb["color"]
 	if me and is_instance_valid(me):
+		if me.char_id != _bound_char_id:
+			_refresh_keybind_labels()
+
+		# 普攻出招 / 连击高亮反馈：每次新一段起手与连击命中触发金青闪光与扩散锐环
+		var in_atk: bool = me.state_name == "attack"
+		if (in_atk and _melee_prev_state != "attack") or (in_atk and me.attack_step != _melee_prev_step):
+			_melee_flash = 1.0
+		_melee_prev_state = me.state_name
+		_melee_prev_step = me.attack_step
+		_melee_flash = maxf(0.0, _melee_flash - delta * 3.6)
+		if melee_disc != null:
+			melee_disc.attack_flash = maxf(_melee_flash, 0.45 if in_atk else 0.0)
+			melee_disc.melee_active = in_atk or me.attack_combo_window > 0.0
+			melee_disc.melee_step = me.attack_step
+			melee_disc.anim_time = ui_time
+			melee_disc.tick_visuals()
+
+		var silence: bool = me.silence_timer > 0.0
+		var skills_now: Dictionary = GameState.get_char(me.char_id).get("skills", {})
 		for slot in ["Q", "E", "R", "F"]:
-			var cd: float = me.cooldowns.get(slot, 0.0)
+			if not skill_cards.has(slot):
+				continue
 			var card: Dictionary = skill_cards[slot]
-			if me.silence_timer > 0.0:
-				card["sub"].text = "【已封禁】"
-				card["style"].bg_color = Color(0.42, 0.06, 0.08, 0.92)
-			elif slot == "F" and me.ult < 100.0:
-				card["sub"].text = "能量 %d%%" % int(me.ult)
-				card["style"].bg_color = Color(0.12, 0.10, 0.16, 0.78)
-				card["style"].border_color = Color(1.0, 0.82, 0.25, 0.95)
-			elif cd > 0.0:
-				card["sub"].text = "冷却 %.1fs" % cd
-				card["style"].bg_color = Color(0.08, 0.08, 0.12, 0.72)
-			else:
-				card["sub"].text = "★ 大招就绪 ★" if slot == "F" else "就绪"
-				card["style"].bg_color = Color(0.32, 0.18, 0.05, 0.95) if slot == "F" else Color(0.10, 0.22, 0.34, 0.90)
-		# 大招能量满：金光边框呼吸脉冲！
-		var f_card: Dictionary = skill_cards["F"]
-		if me.silence_timer <= 0.0 and me.ult >= 100.0:
-			var pulse := 0.65 + 0.35 * sin(ui_time * 6.0)
-			f_card["style"].border_color = Color(1.0, 0.86, 0.30, pulse)
-		else:
-			f_card["style"].border_color = Color(1.0, 0.82, 0.25, 0.95)
+			var disc: SkillDisc = card.get("disc") as SkillDisc
+			if disc == null:
+				continue
+			var cd: float = float(me.cooldowns.get(slot, 0.0))
+			var sd: Dictionary = skills_now.get(slot, {})
+			var cost: float = float(sd.get("cost", 0.0))
+			disc.cd_value = cd
+			disc.cd_total = maxf(disc.base_cd, cd)
+			disc.silenced = silence
+			disc.mp_enough = me.mp >= cost
+			if slot == "F":
+				var ult_req := float(sd.get("ult_req", 100.0))
+				if ult_req <= 0.0:
+					ult_req = 100.0
+				disc.ult_ratio = clampf(me.ult / maxf(me.max_ult, 1.0), 0.0, 1.0)
+				disc.ult_full = (me.ult >= ult_req)
+			disc.anim_time = ui_time
+			disc.tick_visuals()
+	else:
+		_melee_flash = 0.0
+		_melee_prev_state = ""
+		_melee_prev_step = 0
+		if melee_disc != null:
+			melee_disc.attack_flash = 0.0
+			melee_disc.melee_active = false
+			melee_disc.anim_time = ui_time
+			melee_disc.tick_visuals()
+		for slot in ["Q", "E", "R", "F"]:
+			if skill_cards.has(slot):
+				var card0: Dictionary = skill_cards[slot]
+				var d0: SkillDisc = card0.get("disc") as SkillDisc
+				if d0 != null:
+					d0.cd_value = 0.0
+					d0.silenced = false
+					d0.mp_enough = true
+					d0.anim_time = ui_time
+					d0.tick_visuals()
 
 	if banner_timer > 0.0:
 		banner_timer -= delta

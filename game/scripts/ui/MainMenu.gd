@@ -4,6 +4,17 @@ class_name MainMenu
 
 enum Page { HOME, ROSTER, LAN }
 
+const ROSTER_DIFF_NAMES: Array[String] = ["新手", "标准", "困难", "炼狱", "宗师", "魔王", "镜影"]
+const ROSTER_DIFF_DESCS: Array[String] = [
+	"新手：慢反应、少闪避，适合练手（公平操作）",
+	"标准：有来有回的基础强度（默认基准，公平操作）",
+	"困难：流畅压制、较少发呆，思考更快（公平操作）",
+	"炼狱：无作弊极致反应、第三拳取消技能与领域对顶",
+	"宗师：零数值作弊读招压制，抓闪避落地与 28% 残血斩杀",
+	"魔王：带+22%血/+12%速/减CD 与 +20% 回蓝的 Boss 数值加成",
+	"镜影：读本地习惯档案 user://ai_profile.json（缺档按宗师运行）",
+]
+
 var current_page: Page = Page.HOME
 var roster_mode: GameState.GameMode = GameState.GameMode.VS_AI
 
@@ -68,6 +79,7 @@ var roster_char_cards: Dictionary = {}
 var roster_enemy_cards: Dictionary = {}
 var roster_diff_btns: Dictionary = {}
 var roster_diff_row: Control = null
+var roster_diff_hint: Label = null
 var roster_stage_btns: Dictionary = {}
 var roster_fmt_btns: Dictionary = {}
 var roster_stage_desc_label: Label = null
@@ -772,7 +784,7 @@ func _build_page_roster(root: Control) -> void:
 	page_roster.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 7)
+	vb.add_theme_constant_override("separation", 6)
 	mg.add_child(vb)
 
 	var sec1 := Label.new()
@@ -901,20 +913,20 @@ func _build_page_roster(root: Control) -> void:
 		roster_enemy_cards[cid] = ec
 	vb.add_child(erow)
 
-	# 难度分段开关（简单 | 标准 | 地狱）
+	# 难度分段开关（新手 | 标准 | 困难 | 炼狱 | 宗师 | 魔王 | 镜影）
 	roster_diff_row = HBoxContainer.new()
-	roster_diff_row.add_theme_constant_override("separation", 8)
+	roster_diff_row.add_theme_constant_override("separation", 4)
 	var d_lbl := Label.new()
 	d_lbl.text = "AI 难度："
-	d_lbl.add_theme_font_size_override("font_size", 13)
+	d_lbl.add_theme_font_size_override("font_size", 12)
 	d_lbl.add_theme_color_override("font_color", Color(0.85, 0.90, 0.96))
 	roster_diff_row.add_child(d_lbl)
-	var diff_names := ["简单", "标准", "地狱"]
-	for i in range(3):
+	for i in range(ROSTER_DIFF_NAMES.size()):
 		var db := Button.new()
-		db.text = diff_names[i]
-		db.custom_minimum_size = Vector2(92, 34)
-		db.add_theme_font_size_override("font_size", 13)
+		db.text = ROSTER_DIFF_NAMES[i]
+		db.custom_minimum_size = Vector2(0, 30)
+		db.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		db.add_theme_font_size_override("font_size", 11)
 		var di := i
 		db.pressed.connect(func():
 			AudioManager.play("ui_click", -2.0)
@@ -924,6 +936,14 @@ func _build_page_roster(root: Control) -> void:
 		roster_diff_row.add_child(db)
 		roster_diff_btns[i] = db
 	vb.add_child(roster_diff_row)
+
+	roster_diff_hint = Label.new()
+	roster_diff_hint.add_theme_font_size_override("font_size", 10)
+	roster_diff_hint.add_theme_color_override("font_color", Color(0.66, 0.80, 0.92, 0.95))
+	roster_diff_hint.autowrap_mode = TextServer.AUTOWRAP_OFF
+	roster_diff_hint.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	roster_diff_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(roster_diff_hint)
 
 	# 场地选择 & 赛制选择（支持 1v1 / 2v2 / 4人混战 + 3 张立体舞台）
 	var stage_row := HBoxContainer.new()
@@ -1483,6 +1503,8 @@ func _refresh_roster_mode_ui() -> void:
 	var is_tr := roster_mode == GameState.GameMode.TRAINING
 	if roster_diff_row:
 		roster_diff_row.visible = not is_tr
+	if roster_diff_hint:
+		roster_diff_hint.visible = not is_tr
 	if roster_mode_cta:
 		roster_mode_cta.text = "进入训练场（无限蓝）" if is_tr else "进入角斗场开打"
 	if current_page == Page.ROSTER and page_badge_label:
@@ -1511,13 +1533,41 @@ func _refresh_enemy_cards() -> void:
 func _refresh_diff_btns() -> void:
 	for i in roster_diff_btns.keys():
 		var btn: Button = roster_diff_btns[i]
-		var sel: bool = (i == GameState.ai_difficulty)
+		var idx: int = int(i)
+		var sel: bool = (idx == GameState.ai_difficulty)
 		if sel:
-			_style_button(btn, Color(0.95, 0.78, 0.32, 0.92), Color(1.0, 0.86, 0.44, 1.0), Color(1.0, 0.92, 0.62, 0.95), Color(1.0, 0.96, 0.78, 1.0), 6)
-			btn.add_theme_color_override("font_color", Color(0.08, 0.06, 0.02))
+			if idx == 5:
+				# 魔王：暗红底 + 金色警示描边
+				_style_button(btn, Color(0.24, 0.04, 0.06, 0.96), Color(0.36, 0.07, 0.08, 1.0), Color(1.0, 0.76, 0.26, 1.0), Color(1.0, 0.90, 0.52, 1.0), 6)
+				btn.add_theme_color_override("font_color", Color(1.0, 0.88, 0.52))
+			elif idx == 6:
+				# 镜影：暗紫青底 + 紫青描边
+				_style_button(btn, Color(0.14, 0.08, 0.26, 0.96), Color(0.10, 0.25, 0.30, 1.0), Color(0.58, 0.70, 1.0, 1.0), Color(0.30, 0.94, 1.0, 1.0), 6)
+				btn.add_theme_color_override("font_color", Color(0.76, 0.96, 1.0))
+			else:
+				_style_button(btn, Color(0.95, 0.78, 0.32, 0.92), Color(1.0, 0.86, 0.44, 1.0), Color(1.0, 0.92, 0.62, 0.95), Color(1.0, 0.96, 0.78, 1.0), 6)
+				btn.add_theme_color_override("font_color", Color(0.08, 0.06, 0.02))
+			if idx == 5 or idx == 6:
+				var special_n := btn.get_theme_stylebox("normal") as StyleBoxFlat
+				if special_n != null:
+					special_n.set_border_width_all(2)
 		else:
 			_style_button(btn, Color(0.07, 0.09, 0.18, 0.86), Color(0.13, 0.17, 0.28, 0.95), Color(0.34, 0.42, 0.60, 0.50), Color(0.95, 0.78, 0.34, 0.80), 6)
-			btn.add_theme_color_override("font_color", Color(0.86, 0.90, 0.96))
+			var unsel_col := Color(0.86, 0.90, 0.96)
+			if idx == 5:
+				unsel_col = Color(0.96, 0.72, 0.68)
+			elif idx == 6:
+				unsel_col = Color(0.76, 0.86, 1.0)
+			btn.add_theme_color_override("font_color", unsel_col)
+	if roster_diff_hint != null:
+		var cur: int = clampi(GameState.ai_difficulty, 0, ROSTER_DIFF_DESCS.size() - 1)
+		roster_diff_hint.text = ROSTER_DIFF_DESCS[cur]
+		if cur == 5:
+			roster_diff_hint.add_theme_color_override("font_color", Color(1.0, 0.74, 0.48, 0.96))
+		elif cur == 6:
+			roster_diff_hint.add_theme_color_override("font_color", Color(0.66, 0.92, 1.0, 0.96))
+		else:
+			roster_diff_hint.add_theme_color_override("font_color", Color(0.66, 0.80, 0.92, 0.95))
 
 func _refresh_roster_info() -> void:
 	if roster_hero_name == null:

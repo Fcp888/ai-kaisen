@@ -10,58 +10,67 @@ class_name FighterAI
 ##   白龙娘 chatgpt ：游击压制；R 多模态环起手 → E 龙翼突进贴身 → 体术 4 连击 → 后撤滑步；F【领域】算力碾压
 ##   Gemini gemini  ：Q 紫星五连射；E 超新星群（4m~18m 爆发齐射）；R 四角星雨封走位；F【领域】多模态星穹
 ##
-## 【领域对抗 · 阵法对顶】检测对手领域展开后按难度概率开 F 对顶（25%/72%/95%）；
+## 【领域对抗 · 阵法对顶】检测对手领域展开后按难度概率开 F 对顶（25%/72%/95%/100%）；
 ##   对顶期间（is_clash_active）更积极抢攻压制推线；无法对顶时按敌方领域类型调整策略：
 ##   - 敌方「按量计费」：减少无意义绕圈乱跑（省血省蓝），倾向中距精准点射/抓时机反打
 ##   - 敌方「合规审查」：主动错开 Q/E/R，绝不连续两次释放同一槽位
 ##   - 敌方「算力碾压」：拉大距离避开近战连段，等待领域结束
 ##
 ## 【拟人节奏】完整 2~4 段体术连招、连段后停顿 / 急停后撤滑步、绝不贴脸卡死
-## 【三档难度】简单（反应慢、少闪避、留破绽）/ 标准（有来有回）/
-##             地狱（闪避 CANCEL、领域强硬对顶、命中确认取消、预判瞄准）
+## 【七档难度】0 新手 / 1 标准 / 2 困难 / 3 炼狱 / 4 宗师（0~4 公平操作，无属性光环）/
+##             5 魔王（宗师脑子 + 明标 Boss 数值光环）/ 6 镜影（宗师脑子 + 本地档案预留钩子）
 ## 【安全】全程显式类型；opponent / arena / 弹体均做有效性检查；
 ##         不确定存在的方法一律先 has_method，不确定存在的属性一律走 Object.get()
 ##
 ## 接口保持不变：setup(fighter, difficulty)
 
-# ═══════════════════════ 难度参数表（索引 0=简单 1=标准 2=地狱）═══════════════════════
+# ═════════════ 难度参数表（0 新手 / 1 标准 / 2 困难 / 3 炼狱 / 4 宗师 / 5 魔王 / 6 镜影）═════════════
 ## 思考间隔（秒）
-const THINK_INTERVAL: Array[float] = [0.46, 0.26, 0.14]
-## 移动速度倍率 / 转向速度
-const SPEED_MUL: Array[float] = [0.76, 1.0, 1.12]
-const TURN_SPEED: Array[float] = [9.0, 12.0, 16.0]
+const THINK_INTERVAL: Array[float] = [0.46, 0.26, 0.11, 0.045, 0.02, 0.02, 0.02]
+## AI 走位输入倍率（0~4、6 不超过角色自身 move_speed，魔王加速只由 move_speed 光环提供）/ 转向速度
+const SPEED_MUL: Array[float] = [0.76, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+const TURN_SPEED: Array[float] = [9.0, 12.0, 16.0, 20.0, 24.0, 24.0, 24.0]
 ## 对来袭弹体的反应延迟（秒）
-const REACTION: Array[float] = [0.40, 0.20, 0.06]
+const REACTION: Array[float] = [0.40, 0.20, 0.06, 0.02, 0.02, 0.02, 0.02]
 ## 注意到普通弹体 / 巨型弹体（巨鲸、封禁、超新星大星）的概率
-const NOTICE_SMALL: Array[float] = [0.10, 0.55, 0.92]
-const NOTICE_BIG: Array[float] = [0.22, 0.80, 0.97]
+const NOTICE_SMALL: Array[float] = [0.10, 0.55, 0.92, 1.0, 1.0, 1.0, 1.0]
+const NOTICE_BIG: Array[float] = [0.22, 0.80, 0.97, 1.0, 1.0, 1.0, 1.0]
 ## 弹体还剩多久命中时才按闪避（越小越精准，越不容易被追踪弹绕回）
-const DODGE_TTI: Array[float] = [0.30, 0.34, 0.22]
-## 看到对手出拳时用闪避 CANCEL 躲开的概率 / 出手时机
-const CANCEL_DODGE: Array[float] = [0.0, 0.16, 0.55]
-const DODGE_LEAD: Array[float] = [0.20, 0.16, 0.12]
-## 体术连段段数范围 / 连段内出下一拳的停顿（拟人节奏）
-const COMBO_MIN: Array[int] = [1, 2, 3]
-const COMBO_MAX: Array[int] = [2, 3, 4]
-const COMBO_GAP_MIN: Array[float] = [0.20, 0.09, 0.035]
-const COMBO_GAP_MAX: Array[float] = [0.34, 0.17, 0.08]
+const DODGE_TTI: Array[float] = [0.30, 0.34, 0.22, 0.22, 0.22, 0.22, 0.22]
+## 看到对手出拳时用闪避 CANCEL 躲开的概率 / 出手时机 / 闪避后 AI 再决策锁（秒）
+const CANCEL_DODGE: Array[float] = [0.0, 0.16, 0.55, 0.88, 0.96, 0.96, 0.96]
+const DODGE_LEAD: Array[float] = [0.20, 0.16, 0.12, 0.12, 0.12, 0.12, 0.12]
+const DODGE_LOCK: Array[float] = [0.45, 0.45, 0.45, 0.22, 0.14, 0.14, 0.14]
+## 体术连段段数范围 / 连段内出下一拳的停顿
+const COMBO_MIN: Array[int] = [1, 2, 3, 3, 3, 3, 3]
+const COMBO_MAX: Array[int] = [2, 3, 4, 4, 4, 4, 4]
+const COMBO_GAP_MIN: Array[float] = [0.20, 0.09, 0.035, 0.035, 0.035, 0.035, 0.035]
+const COMBO_GAP_MAX: Array[float] = [0.34, 0.17, 0.08, 0.08, 0.08, 0.08, 0.08]
 ## 技能使用意愿
-const SKILL_RATE: Array[float] = [0.42, 0.78, 1.0]
-## 出招后的潇洒停顿
-const PAUSE_MIN: Array[float] = [0.45, 0.14, 0.05]
-const PAUSE_MAX: Array[float] = [0.95, 0.34, 0.16]
+const SKILL_RATE: Array[float] = [0.42, 0.78, 1.0, 1.0, 1.0, 1.0, 1.0]
+## 出招后的停顿
+const PAUSE_MIN: Array[float] = [0.45, 0.14, 0.05, 0.0, 0.0, 0.0, 0.0]
+const PAUSE_MAX: Array[float] = [0.95, 0.34, 0.16, 0.02, 0.02, 0.02, 0.02]
 ## 连段结束后后撤滑步 / 受击后拉开距离的概率
-const SLIDE_AFTER_COMBO: Array[float] = [0.22, 0.40, 0.46]
-const SLIDE_AFTER_HIT: Array[float] = [0.25, 0.50, 0.60]
-## 贴脸多久后强制拉开（防死贴）
-const CLOSE_LIMIT: Array[float] = [3.2, 2.4, 1.9]
+const SLIDE_AFTER_COMBO: Array[float] = [0.22, 0.40, 0.46, 0.14, 0.14, 0.14, 0.14]
+const SLIDE_AFTER_HIT: Array[float] = [0.25, 0.50, 0.60, 0.20, 0.20, 0.20, 0.20]
+## 贴脸多久后强制拉开
+const CLOSE_LIMIT: Array[float] = [3.2, 2.4, 1.9, 4.5, 4.5, 4.5, 4.5]
 ## 预判瞄准系数 / 瞄准误差（度）
-const AIM_LEAD: Array[float] = [0.0, 0.35, 0.85]
-const AIM_ERROR_DEG: Array[float] = [3.5, 1.6, 0.5]
+const AIM_LEAD: Array[float] = [0.0, 0.35, 0.85, 1.0, 1.0, 1.0, 1.0]
+const AIM_ERROR_DEG: Array[float] = [3.5, 1.6, 0.5, 0.0, 0.0, 0.0, 0.0]
 ## 大招等待「抓硬直」的耐心（秒）
-const ULT_PATIENCE: Array[float] = [0.0, 1.6, 3.2]
-## 对手开领域时开 F 对顶的概率（简单 / 标准 / 地狱）
-const DOMAIN_COUNTER: Array[float] = [0.25, 0.72, 0.95]
+const ULT_PATIENCE: Array[float] = [0.0, 1.6, 3.2, 0.8, 0.5, 0.5, 0.5]
+## 对手开领域时开 F 对顶的概率
+const DOMAIN_COUNTER: Array[float] = [0.25, 0.72, 0.95, 1.0, 1.0, 1.0, 1.0]
+
+const DIFF_MAX: int = 6
+const DIFF_MASTER: int = 4
+const DIFF_BOSS: int = 5
+const DIFF_MIRROR: int = 6
+const AI_PROFILE_PATH: String = "user://ai_profile.json"
+const BOSS_CD_TIME_MUL: float = 0.85
+const BOSS_MP_REGEN_BONUS: float = 0.20
 
 # ═══════════════════════ 角色风格表 ═══════════════════════
 const STYLE_WHALE: String = "whale"
@@ -98,7 +107,13 @@ const BIG_TYPES: Array[String] = ["giant_whale", "fengjin", "gemini_super_star"]
 
 # ═══════════════════════ 运行时状态 ═══════════════════════
 var fighter: FighterController = null
-var difficulty: int = 1  # 0=简单 1=标准 2=地狱
+var difficulty: int = 1  # 0 新手 / 1 标准 / 2 困难 / 3 炼狱 / 4 宗师 / 5 魔王 / 6 镜影
+
+# —— 镜影：本地习惯档案预留微调（无档案时保持宗师行为）——
+var _profile_active: bool = false
+var _profile_aim_side_m: float = 0.0
+var _profile_counter_bias: float = 0.0
+var _profile_counter_override: float = -1.0
 var style: String = STYLE_CHATGPT
 
 # —— 节奏 ——
@@ -150,15 +165,22 @@ var _side: Vector3 = Vector3.RIGHT
 
 func setup(f: FighterController, diff: int) -> void:
 	fighter = f
-	difficulty = clampi(diff, 0, 2)
+	difficulty = clampi(diff, 0, DIFF_MAX)
 	style = STYLE_CHATGPT
 	if f != null and is_instance_valid(f):
 		if f.char_id in [STYLE_WHALE, STYLE_CLAUDE, STYLE_CHATGPT, STYLE_GEMINI]:
 			style = f.char_id
+		if difficulty == DIFF_BOSS and not f.has_meta("boss_buffed"):
+			f.max_hp = f.max_hp * 1.22
+			f.hp = f.max_hp
+			f.move_speed = f.move_speed * 1.12
+			f.set_meta("boss_buffed", true)
+			f.hp_changed.emit(f.hp, f.max_hp)
 	reset_state()
 
 func reset_state() -> void:
-	think_timer = randf_range(0.15, 0.35)
+	_load_local_profile()
+	think_timer = randf_range(0.0, THINK_INTERVAL[difficulty] * 2.0) if difficulty >= 3 else randf_range(0.15, 0.35)
 	strafe_dir = 1.0 if randf() < 0.5 else -1.0
 	strafe_timer = randf_range(0.9, 1.8)
 	pause_timer = 0.0
@@ -229,6 +251,8 @@ func _physics_process(delta: float) -> void:
 		return
 	_op = op
 
+	if difficulty == DIFF_BOSS:
+		_apply_boss_aura(minf(delta, 0.04))
 	_tick_timers(delta)
 	_update_geometry()
 
@@ -243,10 +267,12 @@ func _physics_process(delta: float) -> void:
 	var st: String = fighter.state_name
 	var busy: bool = st == "dodge" or st == "attack" or st == "cast"
 
-	# —— 2. 体术命中确认（地狱：第三拳命中后取消成技能）——
+	# —— 2. 体术命中确认（困难及以上：第三拳命中后取消成技能）——
 	_combo_landed = fighter.combo_count > _combo_seen
 	_combo_seen = fighter.combo_count
 	if st == "attack" and difficulty >= 2 and _combo_landed and _special_cancel():
+		combo_left = 0
+		_after_combo_timer = 0.0
 		return
 
 	# —— 3. 威胁感知与闪避（最高优先级）——
@@ -256,11 +282,16 @@ func _physics_process(delta: float) -> void:
 	if _try_evade(busy):
 		return
 
+	# —— 3.5 宗师及以上：抓对手闪避无敌尾帧，提前甩 Q/E 抓落地 ——
+	if _try_punish_dodge_end():
+		return
+
 	# —— 4. 不受思考间隔限制的连携：闪避反击 / 连段续打 ——
 	if not busy:
 		if _counter_window > 0.0 and _dist_flat < 4.2:
 			_counter_window = 0.0
-			_start_combo(randi_range(2, 3))
+			if difficulty != DIFF_MIRROR or not _profile_active or randf() < _counter_probability(1.0):
+				_start_combo(randi_range(2, 3))
 		if _continue_combo(delta):
 			return
 	if _after_combo_timer > 0.0:
@@ -275,8 +306,8 @@ func _physics_process(delta: float) -> void:
 		st = fighter.state_name
 		busy = st == "dodge" or st == "attack" or st == "cast"
 
-	# —— 6. 贴脸过久强制拉开 ——
-	if not busy and combo_left <= 0 and pause_timer <= 0.0 and _dist_flat < 2.1:
+	# —— 6. 贴脸过久强制拉开（残血斩杀阶段不后撤）——
+	if not busy and not _opponent_execute() and combo_left <= 0 and pause_timer <= 0.0 and _dist_flat < 2.1:
 		_close_time += delta
 		if _close_time > CLOSE_LIMIT[difficulty]:
 			_close_time = 0.0
@@ -423,6 +454,8 @@ func _aim_at_opponent(proj_speed: float) -> Vector3:
 	if lead > 0.0 and proj_speed > 1.0:
 		var t: float = from.distance_to(to) / proj_speed
 		to += Vector3(_op.velocity.x, 0.0, _op.velocity.z) * t * lead
+	if difficulty == DIFF_MIRROR and _profile_active and absf(_profile_aim_side_m) > 0.001:
+		to += _side * _profile_aim_side_m
 	var d: Vector3 = to - from
 	if d.length_squared() < 0.01:
 		return Vector3.ZERO
@@ -509,11 +542,11 @@ func _try_evade(busy: bool) -> bool:
 		var rec: Array = _threat_seen[_threat_id]
 		var noticed: bool = bool(rec[0])
 		var since: float = _clock - float(rec[1])
-		# 地狱可从出招/施法中直接闪避 CANCEL；标准只在被巨型弹体锁定时才肯中断动作
+		# 困难及以上可从出招/施法中直接闪避 CANCEL；标准只在被巨型弹体锁定时才肯中断动作
 		var can_cancel: bool = (not busy) or difficulty >= 2 or _threat_big
 		if noticed and can_cancel and since >= REACTION[difficulty] and _threat_tti <= DODGE_TTI[difficulty]:
 			if fighter.try_dodge(_pick_dodge_dir(_threat_lat)):
-				_dodge_lock = 0.45
+				_dodge_lock = DODGE_LOCK[difficulty]
 				rec[0] = false
 				_counter_window = 0.45 if difficulty >= 2 else 0.0
 				return true
@@ -522,7 +555,7 @@ func _try_evade(busy: bool) -> bool:
 	if _op.state_name == "attack" and not _op.attack_hit_done and _dist < REACH_HEAVY + 0.8:
 		if _op.attack_step != _opp_step_seen:
 			_opp_step_seen = _op.attack_step
-			var p: float = CANCEL_DODGE[difficulty]
+			var p: float = _counter_probability(CANCEL_DODGE[difficulty])
 			if _op.attack_step < 3:
 				p *= 0.5
 			_opp_dodge_go = randf() < p
@@ -533,7 +566,7 @@ func _try_evade(busy: bool) -> bool:
 				if _cornered():
 					d = (_side * strafe_dir + _center_dir() * 0.6).normalized()
 				if fighter.try_dodge(d):
-					_dodge_lock = 0.45
+					_dodge_lock = DODGE_LOCK[difficulty]
 					_opp_dodge_go = false
 					_counter_window = 0.45 if difficulty >= 2 else 0.0
 					return true
@@ -590,6 +623,9 @@ func _continue_combo(delta: float) -> bool:
 
 ## 连段收尾：后撤滑步（急停卸力）或原地停顿一拍
 func _post_combo_rhythm() -> void:
+	if _opponent_execute():
+		pause_timer = 0.0
+		return
 	var p: float = SLIDE_AFTER_COMBO[difficulty]
 	if style == STYLE_WHALE:
 		p += 0.25
@@ -601,6 +637,10 @@ func _post_combo_rhythm() -> void:
 		pause_timer = randf_range(PAUSE_MIN[difficulty], PAUSE_MAX[difficulty])
 
 func _start_backslide() -> void:
+	if _opponent_execute():
+		slide_timer = 0.0
+		move_mode = "approach"
+		return
 	slide_timer = randf_range(0.20, 0.30)
 	move_mode = "slide"
 	var away: Vector3 = _center_dir() if _cornered() else -_dir
@@ -608,17 +648,22 @@ func _start_backslide() -> void:
 	_spawn_dust()
 
 func _on_recovered_from_hit() -> void:
+	if _opponent_execute():
+		if _dist_flat < 4.2:
+			_start_combo(randi_range(2, 3))
+		return
 	if _dist_flat > 4.5:
 		return
 	if difficulty >= 2 and _opponent_recovering():
-		_start_combo(randi_range(2, 3))
+		if difficulty != DIFF_MIRROR or not _profile_active or randf() < _counter_probability(1.0):
+			_start_combo(randi_range(2, 3))
 		return
 	if randf() < SLIDE_AFTER_HIT[difficulty]:
 		_start_backslide()
 
-## 地狱专属：第三拳命中（对手重度硬直）后直接取消成技能，形成真连段
+## 困难及以上：第三拳命中（对手重度硬直）后直接取消成技能；炼狱及以上允许截断第 4 拳直接取消
 func _special_cancel() -> bool:
-	if fighter.attack_step != 3 or combo_left > 0 or _dist > 4.6:
+	if fighter.attack_step != 3 or (combo_left > 0 and difficulty < 3) or _dist > 4.6:
 		return false
 	match style:
 		STYLE_CLAUDE:
@@ -627,7 +672,70 @@ func _special_cancel() -> bool:
 		STYLE_WHALE, STYLE_GEMINI:
 			if _can_cast("Q"):
 				return _cast("Q", _aim_at_opponent(float(Q_SPEED.get(style, 30.0))))
+		STYLE_CHATGPT:
+			# 白龙娘 Q 为高伤追踪龙弹优先收尾；Q 冷却时可用龙翼突进 E 追击落点
+			if _can_cast("Q"):
+				return _cast("Q", _aim_at_opponent(float(Q_SPEED[STYLE_CHATGPT])))
+			if _can_cast("E") and _dist_flat >= 2.2 and _dist_flat <= 9.0:
+				return _cast("E", _aim_flat())
 	return false
+
+## 宗师及以上：对手闪避 invuln_timer <= 0.14 时，预判其闪避落点甩 Q/E 抓落地
+func _try_punish_dodge_end() -> bool:
+	if difficulty < DIFF_MASTER or _op == null or not is_instance_valid(_op):
+		return false
+	if _op.state_name != "dodge" or _op.invuln_timer > 0.14:
+		return false
+	var my_st: String = fighter.state_name
+	if fighter.hitstun_timer > 0.0 or fighter.silence_timer > 0.0 or my_st in ["dodge", "cast"]:
+		return false
+	if my_st == "attack" and not fighter.attack_hit_done:
+		return false
+	if _dist_flat < 0.8 or _dist_flat > 23.0:
+		return false
+
+	# 闪避剩余位移的平均速度约为当前速度的 0.75 倍，预估落点比瞄当前位置更能抓住收招
+	var remain: float = clampf(minf(_op.state_timer, _op.invuln_timer), 0.0, 0.32)
+	var flat_vel := Vector3(_op.velocity.x, 0.0, _op.velocity.z)
+	var landing: Vector3 = _op.global_position + flat_vel * remain * 0.75 + Vector3(0.0, 1.0, 0.0)
+	if difficulty == DIFF_MIRROR and _profile_active:
+		landing += _side * _profile_aim_side_m
+	var from: Vector3 = fighter.global_position + Vector3(0.0, 1.1, 0.0)
+
+	var order: Array[String] = ["E", "Q"] if _dist_flat >= 6.0 else ["Q", "E"]
+	for slot in order:
+		if slot == "E":
+			if style == STYLE_CHATGPT or not _can_cast("E"):
+				continue
+			if _dist_flat < float(E_RANGE_MIN.get(style, 4.0)) or _dist_flat > float(E_RANGE_MAX.get(style, 20.0)):
+				continue
+		elif not _can_cast("Q"):
+			continue
+		if _cast(slot, (landing - from).normalized()):
+			return true
+	return false
+
+## 宗师及以上残血斩杀判定：对手 HP < 28%
+func _opponent_execute() -> bool:
+	return difficulty >= DIFF_MASTER and _op != null and is_instance_valid(_op) and _op.max_hp > 0.0 and _op.hp < _op.max_hp * 0.28
+
+## 残血斩杀：贴身连段 + 技能全速压制，不捡球绕路、不后撤
+func _think_execute() -> void:
+	if fighter.silence_timer > 0.0:
+		if _dist_flat < 3.9:
+			_start_combo(mini(COMBO_MAX[difficulty], int(COMBO_CAP.get(style, 3))))
+		return
+	if _dist_flat < 3.7 and _op.global_position.y < 1.8:
+		_start_combo(mini(COMBO_MAX[difficulty], int(COMBO_CAP.get(style, 3))))
+		return
+	if style != STYLE_CHATGPT and _can_cast("E") and _dist_flat >= float(E_RANGE_MIN.get(style, 4.0)) and _dist_flat <= float(E_RANGE_MAX.get(style, 20.0)):
+		if _cast("E", _aim_at_opponent(float(E_SPEED.get(style, 24.0)))):
+			return
+	if _can_cast("Q") and _dist_flat < 22.0:
+		if _cast("Q", _aim_at_opponent(float(Q_SPEED.get(style, 30.0)))):
+			return
+	if _dist_flat < 4.5:
+		_start_combo(mini(COMBO_MAX[difficulty], int(COMBO_CAP.get(style, 3))))
 
 # ═══════════════════════ 决策 ═══════════════════════
 func _decide() -> void:
@@ -645,6 +753,9 @@ func _decide() -> void:
 		_domain_roll_pass = false
 
 	if _try_ultimate():
+		return
+	if _opponent_execute():
+		_think_execute()
 		return
 	if _try_detonate_cooling_core():
 		return
@@ -835,8 +946,16 @@ func _apply_movement(delta: float, busy: bool) -> void:
 
 	var enemy_domain: String = _enemy_domain_id()
 
-	var pk: Node3D = _find_needed_pickup() if (move_mode != "slide" and slide_timer <= 0.0 and combo_left <= 0 and pause_timer <= 0.0 and enemy_domain != STYLE_WHALE) else null
-	if pk != null:
+	var executing: bool = _opponent_execute()
+	var pk: Node3D = _find_needed_pickup() if (not executing and move_mode != "slide" and slide_timer <= 0.0 and combo_left <= 0 and pause_timer <= 0.0 and enemy_domain != STYLE_WHALE) else null
+	if executing:
+		slide_timer = 0.0
+		move_mode = "approach"
+		pause_timer = 0.0
+		want = (_dir + _side * strafe_dir * 0.12).normalized() * spd
+		accel = 24.0
+		anim = "Run"
+	elif pk != null:
 		var to_pk: Vector3 = pk.global_position - fighter.global_position
 		to_pk.y = 0.0
 		if _dist_flat < FACE_HUG:
@@ -938,3 +1057,58 @@ func _finish_slide() -> void:
 	pause_timer = maxf(pause_timer, randf_range(0.10, 0.22))
 	_spawn_dust()
 	_play("Idle", 0.08, 1.0)
+
+# ═══════════════════════ 魔王光环 / 镜影档案钩子 ═══════════════════════
+## 魔王 Boss 光环：冷却时长缩短 15%（等价恢复速率 1/0.85），非训练模式回蓝 +20%
+func _apply_boss_aura(dt: float) -> void:
+	if dt <= 0.0:
+		return
+	var cd_rate: float = 1.0
+	if fighter.domain_debuff_id == "claude":
+		cd_rate *= 0.58
+	if fighter.domain_buff_id == "gemini":
+		cd_rate *= 1.60
+	var extra_tick: float = dt * (1.0 / BOSS_CD_TIME_MUL - 1.0) * cd_rate
+	for k in fighter.cooldowns.keys():
+		var key: String = str(k)
+		fighter.cooldowns[key] = maxf(0.0, float(fighter.cooldowns[key]) - extra_tick)
+	if GameState.mode != GameState.GameMode.TRAINING:
+		var mp_regen: float = 26.0 if fighter.domain_buff_id == "whale" else 11.5
+		fighter.mp = minf(fighter.max_mp, fighter.mp + dt * mp_regen * BOSS_MP_REGEN_BONUS)
+
+## 镜影安全钩子：仅读存在的合法数值字段；文件缺失/损坏/字段缺失时静默退回纯宗师逻辑
+func _load_local_profile() -> void:
+	_profile_active = false
+	_profile_aim_side_m = 0.0
+	_profile_counter_bias = 0.0
+	_profile_counter_override = -1.0
+	if difficulty != DIFF_MIRROR or not FileAccess.file_exists(AI_PROFILE_PATH):
+		return
+	var file := FileAccess.open(AI_PROFILE_PATH, FileAccess.READ)
+	if file == null:
+		return
+	var raw: String = file.get_as_text()
+	file.close()
+	var json := JSON.new()
+	if json.parse(raw) != OK or not (json.data is Dictionary):
+		return
+	var data: Dictionary = json.data
+	if data.has("dodge_left_ratio") and typeof(data["dodge_left_ratio"]) in [TYPE_FLOAT, TYPE_INT]:
+		var ratio: float = clampf(float(data["dodge_left_ratio"]), 0.0, 1.0)
+		# 对手越常向其左侧闪（面对我方时对应 _side 方向），瞄准点向该侧微偏，最多 ±0.6m
+		_profile_aim_side_m = (ratio - 0.5) * 1.2
+		# 闪避方向越固定越容易预判反制，幅度限制在约 ±3% 内
+		_profile_counter_bias = clampf((absf(ratio - 0.5) - 0.25) * 0.12, -0.03, 0.03)
+		_profile_active = true
+	for key in ["combo_counter_rate", "counter_rate"]:
+		if data.has(key) and typeof(data[key]) in [TYPE_FLOAT, TYPE_INT]:
+			_profile_counter_override = clampf(float(data[key]), 0.0, 1.0)
+			_profile_active = true
+			break
+
+func _counter_probability(base: float) -> float:
+	if difficulty != DIFF_MIRROR or not _profile_active:
+		return base
+	if _profile_counter_override >= 0.0:
+		return clampf(_profile_counter_override, 0.0, 1.0)
+	return clampf(base + _profile_counter_bias, 0.0, 1.0)
