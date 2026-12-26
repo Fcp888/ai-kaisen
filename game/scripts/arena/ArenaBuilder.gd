@@ -133,8 +133,8 @@ func _make_stage_mat(theme: String, accent: Color) -> StandardMaterial3D:
 			m.emission_enabled = true; m.emission = accent * 0.22
 			m.emission_energy_multiplier = 0.50
 		"frost":
-			m.albedo_color = Color(0.06, 0.11, 0.18)
-			m.roughness = 0.62; m.metallic = 0.18
+			m.albedo_color = Color(0.055, 0.095, 0.155)
+			m.roughness = 0.82; m.metallic = 0.10
 			m.emission_enabled = true; m.emission = accent * 0.20
 			m.emission_energy_multiplier = 0.22
 		_:
@@ -266,6 +266,9 @@ class BambooDecor extends Node3D:
 	var _tints := {}
 	var _lamp: StandardMaterial3D
 	var _leaf: StandardMaterial3D
+	var _reeds: MultiMesh
+	var _roots: Array[Transform3D] = []
+	var _wind_time := 0.0
 
 	func setup(radius: float) -> void:
 		_rng.seed = 7314
@@ -277,10 +280,13 @@ class BambooDecor extends Node3D:
 		var bark := StageProps._material(Color(0.25, 0.14, 0.08), 0.0, 0.91)
 		var pine := StageProps._material(Color(0.09, 0.31, 0.19), 0.0, 0.88)
 		var tips := StageProps._material(Color(0.17, 0.41, 0.21), 0.0, 0.86)
+		var pool := _lantern_pool()
 		for i in range(36):
 			var angle := TAU * i / 36.0
 			var out := Vector3.RIGHT.rotated(Vector3.UP, angle)
 			var root := out * (radius + _rng.randf_range(2.6, 5.0)) - Vector3.UP * 0.6
+			if i == 9:
+				root.x += 6.0
 			for j in range(_rng.randi_range(3, 5)):
 				var base := root + out.cross(Vector3.UP) * (j - 2.0) * 0.56 + out * _rng.randf_range(-0.65, 0.65)
 				var axis := Basis(Vector3.UP, _rng.randf_range(0, TAU)) * Basis(Vector3.FORWARD, _rng.randf_range(0.02, 0.19))
@@ -308,13 +314,92 @@ class BambooDecor extends Node3D:
 						_put(tips if tier >= 2 else pine, crown + plate.x * width * 0.45, plate, Vector3(width, 1.3, width * 0.72), 0.36)
 			if i % 3 == 0:
 				var foot := out * (radius + 1.0)
+				var glow := MeshInstance3D.new()
+				glow.mesh = pool
+				glow.position = foot + Vector3.UP * 0.03
+				glow.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				add_child(glow)
 				_put(stone, foot + Vector3.UP * 0.96, Basis.IDENTITY, Vector3(0.31, 1.92, 0.31))
 				_put(stone, foot + Vector3.UP * 1.92, Basis.IDENTITY, Vector3(0.76, 0.24, 0.76))
 				_put(_lamp, foot + Vector3.UP * 2.52, Basis.IDENTITY, Vector3(0.49, 0.96, 0.49))
 				_put(stone, foot + Vector3.UP * 3.27, Basis.IDENTITY, Vector3(0.98, 0.57, 0.98), 0.22)
 				_put(stone, foot + Vector3.UP * 3.68, Basis.IDENTITY, Vector3(0.17, 0.32, 0.17))
+		_moon_gate(radius, stone)
 		_flush()
 		_drift()
+		_build_reeds(radius, blades)
+
+	func _lantern_pool() -> PlaneMesh:
+		var falloff := GradientTexture2D.new()
+		falloff.fill = GradientTexture2D.FILL_RADIAL
+		falloff.fill_from = Vector2(0.5, 0.5)
+		falloff.fill_to = Vector2(1.0, 0.5)
+		falloff.gradient = Gradient.new()
+		falloff.gradient.colors = PackedColorArray([Color.WHITE, Color(1, 1, 1, 0)])
+		falloff.gradient.add_point(0.58, Color(1, 1, 1, 0.24))
+		var mat := StandardMaterial3D.new()
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.albedo_color = Color(1.0, 0.69, 0.25, 0.17)
+		mat.albedo_texture = falloff
+		_tints[mat] = mat.albedo_color
+		var plane := PlaneMesh.new()
+		plane.size = Vector2(4.6, 4.6)
+		plane.material = mat
+		return plane
+
+	func _moon_gate(radius: float, stone: StandardMaterial3D) -> void:
+		var center := Vector3(0, 3.45, -(radius + 3.2))
+		var arch := TorusMesh.new()
+		arch.inner_radius = 3.65
+		arch.outer_radius = 4.52
+		arch.rings = 64
+		arch.ring_segments = 8
+		var gate := MeshInstance3D.new()
+		gate.name = "MoonGate"
+		gate.mesh = arch
+		gate.material_override = stone
+		gate.position = center
+		gate.rotation.x = PI * 0.5
+		add_child(gate)
+		for side in [-1, 1]:
+			var base := Vector3(3.08 * side, 0, center.z)
+			_put(stone, base, Basis.IDENTITY, Vector3(1.35, 1.25, 1.05))
+			_put(stone, base + Vector3.UP * 0.79, Basis.IDENTITY, Vector3(1.22, 0.36, 0.92), 0.78)
+
+	func _build_reeds(radius: float, mat: StandardMaterial3D) -> void:
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		for i in range(15):
+			var axis := Basis(Vector3.UP, i * 2.4)
+			var root := axis.x * _rng.randf_range(0.04, 0.36)
+			var tip := root + axis.x * _rng.randf_range(0.1, 0.48) + Vector3.UP * _rng.randf_range(0.32, 0.91)
+			var edge := axis.z * 0.055
+			for point in [root - edge, tip, root + edge, root + edge, tip, root - edge]:
+				st.add_vertex(point)
+		st.generate_normals()
+		_reeds = MultiMesh.new()
+		_reeds.transform_format = MultiMesh.TRANSFORM_3D
+		_reeds.mesh = st.commit()
+		_reeds.instance_count = 108
+		for i in range(_reeds.instance_count):
+			var out := Vector3.RIGHT.rotated(Vector3.UP, TAU * i / 108.0)
+			var pos := out * (radius + _rng.randf_range(0.1, 1.25))
+			var axes := Basis(Vector3.UP, _rng.randf_range(0, TAU)).scaled(Vector3.ONE * _rng.randf_range(0.64, 1.24))
+			_roots.append(Transform3D(axes, pos))
+		var grass := MultiMeshInstance3D.new()
+		grass.multimesh = _reeds
+		grass.material_override = mat
+		grass.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(grass)
+		_process(0.0)
+
+	func _process(delta: float) -> void:
+		_wind_time += delta
+		for i in range(_roots.size()):
+			var pose := _roots[i]
+			pose.basis = pose.basis.rotated(Vector3.FORWARD, 0.13 * sin(_wind_time * 1.48 + pose.origin.x * 0.72))
+			_reeds.set_instance_transform(i, pose)
 
 	func _put(mat: StandardMaterial3D, pos: Vector3, axes: Basis, size: Vector3, taper: float = 1.0) -> void:
 		var key := [mat, taper]
@@ -370,6 +455,10 @@ class BambooDecor extends Node3D:
 
 class FrostDecor extends Node3D:
 	var swords: Array[MeshInstance3D] = []
+	var rings: Array[MeshInstance3D] = []
+	var rune_mat := StandardMaterial3D.new()
+	var _crystals: MultiMesh
+	var _seeds: Array[Vector3] = []
 	var ice := StandardMaterial3D.new()
 	var sword_mat: StandardMaterial3D
 	var snow := StandardMaterial3D.new()
@@ -386,6 +475,14 @@ class FrostDecor extends Node3D:
 		sword_mat.emission = Color(0.18, 0.84, 1.0)
 		sword_mat.emission_energy_multiplier = 0.45
 		var blade := _sword_mesh()
+		var glyphs := _rune_mesh()
+		rune_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		rune_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		rune_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		rune_mat.albedo_color = Color(0.58, 0.89, 0.97, 0.66)
+		rune_mat.emission_enabled = true
+		rune_mat.emission = Color(0.27, 0.67, 0.82)
+		rune_mat.emission_energy_multiplier = 0.38
 		for i in range(8):
 			var angle := TAU * (i + 0.5) / 8.0
 			var sword := _instance(blade, "Sword%d" % i)
@@ -394,6 +491,11 @@ class FrostDecor extends Node3D:
 			sword.rotation.y = angle
 			sword.scale = Vector3.ONE * (1.0 + 0.18 * (i % 2))
 			swords.append(sword)
+			var ring := _instance(glyphs, "RuneRing%d" % i)
+			ring.material_override = rune_mat
+			ring.scale = sword.scale
+			rings.append(ring)
+		_build_crystals(radius)
 		_build_cliffs(radius)
 		_build_snow(radius)
 		_process(0.0)
@@ -445,6 +547,50 @@ class FrostDecor extends Node3D:
 					st.add_vertex(top + b * upper)
 		st.generate_normals()
 		return st.commit()
+
+	func _stroke(st: SurfaceTool, a: Vector3, b: Vector3, width: float) -> void:
+		var edge := (b - a).cross(Vector3.UP).normalized() * width * 0.5
+		for point in [a - edge, a + edge, b + edge, b + edge, b - edge, a - edge]:
+			st.add_vertex(point)
+
+	func _rune_mesh() -> ArrayMesh:
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		for i in range(96):
+			var a := Vector3.RIGHT.rotated(Vector3.UP, TAU * i / 96.0)
+			var b := Vector3.RIGHT.rotated(Vector3.UP, TAU * (i + 1) / 96.0)
+			_stroke(st, a * 2.16, b * 2.16, 0.055)
+			if i % 8 < 6:
+				_stroke(st, a * 1.52, b * 1.52, 0.04)
+			if i % 8 == 0:
+				var mid := a * 1.84
+				var wing := a.cross(Vector3.UP) * 0.14
+				for side in [mid + wing, mid - wing]:
+					_stroke(st, a * 1.61, side, 0.055)
+					_stroke(st, side, a * 2.07, 0.055)
+			elif i % 2 == 0:
+				_stroke(st, a * 1.83, a * 2.01, 0.045)
+		return st.commit()
+
+	func _build_crystals(radius: float) -> void:
+		var gem := SphereMesh.new()
+		gem.radial_segments = 4
+		gem.rings = 1
+		gem.radius = 0.072
+		gem.height = 0.31
+		_crystals = MultiMesh.new()
+		_crystals.transform_format = MultiMesh.TRANSFORM_3D
+		_crystals.mesh = gem
+		_crystals.instance_count = 48
+		for i in range(_crystals.instance_count):
+			var out := Vector3.RIGHT.rotated(Vector3.UP, i * 2.4)
+			_seeds.append(out * (radius - 1.0) * sqrt((i + 0.5) / _crystals.instance_count))
+		var gems := MultiMeshInstance3D.new()
+		gems.name = "DriftingDiamonds"
+		gems.multimesh = _crystals
+		gems.material_override = rune_mat
+		gems.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(gems)
 
 	func _build_cliffs(radius: float) -> void:
 		var st := SurfaceTool.new()
@@ -517,6 +663,14 @@ class FrostDecor extends Node3D:
 			var phase := elapsed * 0.56 + i * 2.4
 			swords[i].position.y = 3.8 + 0.48 * sin(phase)
 			swords[i].rotation.z = 0.055 * cos(phase * 0.83)
+			rings[i].position = swords[i].position - Vector3.UP * 0.62
+			rings[i].rotation.y = i * 0.37 + elapsed * (0.24 if i % 2 else -0.24)
+		for i in range(_seeds.size()):
+			var drift := elapsed * 0.42 + i * 1.73
+			var pos := _seeds[i] + Vector3(0.68 * cos(drift), 0.76 + 0.46 * sin(drift * 1.7), 0.48 * sin(drift))
+			var pulse := 0.54 + 0.46 * sin(elapsed * 2.2 + i * 3.83)
+			var axes := Basis(Vector3.UP, drift * 2.0).scaled(Vector3.ONE * pulse)
+			_crystals.set_instance_transform(i, Transform3D(axes, pos))
 
 
 func _ensure_cyber_skyline() -> void:
@@ -716,6 +870,7 @@ func build_stage(stage_id: String) -> void:
 		_frost_decor = FrostDecor.new()
 		_frost_decor.name = "FrostDecor"
 		_frost_decor.setup(arena_radius)
+		_register_dim_mat(_frost_decor.rune_mat)
 		stage_root.add_child(_frost_decor)
 
 	# 1) 可攀爬高台 / 浮空仙岛 / 机房天台
@@ -749,7 +904,12 @@ func build_stage(stage_id: String) -> void:
 		cmat.albedo_color = Color(accent.r, accent.g, accent.b, 0.50)
 		cap.mesh = cm; cap.material_override = cmat
 		cap.position.y = sz.y * 0.5 + (-0.06 if th == "frost" else 0.01)
-		if th == "bamboo":
+		if th == "frost":
+			cmat.albedo_color = Color(0.38, 0.82, 0.96, 0.62)
+			cmat.emission_enabled = true
+			cmat.emission = Color(0.24, 0.74, 0.92)
+			cmat.emission_energy_multiplier = 0.26
+		elif th == "bamboo":
 			cmat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
 			cmat.albedo_color = Color(0.29, 0.43, 0.17, 0.88)
 			cm.size.y = 0.26

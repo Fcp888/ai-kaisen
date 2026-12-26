@@ -38,6 +38,7 @@ func _run() -> void:
 	_settings(arena)
 	_keys(arena.hud.keybind_panel)
 	_props()
+	await _match_features(arena.hud)
 	await _hud(arena.hud)
 	AudioManager.stop_bgm(0.0)
 	arena.queue_free()
@@ -46,6 +47,50 @@ func _run() -> void:
 	print("UI checks=", checks, " failures=", failures)
 	print("UI_SYSTEMS_QA=PASS" if failures == 0 else "UI_SYSTEMS_QA=FAIL")
 	get_tree().quit(0 if failures == 0 else 1)
+
+func _match_features(hud: HUD) -> void:
+	GameState.set_best_of(3)
+	check(GameState.match_rounds_to_win == 2, "Bo3 target")
+	GameState.round_wins_p1 = 1
+	GameState.round_wins_p2 = 1
+	GameState.current_round_num = 3
+	GameState.reset_round_scores()
+	check(GameState.round_wins_p1 == 0 and GameState.round_wins_p2 == 0, "clear both scores")
+	check(GameState.current_round_num == 1 and GameState.match_rounds_to_win == 2, "restart Bo3")
+	GameState.set_best_of(1)
+	check(GameState.match_rounds_to_win == 1, "Bo1 target")
+
+	var summary := PlayerHabitTracker.get_summary_text().strip_edges()
+	check(not summary.is_empty() and not summary.contains("\ufffd"), "mirror summary encoding")
+	check(summary.contains("尚未采集习惯") or summary.begins_with("已学习"), "Chinese mirror summary")
+
+	var ai := FighterAI.new()
+	ai.pause_timer = 1.0
+	ai.combo_left = 2
+	ai.reset_timers()
+	check(is_zero_approx(ai.pause_timer) and ai.combo_left == 0 and ai.strafe_timer > 0.0, "AI round reset")
+	ai.free()
+
+	# Pips are drawn on the timer, with no separate visibility flag.
+	hud.set_round_score(1, 0, 2)
+	check(hud.timer_label.is_visible_in_tree() and hud.timer_label.draw.is_connected(hud._draw_round_pips), "pip drawing enabled")
+	check(hud._goal == 2 and hud.all_fighters.size() <= 2 and hud._wins == Vector2i(1, 0), "Bo3 pips visible")
+	hud.set_round_score(0, 0, 1)
+	check(hud._goal == 1 and hud._wins == Vector2i.ZERO, "Bo1 pips hidden")
+
+	hud.set_training_visible(true)
+	check(hud._lab.is_visible_in_tree(), "training visible")
+	hud.update_training_stats(340.5, 180.0, 420.0)
+	check(hud._lab_values.map(func(label): return label.text) == ["340.5", "180", "420"], "training stats")
+	hud.set_training_visible(false)
+	check(not hud._lab.is_visible_in_tree(), "training hidden")
+
+	hud.set_cinematic_ko(true)
+	await hud._ko_fade.finished
+	check(not hud._combat.visible and is_zero_approx(hud._combat.modulate.a), "KO fade out")
+	hud.set_cinematic_ko(false)
+	await hud._ko_fade.finished
+	check(hud._combat.is_visible_in_tree() and is_equal_approx(hud._combat.modulate.a, 1.0), "KO fade in")
 
 func _audio() -> void:
 	AudioManager.set_sfx_muted(true)

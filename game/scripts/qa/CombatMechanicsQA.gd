@@ -1,0 +1,172 @@
+extends Node
+
+const STEP := 1.0 / 60.0
+var checks := 0
+var failures := 0
+var arena: ArenaMain
+var player: FighterController
+var dummy: FighterController
+
+func _ready() -> void:
+	get_tree().create_timer(60.0, true, false, true).timeout.connect(_timeout)
+	_run.call_deferred()
+
+func _timeout() -> void:
+	_check(false, "suite timed out")
+	get_tree().quit(1)
+
+func _check(ok: bool, label: String) -> void:
+	checks += 1
+	if not ok:
+		failures += 1
+		printerr("[CombatMechanicsQA] FAIL ", label)
+
+func _run() -> void:
+	_scores()
+	NetworkManager.close_connection()
+	GameState.mode = GameState.GameMode.TRAINING
+	GameState.match_format = GameState.MatchFormat.DUEL_1V1
+	GameState.selected_stage_id = "star_temple"
+	GameState.local_char_id = "whale"
+	GameState.remote_char_id = "chatgpt"
+	GameState.training_infinite_mp = false
+	GameState.training_zero_cd = false
+	GameState.training_dummy_mode = 0
+	GameState.ai_difficulty = 1
+	arena = preload("res://scenes/Arena.tscn").instantiate() as ArenaMain
+	add_child(arena)
+	await get_tree().process_frame
+	await get_tree().physics_frame
+	await get_tree().process_frame
+	arena.match_state = "fighting"
+	arena.intro_timer = 0.0
+	player = arena.p1
+	dummy = arena.p2
+	_check(arena.arena_builder != null and arena.arena_builder.current_stage_id == "star_temple", "stage")
+	_check(player != null and dummy != null, "spawn both fighters")
+	if player != null and dummy != null:
+		_perfect_dodge(20.0, 15.0)
+		_perfect_dodge(player.max_mp - 3.0, player.max_ult - 2.0)
+		_round_reset()
+		await _training()
+		_dummy_modes(arena.p2_ai)
+		_clash("orb", "orb", true, true)
+		_clash("giant_whale", "orb", false, true)
+		_clash("giant_whale", "giant_whale", false, false)
+		_clash("orb", "orb", false, false, true)
+	arena.queue_free()
+	await get_tree().process_frame
+	AudioManager.stop_all_audio()
+	# Allow the headless audio mixer to release stopped WAV playbacks.
+	await get_tree().create_timer(0.5, true, false, true).timeout
+	print("COMBAT_MECHANICS_QA=%s (checks=%d failures=%d)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
+	get_tree().quit(0 if failures == 0 else 1)
+
+func _scores() -> void:
+	GameState.set_best_of(3)
+	_check(GameState.match_rounds_to_win == 2, "Bo3")
+	GameState.set_best_of(1)
+	_check(GameState.match_rounds_to_win == 1, "Bo1")
+	GameState.round_wins_p1 = 1
+	GameState.round_wins_p2 = 1
+	GameState.current_round_num = 3
+	GameState.reset_round_scores()
+	_check(GameState.round_wins_p1 == 0 and GameState.round_wins_p2 == 0, "clear wins")
+	_check(GameState.current_round_num == 1, "restart at round one")
+
+func _perfect_dodge(mp: float, ult: float) -> void:
+	player.reset_for_new_round(player.global_position, dummy.global_position)
+	_check(player.try_dodge(Vector3.RIGHT) and player.invuln_timer > 0.0, "enter dodge")
+	player.mp = mp
+	player.ult = ult
+	var hp := player.hp
+	player.take_hit(30.0, Vector3.LEFT, false, dummy)
+	_check(player.hp == hp, "dodge damage")
+	_check(player.mp == minf(mp + 18.0, player.max_mp), "dodge MP from %s" % mp)
+	_check(player.ult == minf(ult + 10.0, player.max_ult), "dodge ult from %s" % ult)
+	var reward := Vector2(player.mp, player.ult)
+	player.take_hit(30.0, Vector3.LEFT, false, dummy)
+	_check(player.hp == hp and Vector2(player.mp, player.ult) == reward, "no double reward")
+
+func _round_reset() -> void:
+	var spawn := player.global_position
+	player.global_position += Vector3(2, 1, 0)
+	player.velocity = Vector3.RIGHT
+	player.hp = 1.0
+	player.mp = 0.0
+	player.silence_timer = 3.0
+	for slot in player.cooldowns:
+		player.cooldowns[slot] = 5.0
+	player.total_damage_dealt = 123.5
+	player.max_combo_reached = 7
+	player.reset_for_new_round(spawn, dummy.global_position)
+	_check(player.hp == player.max_hp and player.mp == player.max_mp, "restore HP/MP")
+	_check(player.ult == 0.0 and player.silence_timer == 0.0, "clear ult and silence")
+	_check(player.state_name == "idle" and player.invuln_timer == 0.0, "clear dodge")
+	_check(player.global_position.is_equal_approx(spawn) and player.velocity.is_zero_approx(), "respawn")
+	_check(player.total_damage_dealt == 123.5 and player.max_combo_reached == 7, "preserve totals")
+	for slot in ["Q", "E", "R", "F"]:
+		_check(player.cooldowns.get(slot) == 0.0, "reset " + slot)
+
+func _training() -> void:
+	for flags in range(4):
+		GameState.training_infinite_mp = (flags & 1) != 0
+		GameState.training_zero_cd = (flags & 2) != 0
+		player.mp = 0.0
+		player.ult = 0.0
+		for slot in player.cooldowns:
+			player.cooldowns[slot] = 5.0
+		for frame in range(3):
+			await get_tree().physics_frame
+		_check((player.mp == player.max_mp) == GameState.training_infinite_mp, "MP flags=%d" % flags)
+		_check((player.ult == player.max_ult) == GameState.training_infinite_mp, "ult flags=%d" % flags)
+		for slot in player.cooldowns:
+			_check((player.cooldowns[slot] == 0.0) == GameState.training_zero_cd, "%s flags=%d" % [slot, flags])
+	GameState.training_infinite_mp = false
+	GameState.training_zero_cd = false
+
+func _dummy_modes(ai: FighterAI) -> void:
+	_check(ai != null and ai.fighter == dummy, "training AI")
+	if ai == null:
+		return
+	# Step synchronously so both defensive modes see the same melee windup.
+	player.reset_for_new_round(Vector3.LEFT, Vector3.RIGHT)
+	dummy.reset_for_new_round(Vector3.RIGHT, Vector3.LEFT)
+	_check(player.try_attack(), "melee threat")
+	GameState.training_dummy_mode = 0
+	ai.reset_timers()
+	for frame in range(60):
+		ai._physics_process(STEP)
+		if dummy.state_name != "idle":
+			break
+	_check(ai._round_running and dummy.state_name == "idle", "standing dummy")
+	GameState.training_dummy_mode = 1
+	ai._physics_process(STEP)
+	_check(dummy.state_name == "dodge" and dummy.invuln_timer > 0.0, "auto dodge")
+	player.reset_for_new_round(Vector3.LEFT * 5, Vector3.RIGHT)
+	dummy.reset_for_new_round(Vector3.RIGHT * 5, Vector3.LEFT)
+	GameState.training_dummy_mode = 2
+	ai._physics_process(STEP)
+	var before := ai.think_timer
+	ai._physics_process(STEP)
+	_check(ai._round_running and ai.think_timer < before, "sparring decision timer")
+	_check(Vector2(dummy.velocity.x, dummy.velocity.z).length() > 0.0, "sparring movement")
+	ai.reset_timers()
+	_check(not ai._round_running and ai.scan_timer == 0.0, "reset AI timers")
+
+func _bolt(kind: String, fighter: FighterController) -> Projectile:
+	var bolt := Projectile.new()
+	arena.add_child(bolt)
+	bolt.setup({"type": kind, "owner": fighter, "arena": arena, "speed": 0.0})
+	bolt.global_position = Vector3.UP * 8
+	return bolt
+
+func _clash(first: String, second: String, lose_first: bool, lose_second: bool, same_owner := false) -> void:
+	var a := _bolt(first, player)
+	var b := _bolt(second, player if same_owner else dummy)
+	a._process(STEP)
+	var label := "%s vs %s same_owner=%s" % [first, second, same_owner]
+	_check(a.is_queued_for_deletion() == lose_first, label + " first")
+	_check(b.is_queued_for_deletion() == lose_second, label + " second")
+	a.free()
+	b.free()

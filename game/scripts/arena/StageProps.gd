@@ -2,6 +2,12 @@ extends RefCounted
 class_name StageProps
 ## 场地交互物件库：上升风柱弹跳台、可破坏能量掩体/爆炸散热核心、掉落能量光球与发光攀岩墙标记
 
+static func reset_all_props(root: Node = null) -> void:
+	var tree := Engine.get_main_loop() as SceneTree
+	for prop in tree.get_nodes_in_group("destructible"):
+		if prop is DestructibleProp and (root == null or root.is_ancestor_of(prop)):
+			prop.reset_prop()
+
 static func _part(parent: Node3D, mesh: Mesh, mat: StandardMaterial3D, pos: Vector3) -> MeshInstance3D:
 	var part := MeshInstance3D.new()
 	part.mesh = mesh
@@ -327,6 +333,9 @@ class DestructibleProp extends StaticBody3D:
 	var _pulse := 0.0
 	var _frost := false
 	var _bamboo := false
+	var _base_color: Color
+	var _accent_color: Color
+	var _drop: EnergyPickup
 
 	func setup(pos: Vector3, radius: float, height: float, init_hp: float, kind: String, drop: String) -> void:
 		position = pos
@@ -359,6 +368,25 @@ class DestructibleProp extends StaticBody3D:
 			_bamboo = kind == "bamboo" or (kind == "crystal_pillar" and arena != null and arena.get("current_stage_id") == "bamboo_valley")
 			_build_crystal(radius, height)
 		_update_glow()
+		_base_color = _mat.albedo_color
+		_accent_color = _accent.albedo_color
+
+	func reset_prop() -> void:
+		if is_instance_valid(_drop):
+			_drop.queue_free()
+			_drop = null
+		hp = max_hp
+		is_broken = false
+		_shake = 0.0
+		_pulse = 0.0
+		position = _base_pos
+		_visual.rotation = Vector3.ZERO
+		_visual.show()
+		_mat.albedo_color = _base_color
+		_accent.albedo_color = _accent_color
+		_update_glow()
+		_col_shape.set_deferred("disabled", false)
+		set_process(true)
 
 	func _build_crystal(radius: float, height: float) -> void:
 		var stone := StageProps._material(Color(0.09, 0.12, 0.18), 0.18, 0.72)
@@ -484,13 +512,14 @@ class DestructibleProp extends StaticBody3D:
 			var parent := get_parent()
 			if parent != null:
 				var orb := EnergyPickup.new()
+				_drop = orb
 				parent.add_child(orb)
 				orb.setup(position + Vector3.UP, drop_kind)
 				orb.set_domain_dim(_domain_dim)
 				if _frost or _bamboo:
 					_scatter_crystal(parent)
+			set_process(false)
 			prop_broken.emit(self, global_position, prop_kind, drop_kind)
-			queue_free()
 			return true
 		return false
 

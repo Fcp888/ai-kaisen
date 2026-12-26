@@ -429,7 +429,7 @@ def check_code_hygiene() -> int:
 
 def check_stage_and_ai() -> int:
     print("=" * 76)
-    print("[6/6] v0.9.3 五张舞台、六首 BGM、镜影 AI 与 UI 回归场景")
+    print("[6/6] v0.9.4 五张舞台、六首 BGM、镜影 AI 与 UI 回归场景")
     print("=" * 76)
     errors = 0
     scripts = GAME_DIR / "scripts"
@@ -441,6 +441,7 @@ def check_stage_and_ai() -> int:
             (r'"bamboo_valley"\s*:\s*return\s+_bamboo_valley\(\)', "青竹林谷舞台配置分派"),
         ),
         "autoload/GameState.gd": (
+            (r'(?m)^func\s+set_best_of\s*\(', "set_best_of"),
             (r'"frost_citadel"\s*:\s*\{[^}]*"id"\s*:\s*"frost_citadel"', "舞台注册"),
             (r'"bamboo_valley"\s*:\s*\{[^}]*"id"\s*:\s*"bamboo_valley"', "青竹林谷舞台注册"),
             (r'\bget_stage_order\(\)[^\n]*\s+return\s*\[[^\]]*"frost_citadel"', "选场顺序"),
@@ -452,7 +453,13 @@ def check_stage_and_ai() -> int:
             (r'\bu_stage_mode\s*==\s*3\b', "着色器 u_stage_mode == 3"),
             (r'\bu_stage_mode\s*==\s*4\b', "着色器 u_stage_mode == 4"),
         ),
-        "ai/PlayerHabitTracker.gd": (),
+        "ai/PlayerHabitTracker.gd": (
+            (r'(?m)^static\s+func\s+get_summary_text\s*\(', "get_summary_text"),
+        ),
+        "ui/HUD.gd": (
+            (r'(?m)^func\s+set_round_score\s*\(', "set_round_score"),
+            (r'(?m)^func\s+set_training_visible\s*\(', "set_training_visible"),
+        ),
         "ai/FighterAI.gd": (
             (r'\b(?:preload|load)\(\s*"res://scripts/ai/PlayerHabitTracker\.gd"\s*\)', "镜影统计引用"),
         ),

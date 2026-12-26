@@ -83,6 +83,8 @@ var reset_habits: Button
 var roster_diff_hint: Label = null
 var roster_stage_btns: Dictionary = {}
 var roster_fmt_btns: Dictionary = {}
+var roster_bo_row: HBoxContainer
+var roster_bo_btns: Dictionary = {}
 var roster_stage_desc_label: Label = null
 var lan_stage_btns: Dictionary = {}
 var lan_fmt_btns: Dictionary = {}
@@ -626,8 +628,8 @@ func _build_guide(root: Control) -> void:
 	_guide_label(body, "4 人局域网    ·    三步开战", 18, cyan)
 	_guide_label(body, "1    连接同一 WiFi，进入「局域网联机」。房主点「创建房间」。\n2    房主选 2v2 或 4 人混战。其他玩家在列表中点房间加入。\n3    各自选好角色，房主点「开始联机对战」。空位由 AI 补齐。", 15, ink)
 	body.add_child(HSeparator.new())
-	_guide_label(body, "战斗小技巧", 18, cyan)
-	_guide_label(body, "蹬墙跳　　　 攀墙时按空格反跳，离墙后还能再跳一次。\n散热核爆炸　 把对手引到核心旁，拉开距离再打破核心，小心误伤队友。\n双领域对顶　 对手开领域后跟着展开领域，抢在 5 秒内打出伤害，推进分界线。", 15, ink)
+	_guide_label(body, "对战与训练", 18, cyan)
+	_guide_label(body, "三局两胜 Bo3　先赢两局获胜。\n训练场　　　 实时 DPS / 零 CD / 木桩 3 模式\n极限闪避 (+18 MP / +10 能量)　看准命中前一刻按 Shift。\n弹道对拼　　 迎着来弹发射，让双方弹道相撞。\n蹬墙跳　　　 攀墙时按空格反跳，离墙后还能再跳一次。\n散热核爆炸　 把对手引到核心旁，拉开距离再打破核心，小心误伤队友。\n双领域对顶　 对手开领域后跟着展开领域，抢在 5 秒内打出伤害，推进分界线。", 15, ink)
 
 
 func _refresh_bgm_button() -> void:
@@ -739,7 +741,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.9.3"
+	sub.text = "AI 咒术回战 · v0.9.4"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -1034,8 +1036,11 @@ func _build_page_roster(root: Control) -> void:
 	reset_habits.add_theme_font_size_override("font_size", 11)
 	reset_habits.visible = GameState.ai_difficulty == 6
 	reset_habits.pressed.connect(func():
-		var err := preload("res://scripts/ai/PlayerHabitTracker.gd").reset_profile()
-		roster_diff_hint.text = "已清空本机学习档案" if err == OK else "清空失败 " + error_string(err)
+		var err := PlayerHabitTracker.reset_profile()
+		if err == OK:
+			_refresh_diff_btns()
+		else:
+			roster_diff_hint.text = "清空失败 " + error_string(err)
 	)
 	roster_diff_row.add_child(reset_habits)
 	vb.add_child(roster_diff_row)
@@ -1073,7 +1078,7 @@ func _build_page_roster(root: Control) -> void:
 	var fmt_row := HBoxContainer.new()
 	fmt_row.add_theme_constant_override("separation", 6)
 	var fm_lbl := Label.new()
-	fm_lbl.text = "赛制："
+	fm_lbl.text = "模式："
 	fm_lbl.add_theme_font_size_override("font_size", 13)
 	fm_lbl.add_theme_color_override("font_color", Color(0.85, 0.90, 0.96))
 	fmt_row.add_child(fm_lbl)
@@ -1093,6 +1098,24 @@ func _build_page_roster(root: Control) -> void:
 		)
 		fmt_row.add_child(fb)
 		roster_fmt_btns[fid] = fb
+	roster_bo_row = HBoxContainer.new()
+	roster_bo_row.add_theme_constant_override("separation", 4)
+	var bo_label := fm_lbl.duplicate() as Label
+	bo_label.text = "赛制："
+	roster_bo_row.add_child(bo_label)
+	for bo in [1, 3]:
+		var option := Button.new()
+		option.text = "一局决胜" if bo == 1 else "三局两胜"
+		option.custom_minimum_size = Vector2(0, 32)
+		option.add_theme_font_size_override("font_size", 12)
+		option.pressed.connect(func():
+			AudioManager.play("ui_click", -2.0)
+			GameState.set_best_of(bo)
+			_refresh_stage_fmt_btns()
+		)
+		roster_bo_row.add_child(option)
+		roster_bo_btns[bo] = option
+	fmt_row.add_child(roster_bo_row)
 	vb.add_child(fmt_row)
 
 	roster_stage_desc_label = Label.new()
@@ -1117,6 +1140,9 @@ func _build_page_roster(root: Control) -> void:
 	roster_mode_cta.pressed.connect(func():
 		AudioManager.play("ui_click")
 		GameState.mode = roster_mode
+		if roster_mode == GameState.GameMode.TRAINING or GameState.match_format == GameState.MatchFormat.FFA_4P:
+			GameState.set_best_of(1)
+		GameState.reset_round_scores()
 		get_tree().change_scene_to_file("res://scenes/Arena.tscn")
 	)
 	act_row.add_child(roster_mode_cta)
@@ -1614,7 +1640,12 @@ func _refresh_home_badge() -> void:
 	if home_cur_portrait:
 		home_cur_portrait.texture = _load_portrait(GameState.local_char_id)
 
+func _refresh_bo_visibility() -> void:
+	if roster_bo_row:
+		roster_bo_row.visible = roster_mode != GameState.GameMode.TRAINING and GameState.match_format != GameState.MatchFormat.FFA_4P
+
 func _refresh_roster_mode_ui() -> void:
+	_refresh_bo_visibility()
 	var is_tr := roster_mode == GameState.GameMode.TRAINING
 	if roster_diff_row:
 		roster_diff_row.visible = not is_tr
@@ -1678,7 +1709,7 @@ func _refresh_diff_btns() -> void:
 			btn.add_theme_color_override("font_color", unsel_col)
 	if roster_diff_hint != null:
 		var cur: int = clampi(GameState.ai_difficulty, 0, ROSTER_DIFF_DESCS.size() - 1)
-		roster_diff_hint.text = ROSTER_DIFF_DESCS[cur]
+		roster_diff_hint.text = PlayerHabitTracker.get_summary_text() if cur == 6 else ROSTER_DIFF_DESCS[cur]
 		if cur == 5:
 			roster_diff_hint.add_theme_color_override("font_color", Color(1.0, 0.74, 0.48, 0.96))
 		elif cur == 6:
@@ -1762,10 +1793,13 @@ func _refresh_stage_fmt_btns() -> void:
 			else:
 				_style_button(btn, Color(0.07, 0.09, 0.18, 0.86), Color(0.13, 0.17, 0.28, 0.95), Color(0.32, 0.40, 0.56, 0.48), acc, 6)
 				btn.add_theme_color_override("font_color", Color(0.84, 0.90, 0.96))
-	for dic2 in [roster_fmt_btns, lan_fmt_btns]:
+	_refresh_bo_visibility()
+	var selected_bo := 3 if GameState.match_rounds_to_win == 2 else 1
+	for group in [[roster_fmt_btns, GameState.match_format], [lan_fmt_btns, GameState.match_format], [roster_bo_btns, selected_bo]]:
+		var dic2: Dictionary = group[0]
 		for fid in dic2.keys():
 			var btn2: Button = dic2[fid]
-			var sel2: bool = (int(fid) == int(GameState.match_format))
+			var sel2: bool = (int(fid) == int(group[1]))
 			if sel2:
 				_style_button(btn2, Color(0.95, 0.78, 0.32, 0.92), Color(1.0, 0.86, 0.44, 1.0), Color(1.0, 0.92, 0.62, 0.95), Color(1.0, 0.96, 0.78, 1.0), 6)
 				btn2.add_theme_color_override("font_color", Color(0.08, 0.06, 0.02))

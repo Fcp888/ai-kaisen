@@ -56,6 +56,24 @@ static func load_profile() -> Dictionary:
 		data.domain_count = 0
 	return data
 
+static func get_summary_text() -> String:
+	var data := load_profile()
+	if data.matches_learned == 0:
+		return "镜影档案：尚未采集习惯（任意单机对战即可自动学习）"
+	var dodges := [data.dodge_left_count, data.dodge_right_count, data.dodge_back_count]
+	var peak: int = dodges.max()
+	var dodge := "闪避暂无记录"
+	if peak > 0:
+		dodge = "闪避偏" + ["左", "右", "后"][dodges.find(peak)] if dodges.count(peak) == 1 else "闪避无明显偏向"
+	var combos: Array = data.combo_len_hist
+	var combo := "连击暂无记录"
+	if combos.max() > 0:
+		combo = "惯用%d连" % (combos.find(combos.max()) + 1)
+	var domain := "领域线暂无记录"
+	if data.domain_count > 0:
+		domain = "领域线 %.0f%%" % (data.domain_hp_sum / data.domain_count)
+	return "已学习 %d 局 · %s · %s · %s" % [data.matches_learned, dodge, combo, domain]
+
 static func reset_profile() -> Error:
 	for path in [TEMP, PATH]:
 		if FileAccess.file_exists(path):

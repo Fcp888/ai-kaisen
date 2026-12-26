@@ -34,6 +34,7 @@ var _floor_mat: ShaderMaterial
 var _mote_mat: ShaderMaterial
 var _curtain: MeshInstance3D
 var _canopy: Node3D
+var _expiry_ring: MeshInstance3D
 
 # 共享接缝函数，地面、天盘、经线和幕墙不会错位。
 const COMMON := """
@@ -100,6 +101,7 @@ float node(vec2 p, float size, float aa) {
 """
 
 const GROUND := """
+uniform float u_expiry;
 uniform int u_mode_a;
 uniform int u_mode_b;
 uniform vec4 u_ink_a : source_color;
@@ -286,6 +288,10 @@ void fragment() {
 		dial *= mix(sweep,1.0,smoothstep(0.96,1.0,u_expand));
 		lines.x = max(lines.x,max(dial,trace));
 		lines.y = max(lines.y,scale_marks);
+		if (u_expiry > 0.0) {
+			float rim = stroke(r-24.46,0.14,aa);
+			lines.y = max(lines.y,rim*u_expiry);
+		}
 		float seam = 0.0;
 		vec3 color = mix(ink,primary,lines.x);
 		color = mix(color,secondary,lines.y);
@@ -532,6 +538,17 @@ func _build_cage() -> void:
 	arc.inner_radius = NODE_RADIUS - 0.03
 	arc.rings = 128
 	arc.ring_segments = 6
+	# 复用穹顶经线的圆环，在阵柱间水平点亮。
+	_expiry_ring = MeshInstance3D.new()
+	_expiry_ring.name = "ExpiryRing"
+	_expiry_ring.mesh = arc
+	_expiry_ring.position.y = 1.6
+	_expiry_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var rim := StandardMaterial3D.new()
+	rim.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	rim.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_expiry_ring.material_override = rim
+	_canopy.add_child(_expiry_ring)
 	# 一次批绘阵柱，一次批绘经线。整圆立起后裁掉地下半圈。
 	for pillar in [true, false]:
 		var batch := MultiMesh.new()
@@ -673,6 +690,13 @@ func cancel_all() -> void:
 func _update_visuals() -> void:
 	var split_x := lerpf(-20.0, 20.0, clampf(clash_balance * 0.5 + 0.5, 0.0, 1.0))
 	_curtain.position.x = split_x
+	var pulse := 0.0
+	_expiry_ring.visible = not clash_active and duration_left > 0.0 and duration_left <= 1.2
+	if _expiry_ring.visible:
+		pulse = (0.55 + 0.25 * sin(_elapsed * 18.0)) * smoothstep(0.0, 0.12, 1.2 - duration_left)
+		var rim := _expiry_ring.material_override as StandardMaterial3D
+		rim.albedo_color = Color(0.96, 0.85, 0.58, pulse)
+	_floor_mat.set_shader_parameter("u_expiry", pulse)
 	for mat in _materials:
 		mat.set_shader_parameter("u_time", _elapsed)
 		mat.set_shader_parameter("u_expand", expand)

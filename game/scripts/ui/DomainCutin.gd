@@ -70,7 +70,7 @@ func _ready() -> void:
 	add_child(_banner_wrap)
 
 	_banner_bar = ColorRect.new()
-	_banner_bar.color = Color(0.02, 0.025, 0.06, 0.82)
+	_banner_bar.color = Color(0.012, 0.016, 0.04, 0.90)
 	_banner_bar.set_anchors_preset(Control.PRESET_TOP_WIDE)
 	_banner_bar.offset_top = -244
 	_banner_bar.offset_bottom = -110

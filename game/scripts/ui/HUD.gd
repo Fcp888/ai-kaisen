@@ -8,6 +8,19 @@ signal return_lobby_requested()
 signal rematch_pressed()
 signal menu_pressed()
 signal settings_requested()
+signal training_toggle_changed(option_key: String, value: Variant)
+signal training_reset_pos_requested()
+
+var _combat: Control
+var _ko_fade: Tween
+var _cinematic := false
+var _wins := Vector2i.ZERO
+var _goal := 1
+var _pop := Vector2.ZERO
+var _lab: PanelContainer
+var _lab_values: Array[Label] = []
+var _dummy_mode := 0
+const DUMMY_NAMES := ["站立", "闪避", "切磋"]
 
 var settings_btn: Button
 var _help_card: PanelContainer
@@ -629,8 +642,108 @@ func _make_domain_badge() -> PanelContainer:
 	badge.add_child(lb)
 	return badge
 
+func set_round_score(p1_w: int, p2_w: int, to_win: int) -> void:
+	var next := Vector2i(maxi(0, p1_w), maxi(0, p2_w))
+	for side in 2:
+		if next[side] != _wins[side] or _goal != to_win:
+			_pop[side] = 0.26 if next[side] > _wins[side] else 0.0
+	_goal = to_win
+	_wins = next
+	timer_label.queue_redraw()
+
+func _draw_round_pips() -> void:
+	if _goal <= 1 or all_fighters.size() > 2:
+		return
+	var center := timer_label.size * 0.5
+	var step := minf(14.0, (center.x - 45.0) / _goal)
+	for side in 2:
+		var accent := Color("#59eaff") if side == 0 else Color("#ff8478")
+		var pulse := 0.5 + 0.5 * sin(ui_time * 4.0) if _wins[side] == _goal - 1 else 0.0
+		for i in _goal:
+			var pos := center + Vector2((-1 if side == 0 else 1) * (45.0 + (i + 0.5) * step), 0)
+			var radius := step * 0.31
+			if i >= _wins[side]:
+				timer_label.draw_arc(pos, radius, 0, TAU, 24, Color(accent, 0.44 + pulse * 0.45), 1.4, true)
+				continue
+			if i == _wins[side] - 1:
+				radius *= 1.0 + 0.38 * sin(PI * _pop[side] / 0.26)
+			timer_label.draw_circle(pos, radius * (1.55 + pulse * 0.32), Color(accent, 0.18 + pulse * 0.18), true, -1, true)
+			timer_label.draw_circle(pos, radius, accent, true, -1, true)
+			timer_label.draw_circle(pos, radius * 0.72, Color("#ffdb78"), true, -1, true)
+
+func set_cinematic_ko(active: bool) -> void:
+	if _cinematic == active:
+		return
+	_cinematic = active
+	if _ko_fade:
+		_ko_fade.kill()
+	_combat.show()
+	_ko_fade = create_tween().set_ignore_time_scale(true)
+	_ko_fade.tween_property(_combat, "modulate:a", 0.0 if active else 1.0, 0.28).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+	if active:
+		_ko_fade.tween_callback(_combat.hide)
+
+func _build_training(root: Control) -> void:
+	_lab = PanelContainer.new()
+	_lab.position = Vector2(36, 132)
+	_lab.add_theme_stylebox_override("panel", _gold_frame(Color("#0c111edb"), 6))
+	root.add_child(_lab)
+	var rows := VBoxContainer.new()
+	_lab.add_child(rows)
+	var stats := HBoxContainer.new()
+	rows.add_child(stats)
+	for caption in ["DPS", "当前连伤", "最高连伤"]:
+		var column := VBoxContainer.new()
+		column.custom_minimum_size.x = 62
+		column.add_theme_constant_override("separation", 0)
+		stats.add_child(column)
+		var heading := Label.new()
+		heading.text = caption
+		heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		heading.add_theme_font_size_override("font_size", 13)
+		heading.add_theme_color_override("font_color", Color("#afe4ff"))
+		column.add_child(heading)
+		var value := Label.new()
+		value.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		value.add_theme_color_override("font_color", Color("#ffe2a3"))
+		column.add_child(value)
+		_lab_values.append(value)
+	var switches := HBoxContainer.new()
+	rows.add_child(switches)
+	for key in ["infinite_mp_ult", "zero_cd"]:
+		var button := _action_button("无限蓝/大招" if key == "infinite_mp_ult" else "零CD")
+		button.toggle_mode = true
+		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		button.toggled.connect(func(on: bool): training_toggle_changed.emit(key, on))
+		switches.add_child(button)
+	var actions := HBoxContainer.new()
+	rows.add_child(actions)
+	var dummy := _action_button("木桩: " + DUMMY_NAMES[0])
+	dummy.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	dummy.pressed.connect(func():
+		_dummy_mode = (_dummy_mode + 1) % DUMMY_NAMES.size()
+		dummy.text = "木桩: " + DUMMY_NAMES[_dummy_mode]
+		training_toggle_changed.emit("dummy_mode", _dummy_mode)
+	)
+	actions.add_child(dummy)
+	var reset := _action_button("重置站位 [F2]")
+	reset.pressed.connect(func(): training_reset_pos_requested.emit())
+	actions.add_child(reset)
+	update_training_stats(0, 0, 0)
+	set_training_visible(false)
+
+func set_training_visible(active: bool) -> void:
+	_lab.visible = active
+	combo_label.offset_top = -48 if active else -120
+
+func update_training_stats(dps: float, combo_dmg: float, max_combo_dmg: float) -> void:
+	_lab_values[0].text = "%.1f" % dps
+	_lab_values[1].text = str(roundi(combo_dmg))
+	_lab_values[2].text = str(roundi(max_combo_dmg))
+
 func _build_ui() -> void:
 	var root := Control.new()
+	_combat = root
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(root)
@@ -719,6 +832,7 @@ func _build_ui() -> void:
 	timer_label.add_theme_font_size_override("font_size", 28)
 	timer_label.add_theme_color_override("font_color", Color(1.0, 0.95, 0.80))
 	mid.add_child(timer_label)
+	timer_label.draw.connect(_draw_round_pips)
 	ping_label = Label.new()
 	ping_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	ping_label.add_theme_font_size_override("font_size", 12)
@@ -791,7 +905,7 @@ func _build_ui() -> void:
 	banner_label.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
 	banner_label.add_theme_constant_override("outline_size", 10)
 	banner_label.text = ""
-	root.add_child(banner_label)
+	add_child(banner_label)
 
 	# ── 左下角：低存在感精简操作提示条 + 正上方「锁敌徽章 / 键位设置」 ──
 	# 全部移出屏幕正底部中央，绝不遮挡角色脚底；与右下角扇形技能盘相隔甚远。
@@ -916,6 +1030,7 @@ func _build_ui() -> void:
 	_place_fan_disc(root, melee_disc, fan_base, 96.0)
 	melee_disc.sync_now()
 	melee_title_label = melee_disc.key_label
+	_build_training(root)
 	_build_cards(root)
 
 	# 胜负结算弹窗
@@ -933,7 +1048,7 @@ func _build_ui() -> void:
 	rp_st.set_border_width_all(3); rp_st.set_corner_radius_all(16)
 	result_panel.add_theme_stylebox_override("panel", rp_st)
 	result_panel.visible = false
-	root.add_child(result_panel)
+	add_child(result_panel)
 
 	var rv := VBoxContainer.new()
 	rv.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -1132,6 +1247,8 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 	_help_card.hide()
 	_tip_card.hide()
 	all_fighters = roster.duplicate()
+	timer_label.queue_redraw()
+	set_cinematic_ko(false)
 	extra_fighters.clear()
 	extra_bars.clear()
 	_plates.clear()
@@ -1375,6 +1492,10 @@ func _update_ghost_bar(fighter: FighterController, ghost: ProgressBar, ghost_val
 
 func _process(delta: float) -> void:
 	ui_time += delta
+	if _goal > 1 and all_fighters.size() <= 2:
+		if _pop != Vector2.ZERO or _wins.x == _goal - 1 or _wins.y == _goal - 1:
+			_pop = (_pop - Vector2.ONE * delta).max(Vector2.ZERO)
+			timer_label.queue_redraw()
 	_update_hover()
 	_update_edges(delta)
 	if p1 and is_instance_valid(p1):
@@ -1503,11 +1624,14 @@ func update_timer(sec: float) -> void:
 	timer_label.text = "%02d:%02d" % [m, s]
 
 func show_banner(txt: String, col: Color, dur: float) -> void:
+	if txt.strip_edges().to_upper().begins_with("ROUND "):
+		set_cinematic_ko(false)
 	banner_label.text = txt
 	banner_label.add_theme_color_override("font_color", col)
 	banner_timer = dur
 
 func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
+	set_cinematic_ko(false)
 	_help_card.hide()
 	_tip_card.hide()
 	_rematch.disabled = NetworkManager.is_lan_active()
@@ -1678,7 +1802,7 @@ func _build_cards(root: Control) -> void:
 	help_style.content_margin_bottom = 18
 	_help_card.add_theme_stylebox_override("panel", help_style)
 	_help_card.hide()
-	root.add_child(_help_card)
+	add_child(_help_card)
 	var guide := VBoxContainer.new()
 	guide.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	guide.custom_minimum_size.x = 660

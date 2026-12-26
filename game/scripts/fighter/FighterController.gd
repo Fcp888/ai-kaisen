@@ -40,6 +40,8 @@ var state_name: String = "idle"
 var state_timer: float = 0.0
 var anim_cur: String = ""
 var invuln_timer: float = 0.0
+var _dodge_invulnerable := false
+var _perfect_dodge_cd := 0.0
 var hitstun_timer: float = 0.0
 var silence_timer: float = 0.0
 var overload_timer: float = 0.0
@@ -254,6 +256,71 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	ult_changed.emit(ult, max_ult)
 	lock_changed.emit(lock_on)
 
+func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
+	is_dead = false
+	hp = max_hp
+	mp = max_mp
+	ult = 0.0
+	for slot in cooldowns:
+		cooldowns[slot] = 0.0
+	state_name = "idle"
+	state_timer = 0.0
+	invuln_timer = 0.0
+	_dodge_invulnerable = false
+	_perfect_dodge_cd = 0.0
+	dodge_elapsed = 0.0
+	dodge_dir = Vector3.ZERO
+	ghost_timer = 0.0
+	ghost_count = 0
+	hitstun_timer = 0.0
+	hitstun_duration = 0.0
+	hit_direction = Vector3.ZERO
+	silence_timer = 0.0
+	overload_timer = 0.0
+	status_popup_cooldown = 0.0
+	shield_timer = 0.0
+	deep_think_timer = 0.0
+	domain_buff_id = ""
+	domain_debuff_id = ""
+	domain_billing_acc = 0.0
+	last_cast_slot = ""
+	cast_slot = ""
+	cast_elapsed = 0.0
+	cast_fired = false
+	remote_action_only = false
+	attack_step = 0
+	attack_combo_window = 0.0
+	attack_elapsed = 0.0
+	attack_active_started = false
+	attack_hit_done = false
+	combo_count = 0
+	combo_decay = 0.0
+	_clear_orbit_orbs()
+	orbit_timer = 0.0
+	orbit_fire_timer = 0.0
+	_reset_feel_state()
+	start_dust_cooldown = 0.0
+	velocity = Vector3.ZERO
+	wish_dir = Vector3.ZERO
+	aim_dir_override = Vector3.ZERO
+	jumps_left = 2
+	_parkour_jump_edge = false
+	global_position = spawn_pos
+	var facing := face_pos - spawn_pos
+	if not Vector2(facing.x, facing.z).is_zero_approx():
+		rotation.y = atan2(-facing.x, -facing.z)
+	prev_yaw = rotation.y
+	net_target_pos = spawn_pos
+	net_target_yaw = rotation.y
+	reset_physics_interpolation()
+	anim_cur = ""
+	_play_anim("Idle", 0.0)
+	_update_visual_status(0.0)
+	hp_changed.emit(hp, max_hp)
+	mp_changed.emit(mp, max_mp)
+	ult_changed.emit(ult, max_ult)
+	combo_changed.emit(0)
+
 func _reset_feel_state() -> void:
 	prev_flat_vel = Vector3.ZERO
 	measured_accel = Vector3.ZERO
@@ -423,16 +490,13 @@ func _tick_timers(dt: float) -> void:
 		cooldown_rate *= 0.58
 	if domain_buff_id == "gemini":
 		cooldown_rate *= 1.60
-	for k in cooldowns.keys():
-		var key: String = str(k)
-		cooldowns[key] = maxf(0.0, float(cooldowns[key]) - dt * cooldown_rate)
-	var training: bool = GameState.mode == GameState.GameMode.TRAINING
-	if training:
+	var training := is_local_player and GameState.mode == GameState.GameMode.TRAINING
+	var zero_cd: bool = training and GameState.training_zero_cd
+	for key in cooldowns:
+		cooldowns[key] = 0.0 if zero_cd else maxf(0.0, float(cooldowns[key]) - dt * cooldown_rate)
+	if training and GameState.training_infinite_mp:
 		mp = max_mp
 		ult = max_ult
-		for k in cooldowns.keys():
-			var key: String = str(k)
-			cooldowns[key] = minf(float(cooldowns[key]), 0.2)
 	else:
 		var mp_regen: float = 26.0 if domain_buff_id == "whale" else 11.5
 		mp = minf(max_mp, mp + dt * mp_regen)
@@ -440,6 +504,9 @@ func _tick_timers(dt: float) -> void:
 	ult_changed.emit(ult, max_ult)
 
 	invuln_timer = maxf(0.0, invuln_timer - dt)
+	_perfect_dodge_cd = maxf(0.0, _perfect_dodge_cd - dt)
+	if invuln_timer <= 0.0:
+		_dodge_invulnerable = false
 	hitstun_timer = maxf(0.0, hitstun_timer - dt)
 	silence_timer = maxf(0.0, silence_timer - dt)
 	status_popup_cooldown = maxf(0.0, status_popup_cooldown - dt)
@@ -901,6 +968,7 @@ func _begin_cast(slot: String, aim: Vector3) -> void:
 	state_timer = cast_duration
 	brake_timer = 0.0
 	if slot == "F":
+		_dodge_invulnerable = false
 		invuln_timer = maxf(invuln_timer, 1.1)
 		if is_on_floor() and not remote_action_only:
 			velocity.y = maxf(velocity.y, 1.6)
@@ -1225,6 +1293,7 @@ func try_dodge(dir_hint: Vector3) -> bool:
 	dodge_duration = 0.32
 	dodge_elapsed = 0.0
 	state_timer = dodge_duration
+	_dodge_invulnerable = true
 	invuln_timer = 0.36
 	ghost_timer = 0.0
 	ghost_count = 0
@@ -1298,7 +1367,7 @@ func _resolve_melee_hit() -> void:
 		if GameState.are_allies(team_id, foe.team_id, GameState.match_format):
 			continue
 		var dist: float = global_position.distance_to(foe.global_position)
-		if dist <= reach and foe.invuln_timer <= 0.0:
+		if dist <= reach and not foe._blocks_hit(self):
 			var kb: Vector3 = fwd * (4.5 if attack_step < 3 else (7.5 if attack_step == 3 else 13.5)) + Vector3(0, 1.0 if attack_step < 4 else 5.2, 0)
 			foe.take_hit(dmg, kb, attack_step >= 3, self, 0.0)
 			hit_any = true
@@ -1362,6 +1431,7 @@ func _activate_domain() -> void:
 	domains_cast_count += 1
 	state_timer = maxf(state_timer, 0.72)
 	cast_duration = maxf(cast_duration, cast_elapsed + 0.72)
+	_dodge_invulnerable = false
 	invuln_timer = 1.1
 	_play_anim(_skill_clip("F"), 0.05, 1.0)
 	AudioManager.play("skill_domain", 4.0)
@@ -1400,7 +1470,7 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 					if arena_ref != null:
 						arena_ref.spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.18, 0.72, 1.0), 7.5)
 						arena_ref.spawn_fx_burst(center + Vector3(0, 0.9, 0), Color(0.32, 0.88, 1.0), 22, 0.52, 0.65)
-					if opponent.invuln_timer <= 0.0:
+					if not opponent._blocks_hit(self):
 						var pull: Vector3 = (global_position - opponent.global_position).normalized() * 9.0 + Vector3(0, 4.5, 0)
 						opponent.take_hit(92.0 * dmg_mul, pull, true, self, 0.0)
 			elif slot == "F":
@@ -1428,7 +1498,7 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.5, 0), Color(1.0, 0.15, 0.20), 8.5)
 					arena_ref.spawn_fx_burst(spawn_pos, Color(1.0, 0.22, 0.22), 20, 0.45, 0.5)
-				if opponent != null and is_instance_valid(opponent) and global_position.distance_to(opponent.global_position) < 9.5 and opponent.invuln_timer <= 0.0:
+				if opponent != null and is_instance_valid(opponent) and global_position.distance_to(opponent.global_position) < 9.5 and not opponent._blocks_hit(self):
 					opponent.take_hit(108.0 * dmg_mul, (opponent.global_position - global_position).normalized() * 18.0 + Vector3(0, 5.0, 0), true, self, 1.0)
 			elif slot == "F":
 				_activate_domain()
@@ -1445,6 +1515,7 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				dodge_duration = 0.36
 				dodge_elapsed = 0.0
 				state_timer = dodge_duration
+				_dodge_invulnerable = true
 				invuln_timer = 0.42
 				ghost_count = 0
 				ghost_timer = 0.0
@@ -1490,11 +1561,14 @@ func _spawn_proj(type: String, pos: Vector3, dir: Vector3, spd: float, dmg: floa
 		"homing_target": opponent if homing > 0.0 else null, "homing_strength": homing,
 	})
 
-func _spawn_orbit_orbs() -> void:
+func _clear_orbit_orbs() -> void:
 	for orb in orbit_orbs:
 		if is_instance_valid(orb):
 			orb.queue_free()
 	orbit_orbs.clear()
+
+func _spawn_orbit_orbs() -> void:
+	_clear_orbit_orbs()
 	orbit_timer = 5.0
 	orbit_fire_timer = 0.4
 	for i in range(4):
@@ -1552,12 +1626,50 @@ func show_combat_status(message: String, tint: Color) -> void:
 	status_popup_cooldown = 0.75
 	arena_ref.spawn_status_text(global_position, message, tint)
 
+# 闪避无敌比动作略长，领域无敌不触发奖励。
+func _blocks_hit(attacker: Node) -> bool:
+	if invuln_timer <= 0.0:
+		return false
+	if _dodge_invulnerable and not is_dead and _perfect_dodge_cd <= 0.0:
+		if attacker is FighterController and GameState.are_allies(team_id, attacker.team_id, GameState.match_format):
+			return true
+		_on_perfect_dodge(attacker)
+	return true
+
+func _on_perfect_dodge(_attacker: Node) -> void:
+	_perfect_dodge_cd = 1.0
+	mp = minf(max_mp, mp + 18.0)
+	ult = minf(max_ult, ult + 10.0)
+	mp_changed.emit(mp, max_mp)
+	ult_changed.emit(ult, max_ult)
+	_flash_body(0.45, Color("#30efff"), 2.4)
+	if is_instance_valid(arena_ref):
+		var gold := Color("#ffda65")
+		if arena_ref.has_method("spawn_status_text"):
+			arena_ref.spawn_status_text(global_position, "极限闪避!", gold)
+		elif arena_ref.has_method("spawn_status_popup"):
+			arena_ref.spawn_status_popup(global_position, "极限闪避!", gold)
+	AudioManager.play("dodge", 2.0, 0.02)
+
+func _flash_body(duration: float, tint: Color, energy: float) -> void:
+	flash_timer = duration
+	if not is_instance_valid(_hit_light):
+		_hit_light = OmniLight3D.new()
+		_hit_light.position = Vector3(0, 1.1, -0.65)
+		_hit_light.omni_range = 1.8
+		add_child(_hit_light)
+	_hit_light.light_color = tint
+	_hit_light.light_energy = energy
+	_hit_light.visible = true
+
 func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, silence_dur: float = 0.0) -> void:
 	if is_dead:
 		return
 	if attacker != null and attacker != self and attacker is FighterController:
 		if GameState.are_allies(team_id, (attacker as FighterController).team_id, GameState.match_format):
 			return
+	if _dodge_invulnerable and _blocks_hit(attacker):
+		return
 	var damage_mul: float = 0.65 if domain_buff_id == "claude" else 1.0
 	if shield_timer > 0.0:
 		damage_mul = minf(damage_mul, 0.25)
@@ -1576,15 +1688,7 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 	# 弹体只传递施法者和原始伤害，使用领域落星的同一常量区分普通星弹。
 	elif attacker is FighterController and attacker.char_id == "gemini" and is_equal_approx(amount, ArenaMain.GEMINI_DOMAIN_STAR_DAMAGE):
 		show_combat_status("星阵落击!", Color("#c28aff"))
-	flash_timer = 0.14
-	if not is_instance_valid(_hit_light):
-		_hit_light = OmniLight3D.new()
-		_hit_light.position = Vector3(0, 1.1, -0.65)
-		_hit_light.light_color = Color(1.0, 0.85, 0.74)
-		_hit_light.omni_range = 1.8
-		add_child(_hit_light)
-	_hit_light.light_energy = 1.35 if heavy else 0.8
-	_hit_light.visible = true
+	_flash_body(0.14, Color(1.0, 0.85, 0.74), 1.35 if heavy else 0.8)
 	if arena_ref != null and arena_ref.has_method("spawn_damage_text"):
 		arena_ref.spawn_damage_text(global_position + Vector3(0, 2.05, 0), int(round(final_dmg)), heavy, silence_dur > 0.0)
 	hp_changed.emit(hp, max_hp)

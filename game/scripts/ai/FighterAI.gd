@@ -116,6 +116,8 @@ var _domain_hp := -1.0
 var style: String = STYLE_CHATGPT
 
 # —— 节奏 ——
+var _dummy_mode := -1
+var _round_running := false
 var think_timer: float = 0.3
 var strafe_dir: float = 1.0
 var strafe_timer: float = 1.0
@@ -189,6 +191,10 @@ func setup(f: FighterController, diff: int) -> void:
 
 func reset_state() -> void:
 	_load_local_profile()
+	reset_timers()
+
+func reset_timers() -> void:
+	_round_running = false
 	think_timer = randf_range(0.0, THINK_INTERVAL[difficulty] * 2.0) if difficulty >= 3 else randf_range(0.15, 0.35)
 	strafe_dir = 1.0 if randf() < 0.5 else -1.0
 	strafe_timer = randf_range(0.9, 1.8)
@@ -261,8 +267,24 @@ func _physics_process(delta: float) -> void:
 	if op == null or not is_instance_valid(op) or op.is_dead:
 		return
 	if not _match_running():
+		if _round_running:
+			reset_timers()
 		return
+
+	var mode := -1
+	if GameState.mode == GameState.GameMode.TRAINING and not fighter.is_local_player:
+		mode = GameState.training_dummy_mode
+		if mode == 2:
+			difficulty = clampi(GameState.ai_difficulty, 1, DIFF_MAX)
+	if mode != _dummy_mode:
+		_dummy_mode = mode
+		reset_timers()
+	_round_running = true
 	_op = op
+	if mode == 0 or mode == 1:
+		_update_geometry()
+		_tick_dummy(delta, mode == 1)
+		return
 
 	if difficulty == DIFF_BOSS:
 		_apply_boss_aura(minf(delta, 0.04))
@@ -344,6 +366,34 @@ func _physics_process(delta: float) -> void:
 		_apply_movement(delta, busy)
 
 # ═══════════════════════ 计时与几何 ═══════════════════════
+func _tick_dummy(delta: float, auto_dodge: bool) -> void:
+	if fighter.hitstun_timer > 0.0 or fighter.state_name in ["dodge", "attack", "cast"]:
+		return
+	fighter.velocity.x = 0.0
+	fighter.velocity.z = 0.0
+	if _dist_flat > 0.05:
+		fighter.rotation.y = atan2(-_dir.x, -_dir.z)
+	if auto_dodge:
+		scan_timer -= delta
+		if scan_timer <= 0.0:
+			scan_timer = SCAN_INTERVAL
+			_scan_threats()
+		var reach := REACH_HEAVY if _op.attack_step == 4 else REACH_LIGHT
+		var melee := _op.state_name == "attack" and not _op.attack_hit_done and _dist <= reach + 0.8
+		var incoming := _threat_id != 0 and _threat_tti <= 0.22 and is_instance_id_valid(_threat_id)
+		if melee or incoming:
+			var side := _side * strafe_dir
+			if incoming and side.dot(_threat_lat) < 0.0:
+				side = -side
+			if _cornered() and side.dot(_center_dir()) < 0.0:
+				side = -side
+			if fighter.try_dodge(side):
+				strafe_dir = -strafe_dir
+				scan_timer = 0.0
+				return
+	if fighter.is_on_floor():
+		_play("Idle", 0.14, 1.0)
+
 func _tick_timers(delta: float) -> void:
 	_clock += delta
 	_domain_kite_timer = maxf(0.0, _domain_kite_timer - delta)

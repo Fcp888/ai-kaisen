@@ -3,6 +3,10 @@ class_name Projectile
 ## 统一技能弹体系统（电影感打磨版）：巨型蓝鲸破浪水幕、3D 立体「封禁」大字 + 猩红电弧锁链、
 ## Gemini 紫蓝渐变四角星 + 十字星芒、弯弧新月书页光刃、通用能量球
 
+const LIGHT_BOLTS := ["water", "page", "dragon", "gemini_star", "orb", "blade"]
+const HEAVY_BOLTS := ["giant_whale", "fengjin"]
+var _heavy_bolt := false
+
 var proj_type: String = "orb"
 var owner_fighter: Node = null
 var direction: Vector3 = Vector3.FORWARD
@@ -48,6 +52,9 @@ static func preload_props() -> void:
 func setup(params: Dictionary) -> void:
 	preload_props()
 	proj_type = str(params.get("type", "orb"))
+	_heavy_bolt = proj_type in HEAVY_BOLTS
+	if _heavy_bolt or proj_type in LIGHT_BOLTS:
+		add_to_group("projectiles")
 	owner_fighter = params.get("owner", null)
 	arena_ref = params.get("arena", null)
 	direction = (params.get("dir", Vector3.FORWARD) as Vector3).normalized()
@@ -548,7 +555,38 @@ func _find_anim_player(node: Node) -> AnimationPlayer:
 			return found
 	return null
 
+func _resolve_clashes() -> void:
+	if not is_instance_valid(owner_fighter) or get_tree().get_node_count_in_group("projectiles") < 2:
+		return
+	for node in get_tree().get_nodes_in_group("projectiles"):
+		var other := node as Projectile
+		if not other or other == self or other.is_queued_for_deletion() or other.arena_ref != arena_ref:
+			continue
+		if _heavy_bolt and other._heavy_bolt:
+			continue
+		var reach := radius + other.radius
+		if global_position.distance_squared_to(other.global_position) > reach * reach:
+			continue
+		var enemy := other.owner_fighter
+		if not is_instance_valid(enemy) or enemy == owner_fighter:
+			continue
+		if owner_fighter is FighterController and enemy is FighterController:
+			if GameState.are_allies(owner_fighter.team_id, enemy.team_id, GameState.match_format):
+				continue
+		if is_instance_valid(arena_ref) and arena_ref.has_method("spawn_fx_burst"):
+			var contact := global_position.lerp(other.global_position, radius / maxf(reach, 0.001))
+			var second := other._primary if other._primary != _primary else other._accent
+			arena_ref.spawn_fx_burst(contact, _primary, 8, 0.34, 0.22)
+			arena_ref.spawn_fx_burst(contact, second.lightened(0.25), 6, 0.24, 0.16)
+		if not other._heavy_bolt:
+			other.queue_free()
+		if not _heavy_bolt:
+			queue_free()
+			return
+
 func _process(delta: float) -> void:
+	if is_queued_for_deletion():
+		return
 	age += delta
 	life_left -= delta
 	if life_left <= 0.0:
@@ -620,6 +658,11 @@ func _process(delta: float) -> void:
 		_spawn_expire_burst()
 		queue_free()
 		return
+
+	if is_in_group("projectiles"):
+		_resolve_clashes()
+		if is_queued_for_deletion():
+			return
 
 	# 可破坏掩体 / 散热核心命中判定
 	if arena_ref != null and arena_ref.get("arena_builder") != null and arena_ref.arena_builder.has_method("query_hit_destructibles"):

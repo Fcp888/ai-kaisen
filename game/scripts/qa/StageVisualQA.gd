@@ -1,5 +1,5 @@
 extends Node
-## v0.9.3 真实 GPU 多场地 & 攀岩跑酷 & 4 槽位大厅截图验收器（常驻根节点，不使用 change_scene_to_file）
+## v0.9.4 真实 GPU 多场地 & 攀岩跑酷 & 4 槽位大厅截图验收器（常驻根节点，不使用 change_scene_to_file）
 
 var out_dir: String = ""
 var cur_scene: Node = null
@@ -77,6 +77,8 @@ func _swap_to_arena(stage_id: String, fmt: int, p1_id: String, p2_id: String) ->
 		arena.arena_builder.build_stage(stage_id)
 		await get_tree().physics_frame
 	arena.match_state = "fighting"
+	# 原有取景借用训练模式，只有专门的训练截图显示面板。
+	arena.hud.set_training_visible(false)
 	arena.hud.banner_timer = 0.0
 	arena.hud.banner_label.text = ""
 	if arena.hud.has_method("set_screen_fx"):
@@ -245,11 +247,24 @@ func _run() -> void:
 		_fail("关闭设置后战斗仍暂停")
 		return
 
+	# 复用剑阁机位，双方均处于赛点。
+	frost.hud.set_round_score(1, 1, 2)
+	if not await _capture("v094_bo3_round_pips.png"):
+		return
+
 	# 9) 星庙战斗中的 F1 速查卡。
 	var temple := await _swap_to_arena("star_temple", GameState.MatchFormat.DUEL_1V1, "whale", "chatgpt")
 	if temple == null or _failed:
 		return
 	await get_tree().create_timer(1.2).timeout
+	# 暂停 ArenaMain 的逐帧统计，让截图保留指定数值。
+	temple.set_process(false)
+	temple.hud.set_training_visible(true)
+	temple.hud.update_training_stats(412.5, 240.0, 560.0)
+	if not await _capture("v094_training_lab.png"):
+		return
+	temple.hud.set_training_visible(false)
+	temple.set_process(true)
 	temple.hud.toggle_help_card()
 	if not temple.hud.help_card_visible():
 		_fail("星庙战斗速查卡未打开")

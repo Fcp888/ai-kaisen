@@ -41,7 +41,14 @@ var remote_char_id: String:
 	set(value):
 		slot_chars[1 if _local_slot == 0 else 0] = value
 var ai_difficulty: int = 1  # 0=简单 1=标准 2=地狱
-var match_rounds_to_win: int = 2
+var match_rounds_to_win: int = 1
+var round_wins_p1: int = 0
+var round_wins_p2: int = 0
+var current_round_num: int = 1
+
+var training_infinite_mp: bool = true
+var training_zero_cd: bool = false
+var training_dummy_mode: int = 0  # 0=站立木桩 1=自动闪避 2=自由切磋
 
 const CHARACTERS := {
 	"whale": {
@@ -163,6 +170,14 @@ const CHARACTERS := {
 }
 
 const CHAR_ORDER := ["whale", "claude", "chatgpt", "gemini"]
+
+func set_best_of(bo: int) -> void:
+	match_rounds_to_win = 2 if bo == 3 else 1
+
+func reset_round_scores() -> void:
+	round_wins_p1 = 0
+	round_wins_p2 = 0
+	current_round_num = 1
 
 func get_stage_order() -> Array[String]:
 	return ["star_temple", "sky_islands", "cyber_tower", "frost_citadel", "bamboo_valley"]
