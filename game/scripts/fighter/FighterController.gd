@@ -14,6 +14,9 @@ signal defeated(fighter: FighterController)
 @export var char_id: String = "whale"
 @export var is_local_player: bool = true
 @export var is_ai: bool = false
+var team_id: int = 0
+var parkour: ParkourController = null
+var _parkour_jump_edge: bool = false
 
 var max_hp: float = 1100.0
 var hp: float = 1100.0
@@ -153,6 +156,11 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	is_local_player = local
 	is_ai = ai
 	arena_ref = arena
+	add_to_group("fighters")
+	if parkour == null:
+		parkour = ParkourController.new()
+		add_child(parkour)
+	parkour.setup(self)
 	char_info = GameState.get_char(id)
 	max_hp = float(char_info["max_hp"])
 	hp = max_hp
@@ -337,37 +345,50 @@ func _physics_process(delta: float) -> void:
 		return
 
 	var was_on_floor: bool = is_on_floor()
+	_parkour_jump_edge = false
 	if is_local_player and not is_ai and state_name != "victory":
 		_handle_player_input(dt)
 	_consume_input_buffer()
 
-	if hitstun_timer > 0.0:
-		_update_hit_motion(dt)
-	elif state_name == "dodge":
-		_update_dodge(dt)
-	elif state_name == "attack":
-		_update_attack(dt)
-	elif state_name == "cast":
-		_update_cast(dt)
-	elif state_name == "victory":
-		velocity.x = move_toward(velocity.x, 0.0, 22.0 * dt)
-		velocity.z = move_toward(velocity.z, 0.0, 22.0 * dt)
-		_play_anim("Victory", 0.12, 1.0)
-	else:
-		_update_locomotion(dt)
+	var parkour_active: bool = false
+	if parkour != null and hitstun_timer <= 0.0 and state_name not in ["attack", "cast", "dodge", "victory"]:
+		parkour_active = parkour.step_traversal(wish_dir, _parkour_jump_edge, dt)
+		if parkour_active:
+			var p_anim := parkour.get_recommended_anim()
+			if p_anim != "":
+				_play_anim(p_anim, 0.06, 1.15)
+			state_name = "climb" if parkour.is_climbing else ("mantle" if parkour.is_mantling else "jump")
+			_consume_input_buffer()
 
-	# 状态尾帧立即消费缓冲，下一物理帧即可进入新动作，无空窗吃键。
-	if hitstun_timer <= 0.0 and state_name != "victory":
-		_consume_input_buffer()
+	if not parkour_active:
+		if hitstun_timer > 0.0:
+			_update_hit_motion(dt)
+		elif state_name == "dodge":
+			_update_dodge(dt)
+		elif state_name == "attack":
+			_update_attack(dt)
+		elif state_name == "cast":
+			_update_cast(dt)
+		elif state_name == "victory":
+			velocity.x = move_toward(velocity.x, 0.0, 22.0 * dt)
+			velocity.z = move_toward(velocity.z, 0.0, 22.0 * dt)
+			_play_anim("Victory", 0.12, 1.0)
+		else:
+			_update_locomotion(dt)
 
-	var gravity_scale: float = _current_gravity_scale(dt)
-	if not was_on_floor:
-		velocity.y -= gravity * gravity_scale * dt
-	elif velocity.y < 0.0:
-		velocity.y = -0.5
+		# 状态尾帧立即消费缓冲，下一物理帧即可进入新动作，无空窗吃键。
+		if hitstun_timer <= 0.0 and state_name != "victory":
+			_consume_input_buffer()
+
+		var gravity_scale: float = _current_gravity_scale(dt)
+		if not was_on_floor:
+			velocity.y -= gravity * gravity_scale * dt
+		elif velocity.y < 0.0:
+			velocity.y = -0.5
 
 	var impact_vy: float = velocity.y
-	move_and_slide()
+	if not (parkour != null and parkour.is_mantling):
+		move_and_slide()
 	if not was_on_floor and is_on_floor() and impact_vy < -1.5:
 		_on_landed(-impact_vy)
 	if is_on_floor():
@@ -480,7 +501,9 @@ func _handle_player_input(_dt: float) -> void:
 	if dodge_hint.length_squared() < 0.01:
 		dodge_hint = Vector3(velocity.x, 0.0, velocity.z)
 	if _action_just_pressed("jump"):
-		_buffer_action("jump", Vector3.ZERO)
+		_parkour_jump_edge = true
+		if parkour == null or not parkour.is_busy():
+			_buffer_action("jump", Vector3.ZERO)
 	if _action_just_pressed("dodge"):
 		_buffer_action("dodge", dodge_hint)
 	if _action_just_pressed("attack"):
@@ -1221,19 +1244,31 @@ func try_attack() -> bool:
 	return true
 
 func _resolve_melee_hit() -> void:
-	if opponent == null or not is_instance_valid(opponent) or opponent.is_dead:
-		return
 	var reach: float = 3.45 if attack_step == 4 else 2.85
-	var dist: float = global_position.distance_to(opponent.global_position)
-	if dist <= reach and opponent.invuln_timer <= 0.0:
-		var fwd: Vector3 = -global_transform.basis.z
-		var dmg: float = 42.0 if attack_step == 1 else (54.0 if attack_step == 2 else (68.0 if attack_step == 3 else 98.0))
-		if deep_think_timer > 0.0:
-			dmg *= 1.3
-		if domain_buff_id == "whale":
-			dmg *= 1.20
-		var kb: Vector3 = fwd * (4.5 if attack_step < 3 else (7.5 if attack_step == 3 else 13.5)) + Vector3(0, 1.0 if attack_step < 4 else 5.2, 0)
-		opponent.take_hit(dmg, kb, attack_step >= 3, self, 0.0)
+	var fwd: Vector3 = -global_transform.basis.z
+	var dmg: float = 42.0 if attack_step == 1 else (54.0 if attack_step == 2 else (68.0 if attack_step == 3 else 98.0))
+	if deep_think_timer > 0.0:
+		dmg *= 1.3
+	if domain_buff_id == "whale":
+		dmg *= 1.20
+	if arena_ref != null and arena_ref.get("arena_builder") != null and arena_ref.arena_builder.has_method("query_hit_destructibles"):
+		arena_ref.arena_builder.query_hit_destructibles(global_position + fwd * 1.55 + Vector3(0, 1.0, 0), 1.85, dmg)
+	var targets: Array = arena_ref.get_fighters() if (arena_ref != null and arena_ref.has_method("get_fighters")) else ([opponent] if opponent != null else [])
+	var hit_any := false
+	for cand in targets:
+		var foe := cand as FighterController
+		if foe == null or foe == self or not is_instance_valid(foe) or foe.is_dead:
+			continue
+		if GameState.are_allies(team_id, foe.team_id, GameState.match_format):
+			continue
+		var dist: float = global_position.distance_to(foe.global_position)
+		if dist <= reach and foe.invuln_timer <= 0.0:
+			var kb: Vector3 = fwd * (4.5 if attack_step < 3 else (7.5 if attack_step == 3 else 13.5)) + Vector3(0, 1.0 if attack_step < 4 else 5.2, 0)
+			foe.take_hit(dmg, kb, attack_step >= 3, self, 0.0)
+			hit_any = true
+			if arena_ref != null:
+				arena_ref.spawn_fx_burst(foe.global_position + Vector3(0, 1.05, 0), _character_accent(), 12 if attack_step == 4 else 7, 0.34, 0.35)
+	if hit_any:
 		ult = minf(max_ult, ult + (7.5 if attack_step < 4 else 14.0))
 		mp = minf(max_mp, mp + 6.0)
 		combo_count += 1
@@ -1241,7 +1276,6 @@ func _resolve_melee_hit() -> void:
 		combo_changed.emit(combo_count)
 		AudioManager.play("hit_heavy" if attack_step >= 3 else "hit_light", 1.0)
 		if arena_ref != null:
-			arena_ref.spawn_fx_burst(opponent.global_position + Vector3(0, 1.05, 0), _character_accent(), 12 if attack_step == 4 else 7, 0.34, 0.35)
 			arena_ref.add_screen_shake(0.35 if attack_step == 4 else 0.14)
 			if attack_step >= 3:
 				arena_ref.trigger_hitstop(0.055 if attack_step == 4 else 0.03)
@@ -1456,9 +1490,29 @@ func _update_orbit_orbs(dt: float) -> void:
 				orb.queue_free()
 		orbit_orbs.clear()
 
+func collect_pickup(kind: String, amount: float) -> void:
+	if is_dead:
+		return
+	match kind:
+		"hp":
+			hp = minf(max_hp, hp + amount)
+			hp_changed.emit(hp, max_hp)
+			state_badge_changed.emit("生命 +%d" % int(amount), Color(0.28, 0.96, 0.56))
+		"ult":
+			ult = minf(max_ult, ult + amount)
+			ult_changed.emit(ult, max_ult)
+			state_badge_changed.emit("能量 +%d%%" % int(amount), Color(1.0, 0.84, 0.28))
+		_:
+			mp = minf(max_mp, mp + amount)
+			mp_changed.emit(mp, max_mp)
+			state_badge_changed.emit("法力 +%d" % int(amount), Color(0.28, 0.82, 1.0))
+
 func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, silence_dur: float = 0.0) -> void:
 	if is_dead:
 		return
+	if attacker != null and attacker != self and attacker is FighterController:
+		if GameState.are_allies(team_id, (attacker as FighterController).team_id, GameState.match_format):
+			return
 	var damage_mul: float = 0.65 if domain_buff_id == "claude" else 1.0
 	if shield_timer > 0.0:
 		damage_mul = minf(damage_mul, 0.25)
@@ -1528,12 +1582,18 @@ func play_victory() -> void:
 	_play_anim("Victory", 0.12, 1.0)
 
 func _clamp_to_arena() -> void:
-	var max_r: float = GameState.ARENA_RADIUS - 0.85
+	var r_lim: float = GameState.ARENA_RADIUS
+	if arena_ref != null and arena_ref.get("arena_builder") != null:
+		r_lim = float(arena_ref.arena_builder.arena_radius)
+	var max_r: float = r_lim - 0.85
 	var flat: Vector2 = Vector2(global_position.x, global_position.z)
 	if flat.length() > max_r:
 		flat = flat.normalized() * max_r
 		global_position.x = flat.x
 		global_position.z = flat.y
+	if global_position.y < -3.5:
+		global_position.y = 0.5
+		velocity.y = 0.0
 
 func _broadcast_net_state(dt: float) -> void:
 	if not NetworkManager.is_lan_active() or not is_local_player or NetworkManager.remote_peer_id == 0:

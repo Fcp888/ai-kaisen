@@ -190,6 +190,24 @@ func reset_state() -> void:
 	_op = null
 
 # ═══════════════════════ 主循环 ═══════════════════════
+func _pick_best_enemy() -> FighterController:
+	var arena: Node = fighter.arena_ref
+	if arena == null or not arena.has_method("get_fighters"):
+		return fighter.opponent
+	var best: FighterController = null
+	var best_score: float = 99999.0
+	for cand in arena.get_fighters():
+		var f := cand as FighterController
+		if f == null or f == fighter or not is_instance_valid(f) or f.is_dead:
+			continue
+		if GameState.are_allies(fighter.team_id, f.team_id, GameState.match_format):
+			continue
+		var score: float = fighter.global_position.distance_to(f.global_position) - (1.0 - f.hp / maxf(f.max_hp, 1.0)) * 4.0
+		if score < best_score:
+			best_score = score
+			best = f
+	return best
+
 func _physics_process(delta: float) -> void:
 	# —— 0. 安全闸门：任何一环无效都直接停手，绝不空引用 ——
 	if fighter == null or not is_instance_valid(fighter):
@@ -197,6 +215,14 @@ func _physics_process(delta: float) -> void:
 	if not fighter.is_ai or fighter.is_dead:
 		return
 	var op: FighterController = fighter.opponent
+	if op == null or not is_instance_valid(op) or op.is_dead or GameState.are_allies(fighter.team_id, op.team_id, GameState.match_format):
+		op = _pick_best_enemy()
+		fighter.opponent = op
+	elif GameState.get_expected_fighter_count() > 2 and think_timer <= 0.0:
+		var swapped := _pick_best_enemy()
+		if swapped != null:
+			op = swapped
+			fighter.opponent = op
 	if op == null or not is_instance_valid(op) or op.is_dead:
 		return
 	if not _match_running():
@@ -824,6 +850,21 @@ func _apply_movement(delta: float, busy: bool) -> void:
 			var radial: float = clampf((_dist_flat - mid) * 0.45, -0.6, 0.6)
 			want = (_side * strafe_dir + _dir * radial).normalized() * spd * 0.85
 		anim = "Run"
+		# 若目标在高处且场地有上升风柱，优先借风柱追击高台
+		if _op.global_position.y - fighter.global_position.y > 2.2 and fighter.arena_ref != null and fighter.arena_ref.get("arena_builder") != null and fighter.arena_ref.arena_builder.has_method("get_updraft_pads"):
+			var near_pad: Node3D = null
+			var near_d: float = 18.0
+			for pd in fighter.arena_ref.arena_builder.get_updraft_pads():
+				if pd != null and is_instance_valid(pd):
+					var dp: float = fighter.global_position.distance_to(pd.global_position)
+					if dp < near_d:
+						near_d = dp
+						near_pad = pd
+			if near_pad != null:
+				var to_pad := near_pad.global_position - fighter.global_position
+				to_pad.y = 0.0
+				if to_pad.length_squared() > 0.25:
+					want = to_pad.normalized() * spd
 		# 绝不贴到对手身上（防卡死）
 		if _dist_flat < FACE_HUG:
 			want = (-_dir + _side * strafe_dir * 0.8).normalized() * spd * 0.9

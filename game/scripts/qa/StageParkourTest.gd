@@ -1,0 +1,106 @@
+extends Node3D
+## 无头测试：验证 3 张立体交互舞台、可破坏掩体掉落球、弹跳风柱、攀岩/抓边翻越/蹬墙反跳
+
+var _broken_emitted: bool = false
+var _launched_ok: bool = false
+
+func _ready() -> void:
+	call_deferred("_run_all")
+
+func _run_all() -> void:
+	var ok := true
+	var builder := ArenaBuilder.new()
+	add_child(builder)
+	await get_tree().physics_frame
+
+	# 1) 验证三张舞台均无报错生成完整结构
+	for sid in StageCatalog.STAGE_ORDER:
+		builder.build_stage(sid)
+		await get_tree().physics_frame
+		var spawns := builder.get_spawn_points()
+		var pads := builder.get_updraft_pads()
+		var dest := builder.get_destructibles()
+		var climb_cnt := get_tree().get_nodes_in_group("climbable").size()
+		print("[STAGE_TEST] %s spawns=%d pads=%d dest=%d climbable=%d r=%.1f" % [
+			sid, spawns.size(), pads.size(), dest.size(), climb_cnt, builder.arena_radius
+		])
+		if spawns.size() < 4 or pads.size() < 2 or dest.size() < 4 or climb_cnt < 1:
+			print("FAIL stage missing components: ", sid)
+			ok = false
+
+	# 2) 验证可破坏柱受击爆碎并生成 EnergyPickup
+	builder.build_stage("star_temple")
+	await get_tree().physics_frame
+	var dest_list := builder.get_destructibles()
+	var pillar = dest_list[0]
+	var ppos: Vector3 = pillar.global_position
+	pillar.prop_broken.connect(func(_p, _pos, _k, _d): _broken_emitted = true)
+	var before_pickups := get_tree().get_nodes_in_group("pickup").size()
+	var broke: bool = pillar.take_prop_damage(999.0, ppos)
+	await get_tree().physics_frame
+	var after_pickups := get_tree().get_nodes_in_group("pickup").size()
+	var dest_ok := broke and _broken_emitted and (after_pickups > before_pickups)
+	print("[DESTRUCTIBLE_TEST] broke=%s signal=%s pickups=%d->%d PASS=%s" % [broke, _broken_emitted, before_pickups, after_pickups, dest_ok])
+	ok = ok and dest_ok
+
+	# 3) 验证弹跳风柱起飞
+	var pads2 := builder.get_updraft_pads()
+	var jumper := CharacterBody3D.new()
+	var jcs := CollisionShape3D.new()
+	var jcap := CapsuleShape3D.new(); jcap.radius = 0.4; jcap.height = 1.6
+	jcs.shape = jcap; jcs.position.y = 0.8
+	jumper.add_child(jcs)
+	add_child(jumper)
+	jumper.global_position = pads2[0].global_position + Vector3(0, 0.2, 0)
+	pads2[0].pad_launched.connect(func(_b, _pos): _launched_ok = true)
+	var l_ret: bool = pads2[0].try_launch(jumper)
+	var pad_ok := l_ret and _launched_ok and jumper.velocity.y >= 15.0
+	print("[JUMP_PAD_TEST] launched=%s vy=%.2f PASS=%s" % [pad_ok, jumper.velocity.y, pad_ok])
+	ok = ok and pad_ok
+
+	# 4) 验证 ParkourController 真实射线：攀岩 -> 蹬墙反跳 -> 矮墙抓边翻越
+	var tall_wall := StaticBody3D.new()
+	tall_wall.add_to_group("climbable")
+	var wcs := CollisionShape3D.new()
+	var wbox := BoxShape3D.new(); wbox.size = Vector3(4.0, 6.0, 1.0)
+	wcs.shape = wbox
+	tall_wall.add_child(wcs)
+	add_child(tall_wall)
+	tall_wall.global_position = Vector3(40.0, 3.0, 0.0)
+
+	var parkour := ParkourController.new()
+	jumper.add_child(parkour)
+	parkour.setup(jumper)
+	jumper.global_position = Vector3(40.0, 0.1, 1.05)
+	jumper.velocity = Vector3.ZERO
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+
+	var c_taken := parkour.step_traversal(Vector3(0, 0, -1), false, 0.016)
+	var c_state := parkour.is_climbing
+	var c_anim := parkour.get_recommended_anim()
+	var wj_taken := parkour.step_traversal(Vector3(0, 0, -1), true, 0.016)
+	var wj_vy := jumper.velocity.y
+
+	# 矮墙抓边翻越（高 1.6m）
+	var low_wall := StaticBody3D.new()
+	low_wall.add_to_group("climbable")
+	var lwcs := CollisionShape3D.new()
+	var lbox := BoxShape3D.new(); lbox.size = Vector3(4.0, 1.6, 2.0)
+	lwcs.shape = lbox
+	low_wall.add_child(lwcs)
+	add_child(low_wall)
+	low_wall.global_position = Vector3(55.0, 0.8, 0.0)
+	parkour.setup(jumper)
+	jumper.global_position = Vector3(55.0, 0.05, 1.55)
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	var m_taken := parkour.step_traversal(Vector3(0, 0, -1), false, 0.016)
+	var m_state := parkour.is_mantling
+
+	var pk_ok := c_taken and c_state and c_anim == "Wall_Climb" and wj_taken and wj_vy > 10.0 and m_taken and m_state
+	print("[PARKOUR_TEST] climb=%s/%s wj=%s(vy=%.1f) mantle=%s/%s PASS=%s" % [c_taken, c_state, wj_taken, wj_vy, m_taken, m_state, pk_ok])
+	ok = ok and pk_ok
+
+	print("STAGE_PARKOUR_TEST=", "PASS" if ok else "FAIL")
+	get_tree().quit(0 if ok else 1)

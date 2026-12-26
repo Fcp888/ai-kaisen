@@ -1,13 +1,14 @@
 """30 fps combat keys. All rotations are XYZ world deltas in degrees."""
 from math import cos, sin, tau
 
-LOOP_CLIPS = {"Idle", "Run", "Jump_Air", "Victory"}
+LOOP_CLIPS = {"Idle", "Run", "Jump_Air", "Victory", "Wall_Climb"}
 CLIPS_ORDER = [
     "Idle", "Run", "Jump_Rise", "Jump_Air", "Jump_Land",
     "Dodge", "Dodge_Back", "Dodge_Left", "Dodge_Right",
     "Hit_Light", "Hit_Heavy", "KO_Death", "Victory",
     "Melee_1", "Melee_2", "Melee_3", "Melee_4",
     "Skill_Q", "Skill_E", "Skill_R", "Domain_Pose", "Cast_Forward",
+    "Wall_Climb", "Ledge_Mantle", "Wall_Jump",
 ]
 
 _SCALES = {"short": (0.74, 0.90), "medium": (0.72, 0.78), "long": (0.72, 0.58)}
@@ -361,6 +362,56 @@ class _Animator:
         arc = (-104-16*t, -112-16*t, 28, 42-22*t)
         return float_pose(.31+.09*t, arc, arc, -28+56*t, -18, 6*cos(w))
 
+    def climb(self, w):
+        b, c = sin(w), cos(w)
+        def arm(d, recovery):
+            # Fold the elbow on the way up, then pull through the planted hand.
+            fold = max(0, recovery)
+            return (_HIGH[0]+45*(1-d)+15*fold, _HIGH[1]+22*(1-d)-10*fold*fold,
+                    6*(1-d)+9*fold, -3*(1-d))
+        def knee(d, lift):
+            return -48-42*d, 20+14*d+16*max(0, lift), 13+6*d
+        bones, dz = self.pose(16+3*cos(2*w), -5*c, -9*c, -.032*cos(2*w),
+                              arm(c, -b), arm(-c, b), (knee(-c, b), knee(c, -b)),
+                              hip=7*c, head=(-8, -2*c), wave=w)
+        # Lower the trailing tail while retaining its lateral wave and lag.
+        for bone in ("tail.01", "tail.02", "tail.03"):
+            x, y, z = bones[bone]
+            bones[bone] = (.5*x-15, y, z)
+        return bones, dz
+
+    def traversal(self):
+        p = self.pose
+        self.cycle("Wall_Climb", 24, 3, self.climb)
+        grip = self.clips["Wall_Climb"][0][1:]
+        press = (-12, -42, 14, -5, -18)
+        self.add("Ledge_Mantle", 20,
+                 (3, p(25, -3, -5, -.075, _HIGH, _HIGH,
+                       ((-53, 38, 12), (-82, 41, 18)), head=(-6, 0), wave=1)),
+                 (6, p(32, 0, 0, .25, _PUSH, _PUSH,
+                       ((-14, 12, 9), (-73, 24, 21)), wave=2)),
+                 (9, p(46, 7, 10, .45, press, press,
+                       ((4, 15, 8), (-108, 8, 32)), hip=14, wave=3)),
+                 (11, p(41, 9, 13, .52, press, (4, -27, 27, 5),
+                        ((12, 26, 10), (-102, -38, 25)), hip=16, wave=3.6)),
+                 (14, p(31, 5, 7, .32, (-21, -49, 31, 7), _DRAW,
+                        ((-23, 44, 11), (-66, 13, 17)), wave=4.5)),
+                 (17, p(15, 1, 2, .07, _G, _G, _KNEES, wave=5.5)),
+                 start=grip, finish=self.guard)
+
+        self.add("Wall_Jump", 18,
+                 (3, p(31, -4, -7, -.09, _PUSH, _PUSH,
+                       ((-76, 36, 13), (-94, 32, 17)), wave=1)),
+                 (5, p(-12, -2, -3, .015, (-63, -73, 28, 5), (-61, -72, 30, 5),
+                       ((-35, -28, 9), (-43, -34, 11)), wave=1.7)),
+                 (7, p(-23, 1, -5, .105, (-24, -31, 62, 9), (-18, -25, 65, 9),
+                       ((-9, -7, 10), (-15, -12, 12)), wave=2.4)),
+                 (10, p(-7, 5, -10, .15, _WIDE, _WIDE,
+                        ((-19, 9, 13), (9, 21, 11)), wave=3.5)),
+                 (14, p(7, 8, -16, .075, (-36, -65, 54, 12), (21, -18, 58, 7),
+                        ((-54, 21, 16), (11, 39, 10)), wave=5)),
+                 start=grip, finish=self.clips["Jump_Air"][0][1:])
+
 
 def build_clips_for(char_id: str, skirt_style: str = "medium") -> dict:
     """Return fresh ordered lists of (frame, world XYZ degrees, pelvis meters)."""
@@ -372,4 +423,5 @@ def build_clips_for(char_id: str, skirt_style: str = "medium") -> dict:
     animator.movement()
     animator.melee()
     animator.skills()
+    animator.traversal()
     return {name: animator.clips[name] for name in CLIPS_ORDER}

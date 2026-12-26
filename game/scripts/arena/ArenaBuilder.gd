@@ -4,6 +4,13 @@ class_name ArenaBuilder
 ## 3A 级美术重做版：动态星云极光黄昏天穹 + 星阵大理石地板 + 分层宏伟建筑 + 电影级光影
 
 var arena_radius: float = GameState.ARENA_RADIUS
+var current_stage_id: String = "star_temple"
+var stage_info: Dictionary = {}
+var stage_root: Node3D = null
+var jump_pads: Array[StageProps.UpdraftPad] = []
+var destructibles: Array[StageProps.DestructibleProp] = []
+var platform_bodies: Array[StaticBody3D] = []
+var _floor_col_shape: CylinderShape3D = null
 
 # ---- 对外/内部引用 ----
 var world_env: WorldEnvironment = null
@@ -52,6 +59,168 @@ func _ready() -> void:
 	_build_stands_and_audience()
 	_build_sky_rings_and_rocks()
 	_build_ambient_dust()
+	stage_root = Node3D.new()
+	stage_root.name = "StagePropsRoot"
+	add_child(stage_root)
+	var init_stage: String = str(GameState.selected_stage_id) if GameState.get("selected_stage_id") != null else "star_temple"
+	build_stage(init_stage)
+
+func get_stage_info() -> Dictionary:
+	return stage_info
+
+func get_spawn_points() -> Array[Vector3]:
+	var out: Array[Vector3] = []
+	var raw: Array = stage_info.get("spawns", [])
+	for v in raw:
+		out.append(v as Vector3)
+	if out.is_empty():
+		out = [Vector3(-6.8, 0.15, 0.0), Vector3(6.8, 0.15, 0.0), Vector3(0.0, 0.15, -7.8), Vector3(0.0, 0.15, 7.8)]
+	return out
+
+func get_updraft_pads() -> Array[StageProps.UpdraftPad]:
+	var alive: Array[StageProps.UpdraftPad] = []
+	for p in jump_pads:
+		if p != null and is_instance_valid(p):
+			alive.append(p)
+	return alive
+
+func get_destructibles() -> Array[StageProps.DestructibleProp]:
+	var alive: Array[StageProps.DestructibleProp] = []
+	for d in destructibles:
+		if d != null and is_instance_valid(d) and not d.is_broken:
+			alive.append(d)
+	return alive
+
+func query_hit_destructibles(pos: Vector3, radius: float, dmg: float) -> int:
+	var hits := 0
+	for d in get_destructibles():
+		var center := d.global_position + Vector3(0, d.prop_height * 0.5, 0)
+		var flat_d := Vector2(pos.x - center.x, pos.z - center.z).length()
+		if flat_d <= radius + d.prop_radius and pos.y >= d.global_position.y - 0.8 and pos.y <= d.global_position.y + d.prop_height + 1.0:
+			d.take_prop_damage(dmg, pos)
+			hits += 1
+	return hits
+
+func _make_stage_mat(theme: String, accent: Color) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	match theme:
+		"jade":
+			m.albedo_color = Color(0.11, 0.24, 0.24)
+			m.roughness = 0.36; m.metallic = 0.28
+			m.emission_enabled = true; m.emission = accent * 0.18
+			m.emission_energy_multiplier = 0.55
+		"cyber":
+			m.albedo_color = Color(0.07, 0.09, 0.15)
+			m.roughness = 0.26; m.metallic = 0.78
+			m.emission_enabled = true; m.emission = accent * 0.22
+			m.emission_energy_multiplier = 0.50
+		_:
+			m.albedo_color = Color(0.13, 0.15, 0.24)
+			m.roughness = 0.48; m.metallic = 0.32
+	return m
+
+func build_stage(stage_id: String) -> void:
+	current_stage_id = stage_id
+	stage_info = StageCatalog.get_stage(stage_id)
+	arena_radius = float(stage_info.get("arena_radius", GameState.ARENA_RADIUS))
+	if _floor_col_shape != null:
+		_floor_col_shape.radius = arena_radius + 1.5
+	if floor_mat != null:
+		floor_mat.set_shader_parameter("arena_radius", arena_radius)
+
+	# 主题灯光染色（保持 star_temple 默认暖金夕照）
+	var sun_col: Color = stage_info.get("sun_color", WARM_SUN)
+	var accent: Color = stage_info.get("accent", Color(0.42, 0.78, 1.0))
+	if sun_light != null:
+		sun_light.light_color = sun_col
+	if rim_light != null:
+		rim_light.light_color = accent
+
+	if stage_root == null:
+		stage_root = Node3D.new()
+		stage_root.name = "StagePropsRoot"
+		add_child(stage_root)
+	for c in stage_root.get_children():
+		c.queue_free()
+	jump_pads.clear()
+	destructibles.clear()
+	platform_bodies.clear()
+
+	# 1) 可攀爬高台 / 浮空仙岛 / 机房天台
+	var plats: Array = stage_info.get("platforms", [])
+	for pd in plats:
+		var pos: Vector3 = pd["pos"]
+		var sz: Vector3 = pd["size"]
+		var climb: bool = bool(pd.get("climbable", true))
+		var th: String = str(pd.get("theme", "marble"))
+		var sb := StaticBody3D.new()
+		sb.position = pos
+		var cs := CollisionShape3D.new()
+		var bs := BoxShape3D.new()
+		bs.size = sz
+		cs.shape = bs
+		sb.add_child(cs)
+		var mi := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		bm.size = sz
+		mi.mesh = bm
+		mi.material_override = _make_stage_mat(th, accent)
+		sb.add_child(mi)
+		# 顶部细镶边
+		var cap := MeshInstance3D.new()
+		var cm := BoxMesh.new()
+		cm.size = Vector3(sz.x + 0.14, 0.10, sz.z + 0.14)
+		var cmat := StandardMaterial3D.new()
+		cmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		cmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		cmat.albedo_color = Color(accent.r, accent.g, accent.b, 0.65)
+		cap.mesh = cm; cap.material_override = cmat
+		cap.position.y = sz.y * 0.5 + 0.01
+		sb.add_child(cap)
+		if climb:
+			StageProps.tag_climbable(sb, sb, sz, accent)
+		stage_root.add_child(sb)
+		platform_bodies.append(sb)
+
+	# 2) 跨岛玉石/合金栈桥（斜坡可直接走上去）
+	var brs: Array = stage_info.get("bridges", [])
+	for bd in brs:
+		var p_from: Vector3 = bd["from"]
+		var p_to: Vector3 = bd["to"]
+		var w: float = float(bd.get("width", 2.8))
+		var th: String = str(bd.get("theme", "jade"))
+		var delta_v := p_to - p_from
+		var blen := delta_v.length()
+		var mid := (p_from + p_to) * 0.5
+		var sb := StaticBody3D.new()
+		var cs := CollisionShape3D.new()
+		var bs := BoxShape3D.new()
+		bs.size = Vector3(w, 0.36, blen)
+		cs.shape = bs
+		sb.add_child(cs)
+		var mi := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		bm.size = Vector3(w, 0.36, blen)
+		mi.mesh = bm; mi.material_override = _make_stage_mat(th, accent)
+		sb.add_child(mi)
+		stage_root.add_child(sb)
+		sb.look_at_from_position(mid, p_to, Vector3.UP)
+
+	# 3) 上升灵气风柱 / 星轨弹跳阵
+	var pads: Array = stage_info.get("jump_pads", [])
+	for jp in pads:
+		var pad := StageProps.UpdraftPad.new()
+		stage_root.add_child(pad)
+		pad.setup(jp["pos"], float(jp.get("radius", 1.65)), float(jp.get("launch_velocity", 16.5)), jp.get("color", accent))
+		jump_pads.append(pad)
+
+	# 4) 可破坏能量晶柱 / 爆炸散热核心
+	var ds: Array = stage_info.get("destructibles", [])
+	for d in ds:
+		var prop := StageProps.DestructibleProp.new()
+		stage_root.add_child(prop)
+		prop.setup(d["pos"], float(d.get("radius", 1.0)), float(d.get("height", 3.4)), float(d.get("hp", 110.0)), str(d.get("kind", "crystal_pillar")), str(d.get("drop_kind", "mp")))
+		destructibles.append(prop)
 
 
 # ============================================================
@@ -262,6 +431,7 @@ func _build_floor() -> void:
 	var cyl := CylinderShape3D.new()
 	cyl.radius = arena_radius + 1.5
 	cyl.height = 1.0
+	_floor_col_shape = cyl
 	col.shape = cyl
 	col.position.y = -0.5
 	body.add_child(col)

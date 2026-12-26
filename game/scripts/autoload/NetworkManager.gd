@@ -8,14 +8,19 @@ signal rooms_updated(rooms: Array)
 signal remote_char_selected(char_id: String)
 signal start_match_signal(p1_char: String, p2_char: String)
 signal ping_updated(ms: int)
+signal lobby_updated(peers: Dictionary, stage_id: String, fmt: int)
+signal match_config_changed(stage_id: String, fmt: int)
 
 var peer: ENetMultiplayerPeer = null
 var _udp_listen: PacketPeerUDP = null
 var _udp_send: PacketPeerUDP = null
 var _broadcast_timer: float = 0.0
 var _ping_timer: float = 0.0
-var _last_ping_sent: int = 0
-var discovered_rooms: Dictionary = {}  # ip -> {name, char, time}
+var _match_started: bool = false
+var _first_remote_char: String = ""
+var lobby_peers: Dictionary = {}  # peer_id -> {char, slot}，空字符串表示等待首次选角
+var peer_pings: Dictionary = {}  # peer_id -> 往返毫秒数
+var discovered_rooms: Dictionary = {}  # ip -> {ip, port, name, char, stage, format, time}
 var room_name: String = "AI拟人乱斗房间"
 var current_ping_ms: int = 0
 var is_hosting: bool = false
@@ -41,16 +46,18 @@ func start_host(rname: String = "") -> Error:
 	if rname != "":
 		room_name = rname
 	peer = ENetMultiplayerPeer.new()
-	var err := peer.create_server(GameState.DEFAULT_PORT, 2)
+	var err := peer.create_server(GameState.DEFAULT_PORT, 4)
 	if err != OK:
 		return err
 	multiplayer.multiplayer_peer = peer
 	is_hosting = true
 	is_client_connected = false
 	GameState.mode = GameState.GameMode.LAN_HOST
+	lobby_peers[1] = {"char": GameState.local_char_id, "slot": 0}
 	if _udp_send == null:
 		_udp_send = PacketPeerUDP.new()
 		_udp_send.set_broadcast_enabled(true)
+	_refresh_lobby()
 	return OK
 
 func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
@@ -65,6 +72,7 @@ func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 	return OK
 
 func close_connection() -> void:
+	var had_lobby: bool = not lobby_peers.is_empty()
 	if peer != null:
 		peer.close()
 		peer = null
@@ -73,13 +81,22 @@ func close_connection() -> void:
 	is_client_connected = false
 	remote_peer_id = 0
 	current_ping_ms = 0
+	_first_remote_char = ""
+	_match_started = false
+	_ping_timer = 0.0
+	_broadcast_timer = 0.0
+	peer_pings.clear()
+	lobby_peers.clear()
+	if had_lobby:
+		GameState.sync_lan_peers(lobby_peers, 1)
+		_emit_lobby()
 
 func is_lan_active() -> bool:
 	return (GameState.mode == GameState.GameMode.LAN_HOST or GameState.mode == GameState.GameMode.LAN_CLIENT) and multiplayer.multiplayer_peer != null
 
 func _process(delta: float) -> void:
 	# 主机每 1.0s 广播一次房间信息（仅在等待中或房间阶段）
-	if is_hosting and remote_peer_id == 0 and _udp_send != null:
+	if is_hosting and not peer.refuse_new_connections and _udp_send != null:
 		_broadcast_timer += delta
 		if _broadcast_timer >= 1.0:
 			_broadcast_timer = 0.0
@@ -88,6 +105,8 @@ func _process(delta: float) -> void:
 				"name": room_name,
 				"char": GameState.local_char_id,
 				"port": GameState.DEFAULT_PORT,
+				"stage": GameState.selected_stage_id,
+				"format": GameState.match_format,
 			})
 			_udp_send.set_dest_address("255.255.255.255", GameState.DISCOVERY_PORT)
 			_udp_send.put_packet(payload.to_utf8_buffer())
@@ -103,13 +122,15 @@ func _process(delta: float) -> void:
 		while _udp_listen.get_available_packet_count() > 0:
 			var raw := _udp_listen.get_packet().get_string_from_utf8()
 			var src_ip := _udp_listen.get_packet_ip()
-			var parsed = JSON.parse_string(raw)
+			var parsed: Variant = JSON.parse_string(raw)
 			if typeof(parsed) == TYPE_DICTIONARY and parsed.get("tag", "") == "AI_FIGHT_ROOM_V1":
 				discovered_rooms[src_ip] = {
 					"ip": src_ip,
 					"port": int(parsed.get("port", GameState.DEFAULT_PORT)),
 					"name": str(parsed.get("name", "AI角斗场房间")),
 					"char": str(parsed.get("char", "whale")),
+					"stage": str(parsed.get("stage", "star_temple")),
+					"format": int(parsed.get("format", GameState.MatchFormat.DUEL_1V1)),
 					"time": Time.get_ticks_msec(),
 				}
 				changed = true
@@ -126,22 +147,44 @@ func _process(delta: float) -> void:
 		_ping_timer += delta
 		if _ping_timer >= 1.0:
 			_ping_timer = 0.0
-			_last_ping_sent = Time.get_ticks_msec()
-			rpc_id(remote_peer_id, "_rpc_ping", _last_ping_sent)
+			var now_ms: int = Time.get_ticks_msec()
+			for id: int in multiplayer.get_peers():
+				if lobby_peers.has(id):
+					rpc_id(id, "_rpc_ping", now_ms)
 
 func _on_peer_connected(id: int) -> void:
-	remote_peer_id = id
-	is_client_connected = true
-	rpc_id(id, "_rpc_sync_char", GameState.local_char_id)
+	if is_hosting:
+		if _match_started or lobby_peers.size() >= GameState.get_expected_fighter_count():
+			peer.disconnect_peer(id)
+			return
+		lobby_peers[id] = {"char": "", "slot": lobby_peers.size()}
+		rpc_id(id, "_rpc_sync_match_config", GameState.selected_stage_id, GameState.match_format)
+		_publish_lobby()
+	elif id == 1:
+		# connected_to_server 与 peer_connected(1) 只通知旧 UI 一次。
+		_on_connected_to_server()
+		return
 	peer_connected_game.emit(id)
 
 func _on_peer_disconnected(id: int) -> void:
-	if id == remote_peer_id:
-		remote_peer_id = 0
-		is_client_connected = false
+	peer_pings.erase(id)
+	if is_hosting:
+		if not lobby_peers.has(id):
+			return
+		var vacated: int = lobby_peers[id]["slot"]
+		lobby_peers.erase(id)
+		for entry: Dictionary in lobby_peers.values():
+			if entry["slot"] > vacated:
+				entry["slot"] -= 1
+		_publish_lobby()
+	elif id == 1:
+		# server_disconnected 统一清理并通知。
+		return
 	peer_disconnected_game.emit(id)
 
 func _on_connected_to_server() -> void:
+	if is_client_connected:
+		return
 	is_client_connected = true
 	remote_peer_id = 1
 	rpc_id(1, "_rpc_sync_char", GameState.local_char_id)
@@ -156,18 +199,124 @@ func _on_server_disconnected() -> void:
 	peer_disconnected_game.emit(1)
 
 func send_char_choice(char_id: String) -> void:
+	if not GameState.CHARACTERS.has(char_id) or _match_started:
+		return
 	GameState.local_char_id = char_id
-	if is_lan_active() and remote_peer_id != 0:
-		rpc_id(remote_peer_id, "_rpc_sync_char", char_id)
-
-func host_start_match() -> void:
-	if is_hosting and remote_peer_id != 0:
-		rpc("_rpc_start_match", GameState.local_char_id, GameState.remote_char_id)
+	if is_hosting:
+		_publish_lobby()
+	elif is_client_connected:
+		rpc_id(1, "_rpc_sync_char", char_id)
 
 @rpc("any_peer", "reliable")
 func _rpc_sync_char(char_id: String) -> void:
-	GameState.remote_char_id = char_id
-	remote_char_selected.emit(char_id)
+	var sender: int = multiplayer.get_remote_sender_id()
+	if not is_hosting or _match_started or not lobby_peers.has(sender):
+		return
+	if GameState.CHARACTERS.has(char_id):
+		lobby_peers[sender]["char"] = char_id
+		_publish_lobby()
+
+func set_match_config(stage_id: String, fmt: int) -> void:
+	if not is_hosting or _match_started or not GameState.STAGE_META.has(stage_id):
+		return
+	if not GameState.MatchFormat.values().has(fmt):
+		return
+	# 已入房的玩家不能因切换为单挑被静默移出。
+	if fmt == GameState.MatchFormat.DUEL_1V1 and lobby_peers.size() > 2:
+		return
+	rpc("_rpc_sync_match_config", stage_id, fmt)
+	_apply_match_config(stage_id, fmt)
+	_emit_lobby()
+
+func _apply_match_config(stage_id: String, fmt: int) -> void:
+	GameState.selected_stage_id = stage_id
+	GameState.match_format = fmt as GameState.MatchFormat
+	match_config_changed.emit(stage_id, fmt)
+
+@rpc("authority", "reliable")
+func _rpc_sync_match_config(stage_id: String, fmt: int) -> void:
+	_apply_match_config(stage_id, fmt)
+	if not lobby_peers.is_empty():
+		_emit_lobby()
+
+func _publish_lobby() -> void:
+	lobby_peers[1]["char"] = GameState.local_char_id
+	rpc("_rpc_sync_lobby", lobby_peers)
+	_refresh_lobby()
+
+@rpc("authority", "reliable")
+func _rpc_sync_lobby(peers: Dictionary) -> void:
+	lobby_peers = peers
+	_refresh_lobby()
+
+func _refresh_lobby() -> void:
+	var local_id: int = multiplayer.get_unique_id()
+	var first_remote: int = 0
+	for id: int in lobby_peers:
+		if id == local_id:
+			continue
+		if first_remote == 0 or lobby_peers[id]["slot"] < lobby_peers[first_remote]["slot"]:
+			first_remote = id
+	if first_remote != remote_peer_id:
+		_first_remote_char = ""
+		remote_peer_id = first_remote
+		current_ping_ms = int(peer_pings.get(remote_peer_id, 0))
+	is_client_connected = remote_peer_id != 0
+	if not _match_started:
+		# 大厅快照可能早于本机最近一次选角；开赛时再以房主的快照为准。
+		var local_choice: String = GameState.local_char_id
+		GameState.sync_lan_peers(lobby_peers, local_id)
+		GameState.local_char_id = local_choice
+		if remote_peer_id != 0:
+			var choice: String = lobby_peers[remote_peer_id]["char"]
+			if choice != "" and choice != _first_remote_char:
+				_first_remote_char = choice
+				remote_char_selected.emit(choice)
+	_emit_lobby()
+
+func _emit_lobby() -> void:
+	if is_hosting:
+		peer.refuse_new_connections = _match_started or lobby_peers.size() >= GameState.get_expected_fighter_count()
+	lobby_updated.emit(lobby_peers.duplicate(true), GameState.selected_stage_id, GameState.match_format)
+
+func host_start_match() -> void:
+	if not is_hosting:
+		return
+	var count: int = GameState.get_expected_fighter_count()
+	if lobby_peers.size() > count or (count == 2 and remote_peer_id == 0):
+		return
+	lobby_peers[1]["char"] = GameState.local_char_id
+	var remaining: Array = GameState.CHAR_ORDER.duplicate()
+	for entry: Dictionary in lobby_peers.values():
+		if entry["char"] == "":
+			return
+		remaining.erase(entry["char"])
+	GameState.sync_lan_peers(lobby_peers, 1)
+	var slots: Array[Dictionary] = GameState.get_match_roster()
+	for fighter: Dictionary in slots:
+		if fighter["is_ai"]:
+			if not remaining.has(fighter["char_id"]):
+				fighter["char_id"] = remaining[0]
+			remaining.erase(fighter["char_id"])
+	rpc("_rpc_start_match_v2", slots, GameState.selected_stage_id, GameState.match_format)
+
+@rpc("authority", "call_local", "reliable")
+func _rpc_start_match_v2(slots: Array, stage_id: String, fmt: int) -> void:
+	_match_started = true
+	# 用完整开赛快照重建归属，重赛或有人离开时也不依赖旧槽位。
+	lobby_peers.clear()
+	for fighter: Dictionary in slots:
+		var id: int = fighter["peer_id"]
+		var slot: int = fighter["slot"]
+		if id == 0:
+			GameState.slot_chars[slot] = fighter["char_id"]
+		else:
+			lobby_peers[id] = {"char": fighter["char_id"], "slot": slot}
+	GameState.sync_lan_peers(lobby_peers, multiplayer.get_unique_id())
+	if stage_id != GameState.selected_stage_id or fmt != GameState.match_format:
+		_apply_match_config(stage_id, fmt)
+	_refresh_lobby()
+	start_match_signal.emit(slots[0]["char_id"], slots[1]["char_id"])
 
 @rpc("authority", "call_local", "reliable")
 func _rpc_start_match(p1_char: String, p2_char: String) -> void:
@@ -181,10 +330,16 @@ func _rpc_start_match(p1_char: String, p2_char: String) -> void:
 
 @rpc("any_peer", "unreliable")
 func _rpc_ping(ts: int) -> void:
-	var sender := multiplayer.get_remote_sender_id()
-	rpc_id(sender, "_rpc_pong", ts)
+	var sender: int = multiplayer.get_remote_sender_id()
+	if lobby_peers.has(sender) and multiplayer.get_peers().has(sender):
+		rpc_id(sender, "_rpc_pong", ts)
 
 @rpc("any_peer", "unreliable")
 func _rpc_pong(ts: int) -> void:
-	current_ping_ms = max(0, Time.get_ticks_msec() - ts)
-	ping_updated.emit(current_ping_ms)
+	var sender: int = multiplayer.get_remote_sender_id()
+	if not lobby_peers.has(sender):
+		return
+	peer_pings[sender] = maxi(0, Time.get_ticks_msec() - ts)
+	if sender == remote_peer_id:
+		current_ping_ms = peer_pings[sender]
+		ping_updated.emit(current_ping_ms)

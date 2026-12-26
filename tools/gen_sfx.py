@@ -154,4 +154,28 @@ save_wav("ui_click.wav", np.sin(2*np.pi*820*t)*env_ad(n,0.002,0.03,2.5), 0.55)
 n = int(SR * 1.8); t = np.arange(n) / SR
 ko = (np.sin(2*np.pi*196*t) + 0.8*np.sin(2*np.pi*293.7*t) + 0.55*np.sin(2*np.pi*392*t) + 0.4*np.sin(2*np.pi*587.3*t)) * env_ad(n, 0.005, 0.9, 1.6)
 save_wav("ko.wav", stereo_spread(ko, 16, 0.55), 0.95)
+
+# 17. Parkour & Stage interaction SFX
+n = int(SR * 0.12); t = np.arange(n) / SR
+cs = lp(rng.normal(0, 1, n), 0.35) * env_ad(n, 0.004, 0.04, 2.5) * 0.7 + np.sin(2*np.pi*(140-60*t/0.12)*t)*env_ad(n,0.002,0.05,2.4)*0.4
+save_wav("climb_step.wav", stereo_spread(cs, 4, 0.3), 0.65)
+
+n = int(SR * 0.24); t = np.arange(n) / SR
+mt = lp(rng.normal(0, 1, n), 0.30) * env_ad(n, 0.015, 0.10, 1.9) * 0.55 + np.sin(2*np.pi*(180+190*t/0.24)*t)*env_ad(n,0.008,0.12,1.8)*0.45
+save_wav("mantle.wav", stereo_spread(mt, 6, 0.4), 0.75)
+
+n = int(SR * 0.55); t = np.arange(n) / SR
+f_jp = 180 + 780 * (t / 0.55) ** 1.4
+jp = np.sin(2*np.pi*np.cumsum(f_jp)/SR) * env_ad(n, 0.01, 0.28, 1.7) * 0.65 + lp(rng.normal(0, 1, n), 0.28) * env_ad(n, 0.02, 0.34, 1.6) * 0.65
+save_wav("jump_pad.wav", stereo_spread(jp, 11, 0.55), 0.88)
+
+n = int(SR * 0.68); t = np.arange(n) / SR
+pb_sub = np.sin(2*np.pi*np.cumsum(160*np.exp(-t*8)+34)/SR) * env_ad(n, 0.002, 0.30, 1.9) * 1.0
+pb_crack = np.tanh(lp(rng.normal(0, 1, n), 0.52) * 2.4) * env_ad(n, 0.002, 0.22, 2.0) * 0.8
+pb_sh = (np.sin(2*np.pi*1320*t) + 0.5*np.sin(2*np.pi*1980*t)) * env_ad(n, 0.003, 0.20, 2.4) * 0.28
+save_wav("pillar_break.wav", stereo_spread(pb_sub + pb_crack + pb_sh, 10, 0.5), 0.94)
+
+n = int(SR * 0.36); t = np.arange(n) / SR
+po = (np.sin(2*np.pi*660*t) * env_ad(n, 0.004, 0.14, 2.2) + np.sin(2*np.pi*990*t) * env_ad(n, 0.04, 0.20, 2.0) * 0.8 + np.sin(2*np.pi*1320*t) * env_ad(n, 0.08, 0.22, 2.0) * 0.6)
+save_wav("pickup_orb.wav", stereo_spread(po, 8, 0.55), 0.82)
 print("All SFX synthesized!")

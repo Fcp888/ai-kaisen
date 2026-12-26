@@ -7,6 +7,8 @@ var domain_overlay: DomainOverlay = null
 var domain_cutin: DomainCutin = null
 var p1: FighterController = null
 var p2: FighterController = null
+var fighters: Array[FighterController] = []
+var ai_controllers: Array[FighterAI] = []
 var p2_ai: FighterAI = null
 var camera: Camera3D = null
 var hud: HUD = null
@@ -57,7 +59,7 @@ func _ready() -> void:
 
 	hud = HUD.new()
 	add_child(hud)
-	hud.bind_fighters(p1, p2)
+	hud.bind_all_fighters(fighters)
 	domain_cutin = DomainCutin.new()
 	add_child(domain_cutin)
 	_update_camera(0.0, true)
@@ -69,42 +71,59 @@ func _ready() -> void:
 	NetworkManager.peer_disconnected_game.connect(_on_peer_left)
 
 func _spawn_fighters() -> void:
+	fighters.clear()
+	ai_controllers.clear()
 	var is_lan := NetworkManager.is_lan_active()
-	var local_is_p1 := (not is_lan) or NetworkManager.is_hosting
-	var p1_id := GameState.local_char_id if local_is_p1 else GameState.remote_char_id
-	var p2_id := GameState.remote_char_id if local_is_p1 else GameState.local_char_id
+	var spawns := arena_builder.get_spawn_points()
+	var roster := GameState.get_match_roster()
+	# 兼容单人直接切入训练场/VS_AI，确保 slot 0 为本地玩家、slot 1..N 为对手/队友
+	if roster.is_empty():
+		roster = [
+			{"slot": 0, "char_id": GameState.local_char_id, "team": 0, "peer_id": 1, "is_ai": false},
+			{"slot": 1, "char_id": GameState.remote_char_id, "team": 1, "peer_id": 0, "is_ai": true},
+		]
+	var local_peer_id := multiplayer.get_unique_id() if is_lan else 1
+	for i in range(roster.size()):
+		var entry: Dictionary = roster[i]
+		var slot: int = int(entry.get("slot", i))
+		var cid: String = str(entry.get("char_id", GameState.CHAR_ORDER[slot % GameState.CHAR_ORDER.size()]))
+		var team: int = int(entry.get("team", slot))
+		var peer_id: int = int(entry.get("peer_id", 0))
+		var is_local: bool = (peer_id == local_peer_id) if is_lan else (slot == 0)
+		var is_ai_slot: bool = (not is_local) and (not is_lan or peer_id == 0)
+		if GameState.mode == GameState.GameMode.TRAINING and slot > 0:
+			is_ai_slot = true
 
-	p1 = FighterController.new()
-	p1.name = "Fighter_P1"
-	p1.position = Vector3(-6.5, 0.1, 0.0)
-	p1.rotation.y = -PI * 0.5
-	add_child(p1)
-	p1.setup_fighter(p1_id, 0, local_is_p1, false, self)
+		var f := FighterController.new()
+		f.name = "Fighter_P%d" % (slot + 1)
+		f.position = spawns[slot % spawns.size()]
+		f.rotation.y = atan2(-f.position.x, -f.position.z)
+		add_child(f)
+		f.setup_fighter(cid, slot, is_local, is_ai_slot, self)
+		f.team_id = team
+		f.defeated.connect(_on_fighter_defeated)
+		fighters.append(f)
 
-	p2 = FighterController.new()
-	p2.name = "Fighter_P2"
-	p2.position = Vector3(6.5, 0.1, 0.0)
-	p2.rotation.y = PI * 0.5
-	add_child(p2)
-	var p2_is_ai := (GameState.mode == GameState.GameMode.VS_AI) or (GameState.mode == GameState.GameMode.TRAINING)
-	p2.setup_fighter(p2_id, 1, not local_is_p1, p2_is_ai, self)
+		if is_ai_slot:
+			var ai := FighterAI.new()
+			add_child(ai)
+			ai.setup(f, 0 if GameState.mode == GameState.GameMode.TRAINING else GameState.ai_difficulty)
+			if GameState.mode == GameState.GameMode.TRAINING:
+				ai.set_physics_process(false)
+			ai_controllers.append(ai)
 
-	p1.opponent = p2
-	p2.opponent = p1
-	p1.defeated.connect(_on_fighter_defeated)
-	p2.defeated.connect(_on_fighter_defeated)
+	p1 = fighters[0] if fighters.size() > 0 else null
+	p2 = fighters[1] if fighters.size() > 1 else null
+	p2_ai = ai_controllers[0] if ai_controllers.size() > 0 else null
 
-	if p2_is_ai:
-		p2_ai = FighterAI.new()
-		add_child(p2_ai)
-		p2_ai.setup(p2, 0 if GameState.mode == GameState.GameMode.TRAINING else GameState.ai_difficulty)
-		if GameState.mode == GameState.GameMode.TRAINING:
-			# 训练场木桩不乱抢风头，但仍会轻微走位供你测试打击感
-			p2_ai.set_physics_process(false)
+	for f in fighters:
+		f.opponent = _pick_initial_enemy(f)
 
-	# 若是局域网客户端，把相机切到自己操作的角色 p2
+	for prop in arena_builder.get_destructibles():
+		prop.prop_broken.connect(_on_stage_prop_broken)
+
 	var me: FighterController = get_local_fighter()
-	var foe: FighterController = me.opponent
+	var foe: FighterController = me.opponent if me != null else null
 	if me and foe:
 		var back: Vector3 = (me.global_position - foe.global_position).normalized()
 		var cam_offset: Vector3 = back * 8.6 + Vector3(0, 4.2, 0)
@@ -112,13 +131,65 @@ func _spawn_fighters() -> void:
 		cam_current_pos = me.global_position + cam_offset
 		cam_current_look = foe.global_position + Vector3(0, 1.3, 0)
 
+func _pick_initial_enemy(me: FighterController) -> FighterController:
+	var best: FighterController = null
+	var best_d := 99999.0
+	for cand in fighters:
+		if cand == null or cand == me or not is_instance_valid(cand) or cand.is_dead:
+			continue
+		if GameState.are_allies(me.team_id, cand.team_id, GameState.match_format):
+			continue
+		var d := me.global_position.distance_to(cand.global_position)
+		if d < best_d:
+			best_d = d
+			best = cand
+	return best
+
+func cycle_local_target() -> void:
+	var me := get_local_fighter()
+	if me == null or not is_instance_valid(me):
+		return
+	var enemies: Array[FighterController] = []
+	for cand in fighters:
+		if cand == null or cand == me or not is_instance_valid(cand) or cand.is_dead:
+			continue
+		if GameState.are_allies(me.team_id, cand.team_id, GameState.match_format):
+			continue
+		enemies.append(cand)
+	if enemies.is_empty():
+		return
+	var cur_idx := enemies.find(me.opponent)
+	me.opponent = enemies[(cur_idx + 1) % enemies.size()]
+	me.set_lock_on(true, true)
+
+func _on_stage_prop_broken(_prop: Node3D, pos: Vector3, kind: String, _drop: String) -> void:
+	var is_core := (kind == "cooling_core")
+	spawn_shockwave(pos + Vector3(0, 0.3, 0), Color(1.0, 0.44, 0.22) if is_core else Color(0.32, 0.88, 1.0), 8.5 if is_core else 5.2)
+	spawn_fx_burst(pos + Vector3(0, 1.2, 0), Color(1.0, 0.56, 0.24) if is_core else Color(0.42, 0.90, 1.0), 20, 0.45, 0.55)
+	if is_core:
+		add_screen_shake(0.42)
+		for f in get_fighters():
+			if f == null or not is_instance_valid(f) or f.is_dead:
+				continue
+			if f.global_position.distance_to(pos) <= 7.2 and f.invuln_timer <= 0.0:
+				var away: Vector3 = (f.global_position - pos)
+				away.y = 0.0
+				away = away.normalized() if away.length_squared() > 0.01 else Vector3.RIGHT
+				f.apply_overload(1.4)
+				f.take_hit(65.0, away * 12.0 + Vector3(0, 4.5, 0), true, null, 0.0)
+
 func get_local_fighter() -> FighterController:
-	if p1 and p1.is_local_player:
-		return p1
-	return p2
+	for f in fighters:
+		if f != null and is_instance_valid(f) and f.is_local_player:
+			return f
+	return p1
 
 func get_fighters() -> Array:
-	return [p1, p2]
+	var out: Array = []
+	for f in fighters:
+		if f != null and is_instance_valid(f):
+			out.append(f)
+	return out
 
 func is_match_running() -> bool:
 	return match_state == "fighting"
@@ -132,6 +203,8 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseMotion and Input.is_key_pressed(KEY_ALT):
 		cam_user_yaw -= event.relative.x * 0.0055
 		cam_user_pitch = clampf(cam_user_pitch - event.relative.y * 0.004, -0.55, 0.25)
+	if event is InputEventKey and event.pressed and not event.echo and (event.physical_keycode == KEY_G or event.physical_keycode == KEY_KP_ADD):
+		cycle_local_target()
 	if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
 		_on_back_to_menu()
 
@@ -152,6 +225,13 @@ func _process(delta: float) -> void:
 	elif match_state == "fighting":
 		match_time += delta
 		hud.update_timer(match_time)
+
+	# 目标倒地后自动切换锁定下一个存活敌人
+	var me_cur := get_local_fighter()
+	if me_cur != null and is_instance_valid(me_cur) and (me_cur.opponent == null or not is_instance_valid(me_cur.opponent) or me_cur.opponent.is_dead):
+		var nxt := _pick_initial_enemy(me_cur)
+		if nxt != null:
+			me_cur.opponent = nxt
 
 	_update_camera(delta)
 	_update_fx(delta)
@@ -438,6 +518,9 @@ func apply_domain_tick(caster: Node, char_id: String = "") -> void:
 	for f in get_fighters():
 		if f == caster or f == null or not is_instance_valid(f) or f.is_dead:
 			continue
+		if caster is FighterController and f is FighterController:
+			if GameState.are_allies((caster as FighterController).team_id, (f as FighterController).team_id, GameState.match_format):
+				continue
 		match cid:
 			"chatgpt":
 				f.apply_overload(0.60)
@@ -467,6 +550,9 @@ func apply_domain_collapse(caster: Node, char_id: String = "") -> void:
 	for f in get_fighters():
 		if f == caster or f == null or not is_instance_valid(f) or f.is_dead:
 			continue
+		if caster is FighterController and f is FighterController:
+			if GameState.are_allies((caster as FighterController).team_id, (f as FighterController).team_id, GameState.match_format):
+				continue
 		var push: Vector3 = (f.global_position - domain_overlay.center_pos).normalized() * 14.0 + Vector3(0, 7.0, 0)
 		var sil := 1.0 if cid == "claude" else 0.0
 		f.take_hit(collapse_dmg, push, true, caster, sil)
@@ -705,12 +791,26 @@ func _update_fx(delta: float) -> void:
 func _on_fighter_defeated(loser: FighterController) -> void:
 	if match_state == "over":
 		return
+	var alive: Array[FighterController] = []
+	var alive_teams: Array[int] = []
+	for f in fighters:
+		if f != null and is_instance_valid(f) and not f.is_dead:
+			alive.append(f)
+			if f.team_id not in alive_teams:
+				alive_teams.append(f.team_id)
+	var finished := (alive_teams.size() <= 1) if GameState.match_format == GameState.MatchFormat.TEAM_2V2 else (alive.size() <= 1)
+	if not finished:
+		hud.show_banner("%s 退场！" % GameState.get_char(loser.char_id)["short"], Color(1.0, 0.45, 0.40), 1.1)
+		return
 	match_state = "over"
-	var winner := p2 if loser == p1 else p1
-	winner.play_victory()
 	var me := get_local_fighter()
-	var win_text := "VICTORY!" if winner == me else "K.O. — 败北"
-	hud.show_result(win_text, GameState.get_char(winner.char_id)["name"] + " 获胜！")
+	var winner: FighterController = alive[0] if not alive.is_empty() else me
+	for w in alive:
+		w.play_victory()
+	var won: bool = (winner != null and me != null and (winner == me or GameState.are_allies(winner.team_id, me.team_id, GameState.match_format)))
+	var win_text := "VICTORY!" if won else "K.O. — 败北"
+	var sub_txt: String = ("队伍 %d 获胜！" % (winner.team_id + 1)) if GameState.match_format == GameState.MatchFormat.TEAM_2V2 and winner != null else (str(GameState.get_char(winner.char_id)["name"]) + " 获胜！" if winner != null else "平局")
+	hud.show_result(win_text, sub_txt)
 
 func _on_peer_left(_id: int) -> void:
 	hud.show_result("对手已断开连接", "点击返回大厅重新建房或单人开打")

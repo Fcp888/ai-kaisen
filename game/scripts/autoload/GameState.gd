@@ -13,9 +13,31 @@ enum GameMode {
 	LAN_CLIENT,
 }
 
+enum MatchFormat { DUEL_1V1, FFA_4P, TEAM_2V2 }
+
+const STAGE_META := {
+	"star_temple": {"id": "star_temple", "name": "星海神殿", "tag": "经典升级", "accent": Color(0.42, 0.78, 1.0)},
+	"sky_islands": {"id": "sky_islands", "name": "浮空仙岛", "tag": "凌霄栈道", "accent": Color(0.32, 0.94, 0.74)},
+	"cyber_tower": {"id": "cyber_tower", "name": "霓虹算力塔", "tag": "机房天台", "accent": Color(0.76, 0.42, 1.0)},
+}
+
 var mode: GameMode = GameMode.VS_AI
-var local_char_id: String = "whale"
-var remote_char_id: String = "chatgpt"
+var match_format: MatchFormat = MatchFormat.DUEL_1V1
+var selected_stage_id: String = "star_temple"
+var slot_chars: Array[String] = ["whale", "chatgpt", "claude", "gemini"]
+# 全网统一按房主视角排序。单机玩家占 0 号位，peer_id 为 0 表示 AI。
+var _slot_peers: Array[int] = [1, 0, 0, 0]
+var _local_slot: int = 0
+var local_char_id: String:
+	get:
+		return slot_chars[_local_slot]
+	set(value):
+		slot_chars[_local_slot] = value
+var remote_char_id: String:
+	get:
+		return slot_chars[1 if _local_slot == 0 else 0]
+	set(value):
+		slot_chars[1 if _local_slot == 0 else 0] = value
 var ai_difficulty: int = 1  # 0=简单 1=标准 2=地狱
 var match_rounds_to_win: int = 2
 
@@ -139,6 +161,47 @@ const CHARACTERS := {
 }
 
 const CHAR_ORDER := ["whale", "claude", "chatgpt", "gemini"]
+
+func get_stage_order() -> Array[String]:
+	return ["star_temple", "sky_islands", "cyber_tower"]
+
+func get_expected_fighter_count() -> int:
+	return 2 if match_format == MatchFormat.DUEL_1V1 else 4
+
+static func are_allies(team_a: int, team_b: int, fmt: MatchFormat) -> bool:
+	return fmt == MatchFormat.TEAM_2V2 and team_a == team_b
+
+func sync_lan_peers(peers: Dictionary, local_peer_id: int) -> void:
+	_slot_peers.fill(0)
+	if peers.is_empty():
+		var local_choice: String = local_char_id
+		var remote_choice: String = remote_char_id
+		_local_slot = 0
+		_slot_peers[0] = 1
+		local_char_id = local_choice
+		remote_char_id = remote_choice
+		return
+	for id: int in peers:
+		var entry: Dictionary = peers[id]
+		var slot: int = entry["slot"]
+		_slot_peers[slot] = id
+		if id == local_peer_id:
+			_local_slot = slot
+		if entry["char"] != "":
+			slot_chars[slot] = entry["char"]
+
+func get_match_roster() -> Array[Dictionary]:
+	var roster: Array[Dictionary] = []
+	for slot in range(get_expected_fighter_count()):
+		# 双打固定 0、1 号位为一队，2、3 号位为另一队；其余模式各自为战。
+		var team: int = slot
+		if match_format == MatchFormat.TEAM_2V2:
+			team = 0 if slot < 2 else 1
+		roster.append({
+			"slot": slot, "char_id": slot_chars[slot], "team": team,
+			"peer_id": _slot_peers[slot], "is_ai": _slot_peers[slot] == 0,
+		})
+	return roster
 
 func get_char(id: String) -> Dictionary:
 	return CHARACTERS.get(id, CHARACTERS["whale"])

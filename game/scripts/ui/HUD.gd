@@ -95,6 +95,10 @@ class DomainClashBar:
 
 var p1: FighterController = null
 var p2: FighterController = null
+var extra_fighters: Array[FighterController] = []
+var extra_cards_box: VBoxContainer = null
+var extra_bars: Array[Dictionary] = []
+var stamina_bar: ProgressBar = null
 
 var p1_hp: ProgressBar
 var p2_hp: ProgressBar
@@ -224,6 +228,24 @@ func _build_ui() -> void:
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(root)
+
+	# 4 人混战 / 2v2 精简侧边小血条（仅 >2 人时显示）
+	extra_cards_box = VBoxContainer.new()
+	extra_cards_box.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	extra_cards_box.offset_left = -264; extra_cards_box.offset_right = -36
+	extra_cards_box.offset_top = 118; extra_cards_box.offset_bottom = 234
+	extra_cards_box.add_theme_constant_override("separation", 6)
+	extra_cards_box.visible = false
+	root.add_child(extra_cards_box)
+
+	# 攀岩体力细条（满体力时自动隐藏）
+	stamina_bar = _make_bar(Color(0.04, 0.06, 0.12, 0.78), Color(0.32, 0.94, 0.72), Vector2(220, 8))
+	stamina_bar.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	stamina_bar.offset_left = -110; stamina_bar.offset_right = 110
+	stamina_bar.offset_top = -170; stamina_bar.offset_bottom = -162
+	stamina_bar.max_value = 100.0; stamina_bar.value = 100.0
+	stamina_bar.visible = false
+	root.add_child(stamina_bar)
 
 	# 顶部血条区
 	var top := HBoxContainer.new()
@@ -576,17 +598,67 @@ func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 	me.combo_changed.connect(func(c): combo_label.text = ("%d COMBO!" % c) if c >= 2 else "")
 	_refresh_keybind_labels()
 
+func bind_all_fighters(all_fighters: Array[FighterController]) -> void:
+	if all_fighters.size() >= 2:
+		bind_fighters(all_fighters[0], all_fighters[1])
+	extra_fighters.clear()
+	extra_bars.clear()
+	if extra_cards_box == null:
+		return
+	for c in extra_cards_box.get_children():
+		c.queue_free()
+	if all_fighters.size() <= 2:
+		extra_cards_box.visible = false
+		return
+	extra_cards_box.visible = true
+	for i in range(2, all_fighters.size()):
+		var f := all_fighters[i]
+		if f == null or not is_instance_valid(f):
+			continue
+		extra_fighters.append(f)
+		var card := PanelContainer.new()
+		var st := StyleBoxFlat.new()
+		st.bg_color = Color(0.04, 0.06, 0.13, 0.84)
+		st.border_color = GameState.get_char(f.char_id)["accent"]
+		st.set_border_width_all(1); st.set_corner_radius_all(6)
+		st.content_margin_left = 8; st.content_margin_right = 8
+		st.content_margin_top = 4; st.content_margin_bottom = 4
+		card.add_theme_stylebox_override("panel", st)
+		var vb := VBoxContainer.new()
+		vb.add_theme_constant_override("separation", 2)
+		var lb := Label.new()
+		var team_tag := ("蓝队" if f.team_id == 0 else "红队") if GameState.match_format == GameState.MatchFormat.TEAM_2V2 else "混战"
+		lb.text = "P%d %s · %s" % [f.fighter_slot + 1, GameState.get_char(f.char_id)["short"], team_tag]
+		lb.add_theme_font_size_override("font_size", 12)
+		lb.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
+		var bar := _make_bar(Color(0.08, 0.10, 0.16, 0.8), Color(0.88, 0.42, 0.96) if f.team_id != 0 else Color(0.28, 0.84, 1.0), Vector2(0, 8))
+		vb.add_child(lb); vb.add_child(bar)
+		card.add_child(vb)
+		extra_cards_box.add_child(card)
+		extra_bars.append({"fighter": f, "bar": bar, "label": lb})
+
 func _refresh_keybind_labels() -> void:
 	if melee_title_label:
 		melee_title_label.text = "[%s] 体术4连击" % KeybindManager.format_action_compact("attack", 3)
 	var me := p1 if (p1 and p1.is_local_player) else p2
+	if stamina_bar != null:
+		var show_st := (me != null and is_instance_valid(me) and me.parkour != null and me.parkour.stamina < 99.0)
+		stamina_bar.visible = show_st
+		if show_st:
+			stamina_bar.value = me.parkour.stamina
+	for eb in extra_bars:
+		var ef: FighterController = eb["fighter"]
+		var ebar: ProgressBar = eb["bar"]
+		if ef != null and is_instance_valid(ef):
+			ebar.max_value = ef.max_hp
+			ebar.value = ef.hp
 	if me and is_instance_valid(me):
 		var mc := GameState.get_char(me.char_id)
 		for slot in ["Q", "E", "R", "F"]:
 			if skill_cards.has(slot):
 				skill_cards[slot]["title"].text = "[%s] %s" % [KeybindManager.format_action_compact(SLOT_ACTIONS[slot], 3), mc["skills"][slot]["name"]]
 	if hint_line1:
-		hint_line1.text = "当前键位：移动 WASD/↑↓←→ · 跳 %s · 闪避 %s · 锁敌/自由 %s · Alt+鼠标 视角 · ESC 返回" % [
+		hint_line1.text = "当前键位：移动 WASD/↑↓←→ · 跳/蹬墙 %s · 闪避 %s · 锁敌/自由 %s · 切目标 G/小+ · Alt+鼠标 视角" % [
 			KeybindManager.format_action_compact("jump", 1),
 			KeybindManager.format_action_compact("dodge", 2),
 			KeybindManager.format_action_compact("lock_toggle", 2),
@@ -635,6 +707,17 @@ func _process(delta: float) -> void:
 		p2_ghost_val = r2.x; p2_ghost_delay = r2.y
 
 	var me := p1 if (p1 and p1.is_local_player) else p2
+	if stamina_bar != null:
+		var show_st := (me != null and is_instance_valid(me) and me.parkour != null and me.parkour.stamina < 99.0)
+		stamina_bar.visible = show_st
+		if show_st:
+			stamina_bar.value = me.parkour.stamina
+	for eb in extra_bars:
+		var ef: FighterController = eb["fighter"]
+		var ebar: ProgressBar = eb["bar"]
+		if ef != null and is_instance_valid(ef):
+			ebar.max_value = ef.max_hp
+			ebar.value = ef.hp
 	if me and is_instance_valid(me):
 		for slot in ["Q", "E", "R", "F"]:
 			var cd: float = me.cooldowns.get(slot, 0.0)

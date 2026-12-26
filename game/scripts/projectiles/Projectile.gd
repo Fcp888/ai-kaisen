@@ -399,18 +399,32 @@ func _process(delta: float) -> void:
 		var tpos := global_position - direction * (0.9 if proj_type == "fengjin" else 0.0)
 		arena_ref.spawn_fx_burst(tpos, col, cnt, sc, 0.30)
 
-	# 边界检测（超过角斗场大圆墙则炸裂）
+	# 边界检测（使用当前舞台动态半径，支持浮空仙岛/算力塔等更大舞台）
+	var stage_r: float = GameState.ARENA_RADIUS
+	if arena_ref != null and arena_ref.get("arena_builder") != null:
+		stage_r = float(arena_ref.arena_builder.arena_radius)
 	var flat_r := Vector2(global_position.x, global_position.z).length()
-	if flat_r > GameState.ARENA_RADIUS + 2.5 or global_position.y < -1.0:
+	if flat_r > stage_r + 2.5 or global_position.y < -4.0:
 		_spawn_expire_burst()
 		queue_free()
 		return
 
-	# 命中判定
+	# 可破坏掩体 / 散热核心命中判定
+	if arena_ref != null and arena_ref.get("arena_builder") != null and arena_ref.arena_builder.has_method("query_hit_destructibles"):
+		var hit_cnt: int = arena_ref.arena_builder.query_hit_destructibles(global_position, radius, damage)
+		if hit_cnt > 0 and not pierce:
+			_spawn_expire_burst()
+			queue_free()
+			return
+
+	# 命中判定（支持 2v2 友伤免疫与 4 人混战）
 	if arena_ref != null and arena_ref.has_method("get_fighters"):
 		for f in arena_ref.get_fighters():
 			if f == owner_fighter or not is_instance_valid(f) or f in hit_targets:
 				continue
+			if owner_fighter is FighterController and f is FighterController:
+				if GameState.are_allies((owner_fighter as FighterController).team_id, (f as FighterController).team_id, GameState.match_format):
+					continue
 			if f.is_dead or f.invuln_timer > 0.0:
 				continue
 			var f_center: Vector3 = f.global_position + Vector3(0, 0.95, 0)

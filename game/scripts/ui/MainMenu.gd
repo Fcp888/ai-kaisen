@@ -68,6 +68,10 @@ var roster_char_cards: Dictionary = {}
 var roster_enemy_cards: Dictionary = {}
 var roster_diff_btns: Dictionary = {}
 var roster_diff_row: Control = null
+var roster_stage_btns: Dictionary = {}
+var roster_fmt_btns: Dictionary = {}
+var lan_stage_btns: Dictionary = {}
+var lan_fmt_btns: Dictionary = {}
 var roster_hero_name: Label = null
 var roster_hero_tag: Label = null
 var roster_hp_bar: ProgressBar = null
@@ -114,6 +118,7 @@ func _ready() -> void:
 	NetworkManager.connection_failed_game.connect(_on_conn_failed)
 	NetworkManager.start_match_signal.connect(_on_start_match_rpc)
 	NetworkManager.remote_char_selected.connect(_on_remote_char_selected)
+	NetworkManager.match_config_changed.connect(func(_s, _f): _refresh_stage_fmt_btns())
 
 # 供 QA 与外部脚本切换页面：home / roster / training / lan
 func show_page(page_name: String) -> void:
@@ -437,6 +442,7 @@ func _build_ui() -> void:
 	_build_page_home(root)
 	_build_page_roster(root)
 	_build_page_lan(root)
+	_refresh_stage_fmt_btns()
 
 func _build_top_bar(root: Control) -> void:
 	top_bar = HBoxContainer.new()
@@ -701,12 +707,12 @@ func _build_page_roster(root: Control) -> void:
 	root.add_child(page_roster)
 
 	var mg := MarginContainer.new()
-	mg.add_theme_constant_override("margin_left", 22); mg.add_theme_constant_override("margin_right", 22)
-	mg.add_theme_constant_override("margin_top", 18); mg.add_theme_constant_override("margin_bottom", 18)
+	mg.add_theme_constant_override("margin_left", 20); mg.add_theme_constant_override("margin_right", 20)
+	mg.add_theme_constant_override("margin_top", 12); mg.add_theme_constant_override("margin_bottom", 12)
 	page_roster.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 12)
+	vb.add_theme_constant_override("separation", 7)
 	mg.add_child(vb)
 
 	var sec1 := Label.new()
@@ -719,7 +725,7 @@ func _build_page_roster(root: Control) -> void:
 	var crow := HBoxContainer.new()
 	crow.add_theme_constant_override("separation", 10)
 	for cid in GameState.CHAR_ORDER:
-		var card := _make_portrait_card(cid, 126, 152, true, func():
+		var card := _make_portrait_card(cid, 126, 114, true, func():
 			AudioManager.play("ui_click")
 			GameState.local_char_id = cid
 			NetworkManager.send_char_choice(cid)
@@ -789,7 +795,7 @@ func _build_page_roster(root: Control) -> void:
 	vb.add_child(tab_row)
 
 	var detail_p := PanelContainer.new()
-	detail_p.custom_minimum_size = Vector2(0, 82)
+	detail_p.custom_minimum_size = Vector2(0, 62)
 	detail_p.add_theme_stylebox_override("panel", _style_box(Color(0.06, 0.09, 0.17, 0.72), Color(0.92, 0.76, 0.34, 0.35), 1, 8, 3))
 	var dmg := MarginContainer.new()
 	dmg.add_theme_constant_override("margin_left", 14); dmg.add_theme_constant_override("margin_right", 14)
@@ -859,13 +865,64 @@ func _build_page_roster(root: Control) -> void:
 		roster_diff_btns[i] = db
 	vb.add_child(roster_diff_row)
 
+	# 场地选择 & 赛制选择（支持 1v1 / 2v2 / 4人混战 + 3 张立体舞台）
+	var stage_row := HBoxContainer.new()
+	stage_row.add_theme_constant_override("separation", 6)
+	var st_lbl := Label.new()
+	st_lbl.text = "场地："
+	st_lbl.add_theme_font_size_override("font_size", 13)
+	st_lbl.add_theme_color_override("font_color", Color(0.85, 0.90, 0.96))
+	stage_row.add_child(st_lbl)
+	for sid in GameState.get_stage_order():
+		var sinfo: Dictionary = GameState.STAGE_META.get(sid, {"name": sid, "accent": Color.CYAN})
+		var sb := Button.new()
+		sb.text = str(sinfo["name"])
+		sb.custom_minimum_size = Vector2(0, 32)
+		sb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		sb.add_theme_font_size_override("font_size", 12)
+		var s_id: String = sid
+		sb.pressed.connect(func():
+			AudioManager.play("ui_click", -2.0)
+			GameState.selected_stage_id = s_id
+			NetworkManager.set_match_config(GameState.selected_stage_id, int(GameState.match_format))
+			_refresh_stage_fmt_btns()
+		)
+		stage_row.add_child(sb)
+		roster_stage_btns[sid] = sb
+	vb.add_child(stage_row)
+
+	var fmt_row := HBoxContainer.new()
+	fmt_row.add_theme_constant_override("separation", 6)
+	var fm_lbl := Label.new()
+	fm_lbl.text = "赛制："
+	fm_lbl.add_theme_font_size_override("font_size", 13)
+	fm_lbl.add_theme_color_override("font_color", Color(0.85, 0.90, 0.96))
+	fmt_row.add_child(fm_lbl)
+	var fmts := [[0, "1v1 单挑"], [2, "2v2 组队"], [1, "4人混战"]]
+	for pair in fmts:
+		var fb := Button.new()
+		fb.text = str(pair[1])
+		fb.custom_minimum_size = Vector2(0, 32)
+		fb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		fb.add_theme_font_size_override("font_size", 12)
+		var fid: int = int(pair[0])
+		fb.pressed.connect(func():
+			AudioManager.play("ui_click", -2.0)
+			GameState.match_format = fid as GameState.MatchFormat
+			NetworkManager.set_match_config(GameState.selected_stage_id, fid)
+			_refresh_stage_fmt_btns()
+		)
+		fmt_row.add_child(fb)
+		roster_fmt_btns[fid] = fb
+	vb.add_child(fmt_row)
+
 	var sp := Control.new(); sp.size_flags_vertical = Control.SIZE_EXPAND_FILL; vb.add_child(sp)
 
 	# 底部主行动按钮
 	var act_row := HBoxContainer.new()
 	act_row.add_theme_constant_override("separation", 10)
 	roster_mode_cta = Button.new()
-	roster_mode_cta.custom_minimum_size = Vector2(0, 50)
+	roster_mode_cta.custom_minimum_size = Vector2(0, 44)
 	roster_mode_cta.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	roster_mode_cta.add_theme_font_size_override("font_size", 18)
 	roster_mode_cta.add_theme_color_override("font_color", Color(0.08, 0.06, 0.02))
@@ -878,7 +935,7 @@ func _build_page_roster(root: Control) -> void:
 	act_row.add_child(roster_mode_cta)
 	var kb_btn := Button.new()
 	kb_btn.text = "键位"
-	kb_btn.custom_minimum_size = Vector2(88, 50)
+	kb_btn.custom_minimum_size = Vector2(88, 44)
 	kb_btn.add_theme_font_size_override("font_size", 15)
 	_style_button(kb_btn, Color(0.09, 0.12, 0.22, 0.90), Color(0.16, 0.22, 0.36, 0.96), Color(0.45, 0.62, 0.90, 0.55), Color(0.70, 0.86, 1.0, 0.95), 8)
 	kb_btn.pressed.connect(func():
@@ -892,6 +949,7 @@ func _build_page_roster(root: Control) -> void:
 	_refresh_enemy_cards()
 	_refresh_diff_btns()
 	_refresh_roster_mode_ui()
+	_refresh_stage_fmt_btns()
 
 # -------------------- PAGE 2: 独立局域网联机界面 --------------------
 func _build_page_lan(root: Control) -> void:
@@ -1038,6 +1096,45 @@ func _build_page_lan(root: Control) -> void:
 	)
 	join_row.add_child(lan_ip_input); join_row.add_child(b_join)
 	vb.add_child(join_row)
+
+	# 局域网房间场地与赛制选择（主机同步广播）
+	var lcfg_row := HBoxContainer.new()
+	lcfg_row.add_theme_constant_override("separation", 6)
+	for sid in GameState.get_stage_order():
+		var sinfo2: Dictionary = GameState.STAGE_META.get(sid, {"name": sid})
+		var lsb := Button.new()
+		lsb.text = str(sinfo2["name"])
+		lsb.custom_minimum_size = Vector2(0, 30)
+		lsb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		lsb.add_theme_font_size_override("font_size", 12)
+		var s_id2: String = sid
+		lsb.pressed.connect(func():
+			AudioManager.play("ui_click", -2.0)
+			GameState.selected_stage_id = s_id2
+			NetworkManager.set_match_config(s_id2, int(GameState.match_format))
+			_refresh_stage_fmt_btns()
+		)
+		lcfg_row.add_child(lsb)
+		lan_stage_btns[sid] = lsb
+	vb.add_child(lcfg_row)
+	var lfmt_row := HBoxContainer.new()
+	lfmt_row.add_theme_constant_override("separation", 6)
+	for pair2 in [[0, "1v1 单挑"], [2, "2v2 组队"], [1, "4人混战"]]:
+		var lfb := Button.new()
+		lfb.text = str(pair2[1])
+		lfb.custom_minimum_size = Vector2(0, 30)
+		lfb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		lfb.add_theme_font_size_override("font_size", 12)
+		var fid2: int = int(pair2[0])
+		lfb.pressed.connect(func():
+			AudioManager.play("ui_click", -2.0)
+			GameState.match_format = fid2 as GameState.MatchFormat
+			NetworkManager.set_match_config(GameState.selected_stage_id, fid2)
+			_refresh_stage_fmt_btns()
+		)
+		lfmt_row.add_child(lfb)
+		lan_fmt_btns[fid2] = lfb
+	vb.add_child(lfmt_row)
 
 	# 对阵状态与开始按钮
 	var status_card := PanelContainer.new()
@@ -1318,6 +1415,29 @@ func _refresh_roster_skills() -> void:
 	else:
 		roster_skill_meta.text = "CD %.1fs · 蓝耗 %d" % [float(sd["cd"]), int(sd["cost"])]
 	roster_skill_desc.text = str(sd["desc"])
+
+func _refresh_stage_fmt_btns() -> void:
+	for dic in [roster_stage_btns, lan_stage_btns]:
+		for sid in dic.keys():
+			var btn: Button = dic[sid]
+			var sel: bool = (sid == GameState.selected_stage_id)
+			var acc: Color = GameState.STAGE_META.get(sid, {}).get("accent", Color(0.42, 0.78, 1.0))
+			if sel:
+				_style_button(btn, Color(acc.r * 0.28, acc.g * 0.28, acc.b * 0.28, 0.94), Color(acc.r * 0.34, acc.g * 0.34, acc.b * 0.34, 1.0), acc, acc.lightened(0.25), 6)
+				btn.add_theme_color_override("font_color", acc.lightened(0.45))
+			else:
+				_style_button(btn, Color(0.07, 0.09, 0.18, 0.86), Color(0.13, 0.17, 0.28, 0.95), Color(0.32, 0.40, 0.56, 0.48), acc, 6)
+				btn.add_theme_color_override("font_color", Color(0.84, 0.90, 0.96))
+	for dic2 in [roster_fmt_btns, lan_fmt_btns]:
+		for fid in dic2.keys():
+			var btn2: Button = dic2[fid]
+			var sel2: bool = (int(fid) == int(GameState.match_format))
+			if sel2:
+				_style_button(btn2, Color(0.95, 0.78, 0.32, 0.92), Color(1.0, 0.86, 0.44, 1.0), Color(1.0, 0.92, 0.62, 0.95), Color(1.0, 0.96, 0.78, 1.0), 6)
+				btn2.add_theme_color_override("font_color", Color(0.08, 0.06, 0.02))
+			else:
+				_style_button(btn2, Color(0.07, 0.09, 0.18, 0.86), Color(0.13, 0.17, 0.28, 0.95), Color(0.32, 0.40, 0.56, 0.48), Color(0.95, 0.78, 0.34, 0.80), 6)
+				btn2.add_theme_color_override("font_color", Color(0.84, 0.90, 0.96))
 
 func _refresh_lan_cards() -> void:
 	for cid in lan_char_cards.keys():

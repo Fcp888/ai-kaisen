@@ -9,7 +9,8 @@ const SFX_LIST := [
 	"whoosh_light", "whoosh_heavy", "hit_light", "hit_heavy",
 	"skill_whale", "impact_whale", "skill_fengjin", "impact_fengjin",
 	"skill_domain", "impact_domain", "skill_star", "skill_supernova",
-	"dodge", "shield", "buff", "ui_click", "ko"
+	"dodge", "shield", "buff", "ui_click", "ko",
+	"climb_step", "mantle", "jump_pad", "pillar_break", "pickup_orb"
 ]
 
 func _ready() -> void:

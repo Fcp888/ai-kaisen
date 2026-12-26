@@ -34,3 +34,7 @@ agents_workspace/
 vendor/
 public/js/
 public/css/
+
+# Python 字节码缓存
+__pycache__/
+*.pyc
