@@ -7,6 +7,7 @@ signal mp_changed(mp: float, max_mp: float)
 signal ult_changed(ult: float, max_ult: float)
 signal combo_changed(combo: int)
 signal state_badge_changed(text: String, color: Color)
+signal lock_changed(is_locked: bool)
 signal defeated(fighter: FighterController)
 
 @export var fighter_slot: int = 0
@@ -74,8 +75,6 @@ var net_sync_timer: float = 0.0
 var cam_yaw: float = 0.0
 var cam_pitch: float = -0.22
 var lock_on: bool = true
-var retreat_turn_timer: float = 0.0
-var is_retreating_free: bool = false
 
 # 六类输入共享 0.18s 缓冲；同类新输入刷新旧输入，避免一次按键被执行两次。
 const INPUT_BUFFER_WINDOW: float = 0.18
@@ -171,7 +170,10 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 		var sc: PackedScene = load(path) as PackedScene
 		if sc != null:
 			var inst: Node = sc.instantiate()
+			# Blender(-Y 前方) -> glTF export_yup(+Z 前方)；内部翻转 180° 使角色正脸、四肢与动作统一对齐 Godot -Z 前方约定
 			model_root.add_child(inst)
+			if inst is Node3D:
+				(inst as Node3D).rotation.y = PI
 			anim_player = _find_anim_player(inst)
 			if anim_player != null:
 				_configure_loop_anims()
@@ -234,6 +236,7 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	hp_changed.emit(hp, max_hp)
 	mp_changed.emit(mp, max_mp)
 	ult_changed.emit(ult, max_ult)
+	lock_changed.emit(lock_on)
 
 func _reset_feel_state() -> void:
 	prev_flat_vel = Vector3.ZERO
@@ -253,15 +256,18 @@ func _reset_feel_state() -> void:
 	takeoff_timer = 0.0
 	landing_timer = 0.0
 	dodge_recovery_timer = 0.0
-	_cancel_retreat()
 	input_buffer.clear()
 
-func is_soft_locked() -> bool:
-	return lock_on and not is_retreating_free
+func set_lock_on(enabled: bool, play_sfx: bool = false) -> void:
+	if lock_on == enabled:
+		return
+	lock_on = enabled
+	if play_sfx:
+		AudioManager.play("ui_click", -2.0)
+	lock_changed.emit(lock_on)
 
-func _cancel_retreat() -> void:
-	retreat_turn_timer = 0.0
-	is_retreating_free = false
+func is_soft_locked() -> bool:
+	return lock_on
 
 func _find_anim_player(n: Node) -> AnimationPlayer:
 	if n is AnimationPlayer:
@@ -467,7 +473,7 @@ func _handle_player_input(_dt: float) -> void:
 		wish_dir = Vector3.ZERO
 		return
 	if _action_just_pressed("lock_toggle"):
-		lock_on = not lock_on
+		set_lock_on(not lock_on, true)
 	wish_dir = _read_wish_direction()
 	var dodge_hint: Vector3 = wish_dir
 	if dodge_hint.length_squared() < 0.01:
@@ -584,13 +590,7 @@ func _update_locomotion(dt: float) -> void:
 			raw_op.y = 0.0
 			if raw_op.length_squared() > 0.01:
 				to_op_flat = raw_op.normalized()
-		# 真实人类撤退逻辑：前 0.18s 先警惕后撤步面向对手，持续拉后才自然转身朝撤退方向奔跑
-		if lock_on and wish_dir.length_squared() > 0.04 and to_op_flat.length_squared() > 0.01 and wish_dir.dot(to_op_flat) < -0.58:
-			retreat_turn_timer += dt
-			if retreat_turn_timer >= 0.18:
-				is_retreating_free = true
-		else:
-			_cancel_retreat()
+		# 显式开关式锁敌（异人之下手感）：锁定=始终面向敌人；解锁=100% 自由朝向移动/停留方向
 
 		if wish_dir.length_squared() > 0.01 and flat.length_squared() > 0.2:
 			reversing = wish_dir.dot(flat.normalized()) < -0.35
@@ -611,14 +611,12 @@ func _update_locomotion(dt: float) -> void:
 				_spawn_dust(global_position + Vector3(0, 0.06, 0), _character_accent(), 0.65)
 			var target_vel: Vector3 = wish_dir * move_speed * spd_mul
 			flat = flat.move_toward(target_vel, 38.0 * spd_mul * dt)
-			var target_yaw: float = atan2(-wish_dir.x, -wish_dir.z)
-			if is_soft_locked() and to_op_flat.length_squared() > 0.01:
-				target_yaw = atan2(-to_op_flat.x, -to_op_flat.z)
-			rotation.y = lerp_angle(rotation.y, target_yaw, minf(1.0, dt * (11.5 if is_retreating_free else 15.0)))
 		else:
 			flat = flat.move_toward(Vector3.ZERO, 24.0 * dt)
-			if is_soft_locked() and to_op_flat.length_squared() > 0.01:
-				rotation.y = lerp_angle(rotation.y, atan2(-to_op_flat.x, -to_op_flat.z), minf(1.0, dt * 11.0))
+		var facing: Vector3 = to_op_flat if lock_on else wish_dir
+		if facing.length_squared() > 0.01:
+			var turn_speed: float = 15.0 if wish_dir.length_squared() > 0.01 else 11.0
+			rotation.y = lerp_angle(rotation.y, atan2(-facing.x, -facing.z), minf(1.0, dt * turn_speed))
 		velocity.x = flat.x
 		velocity.z = flat.z
 
@@ -1033,12 +1031,12 @@ func _update_procedural_body_lean(dt: float) -> void:
 		target_pitch += 0.07 * left
 	if flash_timer > 0.0:
 		target_stretch -= 0.09
-	# 面对面战斗视线偏向：非撤退且非大旋转动作时，上身倾向始终微微追踪对手
-	if is_soft_locked() and state_name in ["idle", "run", "jump", "dodge"] and opponent != null and is_instance_valid(opponent):
+	# 面对面战斗视线偏向：仅锁定模式下，上身倾向微微追踪对手；自由朝向模式下保持纯粹手动朝向
+	if lock_on and state_name in ["idle", "run", "jump", "dodge"] and opponent != null and is_instance_valid(opponent):
 		var to_op_g: Vector3 = opponent.global_position - global_position
 		if to_op_g.length_squared() > 0.04:
 			var rel_ang: float = wrapf(atan2(-to_op_g.x, -to_op_g.z) - rotation.y, -PI, PI)
-			target_yaw += clampf(rel_ang * 0.45, -0.32, 0.32)
+			target_yaw += clampf(rel_ang * 0.45, -0.28, 0.28)
 
 	var damping: float = 0.50 if brake_timer > 0.0 or landing_timer > 0.0 else 0.68
 	var result: Vector2 = _spring_step(spring_pitch, spring_pitch_vel, target_pitch, 18.0, damping, dt)
@@ -1094,7 +1092,7 @@ func _spawn_dust(pos: Vector3, col: Color, radius: float) -> void:
 func get_aim_direction() -> Vector3:
 	if aim_dir_override.length_squared() > 0.01:
 		return aim_dir_override.normalized()
-	if opponent != null and is_instance_valid(opponent):
+	if (is_ai or lock_on) and opponent != null and is_instance_valid(opponent):
 		var to_op: Vector3 = (opponent.global_position + Vector3(0, 1.0, 0)) - (global_position + Vector3(0, 1.1, 0))
 		return to_op.normalized()
 	return (-global_transform.basis.z).normalized()
@@ -1113,11 +1111,11 @@ func try_dodge(dir_hint: Vector3) -> bool:
 
 	if dir_hint.length_squared() < 0.1:
 		dir_hint = -global_transform.basis.z
-	_cancel_retreat()
 	dodge_dir = Vector3(dir_hint.x, 0.0, dir_hint.z).normalized()
 	if dodge_dir.length_squared() < 0.01:
 		dodge_dir = -global_transform.basis.z
-	rotation.y = atan2(-dodge_dir.x, -dodge_dir.z)
+	if is_ai or not lock_on:
+		rotation.y = atan2(-dodge_dir.x, -dodge_dir.z)
 	state_name = "dodge"
 	dodge_duration = 0.32
 	dodge_elapsed = 0.0
@@ -1146,11 +1144,13 @@ func try_attack() -> bool:
 		return false
 	if state_name not in ["idle", "run", "jump", "hit", "dodge"]:
 		return false
-	_cancel_retreat()
-	if opponent != null and is_instance_valid(opponent):
-		var to_op: Vector3 = opponent.global_position - global_position
-		if to_op.length() < 12.0:
-			rotation.y = atan2(-to_op.x, -to_op.z)
+	if is_ai or lock_on:
+		if opponent != null and is_instance_valid(opponent):
+			var to_op: Vector3 = opponent.global_position - global_position
+			if to_op.length() < 16.0:
+				rotation.y = atan2(-to_op.x, -to_op.z)
+	elif wish_dir.length_squared() > 0.04:
+		rotation.y = atan2(-wish_dir.x, -wish_dir.z)
 
 	attack_step = (attack_step % 4) + 1
 	attack_combo_window = 0.0
@@ -1219,7 +1219,6 @@ func try_skill(slot: String) -> bool:
 		state_badge_changed.emit("违规连发！封禁 1.0s", Color(1.0, 0.16, 0.22))
 		return false
 
-	_cancel_retreat()
 	mp -= cost
 	if ult_req > 0.0:
 		ult = 0.0
@@ -1228,8 +1227,10 @@ func try_skill(slot: String) -> bool:
 	cooldowns[slot] = float(sdata.get("cd", 3.0))
 	last_cast_slot = slot
 	var aim: Vector3 = get_aim_direction()
+	if not is_ai and not lock_on and wish_dir.length_squared() > 0.04:
+		aim = wish_dir.normalized()
 	var flat_aim: Vector3 = Vector3(aim.x, 0.0, aim.z).normalized()
-	if flat_aim.length_squared() > 0.01:
+	if flat_aim.length_squared() > 0.01 and (is_ai or lock_on or wish_dir.length_squared() > 0.04):
 		rotation.y = atan2(-flat_aim.x, -flat_aim.z)
 	remote_action_only = false
 	_begin_cast(slot, aim)
@@ -1475,7 +1476,6 @@ func _finish_ko() -> void:
 	hitstun_timer = 0.0
 	state_name = "ko"
 	input_buffer.clear()
-	_cancel_retreat()
 	_play_anim("KO_Death", 0.08, 1.0)
 	AudioManager.play("ko", 3.0)
 	defeated.emit(self)

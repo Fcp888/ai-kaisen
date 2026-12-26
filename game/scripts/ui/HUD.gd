@@ -118,6 +118,9 @@ var melee_title_label: Label = null
 var hint_line1: Label = null
 var hint_line2: Label = null
 var keybind_panel: KeybindPanel = null
+var lock_badge: PanelContainer = null
+var lock_badge_label: Label = null
+var _is_locked_ui: bool = true
 
 # 领域对顶拉锯条与当前生效领域徽章
 var domain_clash_bar: DomainClashBar = null
@@ -423,7 +426,23 @@ func _build_ui() -> void:
 	hint_bg.add_child(hint_vb)
 	bottom.add_child(hint_bg)
 
-	# 右下角快捷「键位」设置按钮
+	# 右下角：锁敌模式切换指示徽章 + 快捷「键位设置」按钮
+	lock_badge = PanelContainer.new()
+	lock_badge.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
+	lock_badge.offset_left = -212; lock_badge.offset_top = -92; lock_badge.offset_right = -24; lock_badge.offset_bottom = -60
+	lock_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var lbs := StyleBoxFlat.new()
+	lbs.bg_color = Color(0.14, 0.10, 0.03, 0.90)
+	lbs.border_color = Color(1.0, 0.84, 0.30, 0.92)
+	lbs.set_border_width_all(1); lbs.set_corner_radius_all(6)
+	lock_badge.add_theme_stylebox_override("panel", lbs)
+	lock_badge_label = Label.new()
+	lock_badge_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lock_badge_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	lock_badge_label.add_theme_font_size_override("font_size", 13)
+	lock_badge.add_child(lock_badge_label)
+	root.add_child(lock_badge)
+
 	var kb_btn := Button.new()
 	kb_btn.text = "键位设置"
 	kb_btn.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
@@ -567,11 +586,12 @@ func _refresh_keybind_labels() -> void:
 			if skill_cards.has(slot):
 				skill_cards[slot]["title"].text = "[%s] %s" % [KeybindManager.format_action_compact(SLOT_ACTIONS[slot], 3), mc["skills"][slot]["name"]]
 	if hint_line1:
-		hint_line1.text = "当前键位：移动 WASD/↑↓←→ · 跳 %s · 闪避 %s · 锁定 %s · Alt+鼠标 视角 · ESC 返回" % [
+		hint_line1.text = "当前键位：移动 WASD/↑↓←→ · 跳 %s · 闪避 %s · 锁敌/自由 %s · Alt+鼠标 视角 · ESC 返回" % [
 			KeybindManager.format_action_compact("jump", 1),
 			KeybindManager.format_action_compact("dodge", 2),
-			KeybindManager.format_action_compact("lock_toggle", 1),
+			KeybindManager.format_action_compact("lock_toggle", 2),
 		]
+	_refresh_lock_badge_text()
 	if hint_line2:
 		hint_line2.text = "普攻 [%s] · 技能1 [%s] · 技能2 [%s] · 技能3 [%s] · 大招[领域] [%s] · 右下改键" % [
 			KeybindManager.format_action_compact("attack", 3),
@@ -683,6 +703,28 @@ func show_result(title: String, sub: String) -> void:
 	result_title.text = title
 	result_sub.text = sub
 	result_panel.visible = true
+
+func set_lock_mode(is_locked: bool) -> void:
+	_is_locked_ui = is_locked
+	_refresh_lock_badge_text()
+
+func _refresh_lock_badge_text() -> void:
+	if lock_badge == null or lock_badge_label == null:
+		return
+	var k_txt := KeybindManager.format_action_compact("lock_toggle", 2)
+	var st: StyleBoxFlat = lock_badge.get_theme_stylebox("panel") as StyleBoxFlat
+	if _is_locked_ui:
+		lock_badge_label.text = "[%s] 已锁定对手" % k_txt
+		lock_badge_label.add_theme_color_override("font_color", Color(1.0, 0.90, 0.45))
+		if st != null:
+			st.bg_color = Color(0.14, 0.10, 0.03, 0.92)
+			st.border_color = Color(1.0, 0.84, 0.30, 0.92)
+	else:
+		lock_badge_label.text = "[%s] 自由朝向" % k_txt
+		lock_badge_label.add_theme_color_override("font_color", Color(0.62, 0.94, 1.0))
+		if st != null:
+			st.bg_color = Color(0.04, 0.11, 0.16, 0.92)
+			st.border_color = Color(0.35, 0.85, 1.0, 0.92)
 
 ## 阵法对顶拉锯条：
 ##   active=false 时隐藏；balance 范围 -1.0..+1.0（+1 为 P1 拉满，-1 为 P2 拉满，0 五五开）

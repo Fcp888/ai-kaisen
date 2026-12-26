@@ -28,6 +28,11 @@ var cam_current_pos: Vector3 = Vector3(0, 5.5, 11.5)
 var cam_current_look: Vector3 = Vector3(0, 1.4, 0)
 var cam_user_yaw: float = 0.0
 var cam_user_pitch: float = -0.22
+var free_cam_yaw: float = 0.0
+var _was_locked: bool = true
+var lock_reticle: Node3D = null
+var _reticle_diamond: MeshInstance3D = null
+var _reticle_ring: MeshInstance3D = null
 var clash_tick_timer: float = 0.0
 var gemini_node_timer: float = 0.0
 var claude_pulse_timer: float = 0.0
@@ -47,16 +52,17 @@ func _ready() -> void:
 	add_child(camera)
 
 	_spawn_fighters()
+	_create_lock_reticle()
 
 	hud = HUD.new()
 	add_child(hud)
 	hud.bind_fighters(p1, p2)
+	_update_camera(0.0, true)
 	hud.rematch_pressed.connect(_on_rematch)
 	hud.menu_pressed.connect(_on_back_to_menu)
 	hud.show_banner("READY!", Color(0.35, 0.88, 1.0), 1.0)
 	AudioManager.play("buff", -2.0)
 
-	# 仅非局域网或本机操作时允许右键拖拽转动视角（无需强锁鼠标，操作更友好）
 	NetworkManager.peer_disconnected_game.connect(_on_peer_left)
 
 func _spawn_fighters() -> void:
@@ -94,11 +100,13 @@ func _spawn_fighters() -> void:
 			p2_ai.set_physics_process(false)
 
 	# 若是局域网客户端，把相机切到自己操作的角色 p2
-	var me := get_local_fighter()
-	var foe := me.opponent
+	var me: FighterController = get_local_fighter()
+	var foe: FighterController = me.opponent
 	if me and foe:
-		var back := (me.global_position - foe.global_position).normalized()
-		cam_current_pos = me.global_position + back * 8.6 + Vector3(0, 4.2, 0)
+		var back: Vector3 = (me.global_position - foe.global_position).normalized()
+		var cam_offset: Vector3 = back * 8.6 + Vector3(0, 4.2, 0)
+		free_cam_yaw = atan2(cam_offset.x, cam_offset.z)
+		cam_current_pos = me.global_position + cam_offset
 		cam_current_look = foe.global_position + Vector3(0, 1.3, 0)
 
 func get_local_fighter() -> FighterController:
@@ -168,47 +176,102 @@ func _process(delta: float) -> void:
 		p2.is_dead = false
 		p2.hp_changed.emit(p2.hp, p2.max_hp)
 
-func _update_camera(delta: float) -> void:
-	var me := get_local_fighter()
-	if me == null or not is_instance_valid(me):
-		return
-	var foe := me.opponent
-	var desired_pos := Vector3.ZERO
-	var desired_look := me.global_position + Vector3(0, 1.4, 0)
+func _add_reticle_mesh(parent: Node3D, mesh: Mesh, gold: StandardMaterial3D) -> MeshInstance3D:
+	var part: MeshInstance3D = MeshInstance3D.new()
+	part.mesh = mesh
+	part.material_override = gold
+	part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(part)
+	return part
 
-	var soft_locked: bool = me.lock_on
-	if me.has_method("is_soft_locked"):
-		soft_locked = bool(me.call("is_soft_locked"))
-	if foe != null and is_instance_valid(foe) and soft_locked:
-		var to_foe := foe.global_position - me.global_position
-		var dist := maxf(to_foe.length(), 1.0)
-		var back := Vector3(-to_foe.x, 0, -to_foe.z).normalized()
+func _create_lock_reticle() -> void:
+	lock_reticle = Node3D.new()
+	lock_reticle.hide()
+	add_child(lock_reticle)
+	var gold: StandardMaterial3D = StandardMaterial3D.new()
+	gold.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	gold.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	gold.albedo_color = Color(1.0, 0.84, 0.30, 0.90)
+	gold.no_depth_test = true
+	gold.render_priority = 1
+
+	# 四段圆环形成外菱形，内环的四枚刻度随环反向转动。
+	var diamond: TorusMesh = TorusMesh.new()
+	diamond.rings = 4
+	diamond.ring_segments = 6
+	diamond.inner_radius = 0.78
+	diamond.outer_radius = 0.84
+	_reticle_diamond = _add_reticle_mesh(lock_reticle, diamond, gold)
+	_reticle_diamond.rotation.x = PI * 0.5
+
+	var ring: TorusMesh = TorusMesh.new()
+	ring.rings = 48
+	ring.ring_segments = 6
+	ring.inner_radius = 0.37
+	ring.outer_radius = 0.41
+	_reticle_ring = _add_reticle_mesh(lock_reticle, ring, gold)
+	_reticle_ring.rotation.x = PI * 0.5
+	var bar: BoxMesh = BoxMesh.new()
+	bar.size = Vector3(0.12, 0.02, 0.055)
+	for i: int in range(4):
+		var tick: MeshInstance3D = _add_reticle_mesh(_reticle_ring, bar, gold)
+		tick.rotation.y = i * PI * 0.5
+		tick.position = tick.basis.x * 0.47
+
+func _update_camera(delta: float, initial: bool = false) -> void:
+	var me: FighterController = get_local_fighter()
+	if me == null or not is_instance_valid(me):
+		lock_reticle.hide()
+		return
+	var foe: FighterController = me.opponent
+	var locked: bool = me.lock_on
+	if locked and me.has_method("is_soft_locked"):
+		locked = bool(me.call("is_soft_locked"))
+	var has_target: bool = foe != null and is_instance_valid(foe)
+	if _was_locked and not locked:
+		free_cam_yaw = atan2(cam_current_pos.x - me.global_position.x, cam_current_pos.z - me.global_position.z)
+		cam_user_yaw = 0.0
+	if initial or locked != _was_locked:
+		if hud != null and hud.has_method("set_lock_mode"):
+			hud.set_lock_mode(locked)
+	_was_locked = locked
+	lock_reticle.visible = locked and has_target and not foe.is_dead
+
+	var desired_pos: Vector3
+	var desired_look: Vector3
+	var max_cam_r: float = GameState.ARENA_RADIUS + 1.8
+	if locked and has_target:
+		var to_foe: Vector3 = foe.global_position - me.global_position
+		var dist: float = maxf(to_foe.length(), 1.0)
+		var back: Vector3 = Vector3(-to_foe.x, 0, -to_foe.z).normalized()
 		if back.length_squared() < 0.01:
 			back = Vector3(0, 0, 1)
 		# 略带右侧过肩偏移，清晰看到自己人物 + 远端巨型技能与大圆形角斗场！
-		var right := back.cross(Vector3.UP).normalized()
-		var cam_dist := clampf(6.8 + dist * 0.16, 6.8, 12.2)
-		var cam_h := clampf(3.3 + dist * 0.08, 3.3, 5.8)
+		var right: Vector3 = Vector3.UP.cross(back)
+		var cam_dist: float = clampf(6.8 + dist * 0.16, 6.8, 12.2)
+		var cam_h: float = clampf(3.3 + dist * 0.08, 3.3, 5.8)
 		if domain_overlay and domain_overlay.is_active:
 			cam_dist += 2.6
 			cam_h += 1.4
 		desired_pos = me.global_position + back * cam_dist + right * 1.15 + Vector3(0, cam_h, 0)
 		desired_look = me.global_position.lerp(foe.global_position, 0.56) + Vector3(0, 1.35, 0)
-	else:
-		var yaw := me.rotation.y + cam_user_yaw
-		var off := Vector3(sin(yaw) * 8.5, 4.0 - cam_user_pitch * 4.0, cos(yaw) * 8.5)
-		desired_pos = me.global_position + off
-
-	# 防止穿出角斗场外墙
-	var max_cam_r := GameState.ARENA_RADIUS + 1.8
-	var cf := Vector2(desired_pos.x, desired_pos.z)
-	if cf.length() > max_cam_r:
-		cf = cf.normalized() * max_cam_r
+		var cf: Vector2 = Vector2(desired_pos.x, desired_pos.z).limit_length(max_cam_r)
 		desired_pos.x = cf.x
 		desired_pos.z = cf.y
+	else:
+		var yaw: float = free_cam_yaw + cam_user_yaw
+		var cam_back: Vector3 = Vector3(sin(yaw), 0.0, cos(yaw))
+		# 沿镜头轴缩短距离，避免贴墙平移时改变自由视角的朝向。
+		var flat: Vector3 = Vector3(me.global_position.x, 0.0, me.global_position.z)
+		var along: float = flat.dot(cam_back)
+		var wall_dist: float = sqrt(maxf(0.0, along * along + max_cam_r * max_cam_r - flat.length_squared())) - along
+		desired_pos = me.global_position + cam_back * clampf(wall_dist, 0.0, 8.8) + Vector3.UP * (4.3 - cam_user_pitch * 3.5)
+		desired_look = me.global_position + Vector3(0, 1.35, 0) - cam_back * 1.25
 
-	cam_current_pos = cam_current_pos.lerp(desired_pos, minf(1.0, delta * 7.5))
-	cam_current_look = cam_current_look.lerp(desired_look, minf(1.0, delta * 9.5))
+	# 自由模式下同步平移视点和焦点，横移不会带动镜头偏航。
+	var follow: float = minf(1.0, delta * 7.5)
+	cam_current_pos = cam_current_pos.lerp(desired_pos, follow)
+	cam_current_look = cam_current_look.lerp(desired_look, minf(1.0, delta * 9.5) if locked and has_target else follow)
 
 	var shake_off := Vector3.ZERO
 	if shake_amount > 0.001:
@@ -219,6 +282,13 @@ func _update_camera(delta: float) -> void:
 	camera.look_at(cam_current_look + shake_off * 0.35, Vector3.UP)
 	fov_punch = lerpf(fov_punch, 0.0, minf(1.0, delta * 6.5))
 	camera.fov = base_fov + fov_punch
+	if lock_reticle.visible:
+		lock_reticle.global_position = foe.global_position + Vector3(0, 1.15, 0)
+		lock_reticle.look_at(camera.global_position, Vector3.UP)
+		var distance: float = camera.global_position.distance_to(lock_reticle.global_position)
+		lock_reticle.scale = Vector3.ONE * clampf(distance * 0.05, 0.6, 2.5)
+		_reticle_diamond.rotate_z(delta * 0.45)
+		_reticle_ring.rotate_z(-delta * 0.75)
 
 # ====================== 技能与特效工厂 ======================
 func spawn_projectile(params: Dictionary) -> Projectile:

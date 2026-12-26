@@ -18,7 +18,7 @@ const ACTION_META: Array[Dictionary] = [
 	{"id": "move_back", "label": "向下移动 / 后退"},
 	{"id": "move_left", "label": "向左移动"},
 	{"id": "move_right", "label": "向右移动"},
-	{"id": "lock_toggle", "label": "切换锁定对手"},
+	{"id": "lock_toggle", "label": "锁定 / 自由朝向切换"},
 ]
 
 const DEFAULT_BINDINGS: Dictionary = {
@@ -33,7 +33,7 @@ const DEFAULT_BINDINGS: Dictionary = {
 	"skill_e": ["key:4194445", "key:69", "key:76"],
 	"skill_r": ["key:4194444", "key:85", "key:82"],
 	"skill_f": ["key:4194446", "mouse:3", "key:70", "key:73", "key:79", "mouse:9"],
-	"lock_toggle": ["key:9"],
+	"lock_toggle": ["key:4194306", "key:4194447"],
 }
 
 var current_bindings: Dictionary = {}
