@@ -3,8 +3,23 @@ class_name HUD
 ## 动漫格斗风 HUD（专业打磨版）：双血条（延迟残影掉血）/蓝条/大招能量/双手人体工学键位徽章/
 ## 技能CD/准星/连击/状态警示/局域网Ping/结算弹窗/领域对顶拉锯条/领域状态徽章/低光污染全屏氛围暗角
 
+signal rematch_requested()
+signal return_lobby_requested()
 signal rematch_pressed()
 signal menu_pressed()
+signal settings_requested()
+
+var settings_btn: Button
+var _help_card: PanelContainer
+var _tip_card: PanelContainer
+var _tip_title: Label
+var _tip_body: Label
+var _help_keys: Label
+var _skill_rows := {}
+var _hover_slot := ""
+var _combo_tween: Tween
+var _edges: Control
+var _urgency := 0.0
 
 const ALLY_COLOR := Color("#45d6ff")
 const ENEMY_COLOR := Color("#ff697b")
@@ -405,7 +420,6 @@ class SkillDisc:
 			draw_arc(c, r - 3.5, deg_to_rad(-218.0), deg_to_rad(-142.0), 24, Color(1.0, 1.0, 1.0, 0.12), 1.4, true)
 
 		# 3) 状态遮罩 / 充能弧 / 冷却弧
-		var pulse := 0.5 + 0.5 * sin(anim_time * 5.6)
 		if not is_melee:
 			if silenced:
 				draw_circle(c, r - 1.0, Color(0.44, 0.04, 0.08, 0.82), true, -1.0, true)
@@ -416,7 +430,9 @@ class SkillDisc:
 					draw_circle(c, r - 2.0, Color(0.36, 0.25, 0.07, 0.94), true, -1.0, true)
 					draw_arc(c, r - 5.5, 0.0, TAU_F, 96, Color(1.0, 0.86, 0.42, 0.75), 1.4, true)
 					draw_arc(c, r + 2.5, 0.0, TAU_F, 128, Color(1.0, 0.85, 0.40, 0.98), 3.2, true)
-					draw_arc(c, r + 5.2 + pulse * 1.5, 0.0, TAU_F, 128, Color(1.0, 0.97, 0.82, 0.70 + 0.30 * pulse), 2.0, true)
+					var pulse := 0.5 - 0.5 * cos(anim_time * TAU_F / 1.6)
+					var ring_gold := Color(1.0, 0.79, 0.28, 0.85 - 0.55 * pulse)
+					draw_arc(c, r + 6.0 + 3.0 * pulse, 0.0, TAU_F, 128, ring_gold, 1.8, true)
 					var spin := fposmod(anim_time * 34.0, 360.0)
 					for k in range(4):
 						var a_start := deg_to_rad(spin + float(k) * 90.0 - 8.0)
@@ -491,6 +507,16 @@ var skill_cards: Dictionary = {}
 var result_panel: PanelContainer
 var result_title: Label
 var result_sub: Label
+var _result_stats: HBoxContainer
+var _stat_values: Array[Label] = []
+var _rematch: Button
+var _peak_combo := 0
+var _domain_count := 0
+var _domain_fired := false
+var _duel_target: FighterController
+var _last_hp := 0.0
+var _duel_damage := 0.0
+var _elapsed := 0.0
 var melee_title_label: Label = null
 var hint_line1: Label = null
 var hint_line2: Label = null
@@ -612,6 +638,11 @@ func _build_ui() -> void:
 	_plate_layer = Control.new()
 	_plate_layer.set_anchors_preset(Control.PRESET_FULL_RECT)
 	_plate_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_edges = Control.new()
+	_edges.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_edges.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_edges.draw.connect(_draw_edges)
+	root.add_child(_edges)
 	root.add_child(_plate_layer)
 
 	# 4 人混战 / 2v2 精简侧边小血条（仅 >2 人时显示）
@@ -712,6 +743,17 @@ func _build_ui() -> void:
 	p2_name.add_theme_font_size_override("font_size", 22)
 	p2_name.add_theme_color_override("font_color", Color(1.0, 0.94, 0.94))
 	p2_name_row.add_child(p2_name)
+	var p2_btn_gap := Control.new()
+	p2_btn_gap.custom_minimum_size = Vector2(12, 0)
+	p2_btn_gap.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	p2_name_row.add_child(p2_btn_gap)
+	# 同一行由容器分配宽度，领域徽章出现时仍保留按钮位置。
+	settings_btn = _action_button("⚙ 设置 [Esc]")
+	settings_btn.pressed.connect(_request_settings)
+	p2_name_row.add_child(settings_btn)
+	var help_btn := _action_button("? [F1]")
+	help_btn.pressed.connect(toggle_help_card)
+	p2_name_row.add_child(help_btn)
 	right_box.add_child(p2_name_row)
 	p2_hp_ghost = _make_ghost_bar(Color(1.0, 0.60, 0.50, 0.85))
 	p2_hp_ghost.fill_mode = ProgressBar.FILL_END_TO_BEGIN
@@ -792,7 +834,8 @@ func _build_ui() -> void:
 	lock_badge = PanelContainer.new()
 	lock_badge.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
 	lock_badge.offset_left = 24; lock_badge.offset_top = -108; lock_badge.offset_right = 204; lock_badge.offset_bottom = -78
-	lock_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	lock_badge.mouse_filter = Control.MOUSE_FILTER_PASS
+	lock_badge.tooltip_text = "锁定视角：攻击始终朝向目标；自由朝向：按 WASD 自定义面朝方向（可随时按 Tab / 小9 切换）"
 	var lbs := StyleBoxFlat.new()
 	lbs.bg_color = Color(0.14, 0.10, 0.03, 0.88)
 	lbs.border_color = Color(1.0, 0.84, 0.30, 0.88)
@@ -873,11 +916,17 @@ func _build_ui() -> void:
 	_place_fan_disc(root, melee_disc, fan_base, 96.0)
 	melee_disc.sync_now()
 	melee_title_label = melee_disc.key_label
+	_build_cards(root)
 
 	# 胜负结算弹窗
 	result_panel = PanelContainer.new()
 	result_panel.set_anchors_preset(Control.PRESET_CENTER)
-	result_panel.offset_left = -260; result_panel.offset_right = 260; result_panel.offset_top = -130; result_panel.offset_bottom = 130
+	result_panel.offset_left = -280
+	result_panel.offset_right = 280
+	result_panel.offset_top = -155
+	result_panel.offset_bottom = 155
+	result_panel.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	result_panel.grow_vertical = Control.GROW_DIRECTION_BOTH
 	var rp_st := StyleBoxFlat.new()
 	rp_st.bg_color = Color(0.05, 0.07, 0.14, 0.94)
 	rp_st.border_color = Color(0.45, 0.82, 1.0, 0.9)
@@ -898,12 +947,46 @@ func _build_ui() -> void:
 	var btn_row := HBoxContainer.new()
 	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
 	btn_row.add_theme_constant_override("separation", 20)
-	var b_re := Button.new(); b_re.text = "再来一局"; b_re.custom_minimum_size = Vector2(160, 48)
-	b_re.pressed.connect(func(): AudioManager.play("ui_click"); rematch_pressed.emit())
-	var b_menu := Button.new(); b_menu.text = "返回大厅"; b_menu.custom_minimum_size = Vector2(160, 48)
-	b_menu.pressed.connect(func(): AudioManager.play("ui_click"); menu_pressed.emit())
-	btn_row.add_child(b_re); btn_row.add_child(b_menu)
-	rv.add_child(result_title); rv.add_child(result_sub); rv.add_child(btn_row)
+	_result_stats = HBoxContainer.new()
+	_result_stats.alignment = BoxContainer.ALIGNMENT_CENTER
+	for caption in ["本局用时", "最大连击", "累计伤害", "领域展开"]:
+		var column := VBoxContainer.new()
+		column.custom_minimum_size.x = 122
+		var heading := Label.new()
+		heading.text = caption
+		heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		heading.add_theme_color_override("font_color", Color("#a5cee9"))
+		var value := Label.new()
+		value.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		value.add_theme_font_size_override("font_size", 23)
+		value.add_theme_color_override("font_color", Color("#ffe2a3"))
+		column.add_child(heading)
+		column.add_child(value)
+		_result_stats.add_child(column)
+		_stat_values.append(value)
+	_rematch = _action_button("再来一局")
+	var lobby := _action_button("返回大厅")
+	for button in [_rematch, lobby]:
+		button.custom_minimum_size = Vector2(172, 46)
+		button.add_theme_font_size_override("font_size", 18)
+		button.focus_mode = Control.FOCUS_ALL
+		btn_row.add_child(button)
+	_rematch.pressed.connect(func():
+		if _rematch.disabled or NetworkManager.is_lan_active():
+			return
+		AudioManager.play("ui_click")
+		rematch_requested.emit()
+		rematch_pressed.emit()
+	)
+	lobby.pressed.connect(func():
+		AudioManager.play("ui_click")
+		return_lobby_requested.emit()
+		menu_pressed.emit()
+	)
+	rv.add_child(result_title)
+	rv.add_child(result_sub)
+	rv.add_child(_result_stats)
+	rv.add_child(btn_row)
 	result_panel.add_child(rv)
 
 	# 全屏氛围暗角叠加层（低光污染：封禁 / 算力过载 / 大招闪光 / 按量计费 / 合规审查）
@@ -1007,10 +1090,29 @@ func _bind_top_bar(f: FighterController, label: Label, hp: ProgressBar) -> void:
 	var fill := hp.get_theme_stylebox("fill") as StyleBoxFlat
 	fill.bg_color = color
 
+func _track_duel_hp(current: float, _maximum: float) -> void:
+	_duel_damage += maxf(0.0, _last_hp - current)
+	_last_hp = current
+
 func _on_combo_changed(count: int) -> void:
+	_peak_combo = maxi(_peak_combo, count)
 	combo_label.text = ("%d COMBO!" % count) if count >= 2 else ""
 	if count >= 1:
 		_melee_flash = 1.0
+	if _combo_tween:
+		_combo_tween.kill()
+	combo_label.scale = Vector2.ONE
+	if count < 2:
+		return
+	var ink := Color.WHITE if count < 5 else Color("#ffcf69")
+	combo_label.add_theme_color_override("font_color", Color("#ff5646") if count >= 10 else ink)
+	combo_label.add_theme_color_override("font_outline_color", LOCK_COLOR if count >= 10 else Color("#251724"))
+	combo_label.add_theme_constant_override("outline_size", 4)
+	combo_label.pivot_offset = Vector2(0, 32)
+	var peak := 1.22 + minf(count, 10) * 0.015
+	_combo_tween = create_tween().set_ignore_time_scale(true)
+	_combo_tween.tween_property(combo_label, "scale", Vector2.ONE * peak, 0.075).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	_combo_tween.tween_property(combo_label, "scale", Vector2.ONE, 0.32).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 
 func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 	bind_all_fighters([fp1, fp2])
@@ -1018,6 +1120,17 @@ func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 func bind_all_fighters(roster: Array[FighterController]) -> void:
 	if is_instance_valid(_local_fighter) and _local_fighter.combo_changed.is_connected(_on_combo_changed):
 		_local_fighter.combo_changed.disconnect(_on_combo_changed)
+	if is_instance_valid(_duel_target):
+		_duel_target.hp_changed.disconnect(_track_duel_hp)
+	_duel_target = null
+	_duel_damage = 0.0
+	_peak_combo = 0
+	_domain_count = 0
+	_domain_fired = false
+	_elapsed = 0.0
+	_on_combo_changed(0)
+	_help_card.hide()
+	_tip_card.hide()
 	all_fighters = roster.duplicate()
 	extra_fighters.clear()
 	extra_bars.clear()
@@ -1052,6 +1165,10 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 	clear_domain_badges()
 	domain_clash_bar.hide()
 	_local_fighter.combo_changed.connect(_on_combo_changed)
+	if all_fighters.size() == 2:
+		_duel_target = p2 if _local_fighter == p1 else p1
+		_last_hp = _duel_target.hp
+		_duel_target.hp_changed.connect(_track_duel_hp)
 	_refresh_keybind_labels()
 
 	if all_fighters.size() <= 2:
@@ -1235,6 +1352,7 @@ func _refresh_keybind_labels() -> void:
 			_format_disc_keys("skill_f", 2),
 		]
 	_fit_hint_bg()
+	_refresh_cards(char_info)
 
 ## 残影血条驱动：主血条立即缩短，残影延迟 GHOST_DELAY 后丝滑追上
 func _update_ghost_bar(fighter: FighterController, ghost: ProgressBar, ghost_val: float, delay_acc: float, delta: float) -> Vector2:
@@ -1257,6 +1375,8 @@ func _update_ghost_bar(fighter: FighterController, ghost: ProgressBar, ghost_val
 
 func _process(delta: float) -> void:
 	ui_time += delta
+	_update_hover()
+	_update_edges(delta)
 	if p1 and is_instance_valid(p1):
 		p1_hp.max_value = p1.max_hp; p1_hp.value = p1.hp
 		p1_mp.max_value = p1.max_mp; p1_mp.value = p1.mp
@@ -1370,6 +1490,12 @@ func _process(delta: float) -> void:
 		fx_rect.visible = false
 
 func update_timer(sec: float) -> void:
+	_elapsed = sec
+	if is_instance_valid(_local_fighter):
+		var fired := _local_fighter.cast_slot == "F" and _local_fighter.cast_fired
+		if fired and not _domain_fired:
+			_domain_count += 1
+		_domain_fired = fired
 	if NetworkManager.is_lan_active():
 		_refresh_stage_caption()
 	var m := int(sec) / 60
@@ -1381,7 +1507,21 @@ func show_banner(txt: String, col: Color, dur: float) -> void:
 	banner_label.add_theme_color_override("font_color", col)
 	banner_timer = dur
 
-func show_result(title: String, sub: String) -> void:
+func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
+	_help_card.hide()
+	_tip_card.hide()
+	_rematch.disabled = NetworkManager.is_lan_active()
+	_rematch.tooltip_text = "联机请返回大厅重新开局" if _rematch.disabled else ""
+	_result_stats.visible = not stats.is_empty() or is_instance_valid(_local_fighter)
+	var seconds := int(stats.get("match_time", stats.get("duration", _elapsed)))
+	_stat_values[0].text = "%02d:%02d" % [seconds / 60, seconds % 60]
+	_stat_values[1].text = str(stats.get("max_combo", _peak_combo))
+	# HP signals lack attacker attribution. Never credit other players' damage in group fights.
+	var estimate := "≈%d" % roundi(_duel_damage) if is_instance_valid(_duel_target) else "—"
+	_stat_values[2].text = str(stats.get("damage_dealt", stats.get("total_damage", estimate)))
+	_stat_values[2].tooltip_text = "按对手累计掉血估算，含环境伤害" if _stat_values[2].text.begins_with("≈") else ""
+	_stat_values[3].text = str(stats.get("domain_count", stats.get("domain_casts", _domain_count)))
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	result_title.text = title
 	result_sub.text = sub
 	result_panel.visible = true
@@ -1472,3 +1612,239 @@ func set_screen_fx(fx_type: String, intensity: float = 1.0) -> void:
 			fx_mode = 0
 			fx_intensity = 0.0
 	fx_rect.visible = fx_mode != 0 and fx_intensity > 0.001
+
+
+func _gold_frame(fill: Color, padding: int) -> StyleBoxFlat:
+	var frame := StyleBoxFlat.new()
+	frame.bg_color = fill
+	frame.border_color = Color("#b89657")
+	frame.set_border_width_all(1)
+	frame.set_corner_radius_all(6)
+	frame.content_margin_left = padding * 2
+	frame.content_margin_right = padding * 2
+	frame.content_margin_top = padding
+	frame.content_margin_bottom = padding
+	return frame
+
+func _action_button(caption: String) -> Button:
+	var button := Button.new()
+	button.text = caption
+	button.focus_mode = Control.FOCUS_NONE
+	button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	button.add_theme_font_size_override("font_size", 14)
+	button.add_theme_color_override("font_color", Color("#ffe2a3"))
+	button.add_theme_stylebox_override("normal", _gold_frame(Color("#121725e8"), 4))
+	button.add_theme_stylebox_override("hover", _gold_frame(Color("#514022"), 4))
+	button.add_theme_stylebox_override("pressed", _gold_frame(Color("#78522f"), 4))
+	return button
+
+func _request_settings() -> void:
+	_help_card.hide()
+	AudioManager.play("ui_click")
+	settings_requested.emit()
+
+func _card_box(panel: PanelContainer, width: int) -> VBoxContainer:
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.add_theme_stylebox_override("panel", _gold_frame(Color("#0c111ef0"), 12))
+	panel.hide()
+	var box := VBoxContainer.new()
+	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	box.custom_minimum_size.x = width
+	box.add_theme_constant_override("separation", 7)
+	panel.add_child(box)
+	return box
+
+func _card_line(box: VBoxContainer, points: int, ink: Color) -> Label:
+	var line := Label.new()
+	line.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	line.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	line.add_theme_font_size_override("font_size", points)
+	line.add_theme_color_override("font_color", ink)
+	box.add_child(line)
+	return line
+
+func _build_cards(root: Control) -> void:
+	_tip_card = PanelContainer.new()
+	root.add_child(_tip_card)
+	var tip := _card_box(_tip_card, 342)
+	_tip_title = _card_line(tip, 17, LOCK_COLOR)
+	_tip_body = _card_line(tip, 15, Color.WHITE)
+	_help_card = PanelContainer.new()
+	_help_card.mouse_filter = Control.MOUSE_FILTER_STOP
+	var help_style := _gold_frame(Color("#0c111ef0"), 14)
+	help_style.content_margin_left = 24
+	help_style.content_margin_right = 24
+	help_style.content_margin_top = 18
+	help_style.content_margin_bottom = 18
+	_help_card.add_theme_stylebox_override("panel", help_style)
+	_help_card.hide()
+	root.add_child(_help_card)
+	var guide := VBoxContainer.new()
+	guide.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	guide.custom_minimum_size.x = 660
+	guide.add_theme_constant_override("separation", 6)
+	_help_card.add_child(guide)
+	var guide_hdr := HBoxContainer.new()
+	guide.add_child(guide_hdr)
+	var guide_title := Label.new()
+	guide_title.text = "战斗速查  ·  [F1] / [Esc] 关闭"
+	guide_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	guide_title.add_theme_font_size_override("font_size", 20)
+	guide_title.add_theme_color_override("font_color", LOCK_COLOR)
+	guide_hdr.add_child(guide_title)
+	var close_help_btn := _action_button("关闭")
+	close_help_btn.pressed.connect(toggle_help_card)
+	guide_hdr.add_child(close_help_btn)
+	for slot in ["attack", "Q", "E", "R", "F"]:
+		_skill_rows[slot] = [_card_line(guide, 15, LOCK_COLOR), _card_line(guide, 13, Color("#edf3ff"))]
+	var sep := ColorRect.new()
+	sep.custom_minimum_size = Vector2(0, 1)
+	sep.color = Color(0.86, 0.72, 0.36, 0.35)
+	guide.add_child(sep)
+	_help_keys = _card_line(guide, 13, Color("#9fdfff"))
+	_help_card.anchor_left = 0.5
+	_help_card.anchor_right = 0.5
+	_help_card.anchor_top = 0.5
+	_help_card.anchor_bottom = 0.5
+	_help_card.offset_left = -354.0
+	_help_card.offset_right = 354.0
+	_help_card.offset_top = -205.0
+	_help_card.offset_bottom = 205.0
+
+func _refresh_cards(info: Dictionary) -> void:
+	var domain: Dictionary = GameState.get_domain(_bound_char_id) if not info.is_empty() else {}
+	var skills: Dictionary = info.get("skills", {})
+	for slot in _skill_rows:
+		var data: Dictionary = skills.get(slot, {})
+		var action := str(SLOT_ACTIONS.get(slot, "attack"))
+		var title := str(data.get("name", slot))
+		var body := str(data.get("desc", "暂无技能说明"))
+		if slot == "attack":
+			title = str(data.get("name", "普攻"))
+			body = str(data.get("desc", "连续出招打出四段体术，末段将对手击飞。"))
+		elif slot == "F":
+			title = "领域 · " + str(data.get("name", domain.get("name", "展开")))
+			body = str(data.get("desc", domain.get("effect_tag", "蓄满能量后展开领域。")))
+		var cost := str(data.get("cost", 0 if slot == "attack" else "—"))
+		var cd := str(data.get("cd", 0 if slot == "attack" else "—"))
+		var stats := "%s MP  ·  CD %s%s" % [cost, cd, "s" if cd != "—" else ""]
+		if data.has("ult_req"):
+			stats += "  ·  能量 %s" % data.ult_req
+		_skill_rows[slot][0].text = "[%s]  %s    ·    %s" % [_format_disc_keys(action, 4), title, stats]
+		_skill_rows[slot][1].text = body
+	_help_keys.text = hint_line1.text + "\nEsc  菜单 / 设置    ·    F1  战斗速查"
+	_hover_slot = ""
+
+func help_card_visible() -> bool:
+	return _help_card != null and _help_card.visible
+
+func toggle_help_card() -> void:
+	if result_panel.visible or KeybindManager.is_rebind_open:
+		return
+	_tip_card.hide()
+	_help_card.visible = not _help_card.visible
+	if _help_card.visible:
+		_help_card.offset_left = -354.0
+		_help_card.offset_right = 354.0
+		_help_card.offset_top = -205.0
+		_help_card.offset_bottom = 205.0
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not visible or KeybindManager.is_rebind_open or result_panel.visible:
+		return
+	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_F1:
+		toggle_help_card()
+		get_viewport().set_input_as_handled()
+
+func _update_hover() -> void:
+	if result_panel.visible or KeybindManager.is_rebind_open:
+		_help_card.hide()
+		_tip_card.hide()
+		return
+	# 圆盘保持鼠标穿透，按实际圆形判定悬停。
+	if not _help_card.visible and Input.mouse_mode == Input.MOUSE_MODE_VISIBLE:
+		for slot in _skill_rows:
+			var disc: SkillDisc = melee_disc if slot == "attack" else skill_cards[slot].disc
+			var center := disc.size * 0.5
+			if disc.visible and disc.get_local_mouse_position().distance_squared_to(center) <= center.x * center.x:
+				if slot != _hover_slot:
+					_hover_slot = slot
+					_tip_title.text = _skill_rows[slot][0].text
+					_tip_body.text = _skill_rows[slot][1].text
+					_tip_card.reset_size()
+				_tip_card.show()
+				_tip_card.position = _edges.size - Vector2(278, 236) - _tip_card.size
+				return
+	_tip_card.hide()
+
+
+func _update_edges(delta: float) -> void:
+	var me := _local_fighter
+	var active := is_instance_valid(me) and not me.is_dead and not result_panel.visible
+	var low := active and me.hp > 0 and me.hp < me.max_hp * 0.25
+	var was_active := _edges.visible
+	_urgency = move_toward(_urgency, 1.0 if low else 0.0, delta * 5.0)
+	_edges.visible = active and (_urgency > 0.0 or all_fighters.size() > 2)
+	if _edges.visible or was_active:
+		_edges.queue_redraw()
+
+func _draw_edges() -> void:
+	var bounds := _edges.size
+	if _urgency > 0.0:
+		var alpha := _urgency * (0.14 + 0.07 * sin(ui_time * 5.0))
+		for i in range(24):
+			var inset := 1.0 + i * 2.0
+			var strength := 1.0 if i == 0 else 0.72 * pow(1.0 - i / 24.0, 2.0)
+			_edges.draw_rect(Rect2(Vector2.ONE * inset, bounds - Vector2.ONE * inset * 2.0), Color(0.95, 0.04, 0.14, alpha * strength), false, 2.0)
+	var cam := get_viewport().get_camera_3d()
+	if cam == null or all_fighters.size() <= 2 or not is_instance_valid(_local_fighter):
+		return
+	var center := bounds * 0.5
+	var limit := center - Vector2(40, 148)
+	var used: Array[Vector2] = []
+	for f in all_fighters:
+		if not is_instance_valid(f) or f == _local_fighter or f.is_dead or f.hp <= 0:
+			continue
+		if GameState.are_allies(_local_fighter.team_id, f.team_id, GameState.match_format):
+			continue
+		var target := f.global_position + Vector3.UP
+		var dir: Vector2
+		if cam.is_position_behind(target):
+			# 背后投影会翻转，直接取相机坐标，正后方指向下沿。
+			var local := cam.to_local(target)
+			dir = Vector2(local.x, maxf(local.z, 0.01))
+		else:
+			var point := cam.unproject_position(target)
+			if Rect2(Vector2.ZERO, bounds).has_point(point):
+				continue
+			dir = point - center
+		dir = dir.normalized()
+		var ratio := dir.abs() / limit
+		var side := ratio.x > ratio.y
+		var pos := center + dir / maxf(ratio.x, ratio.y)
+		# 右侧避开队伍信息和技能轮，同方向敌人沿边错位。
+		if side and dir.x > 0:
+			pos.y = clampf(pos.y, 254, bounds.y - 306)
+		elif not side and dir.y > 0:
+			pos.x = minf(pos.x, bounds.x - 294)
+		var step := Vector2.DOWN if side else Vector2.RIGHT
+		if (pos - center).dot(step) > 0:
+			step = -step
+		for i in range(used.size()):
+			for other in used:
+				if pos.distance_squared_to(other) < 52 * 52:
+					pos += step * 56
+		used.append(pos)
+		_draw_enemy_marker(pos.round(), dir, _fighter_color(f), roundi(f.global_position.distance_to(_local_fighter.global_position)))
+
+func _draw_enemy_marker(pos: Vector2, dir: Vector2, ink: Color, meters: int) -> void:
+	var wing := dir.orthogonal() * 11.0
+	var base := pos - dir * 8.0
+	var arrow := PackedVector2Array([base + wing, pos + dir * 13.0, base - wing, pos - dir * 2.0, base + wing])
+	_edges.draw_polyline(arrow, Color("#080c19"), 4, true)
+	_edges.draw_colored_polygon(arrow.slice(0, 4), ink)
+	var font := _edges.get_theme_default_font()
+	var origin := pos + Vector2(-30, 30)
+	var caption := "%dm" % meters
+	_edges.draw_string_outline(font, origin, caption, HORIZONTAL_ALIGNMENT_CENTER, 60, 15, 4, Color.BLACK)
+	_edges.draw_string(font, origin, caption, HORIZONTAL_ALIGNMENT_CENTER, 60, 15, ink.lightened(0.35))

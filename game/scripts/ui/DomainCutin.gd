@@ -13,6 +13,20 @@ var _banner_line_top: ColorRect = null
 var _banner_line_bot: ColorRect = null
 var _banner_sub: Label = null
 var _banner_title: Label = null
+var _banner_rule: Label
+var _brackets: Array[ColorRect] = []
+const RULES := {
+	"whale": "敌方动即扣血扣蓝 · 自身回蓝加速",
+	"claude": "全域合规沉默脉冲 · 强封对手技能",
+	"chatgpt": "高频算力过载领域 · 压制移速与节奏",
+	"gemini": "星轨矩阵自动落击 · 技能冷却大幅加快",
+}
+const ACCENTS := {
+	"whale": [Color("#37cce1"), Color("#e6ba56")],
+	"claude": [Color("#df374c"), Color("#e8b352")],
+	"chatgpt": [Color("#36cd95"), Color("#52d8e3")],
+	"gemini": [Color("#9862ed"), Color("#c6caff")],
+}
 var _banner_tween: Tween = null
 var _active: bool = false
 var _banner_active: bool = false
@@ -57,9 +71,9 @@ func _ready() -> void:
 
 	_banner_bar = ColorRect.new()
 	_banner_bar.color = Color(0.02, 0.025, 0.06, 0.82)
-	_banner_bar.set_anchors_preset(Control.PRESET_HCENTER_WIDE)
-	_banner_bar.offset_top = -228
-	_banner_bar.offset_bottom = -126
+	_banner_bar.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	_banner_bar.offset_top = -244
+	_banner_bar.offset_bottom = -110
 	_banner_bar.anchor_top = 0.5
 	_banner_bar.anchor_bottom = 0.5
 	_banner_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -76,6 +90,18 @@ func _ready() -> void:
 	_banner_line_bot.offset_top = -3
 	_banner_line_bot.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_banner_bar.add_child(_banner_line_bot)
+
+	# 四角短折线围住文字，左右从中心向外展开。
+	for x in [-1, 1]:
+		for y in [-1, 1]:
+			for length in [Vector2(44, 2), Vector2(2, 16)]:
+				var bar := ColorRect.new()
+				bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+				_banner_bar.add_child(bar)
+				bar.set_anchors_preset(Control.PRESET_CENTER)
+				bar.size = length
+				bar.position = _banner_bar.size * 0.5 + Vector2(x * (318 - length.x / 2), y * (53 - length.y / 2)) - length / 2
+				_brackets.append(bar)
 
 	var vb := VBoxContainer.new()
 	vb.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -97,6 +123,13 @@ func _ready() -> void:
 	_banner_title.add_theme_color_override("font_outline_color", Color(0.02, 0.02, 0.05, 0.96))
 	_banner_title.add_theme_constant_override("outline_size", 6)
 	vb.add_child(_banner_title)
+
+	_banner_rule = Label.new()
+	_banner_rule.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_banner_rule.add_theme_font_size_override("font_size", 18)
+	_banner_rule.add_theme_constant_override("outline_size", 3)
+	_banner_rule.add_theme_color_override("font_outline_color", Color("#08101d"))
+	vb.add_child(_banner_rule)
 
 static func resolve_cutin_path(char_id: String) -> String:
 	var fname := "%s_domain.ogv" % char_id
@@ -138,17 +171,37 @@ func try_play(char_id: String) -> bool:
 	_player.play()
 	return true
 
+func _play_banner_sound() -> void:
+	if _active or not AudioManager.has_method("play"):
+		return
+	# ????????????????????????
+	for player in AudioManager.get_children():
+		if player is AudioStreamPlayer and player.playing and player.stream != null:
+			if player.stream.resource_path == "res://assets/audio/skill_domain.wav":
+				return
+	AudioManager.play("skill_domain", -3.0)
+
 func _play_banner_cutin(char_id: String) -> void:
 	if _banner_wrap == null:
 		return
+	_play_banner_sound()
 	var c_info: Dictionary = GameState.get_char(char_id)
 	var d_info: Dictionary = GameState.get_domain(char_id)
-	var pri: Color = d_info.get("primary", Color(0.35, 0.85, 1.0))
-	var sec: Color = d_info.get("secondary", Color(1.0, 0.86, 0.42))
+	var palette: Array = ACCENTS.get(char_id, [d_info.get("primary", Color.SKY_BLUE), d_info.get("secondary", Color.GOLD)])
+	var pri: Color = palette[0]
+	var sec: Color = palette[1]
+	_banner_rule.text = RULES.get(char_id, "")
+	_banner_rule.visible = not _banner_rule.text.is_empty()
+	_banner_rule.add_theme_color_override("font_color", sec.lerp(Color("#e4eafa"), 0.65))
+	for i in _brackets.size():
+		var bar := _brackets[i]
+		bar.color = sec if i % 4 < 2 else pri
+		bar.pivot_offset.x = bar.size.x if i < 4 else 0.0
+		bar.scale.x = 0.0
 	_banner_sub.text = "领域展开  ·  %s" % str(c_info.get("short", char_id))
 	_banner_sub.add_theme_color_override("font_color", sec.lightened(0.2))
 	_banner_title.text = "「 %s 」" % str(d_info.get("name", "领域展开"))
-	_banner_title.add_theme_color_override("font_color", Color(1.0, 0.96, 0.86))
+	_banner_title.add_theme_color_override("font_color", Color("#f1dfc3"))
 	_banner_line_top.color = pri
 	_banner_line_bot.color = sec
 	_backdrop.visible = false
@@ -161,12 +214,14 @@ func _play_banner_cutin(char_id: String) -> void:
 		_banner_tween.kill()
 	_banner_wrap.modulate.a = 0.0
 	_banner_bar.scale = Vector2(1.0, 0.12)
-	_banner_bar.pivot_offset = Vector2(0.0, 51.0)
+	_banner_bar.pivot_offset = Vector2(0.0, 67.0)
 	_banner_tween = create_tween()
 	_banner_tween.set_parallel(true)
 	_banner_tween.tween_property(_banner_wrap, "modulate:a", 1.0, 0.10).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
 	_banner_tween.tween_property(_banner_bar, "scale:y", 1.0, 0.16).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	_banner_tween.chain().tween_interval(0.58)
+	for bar in _brackets:
+		_banner_tween.tween_property(bar, "scale:x", 1.0, 0.21).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	_banner_tween.chain().tween_interval(0.50)
 	_banner_tween.chain().set_parallel(true)
 	_banner_tween.tween_property(_banner_wrap, "modulate:a", 0.0, 0.24).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 	_banner_tween.tween_property(_banner_bar, "scale:y", 0.08, 0.24).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)

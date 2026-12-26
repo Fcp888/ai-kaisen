@@ -6,6 +6,11 @@ signal closed()
 
 var backdrop: ColorRect = null
 var rows_box: VBoxContainer = null
+const COMBAT_ACTIONS := ["attack", "skill_q", "skill_e", "skill_r", "skill_f", "lock_toggle"]
+const NUMPAD := [KEY_KP_4, KEY_KP_5, KEY_KP_7, KEY_KP_6, KEY_KP_8, KEY_KP_9]
+const LAPTOP := [KEY_J, KEY_Q, KEY_E, KEY_R, KEY_F, KEY_TAB]
+
+var conflict_label: Label
 var status_label: Label = null
 
 var listening_action: String = ""
@@ -13,6 +18,7 @@ var listening_idx: int = -1
 var listen_armed: bool = false
 
 func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
 	layer = 20
 	visible = false
 	_build_ui()
@@ -51,14 +57,25 @@ func _build_ui() -> void:
 	vb.add_theme_constant_override("separation", 10)
 	mg.add_child(vb)
 
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 12)
+	vb.add_child(header)
 	var title := Label.new()
-	title.text = "键位设置 · 支持小键盘与鼠标任意绑定（修改立即自动保存）"
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	title.text = "键位设置 · 自动保存"
 	title.add_theme_font_size_override("font_size", 22)
 	title.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
-	vb.add_child(title)
+	header.add_child(title)
+	for laptop in [false, true]:
+		var preset := Button.new()
+		preset.text = "笔记本/全键预设" if laptop else "小键盘预设（默认）"
+		preset.custom_minimum_size = Vector2(176, 38)
+		preset.tooltip_text = "普攻 J · 技1 Q · 技2 E · 技3 R · 领域 F · 锁敌 Tab" if laptop else "普攻 小4 · 技1 小5 · 技2 小7 · 技3 小6 · 领域 小8 · 锁敌 小9"
+		preset.pressed.connect(_apply_preset.bind(laptop))
+		header.add_child(preset)
 
 	var note := Label.new()
-	note.text = "默认小键盘：4=普攻 · 5=技能1 · 6=技能3（原U）· 7=技能2（原E/L）· 8=大招；点击任一键胶囊可替换，×可删除，+绑定可追加。"
+	note.text = "预设只替换普攻、技能、领域和锁敌的键盘按键，保留鼠标绑定。点击键位替换，× 删除，+ 绑定追加。"
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD
 	note.add_theme_font_size_override("font_size", 13)
 	note.add_theme_color_override("font_color", Color(0.62, 0.88, 1.0))
@@ -68,7 +85,15 @@ func _build_ui() -> void:
 	status_label.text = "点击任意键位开始修改（监听时按 ESC 取消）。"
 	status_label.add_theme_font_size_override("font_size", 14)
 	status_label.add_theme_color_override("font_color", Color(1.0, 0.86, 0.36))
+	status_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	vb.add_child(status_label)
+
+	conflict_label = Label.new()
+	conflict_label.add_theme_font_size_override("font_size", 15)
+	conflict_label.add_theme_color_override("font_color", Color("#ffb945"))
+	conflict_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	conflict_label.mouse_filter = Control.MOUSE_FILTER_PASS
+	vb.add_child(conflict_label)
 
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -99,13 +124,44 @@ func _build_ui() -> void:
 	var b_close := Button.new()
 	b_close.text = "关闭（已自动保存）"
 	b_close.custom_minimum_size = Vector2(180, 42)
-	b_close.pressed.connect(func():
-		AudioManager.play("ui_click")
-		close_panel()
-	)
+	b_close.pressed.connect(close_panel)
 	btn_row.add_child(b_close)
 
 	_rebuild_rows()
+
+func _apply_preset(laptop: bool) -> void:
+	_cancel_listen()
+	var keys := LAPTOP if laptop else NUMPAD
+	for i in COMBAT_ACTIONS.size():
+		var action: String = COMBAT_ACTIONS[i]
+		var specs: Array[String] = ["key:%d" % keys[i]]
+		for spec in KeybindManager.get_specs(action):
+			if spec.begins_with("mouse:"):
+				specs.append(spec)
+		KeybindManager.current_bindings[action] = specs
+	KeybindManager.save_bindings()
+	KeybindManager.apply_all()
+	status_label.text = "已应用%s，保留原有鼠标绑定。" % ("笔记本/全键预设" if laptop else "小键盘预设")
+	if AudioManager.has_method("play_ui"):
+		AudioManager.play_ui("confirm")
+
+func _refresh_conflicts() -> Dictionary:
+	var owners := {}
+	for item in KeybindManager.ACTION_META:
+		for spec in KeybindManager.get_specs(item.id):
+			if not owners.has(spec):
+				owners[spec] = []
+			owners[spec].append(str(item.label).get_slice("（", 0))
+	var conflicts := {}
+	var messages: Array[String] = []
+	for spec in owners:
+		if owners[spec].size() > 1:
+			conflicts[spec] = true
+			messages.append("%s（%s）" % [KeybindManager.format_spec_compact(spec), "、".join(owners[spec])])
+	conflict_label.visible = not conflicts.is_empty()
+	conflict_label.text = "⚠️ 检测到键位冲突：" + " · ".join(messages) if conflict_label.visible else ""
+	conflict_label.tooltip_text = conflict_label.text
+	return conflicts
 
 func open_panel() -> void:
 	_cancel_listen()
@@ -115,6 +171,8 @@ func open_panel() -> void:
 	status_label.text = "点击任意键位开始修改（按 ESC 取消监听或关闭窗口）。"
 
 func close_panel() -> void:
+	if visible and AudioManager.has_method("play_ui"):
+		AudioManager.play_ui("cancel")
 	_cancel_listen()
 	visible = false
 	KeybindManager.is_rebind_open = false
@@ -178,14 +236,16 @@ func _commit_spec(spec: String) -> void:
 	_cancel_listen()
 	var conflict := KeybindManager.set_binding_at(aid, idx, spec)
 	if conflict != "":
-		status_label.text = "已将「%s」设为 %s（自动从「%s」移除冲突键）。" % [a_lbl, k_lbl, conflict]
+		status_label.text = "⚠️ 检测到键位冲突：已将「%s」设为 %s，已从「%s」移除。" % [a_lbl, k_lbl, conflict]
 	else:
 		status_label.text = "已将「%s」绑定为 %s。" % [a_lbl, k_lbl]
-	AudioManager.play("ui_click")
+	if AudioManager.has_method("play_ui"):
+		AudioManager.play_ui("error" if conflict != "" else "confirm")
 
 func _rebuild_rows() -> void:
 	if rows_box == null:
 		return
+	var conflicts := _refresh_conflicts()
 	for c in rows_box.get_children():
 		c.queue_free()
 
@@ -240,6 +300,9 @@ func _rebuild_rows() -> void:
 			var bs := StyleBoxFlat.new()
 			bs.bg_color = Color(0.36, 0.24, 0.06, 0.96) if is_listening else Color(0.14, 0.22, 0.36, 0.95)
 			bs.border_color = Color(1.0, 0.84, 0.28, 0.95) if is_listening else Color(0.45, 0.78, 1.0, 0.65)
+			if conflicts.has(sp):
+				bs.border_color = Color("#ffb945")
+				bs.bg_color = Color("#563619")
 			bs.set_border_width_all(1)
 			bs.set_corner_radius_all(6)
 			kb.add_theme_stylebox_override("normal", bs)

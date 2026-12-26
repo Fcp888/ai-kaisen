@@ -1,5 +1,5 @@
 extends Node3D
-## 无头测试：验证 3 张立体交互舞台、可破坏掩体掉落球、弹跳风柱、攀岩/抓边翻越/蹬墙反跳
+## 无头测试：验证键帽、全部立体交互舞台、可破坏掩体掉落球、弹跳风柱、攀岩/抓边翻越/蹬墙反跳
 
 var _broken_emitted: bool = false
 var _launched_ok: bool = false
@@ -8,13 +8,32 @@ func _ready() -> void:
 	call_deferred("_run_all")
 
 func _run_all() -> void:
+	var caps := {
+		"key:%d" % KEY_KP_4: "小4", "key:%d" % KEY_KP_5: "小5",
+		"key:%d" % KEY_KP_6: "小6", "key:%d" % KEY_KP_7: "小7",
+		"key:%d" % KEY_KP_8: "小8", "key:%d" % KEY_KP_9: "小9",
+		"mouse:%d" % MOUSE_BUTTON_XBUTTON1: "侧4",
+		"mouse:%d" % MOUSE_BUTTON_XBUTTON2: "侧5",
+		"key:%d" % KEY_SPACE: "空格",
+	}
 	var ok := true
+	for spec in caps:
+		var actual := KeybindManager.format_spec_compact(spec)
+		if actual != caps[spec]:
+			print("FAIL keycap %s expected=%s actual=%s" % [spec, caps[spec], actual])
+			ok = false
+	print("[KEYCAP_TEST] count=%d PASS=%s" % [caps.size(), ok])
+
 	var builder := ArenaBuilder.new()
 	add_child(builder)
 	await get_tree().physics_frame
 
-	# 1) 验证三张舞台均无报错生成完整结构
-	for sid in StageCatalog.STAGE_ORDER:
+	# 1) 验证全部舞台均生成完整结构
+	var stages := StageCatalog.get_all_ids()
+	if stages.is_empty():
+		print("FAIL empty stage catalog")
+		ok = false
+	for sid in stages:
 		builder.build_stage(sid)
 		await get_tree().physics_frame
 		var spawns := builder.get_spawn_points()
@@ -24,7 +43,7 @@ func _run_all() -> void:
 		print("[STAGE_TEST] %s spawns=%d pads=%d dest=%d climbable=%d r=%.1f" % [
 			sid, spawns.size(), pads.size(), dest.size(), climb_cnt, builder.arena_radius
 		])
-		if spawns.size() < 4 or pads.size() < 2 or dest.size() < 4 or climb_cnt < 1:
+		if spawns.size() < 4 or pads.size() < 2 or dest.size() < 4 or climb_cnt < 4 or builder.arena_radius < 20.0:
 			print("FAIL stage missing components: ", sid)
 			ok = false
 
@@ -32,6 +51,12 @@ func _run_all() -> void:
 	builder.build_stage("star_temple")
 	await get_tree().physics_frame
 	var dest_list := builder.get_destructibles()
+	var pads2 := builder.get_updraft_pads()
+	if dest_list.is_empty() or pads2.is_empty():
+		print("FAIL star_temple missing destructible or jump pad")
+		print("STAGE_PARKOUR_TEST=FAIL")
+		get_tree().quit(1)
+		return
 	var pillar = dest_list[0]
 	var ppos: Vector3 = pillar.global_position
 	pillar.prop_broken.connect(func(_p, _pos, _k, _d): _broken_emitted = true)
@@ -44,7 +69,6 @@ func _run_all() -> void:
 	ok = ok and dest_ok
 
 	# 3) 验证弹跳风柱起飞
-	var pads2 := builder.get_updraft_pads()
 	var jumper := CharacterBody3D.new()
 	var jcs := CollisionShape3D.new()
 	var jcap := CapsuleShape3D.new(); jcap.radius = 0.4; jcap.height = 1.6

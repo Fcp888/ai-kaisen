@@ -213,8 +213,8 @@ func format_spec_full(spec: String) -> String:
 			MOUSE_BUTTON_LEFT: return "鼠标左键"
 			MOUSE_BUTTON_RIGHT: return "鼠标右键"
 			MOUSE_BUTTON_MIDDLE: return "鼠标中键"
-			8: return "鼠标侧键8"
-			9: return "鼠标侧键9"
+			MOUSE_BUTTON_XBUTTON1: return "鼠标侧键4"
+			MOUSE_BUTTON_XBUTTON2: return "鼠标侧键5"
 			_: return "鼠标键%d" % b
 	elif spec.begins_with("key:"):
 		var k := int(spec.substr(4))
@@ -235,6 +235,7 @@ func format_spec_full(spec: String) -> String:
 			KEY_KP_MULTIPLY: return "小键盘*"
 			KEY_KP_DIVIDE: return "小键盘/"
 			KEY_KP_PERIOD: return "小键盘."
+			KEY_ESCAPE: return "Esc"
 			KEY_SPACE: return "空格"
 			KEY_SHIFT: return "Shift"
 			KEY_CTRL: return "Ctrl"
@@ -256,8 +257,8 @@ func format_spec_compact(spec: String) -> String:
 			MOUSE_BUTTON_LEFT: return "左键"
 			MOUSE_BUTTON_RIGHT: return "右键"
 			MOUSE_BUTTON_MIDDLE: return "中键"
-			8: return "侧8"
-			9: return "侧9"
+			MOUSE_BUTTON_XBUTTON1: return "侧4"
+			MOUSE_BUTTON_XBUTTON2: return "侧5"
 			_: return "鼠%d" % b
 	elif spec.begins_with("key:"):
 		var k := int(spec.substr(4))
@@ -272,16 +273,13 @@ func format_spec_compact(spec: String) -> String:
 			KEY_KP_7: return "小7"
 			KEY_KP_8: return "小8"
 			KEY_KP_9: return "小9"
-			KEY_SPACE: return "空格"
-			KEY_SHIFT: return "Shift"
-			KEY_TAB: return "Tab"
-			KEY_UP: return "↑"
-			KEY_DOWN: return "↓"
-			KEY_LEFT: return "←"
-			KEY_RIGHT: return "→"
-			_:
-				var nm := OS.get_keycode_string(k as Key)
-				return nm if nm != "" else ("K%d" % k)
+			KEY_KP_ENTER: return "小回车"
+			KEY_KP_ADD: return "小+"
+			KEY_KP_SUBTRACT: return "小-"
+			KEY_KP_MULTIPLY: return "小*"
+			KEY_KP_DIVIDE: return "小/"
+			KEY_KP_PERIOD: return "小."
+			_: return format_spec_full(spec)
 	return spec
 
 func format_action_compact(action: String, max_items: int = 3) -> String:

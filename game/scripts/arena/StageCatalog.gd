@@ -1,8 +1,8 @@
 extends RefCounted
 class_name StageCatalog
-## 多场地立体战斗配置真源：4 张差异化交互舞台（每张含 4 人出生点、高台、索桥、攀岩面、弹跳风柱与可破坏掩体）
+## 多场地立体战斗配置真源：5 张差异化交互舞台（每张含 4 人出生点、高台、索桥、攀岩面、弹跳风柱与可破坏掩体）
 
-const STAGE_ORDER: Array[String] = ["star_temple", "sky_islands", "cyber_tower", "frost_citadel"]
+const STAGE_ORDER: Array[String] = ["star_temple", "sky_islands", "cyber_tower", "frost_citadel", "bamboo_valley"]
 
 static func get_all_ids() -> Array[String]:
 	return STAGE_ORDER.duplicate()
@@ -15,6 +15,8 @@ static func get_stage(stage_id: String) -> Dictionary:
 			return _cyber_tower()
 		"frost_citadel":
 			return _frost_citadel()
+		"bamboo_valley":
+			return _bamboo_valley()
 		_:
 			return _star_temple()
 
@@ -184,5 +186,46 @@ static func _frost_citadel() -> Dictionary:
 			{"pos": Vector3(12.0, 0.0, 10.0), "radius": 1.0, "height": 3.6, "hp": 105.0, "kind": "crystal_pillar", "drop_kind": "ult"},
 			{"pos": Vector3(12.0, 0.0, -10.0), "radius": 1.0, "height": 3.6, "hp": 105.0, "kind": "crystal_pillar", "drop_kind": "hp"},
 			{"pos": Vector3(-12.0, 0.0, 10.0), "radius": 1.0, "height": 3.6, "hp": 105.0, "kind": "crystal_pillar", "drop_kind": "mp"},
+		],
+	}
+
+static func _bamboo_valley() -> Dictionary:
+	return {
+		"id": "bamboo_valley",
+		"name": "青竹林谷",
+		"tag": "苍翠竹海 · 苔石古灯",
+		"accent": Color(0.38, 0.88, 0.52),
+		"desc": "多层青竹谷台 + 5 座可攀爬苔石高台 + 2 座木质栈桥 + 4 座破灵竹晶 + 3 座灵风阵",
+		"arena_radius": 27.5,
+		"sky_top": Color(0.035, 0.09, 0.16),
+		"sky_horizon": Color(0.86, 0.68, 0.36),
+		"sun_color": Color(0.96, 0.82, 0.56),
+		"floor_base": Color(0.075, 0.105, 0.08),
+		"floor_accent": Color(0.85, 0.63, 0.28),
+		"spawns": [
+			Vector3(-8, 0.15, -8), Vector3(8, 0.15, 8),
+			Vector3(8, 0.15, -8), Vector3(-8, 0.15, 8),
+		],
+		"platforms": [
+			{"pos": Vector3(0, 1.1, 0), "size": Vector3(8, 2.2, 8), "climbable": true, "theme": "bamboo"},
+			{"pos": Vector3(-16, 1.7, 0), "size": Vector3(7, 3.4, 9), "climbable": true, "theme": "bamboo"},
+			{"pos": Vector3(16, 1.7, 0), "size": Vector3(7, 3.4, 9), "climbable": true, "theme": "bamboo"},
+			{"pos": Vector3(0, 2.3, -18), "size": Vector3(10, 4.6, 6), "climbable": true, "theme": "bamboo"},
+			{"pos": Vector3(0, 2.3, 18), "size": Vector3(10, 4.6, 6), "climbable": true, "theme": "bamboo"},
+		],
+		"bridges": [
+			{"from": Vector3(-3.95, 2.02, 0), "to": Vector3(-12.55, 3.22, 0), "width": 3.2, "theme": "bamboo"},
+			{"from": Vector3(3.95, 2.02, 0), "to": Vector3(12.55, 3.22, 0), "width": 3.2, "theme": "bamboo"},
+		],
+		"jump_pads": [
+			{"pos": Vector3(0, 0.05, -10), "radius": 1.75, "launch_velocity": 18.5, "color": Color(0.28, 0.92, 0.54)},
+			{"pos": Vector3(0, 0.05, 10), "radius": 1.75, "launch_velocity": 18.5, "color": Color(0.28, 0.92, 0.54)},
+			{"pos": Vector3(0, 2.25, 0), "radius": 1.4, "launch_velocity": 16.0, "color": Color(0.56, 0.96, 0.68)},
+		],
+		"destructibles": [
+			{"pos": Vector3(-13, 0, -11), "radius": 1.0, "height": 3.5, "hp": 105.0, "kind": "crystal_pillar", "drop_kind": "hp"},
+			{"pos": Vector3(13, 0, 11), "radius": 1.0, "height": 3.5, "hp": 105.0, "kind": "crystal_pillar", "drop_kind": "hp"},
+			{"pos": Vector3(13, 0, -11), "radius": 1.0, "height": 3.5, "hp": 105.0, "kind": "crystal_pillar", "drop_kind": "mp"},
+			{"pos": Vector3(-13, 0, 11), "radius": 1.0, "height": 3.5, "hp": 105.0, "kind": "crystal_pillar", "drop_kind": "mp"},
 		],
 	}

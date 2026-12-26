@@ -1,3 +1,4 @@
+import argparse
 import math
 import os
 import random
@@ -22,8 +23,10 @@ class Loop:
         offset = round(start * self.step * RATE)
         duration = length * self.step
         omega = math.tau * 440 * 2 ** ((midi - 69) / 12)
-        attack = {'pad': .46, 'choir': .17, 'flute': .055, 'bell': .009}.get(voice, .002)
+        attack = {'pad': .46, 'choir': .17, 'flute': .055, 'xiao': .025, 'bell': .009}.get(voice, .002)
         release = min(duration * .42, .75 if voice in ('pad', 'choir') else .11)
+        if voice in ('wind', 'xiao'):
+            low = high = 0.0
         for index in range(round(duration * RATE)):
             time = index / RATE
             phase = time * omega
@@ -34,6 +37,20 @@ class Loop:
                 bright = .52 if voice == 'choir' else .18
                 tone += bright * breath * (sin(2 * phase) + .55 * sin(3 * phase) + .3 * sin(4 * phase))
                 tone *= .65 + .35 * breath
+            elif voice == 'xiao':
+                # Air precedes the pitched core. Ease up to pitch, then let vibrato bloom.
+                high += .58 * (self.random.uniform(-1, 1) - high)
+                low += .19 * (high - low)
+                swell = sin(math.pi * time / duration)
+                phase += 1.3 * math.exp(-31 * time) + .32 * sin(29 * time) * min(1, time * 3)
+                tone = sin(phase) + .16 * sin(2 * phase) + .07 * sin(3 * phase)
+                tone *= min(1, time / .085) * (.53 + .47 * swell) * (.96 + .04 * sin(29 * time))
+                tone += (high - low) * (.14 + .48 * math.exp(-24 * time))
+            elif voice == 'guqin':
+                # Short nail attack, then a mellow string with a slight left-hand bend.
+                phase += .38 * sin(22 * time) * min(1, time * 4)
+                tone = (sin(phase) + .32 * sin(2.001 * phase)) * math.exp(-3.1 * time)
+                tone += (.42 * sin(3.006 * phase) + .22 * sin(5.03 * phase)) * math.exp(-14 * time)
             elif voice == 'flute':
                 phase += .19 * sin(33 * time) * min(1, time * 4) - 1.1 * math.exp(-45 * time)
                 tone = (sin(phase) + .17 * sin(2 * phase) + .08 * sin(3 * phase)) * (.93 + .07 * sin(31 * time))
@@ -44,6 +61,20 @@ class Loop:
                 overtones = .44 * sin(2.001 * phase) + .25 * sin(ratio * phase) + .13 * sin(5 * phase)
                 tone = sin(phase) + overtones * math.exp(-6 * time)
                 tone *= math.exp((-1.65 if voice == 'bell' else -4.6) * time)
+            elif voice == 'ice':
+                # Paired ringing modes with short, inharmonic upper partials.
+                tone = (.68 * sin(phase) + .32 * sin(1.002 * phase)) * math.exp(-1.9 * time)
+                tone += (.29 * sin(2.71 * phase) + .14 * sin(4.13 * phase)) * math.exp(-7 * time)
+            elif voice == 'zheng':
+                phase += .65 * (1 - math.exp(-32 * time)) + .12 * sin(31 * time)
+                tone = (sin(phase) + .46 * sin(2.002 * phase)) * math.exp(-4 * time)
+                tone += (.39 * sin(3.01 * phase) + .21 * sin(5.04 * phase)) * math.exp(-12 * time)
+            elif voice == 'wind':
+                # Sweep a band of noise downwards as the blade passes.
+                sweep = math.exp(-13 * time)
+                high += (.36 + .53 * sweep) * (self.random.uniform(-1, 1) - high)
+                low += (.05 + .28 * sweep) * (high - low)
+                tone = (high - low) * min(1, time * 44) * sweep
             elif voice in ('kick', 'drum'):
                 phase += 16 * (1 - math.exp(-38 * time))
                 tone = sin(phase) + (.36 if voice == 'drum' else .09) * sin(1.57 * phase)
@@ -151,9 +182,77 @@ def cyber():
     loop.save('cyber_tower')
 
 
+def frost_citadel():
+    loop = Loop(16)
+    # E minor pentatonic. Hold an open fifth beneath each two-bar phrase.
+    for bar, chord in enumerate([(40, 47, 64), (36, 43, 59), (38, 45, 62), (40, 47, 59)]):
+        for pitch, level in zip(chord, (.32, .18, .085)):
+            loop.note('pad', bar * 32 - 4, pitch, 40, level)
+    phrases = [
+        (52, 59, 64, 67, 62), (52, 64, 71, 69, 67),
+        (48, 55, 62, 64, 59), (55, 62, 67, 71, 69),
+        (50, 57, 64, 69, 71), (50, 62, 74, 71, 67),
+        (52, 59, 67, 64, 62), (52, 59, 64, 59, 55),
+    ]
+    for bar, notes in enumerate(phrases):
+        start = bar * 16
+        ticks = (0, 3, 6, 9, 10) if bar % 2 == 0 else (0, 2, 7, 8, 12)
+        for tick, pitch, level in zip(ticks, notes, (.41, .23, .32, .19, .26)):
+            loop.note('zheng', start + tick, pitch, 8, level)
+        for tick in (4, 12, 15) if bar % 2 else (4, 12):
+            loop.note('wind', start + tick - .18, 0, 2, .12 if tick == 15 else .23)
+    for tick, pitch in [(0, 83), (6, 79), (12, 76), (23, 74), (28, 79),
+                        (36, 76), (44, 71), (56, 74), (59, 76), (62, 79),
+                        (64, 81), (70, 86), (76, 83), (88, 81), (92, 79),
+                        (99, 76), (106, 71), (112, 76), (124, 74)]:
+        loop.note('ice', tick, pitch, 18, .16 if tick % 4 else .21)
+    for start in (31, 95):
+        for offset, pitch in enumerate((59, 62, 64, 67)):
+            loop.note('zheng', start + offset * .25, pitch, 4, .12)
+    loop.save('frost_citadel')
+
+
+def bamboo_valley():
+    loop = Loop(16)
+    # D minor pentatonic. Alternate the plucked accents against a two-beat pulse.
+    strings = [
+        (38, 45, 50, 57, 53), (41, 48, 57, 60, 55),
+        (43, 50, 55, 62, 57), (45, 50, 60, 57, 48),
+        (38, 50, 57, 65, 60), (41, 48, 60, 57, 53),
+        (43, 50, 57, 55, 48), (38, 45, 53, 50, 57),
+    ]
+    for bar, pitches in enumerate(strings):
+        start = bar * 16
+        ticks = (0, 3, 6, 10, 14) if bar % 2 == 0 else (0, 2, 7, 9, 12)
+        for tick, pitch, level in zip(ticks, pitches, (.36, .19, .26, .21, .15)):
+            loop.note('guqin', start + tick, pitch, 10, level)
+        for beat in (start, start + 8):
+            loop.note('drum', beat, 33, 5, .39 if beat == start else .29)
+            loop.note('wood', beat + 2, 62 if beat == start else 69, 2, .115)
+        if bar in (3, 6):
+            loop.note('wood', start + 15, 74, 1, .075)
+
+    # Leave space for the guqin to answer, then carry the last breath over the seam.
+    melody = [
+        (3, 62, 6), (9, 65, 2), (11, 69, 9), (21, 67, 3), (24, 65, 5),
+        (34, 67, 5), (39, 69, 3), (42, 72, 6), (49, 69, 9),
+        (62, 65, 2), (64, 69, 5), (69, 72, 2), (71, 74, 10),
+        (82, 72, 4), (86, 69, 6), (96, 67, 7), (103, 69, 2),
+        (105, 65, 6), (114, 60, 3), (117, 62, 13),
+    ]
+    for tick, pitch, length in melody:
+        loop.note('xiao', tick, pitch, length, .25 if length <= 3 else .32)
+    loop.save('bamboo_valley')
+
+
 if __name__ == '__main__':
+    tracks = {'menu': menu, 'star_temple': temple, 'sky_islands': sky,
+              'cyber_tower': cyber, 'frost_citadel': frost_citadel,
+              'bamboo_valley': bamboo_valley}
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--only', choices=tracks)
+    only = parser.parse_args().only
     os.makedirs(OUTPUT, exist_ok=True)
-    menu()
-    temple()
-    sky()
-    cyber()
+    for name, generate in tracks.items():
+        if only is None or name == only:
+            generate()

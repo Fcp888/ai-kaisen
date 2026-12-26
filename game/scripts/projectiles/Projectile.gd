@@ -83,6 +83,8 @@ func setup(params: Dictionary) -> void:
 	_build_visual()
 	_build_wake()
 	_orient_to_dir()
+	if proj_type in ["giant_whale", "fengjin", "gemini_super_star"]:
+		_build_ground_ring()
 
 func _orient_to_dir() -> void:
 	if direction.length_squared() > 0.001:
@@ -125,6 +127,44 @@ func _make_arc_band(r_in: float, r_out: float, arc_deg: float, segments: int, co
 	mi.mesh = am
 	mi.material_override = mat
 	return mi
+
+var _ground_ring: MeshInstance3D
+static var _ring_shader: Shader
+
+func _build_ground_ring() -> void:
+	if _ring_shader == null:
+		_ring_shader = Shader.new()
+		_ring_shader.code = """
+shader_type spatial;
+render_mode unshaded, blend_mix, depth_draw_never, fog_disabled;
+uniform vec4 base_color : source_color;
+uniform vec4 rim_color : source_color;
+void fragment() {
+	float r = length(UV * 2.0 - 1.0);
+	float aa = max(fwidth(r) * 0.5, 0.001);
+	float band = 1.0 - smoothstep(0.035 - aa, 0.035 + aa, abs(r - 0.92));
+	ALBEDO = min(mix(base_color.rgb, rim_color.rgb, smoothstep(0.92, 0.95, r)), vec3(0.96));
+	ALPHA = 0.36 * band * min(1.0, 0.035 / aa);
+}
+"""
+	var mat := ShaderMaterial.new()
+	mat.shader = _ring_shader
+	mat.set_shader_parameter("base_color", _primary)
+	mat.set_shader_parameter("rim_color", _primary if proj_type == "gemini_super_star" else _accent)
+	var plane := PlaneMesh.new()
+	# Align the center of the stroke with the hit radius.
+	plane.size = Vector2.ONE * (2.0 * radius / 0.92)
+	_ground_ring = MeshInstance3D.new()
+	_ground_ring.name = "GroundRing"
+	_ground_ring.top_level = true
+	_ground_ring.mesh = plane
+	_ground_ring.material_override = mat
+	_ground_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(_ground_ring)
+	_sync_ground_ring()
+
+func _sync_ground_ring() -> void:
+	_ground_ring.global_position = Vector3(global_position.x, 0.06, global_position.z)
 
 var _wake: MultiMesh
 var _seal: Node3D
@@ -524,6 +564,8 @@ func _process(delta: float) -> void:
 		_orient_to_dir()
 
 	global_position += direction * speed * delta
+	if _ground_ring:
+		_sync_ground_ring()
 
 	# 炫酷飞行姿态
 	if proj_type == "gemini_star" or proj_type == "gemini_super_star":

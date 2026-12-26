@@ -13,6 +13,8 @@ const CLIMB_SPEED: float = 5.8
 const WALL_JUMP_UP: float = 11.4
 const WALL_JUMP_AWAY: float = 9.4
 const MANTLE_DURATION: float = 0.26
+const WALL_JUMP_GRACE := 0.10
+const MANTLE_EXTRA_REACH := 0.12
 const WALL_CHECK_DIST: float = 1.08
 
 var body: CharacterBody3D = null
@@ -24,6 +26,7 @@ var grab_cooldown: float = 0.0
 var mantle_elapsed: float = 0.0
 var mantle_start: Vector3 = Vector3.ZERO
 var mantle_target: Vector3 = Vector3.ZERO
+var _wall_grace := 0.0
 var _wall_jump_anim_timer: float = 0.0
 var _step_sfx_timer: float = 0.0
 
@@ -33,9 +36,15 @@ func setup(target_body: CharacterBody3D) -> void:
 	is_climbing = false
 	is_mantling = false
 	grab_cooldown = 0.0
+	_wall_grace = 0.0
+	_wall_jump_anim_timer = 0.0
 
 func is_busy() -> bool:
-	return is_climbing or is_mantling
+	# 输入层在 step_traversal 前询问，避免同一次按键先消耗普通跳跃。
+	return is_climbing or is_mantling or _can_grace_jump(get_physics_process_delta_time())
+
+func _can_grace_jump(dt: float) -> bool:
+	return _wall_grace > 0.0 and _wall_grace + 0.000001 >= dt and not body.is_on_floor()
 
 func get_recommended_anim() -> String:
 	if is_mantling:
@@ -71,13 +80,13 @@ func _is_valid_climb_hit(hit: Dictionary) -> bool:
 
 func _probe_ledge_top(normal: Vector3, wall_hit_pos: Vector3) -> Dictionary:
 	var into := Vector3(-normal.x, 0.0, -normal.z).normalized()
-	var head_from := body.global_position + Vector3(0, 1.98, 0)
+	var head_from := body.global_position + Vector3(0, 1.98 + MANTLE_EXTRA_REACH, 0)
 	var head_to := head_from + into * (WALL_CHECK_DIST + 0.35)
 	if not _raycast(head_from, head_to).is_empty():
 		return {}
 	var over_x := wall_hit_pos.x + into.x * 0.58
 	var over_z := wall_hit_pos.z + into.z * 0.58
-	var top_from := Vector3(over_x, body.global_position.y + 2.45, over_z)
+	var top_from := Vector3(over_x, body.global_position.y + 2.45 + MANTLE_EXTRA_REACH, over_z)
 	var top_to := Vector3(over_x, body.global_position.y + 0.35, over_z)
 	var top_hit := _raycast(top_from, top_to)
 	if top_hit.is_empty():
@@ -109,28 +118,34 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 				body.set("jumps_left", 2)
 		return true
 
+	if jump_just_pressed and (is_climbing or _can_grace_jump(dt)):
+		var was_climbing := is_climbing
+		_wall_grace = 0.0
+		is_climbing = false
+		grab_cooldown = 0.24
+		_wall_jump_anim_timer = 0.36
+		body.velocity = Vector3(wall_normal.x * WALL_JUMP_AWAY, WALL_JUMP_UP, wall_normal.z * WALL_JUMP_AWAY)
+		body.rotation.y = atan2(-wall_normal.x, -wall_normal.z)
+		if body.get("jumps_left") != null:
+			body.set("jumps_left", 1)
+		AudioManager.play("whoosh_light", -2.0)
+		if was_climbing:
+			climb_ended.emit()
+		wall_jumped.emit()
+		return true
+
+	_wall_grace = 0.0 if body.is_on_floor() else maxf(0.0, _wall_grace - dt)
+
 	# 2) 正在攀岩
 	if is_climbing:
 		var into := Vector3(-wall_normal.x, 0.0, -wall_normal.z).normalized()
-		if jump_just_pressed:
-			is_climbing = false
-			grab_cooldown = 0.24
-			_wall_jump_anim_timer = 0.36
-			body.velocity = Vector3(wall_normal.x * WALL_JUMP_AWAY, WALL_JUMP_UP, wall_normal.z * WALL_JUMP_AWAY)
-			body.rotation.y = atan2(-wall_normal.x, -wall_normal.z)
-			if body.get("jumps_left") != null:
-				body.set("jumps_left", 1)
-			AudioManager.play("whoosh_light", -2.0)
-			climb_ended.emit()
-			wall_jumped.emit()
-			return true
-
 		var check_from := body.global_position + Vector3(0, 1.02, 0)
 		var hit := _raycast(check_from, check_from + into * (WALL_CHECK_DIST + 0.35))
 		var pushing_away := wish_dir.length_squared() > 0.04 and wish_dir.dot(wall_normal) > 0.55
 		if hit.is_empty() or not _is_valid_climb_hit(hit) or pushing_away or stamina <= 0.5:
 			is_climbing = false
 			grab_cooldown = 0.14
+			_wall_grace = WALL_JUMP_GRACE if stamina > 0.5 else 0.0
 			climb_ended.emit()
 			return false
 

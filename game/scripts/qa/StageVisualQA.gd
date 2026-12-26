@@ -1,5 +1,5 @@
 extends Node
-## v0.8 真实 GPU 多场地 & 攀岩跑酷 & 4 槽位大厅截图验收器（常驻根节点，不使用 change_scene_to_file）
+## v0.9.3 真实 GPU 多场地 & 攀岩跑酷 & 4 槽位大厅截图验收器（常驻根节点，不使用 change_scene_to_file）
 
 var out_dir: String = ""
 var cur_scene: Node = null
@@ -11,6 +11,7 @@ var _elapsed_total: float = 0.0
 const TIMEOUT_SEC: float = 120.0
 
 func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS  # 暂停截图期间保持看门狗运行
 	out_dir = ProjectSettings.globalize_path("res://../assets/qa/").simplify_path()
 	if not out_dir.ends_with("/"):
 		out_dir += "/"
@@ -33,6 +34,7 @@ func _fail(msg: String) -> void:
 	if _failed or _finished:
 		return
 	_failed = true
+	get_tree().paused = false
 	Engine.time_scale = 1.0
 	print("[STAGE_VQA] ERROR: ", msg)
 	get_tree().quit(1)
@@ -106,6 +108,9 @@ func _capture(fname: String) -> bool:
 	var img := get_viewport().get_texture().get_image()
 	if img == null or img.is_empty():
 		_fail("截图为空: " + fname)
+		return false
+	if img.get_size() != Vector2i(1440, 810):
+		_fail("截图尺寸错误: %s %s" % [fname, img.get_size()])
 		return false
 	var path := out_dir + fname
 	var err := img.save_png(path)
@@ -202,6 +207,95 @@ func _run() -> void:
 	await get_tree().create_timer(0.8).timeout
 	if not await _capture("v08_menu_lan_4slot.png"):
 		return
+
+	# 7) 玄冰剑阁双人对战，中央高台取景。
+	var frost := await _swap_to_arena("frost_citadel", GameState.MatchFormat.DUEL_1V1, "whale", "chatgpt")
+	if frost == null or _failed:
+		return
+	var decor := frost.arena_builder.stage_root.get_node_or_null("FrostDecor") as Node3D
+	if decor == null or not decor.is_visible_in_tree():
+		_fail("frost_citadel 缺少可见的 FrostDecor")
+		return
+	for i in range(2):
+		var fighter := frost.fighters[i]
+		fighter.global_position = Vector3(-3.2 if i == 0 else 3.2, 4.7, 0.6)
+		fighter.velocity = Vector3.ZERO
+		fighter.opponent = frost.fighters[1 - i]
+		fighter.set_lock_on(true, false)
+	await get_tree().create_timer(0.5).timeout
+	obs_cam = Camera3D.new()
+	obs_cam.fov = 57.0
+	frost.add_child(obs_cam)
+	obs_cam.global_position = Vector3(1.1, 6.35, 8)
+	obs_cam.look_at(Vector3(0, 7.35, 0), Vector3.UP)
+	obs_cam.current = true
+	if not await _capture("v09_frost_citadel_hero.png"):
+		return
+
+	# 8) 复用剑阁机位，通过战斗菜单暂停，截图后恢复。
+	frost._toggle_in_match_settings()
+	if not get_tree().paused or not frost.settings_panel.visible or not frost.settings_panel.in_match_mode:
+		_fail("玄冰剑阁未打开战斗暂停设置")
+		return
+	var captured := await _capture("v09_settings_pause.png")
+	frost.settings_panel.close_panel()
+	if not captured:
+		return
+	if get_tree().paused:
+		_fail("关闭设置后战斗仍暂停")
+		return
+
+	# 9) 星庙战斗中的 F1 速查卡。
+	var temple := await _swap_to_arena("star_temple", GameState.MatchFormat.DUEL_1V1, "whale", "chatgpt")
+	if temple == null or _failed:
+		return
+	await get_tree().create_timer(1.2).timeout
+	temple.hud.toggle_help_card()
+	if not temple.hud.help_card_visible():
+		_fail("星庙战斗速查卡未打开")
+		return
+	if not await _capture("v09_hud_help_card.png"):
+		return
+
+	# 10) 结算时由 HUD 收起速查卡，展示四项统计与单机操作。
+	temple.match_state = "over"
+	temple.hud.show_result("K.O.", "胜利", {
+		"match_time": 18.4, "max_combo": 7, "damage_dealt": 1020.0, "domain_count": 2,
+	})
+	var result := temple.hud.result_panel
+	if not result.is_visible_in_tree() or temple.hud.help_card_visible() or not temple.hud._result_stats.is_visible_in_tree():
+		_fail("KO 结算卡或统计显示异常")
+		return
+	var actions: Array[String] = []
+	for button: Button in result.find_children("*", "Button", true, false):
+		if button.is_visible_in_tree() and not button.disabled:
+			actions.append(button.text)
+	if not actions.has("再来一局") or not actions.has("返回大厅"):
+		_fail("KO 结算操作缺失")
+		return
+	if not await _capture("v09_hud_result_card.png"):
+		return
+
+	# 11) 青竹林谷双人对战，装饰尚未接入时仍可检查基础场景。
+	if GameState.get_stage_order().has("bamboo_valley"):
+		var bamboo := await _swap_to_arena("bamboo_valley", GameState.MatchFormat.DUEL_1V1, "whale", "chatgpt")
+		if bamboo == null or _failed:
+			return
+		await get_tree().create_timer(1.2).timeout
+		var stage_root := bamboo.arena_builder.stage_root
+		if stage_root == null or bamboo.arena_builder.current_stage_id != "bamboo_valley":
+			_fail("青竹林谷未加载，取消截图")
+			return
+		var bamboo_decor := stage_root.get_node_or_null("BambooDecor") as Node3D
+		if bamboo_decor == null:
+			print("[STAGE_VQA] BambooDecor 尚未接入，仅截图基础场景")
+		elif not bamboo_decor.is_visible_in_tree():
+			_fail("bamboo_valley 的 BambooDecor 不可见")
+			return
+		if not await _capture("v09_bamboo_valley_hero.png"):
+			return
+	else:
+		print("[STAGE_VQA] SKIP bamboo_valley 尚未注册")
 
 	await _free_cur_scene()
 	NetworkManager.close_connection()

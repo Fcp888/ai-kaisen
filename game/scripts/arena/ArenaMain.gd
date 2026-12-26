@@ -12,6 +12,8 @@ var ai_controllers: Array[FighterAI] = []
 var p2_ai: FighterAI = null
 var camera: Camera3D = null
 var hud: HUD = null
+var settings_panel: SettingsPanel
+var _mouse_before_settings := Input.MOUSE_MODE_VISIBLE
 
 var shake_amount: float = 0.0
 var hitstop_timer: float = 0.0
@@ -40,6 +42,7 @@ var lock_reticle: Node3D = null
 var _reticle_diamond: MeshInstance3D = null
 var _reticle_ring: MeshInstance3D = null
 var clash_tick_timer: float = 0.0
+const GEMINI_DOMAIN_STAR_DAMAGE := 24.0
 var gemini_node_timer: float = 0.0
 var claude_pulse_timer: float = 0.0
 
@@ -79,8 +82,25 @@ func _ready() -> void:
 	domain_cutin = DomainCutin.new()
 	add_child(domain_cutin)
 	_update_camera(0.0, true)
-	hud.rematch_pressed.connect(_on_rematch)
-	hud.menu_pressed.connect(_on_back_to_menu)
+	if hud.has_signal("rematch_requested"):
+		hud.connect("rematch_requested", _restart_match)
+	elif hud.has_signal("rematch_pressed"):
+		hud.connect("rematch_pressed", _restart_match)
+	if hud.has_signal("return_lobby_requested"):
+		hud.connect("return_lobby_requested", _return_to_menu)
+	elif hud.has_signal("menu_pressed"):
+		hud.connect("menu_pressed", _return_to_menu)
+	# Route F1 through the arena so it respects the settings overlay in LAN.
+	hud.set_process_unhandled_input(false)
+	hud.settings_requested.connect(_toggle_in_match_settings)
+	# SettingsPanel handles Esc in PROCESS_MODE_ALWAYS while combat is paused.
+	settings_panel = SettingsPanel.new()
+	hud.add_child(settings_panel)
+	settings_panel.restart_requested.connect(_restart_match)
+	settings_panel.return_menu_requested.connect(_return_to_menu)
+	settings_panel.closed.connect(_on_settings_closed)
+	settings_panel.glow_changed.connect(_on_glow_changed)
+	_on_glow_changed(settings_panel.glow_enabled)
 	hud.show_banner("READY!", Color(0.35, 0.88, 1.0), 1.0)
 	AudioManager.play("buff", -2.0)
 
@@ -175,8 +195,11 @@ func cycle_local_target() -> void:
 	if enemies.is_empty():
 		return
 	var cur_idx := enemies.find(me.opponent)
-	me.opponent = enemies[(cur_idx + 1) % enemies.size()]
+	var next_idx := (cur_idx + 1) % enemies.size()
+	me.opponent = enemies[next_idx]
 	me.set_lock_on(true, true)
+	if next_idx != cur_idx and GameState.match_format in [GameState.MatchFormat.TEAM_2V2, GameState.MatchFormat.FFA_4P]:
+		spawn_shockwave(me.opponent.global_position + Vector3.UP * 0.08, Color(1.0, 0.78, 0.22), 2.4, 0.26)
 
 func _on_stage_prop_broken(_prop: Node3D, pos: Vector3, kind: String, _drop: String) -> void:
 	var is_core := (kind == "cooling_core")
@@ -213,16 +236,57 @@ func is_match_running() -> bool:
 func get_cam_basis() -> Basis:
 	return camera.global_transform.basis
 
+func _toggle_in_match_settings() -> void:
+	if settings_panel.visible:
+		settings_panel.close_panel()
+		return
+	if hud.result_panel.visible or KeybindManager.is_rebind_open:
+		return
+	if hud.help_card_visible():
+		hud.toggle_help_card()
+	var lan_live := NetworkManager.is_lan_active()
+	settings_panel.set_in_match_mode(true, lan_live)
+	_mouse_before_settings = Input.mouse_mode
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	if not lan_live:
+		get_tree().paused = true
+	settings_panel.open_panel()
+
+func _on_settings_closed() -> void:
+	if not NetworkManager.is_lan_active():
+		get_tree().paused = false
+	Input.mouse_mode = _mouse_before_settings
+
+func _on_glow_changed(enabled: bool) -> void:
+	var world_env := arena_builder.world_env
+	if world_env and world_env.environment:
+		world_env.environment.glow_enabled = enabled
+
 func _unhandled_input(event: InputEvent) -> void:
-	if KeybindManager.is_rebind_open:
+	if event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == KEY_ESCAPE or event.physical_keycode == KEY_ESCAPE:
+			get_viewport().set_input_as_handled()
+			if hud.keybind_panel.visible:
+				hud.keybind_panel.close_panel()
+			elif hud.help_card_visible():
+				hud.toggle_help_card()
+			elif hud.result_panel.visible:
+				_return_to_menu()
+			else:
+				_toggle_in_match_settings()
+			return
+		if event.keycode == KEY_F1 or event.physical_keycode == KEY_F1:
+			if not settings_panel.visible and hud.has_method("toggle_help_card"):
+				hud.toggle_help_card()
+				get_viewport().set_input_as_handled()
+			return
+	if KeybindManager.is_rebind_open or settings_panel.visible:
 		return
 	if event is InputEventMouseMotion and Input.is_key_pressed(KEY_ALT):
 		cam_user_yaw -= event.relative.x * 0.0055
 		cam_user_pitch = clampf(cam_user_pitch - event.relative.y * 0.004, -0.55, 0.25)
 	if event is InputEventKey and event.pressed and not event.echo and (event.physical_keycode == KEY_G or event.physical_keycode == KEY_KP_ADD):
 		cycle_local_target()
-	if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
-		_on_back_to_menu()
 
 func _process(delta: float) -> void:
 	if hitstop_timer > 0.0:
@@ -392,7 +456,7 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 
 	# 从本地角色肩部检测，避免双人中点落在掩体另一侧。脱离遮挡后缓慢拉远。
 	var pivot := me.global_position + Vector3.UP * 1.5
-	desired_pos.y = maxf(desired_pos.y, 1.2)
+	desired_pos.y = maxf(desired_pos.y, 1.35)
 	var clear_pos := _clear_camera_path(pivot, desired_pos)
 	var rate := 7.5
 	if clear_pos != desired_pos:
@@ -416,7 +480,7 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 	if safe_pos != cam_current_pos + shake_off:
 		cam_current_pos = safe_pos
 		_camera_recovery = 0.45
-	safe_pos.y = maxf(safe_pos.y, 1.2)
+	safe_pos.y = maxf(safe_pos.y, 1.35)
 	camera.global_position = safe_pos
 	camera.look_at(cam_current_look + shake_off * 0.35, Vector3.UP)
 	fov_punch = lerpf(fov_punch, 0.0, minf(1.0, delta * 6.5))
@@ -559,7 +623,7 @@ func _update_domain_gameplay(delta: float) -> void:
 			gemini_node_timer += delta
 			if gemini_node_timer >= 0.85:
 				gemini_node_timer = 0.0
-				spawn_star_rain(owner_f, enemy.global_position, 2, 24.0)
+				spawn_star_rain(owner_f, enemy.global_position, 2, GEMINI_DOMAIN_STAR_DAMAGE)
 		# Claude 阵法：周期合规脉冲击退+短暂封技 0.45s
 		elif cid == "claude" and enemy != null and is_instance_valid(enemy) and not enemy.is_dead:
 			claude_pulse_timer += delta
@@ -583,6 +647,7 @@ func apply_domain_tick(caster: Node, char_id: String = "") -> void:
 		match cid:
 			"chatgpt":
 				f.apply_overload(0.60)
+				f.show_combat_status("过载减速!", Color("#ffb536"))
 				f.take_hit(28.0, Vector3(0, 0.4, 0), false, caster, 0.0)
 				spawn_fx_burst(f.global_position + Vector3(0, 1.2, 0), pcol, 4, 0.18, 0.3)
 			"whale":
@@ -725,7 +790,7 @@ func spawn_fx_burst(pos: Vector3, color: Color, count: int, size_s: float = 0.35
 			"life": life * randf_range(0.7, 1.25), "max_life": life,
 		})
 
-func spawn_shockwave(pos: Vector3, color: Color, max_r: float) -> void:
+func spawn_shockwave(pos: Vector3, color: Color, max_r: float, duration: float = 0.42) -> void:
 	var m := MeshInstance3D.new()
 	var tm := TorusMesh.new()
 	tm.inner_radius = 0.72; tm.outer_radius = 1.0
@@ -737,7 +802,7 @@ func spawn_shockwave(pos: Vector3, color: Color, max_r: float) -> void:
 	m.position = pos
 	m.scale = Vector3(0.4, 0.25, 0.4)
 	add_child(m)
-	shockwaves.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.42, "max_r": max_r})
+	shockwaves.append({"node": m, "mat": mat, "age": 0.0, "dur": duration, "max_r": max_r})
 
 func spawn_slash_arc(pos: Vector3, yaw: float, color: Color, heavy: bool) -> void:
 	var m := MeshInstance3D.new()
@@ -768,9 +833,21 @@ func spawn_afterimage(f: FighterController, color: Color) -> void:
 	add_child(m)
 	afterimages.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.26})
 
+func spawn_status_text(pos: Vector3, message: String, tint: Color) -> void:
+	var lb := Label3D.new()
+	lb.text = message
+	lb.font_size = 80
+	lb.outline_size = 16
+	lb.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	lb.no_depth_test = true
+	lb.modulate = tint
+	add_child(lb)
+	lb.global_position = pos + Vector3.UP * 3.05
+	dmg_labels.append({"node": lb, "age": 0.0, "dur": 0.75})
+
 func spawn_damage_text(pos: Vector3, amount: int, heavy: bool, is_ban: bool) -> void:
 	var lb := Label3D.new()
-	lb.text = ("封禁! -" if is_ban else "-") + str(amount)
+	lb.text = "-" + str(amount)
 	lb.font_size = 72 if (heavy or is_ban) else 48
 	lb.outline_size = 14
 	lb.billboard = BaseMaterial3D.BILLBOARD_ENABLED
@@ -780,6 +857,8 @@ func spawn_damage_text(pos: Vector3, amount: int, heavy: bool, is_ban: bool) -> 
 	dmg_labels.append({"node": lb, "age": 0.0, "dur": 0.78})
 
 func add_screen_shake(v: float) -> void:
+	if AudioManager.get("camera_shake_enabled") == false:
+		return
 	shake_amount = maxf(shake_amount, v)
 
 func trigger_hitstop(dur: float) -> void:
@@ -869,18 +948,38 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 	var won: bool = (winner != null and me != null and (winner == me or GameState.are_allies(winner.team_id, me.team_id, GameState.match_format)))
 	var win_text := "VICTORY!" if won else "K.O. — 败北"
 	var sub_txt: String = ("队伍 %d 获胜！" % (winner.team_id + 1)) if GameState.match_format == GameState.MatchFormat.TEAM_2V2 and winner != null else (str(GameState.get_char(winner.char_id)["name"]) + " 获胜！" if winner != null else "平局")
-	hud.show_result(win_text, sub_txt)
+	settings_panel.close_panel()
+	# The finishing hit increments combo_count after defeated is emitted.
+	_show_match_result.call_deferred(win_text, sub_txt)
+
+func _show_match_result(title: String, sub: String) -> void:
+	var me := get_local_fighter()
+	var stats := {"match_time": match_time}
+	if is_instance_valid(me):
+		stats["max_combo"] = me.max_combo_reached
+		stats["damage_dealt"] = roundi(me.total_damage_dealt)
+		stats["domain_count"] = me.domains_cast_count
+	hud.show_result(title, sub, stats)
 
 func _on_peer_left(_id: int) -> void:
-	hud.show_result("对手已断开连接", "点击返回大厅重新建房或单人开打")
+	settings_panel.close_panel()
+	_show_match_result("对手已断开连接", "点击返回大厅重新建房或单人开打")
 	match_state = "over"
 
-func _on_rematch() -> void:
+func _exit_tree() -> void:
+	get_tree().paused = false
+	if settings_panel and settings_panel.visible:
+		Input.mouse_mode = _mouse_before_settings
+
+func _restart_match() -> void:
+	get_tree().paused = false
+	Engine.time_scale = 1.0
 	if NetworkManager.is_lan_active() and NetworkManager.is_hosting:
 		NetworkManager.host_start_match()
 	get_tree().reload_current_scene()
 
-func _on_back_to_menu() -> void:
+func _return_to_menu() -> void:
+	get_tree().paused = false
 	NetworkManager.close_connection()
 	Engine.time_scale = 1.0
 	get_tree().change_scene_to_file("res://scenes/MainMenu.tscn")

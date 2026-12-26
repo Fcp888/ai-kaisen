@@ -43,6 +43,7 @@ var invuln_timer: float = 0.0
 var hitstun_timer: float = 0.0
 var silence_timer: float = 0.0
 var overload_timer: float = 0.0
+var status_popup_cooldown := 0.0
 var shield_timer: float = 0.0
 var deep_think_timer: float = 0.0
 var dodge_dir: Vector3 = Vector3.ZERO
@@ -51,6 +52,9 @@ var attack_step: int = 0
 var attack_combo_window: float = 0.0
 var attack_hit_done: bool = false
 var combo_count: int = 0
+var max_combo_reached: int = 0
+var total_damage_dealt: float = 0.0
+var domains_cast_count: int = 0
 var combo_decay: float = 0.0
 var flash_timer: float = 0.0
 var ghost_timer: float = 0.0
@@ -438,6 +442,7 @@ func _tick_timers(dt: float) -> void:
 	invuln_timer = maxf(0.0, invuln_timer - dt)
 	hitstun_timer = maxf(0.0, hitstun_timer - dt)
 	silence_timer = maxf(0.0, silence_timer - dt)
+	status_popup_cooldown = maxf(0.0, status_popup_cooldown - dt)
 	overload_timer = maxf(0.0, overload_timer - dt)
 	shield_timer = maxf(0.0, shield_timer - dt)
 	deep_think_timer = maxf(0.0, deep_think_timer - dt)
@@ -1303,6 +1308,7 @@ func _resolve_melee_hit() -> void:
 		ult = minf(max_ult, ult + (7.5 if attack_step < 4 else 14.0))
 		mp = minf(max_mp, mp + 6.0)
 		combo_count += 1
+		max_combo_reached = maxi(max_combo_reached, combo_count)
 		combo_decay = 3.2
 		combo_changed.emit(combo_count)
 		AudioManager.play("hit_heavy" if attack_step >= 3 else "hit_light", 1.0)
@@ -1328,6 +1334,7 @@ func try_skill(slot: String) -> bool:
 		return false
 	if domain_debuff_id == "claude" and slot != "F" and slot == last_cast_slot:
 		silence_timer = maxf(silence_timer, 1.05)
+		show_combat_status("封禁!", Color("#ff3455"))
 		state_badge_changed.emit("违规连发！封禁 1.0s", Color(1.0, 0.16, 0.22))
 		return false
 
@@ -1352,6 +1359,7 @@ func try_skill(slot: String) -> bool:
 	return true
 
 func _activate_domain() -> void:
+	domains_cast_count += 1
 	state_timer = maxf(state_timer, 0.72)
 	cast_duration = maxf(cast_duration, cast_elapsed + 0.72)
 	invuln_timer = 1.1
@@ -1428,7 +1436,7 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 		"chatgpt":
 			if slot == "Q":
 				AudioManager.play("whoosh_light", 1.0)
-				_spawn_proj("orb", spawn_pos, aim, 28.0, 88.0 * dmg_mul, 0.85, 2.5, 7.0, 2.0, 0.0, false, Color(0.86, 0.94, 1.0), 4.5)
+				_spawn_proj("orb", spawn_pos, aim, 28.0, 102.0 * dmg_mul, 0.85, 2.5, 7.0, 2.0, 0.0, false, Color(0.86, 0.94, 1.0), 4.5)
 			elif slot == "E":
 				dodge_clip = _skill_clip("E")
 				_play_anim(dodge_clip, 0.04, 1.35)
@@ -1514,7 +1522,7 @@ func _update_orbit_orbs(dt: float) -> void:
 	if orbit_fire_timer <= 0.0 and opponent != null and is_instance_valid(opponent) and not opponent.is_dead:
 		orbit_fire_timer = 0.85
 		var dir: Vector3 = get_aim_direction()
-		_spawn_proj("orb", global_position + Vector3(0, 1.4, 0) + dir * 1.4, dir, 27.0, 34.0, 0.6, 2.2, 3.0, 0.8, 0.0, false, Color(0.82, 0.94, 1.0), 5.0)
+		_spawn_proj("orb", global_position + Vector3(0, 1.4, 0) + dir * 1.4, dir, 27.0, 39.0, 0.6, 2.2, 3.0, 0.8, 0.0, false, Color(0.82, 0.94, 1.0), 5.0)
 	if orbit_timer <= 0.0:
 		for orb in orbit_orbs:
 			if is_instance_valid(orb):
@@ -1538,6 +1546,12 @@ func collect_pickup(kind: String, amount: float) -> void:
 			mp_changed.emit(mp, max_mp)
 			state_badge_changed.emit("法力 +%d" % int(amount), Color(0.28, 0.82, 1.0))
 
+func show_combat_status(message: String, tint: Color) -> void:
+	if status_popup_cooldown > 0.0 or not is_instance_valid(arena_ref) or not arena_ref.has_method("spawn_status_text"):
+		return
+	status_popup_cooldown = 0.75
+	arena_ref.spawn_status_text(global_position, message, tint)
+
 func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, silence_dur: float = 0.0) -> void:
 	if is_dead:
 		return
@@ -1550,11 +1564,18 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 	var final_dmg: float = amount * damage_mul
 	if attacker != null and arena_ref != null and arena_ref.has_method("report_clash_damage"):
 		arena_ref.report_clash_damage(attacker, final_dmg)
+	var hp_before := hp
 	hp = maxf(0.0, hp - final_dmg)
+	if attacker is FighterController and attacker != self:
+		attacker.total_damage_dealt += maxf(0.0, hp_before - hp)
 	ult = minf(max_ult, ult + final_dmg * 0.09)
 	if silence_dur > 0.0:
 		silence_timer = maxf(silence_timer, silence_dur)
+		show_combat_status("封禁!", Color("#ff3455"))
 		state_badge_changed.emit("封禁中！", Color(1.0, 0.16, 0.22))
+	# 弹体只传递施法者和原始伤害，使用领域落星的同一常量区分普通星弹。
+	elif attacker is FighterController and attacker.char_id == "gemini" and is_equal_approx(amount, ArenaMain.GEMINI_DOMAIN_STAR_DAMAGE):
+		show_combat_status("星阵落击!", Color("#c28aff"))
 	flash_timer = 0.14
 	if not is_instance_valid(_hit_light):
 		_hit_light = OmniLight3D.new()
@@ -1589,7 +1610,14 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 func take_domain_drain(hp_dmg: float, mp_loss: float) -> void:
 	if is_dead:
 		return
+	if hp_dmg > 0.0 or (mp_loss > 0.0 and mp > 0.0):
+		show_combat_status("-Token!", Color("#39efff"))
+	var hp_before := hp
 	hp = maxf(0.0, hp - maxf(0.0, hp_dmg))
+	if hp < hp_before and arena_ref != null and arena_ref.has_method("get_domain_owner"):
+		var caster := arena_ref.get_domain_owner() as FighterController
+		if caster != null and caster != self and not GameState.are_allies(team_id, caster.team_id, GameState.match_format):
+			caster.total_damage_dealt += hp_before - hp
 	mp = maxf(0.0, mp - maxf(0.0, mp_loss))
 	hp_changed.emit(hp, max_hp)
 	mp_changed.emit(mp, max_mp)

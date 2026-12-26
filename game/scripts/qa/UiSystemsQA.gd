@@ -1,0 +1,203 @@
+extends Node
+
+# Exercise the real pause handlers without spawning a stage or fighters.
+class TestArena extends ArenaMain:
+	func _ready() -> void:
+		set_process(false)
+		set_process_unhandled_input(false)
+
+class TestSettings extends SettingsPanel:
+	func save_settings() -> void:
+		pass
+
+var failures := 0
+var checks := 0
+var rematches := 0
+var returns := 0
+
+func check(ok: bool, reason: String) -> void:
+	checks += 1
+	if not ok:
+		failures += 1
+		push_error(reason)
+
+func _ready() -> void:
+	process_mode = PROCESS_MODE_ALWAYS
+	call_deferred("_run")
+
+func _run() -> void:
+	var arena := TestArena.new()
+	add_child(arena)
+	arena.hud = HUD.new()
+	arena.add_child(arena.hud)
+	arena.settings_panel = TestSettings.new()
+	arena.hud.add_child(arena.settings_panel)
+	arena.settings_panel.closed.connect(arena._on_settings_closed)
+	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+	_audio()
+	_settings(arena)
+	_keys(arena.hud.keybind_panel)
+	_props()
+	await _hud(arena.hud)
+	AudioManager.stop_bgm(0.0)
+	arena.queue_free()
+	# Allow the audio mixer to retire stopped playback before autoload teardown.
+	await get_tree().create_timer(0.12).timeout
+	print("UI checks=", checks, " failures=", failures)
+	print("UI_SYSTEMS_QA=PASS" if failures == 0 else "UI_SYSTEMS_QA=FAIL")
+	get_tree().quit(0 if failures == 0 else 1)
+
+func _audio() -> void:
+	AudioManager.set_sfx_muted(true)
+	AudioManager.play("ui_click")
+	var player := AudioManager._players[0]
+	check(not player.playing, "muted playback")
+	AudioManager.set_sfx_muted(false)
+	AudioManager.set_sfx_volume_db(-12.0)
+	AudioManager.play("ui_click")
+	check(player.playing and is_equal_approx(player.volume_db, -12.0 + linear_to_db(AudioManager.master_volume)), "SFX volume")
+	var before := player.volume_db
+	AudioManager.set_sfx_volume_db(-6.0)
+	check(is_equal_approx(player.volume_db, before + 6.0), "live gain")
+	AudioManager.set_sfx_muted(true)
+	check(not player.playing, "mute stops active SFX")
+	AudioManager.play_bgm("frost_citadel", 0.0)
+	var expected := "frost_citadel" if ResourceLoader.exists("res://assets/audio/bgm_frost_citadel.wav") else "star_temple"
+	check(AudioManager.current_bgm == "frost_citadel" and AudioManager.bgm_player.playing and AudioManager.bgm_player.stream == AudioManager._tracks.get(expected), "frost BGM fallback")
+
+func _settings(arena: ArenaMain) -> void:
+	var panel := arena.settings_panel
+	for lan in [false, true]:
+		GameState.mode = GameState.GameMode.LAN_HOST if lan else GameState.GameMode.VS_AI
+		arena._toggle_in_match_settings()
+		check(panel.visible and panel.in_match_mode and get_tree().paused != lan, "pause mode")
+		check(panel._restart_btn.disabled == lan and panel._badge.text.contains("不暂停") == lan, "LAN restart and badge")
+		for enabled in [false, true]:
+			panel.glow_toggle.button_pressed = enabled
+			panel.shake_toggle.button_pressed = enabled
+			check(panel.glow_enabled == enabled and AudioManager.camera_shake_enabled == enabled, "glow and shake")
+		arena._toggle_in_match_settings()
+		check(not panel.visible and not get_tree().paused, "resume")
+	GameState.mode = GameState.GameMode.VS_AI
+
+func _keys(panel: KeybindPanel) -> void:
+	# Presets save immediately. Preserve custom bindings and even the absence of a file.
+	var path := KeybindManager.SAVE_PATH
+	var existed := FileAccess.file_exists(path)
+	var original := FileAccess.get_file_as_bytes(path) if existed else PackedByteArray()
+	if existed and FileAccess.get_open_error() != OK:
+		check(false, "cannot snapshot keybindings")
+		return
+	var bindings := KeybindManager.current_bindings.duplicate(true)
+	panel.open_panel()
+	for laptop in [false, true, false]:
+		panel._apply_preset(laptop)
+		var keys := KeybindPanel.LAPTOP if laptop else KeybindPanel.NUMPAD
+		for i in keys.size():
+			check(KeybindManager.get_specs(KeybindPanel.COMBAT_ACTIONS[i]).has("key:%d" % keys[i]), "preset key %d" % i)
+	var duplicate := "key:%d" % KEY_KP_4
+	KeybindManager.current_bindings["skill_q"] = [duplicate]
+	check(panel._refresh_conflicts().has(duplicate) and panel.conflict_label.visible, "conflict warning")
+	panel.close_panel()
+	KeybindManager.current_bindings = bindings
+	KeybindManager.apply_all()
+	if existed:
+		var file := FileAccess.open(path, FileAccess.WRITE)
+		if file:
+			file.store_buffer(original)
+			file.close()
+		check(file != null and FileAccess.get_file_as_bytes(path) == original, "restore keybindings")
+	else:
+		check(DirAccess.remove_absolute(ProjectSettings.globalize_path(path)) == OK, "remove QA bindings")
+
+func _props() -> void:
+	for kind in ["crystal_pillar", "cooling_core"]:
+		var prop := StageProps.DestructibleProp.new()
+		add_child(prop)
+		prop.setup(Vector3.ZERO, 1, 3, 100, kind, "mp")
+		var healthy := prop._mat.emission
+		prop.take_prop_damage(40)
+		check(prop._mat.emission == healthy, "60 percent healthy")
+		prop.take_prop_damage(1)
+		prop._process(0.03)
+		check(absf(prop._visual.rotation.z) > 0.01, "tilt")
+		prop._process(0.09)
+		check(is_zero_approx(prop._visual.rotation.z), "recoil reset")
+		prop.take_prop_damage(29)
+		check(prop._mat.emission.g > 0.5 and prop._mat.emission.b < 0.2, "30 percent amber")
+		prop.take_prop_damage(1)
+		var energy := prop._mat.emission_energy_multiplier
+		prop._process(0.05)
+		check(prop._mat.emission.g < 0.1 and not is_equal_approx(energy, prop._mat.emission_energy_multiplier), "crimson pulse")
+		energy = prop._mat.emission_energy_multiplier
+		prop.set_domain_dim(1.0)
+		check(is_equal_approx(prop._mat.emission_energy_multiplier, energy * 0.12), "domain dim")
+		prop.set_domain_dim(0.0)
+		check(is_equal_approx(prop._mat.emission_energy_multiplier, energy), "restore glow")
+		prop.free()
+
+func _click(button: Button) -> void:
+	for down in [true, false]:
+		var mouse := InputEventMouseButton.new()
+		mouse.position = button.get_global_rect().get_center()
+		mouse.button_index = MOUSE_BUTTON_LEFT
+		mouse.pressed = down
+		get_viewport().push_input(mouse, true)
+
+func _hud(hud: HUD) -> void:
+	for opened in [true, false]:
+		var key := InputEventKey.new()
+		key.keycode = KEY_F1
+		key.pressed = true
+		get_viewport().push_input(key)
+		check(hud.help_card_visible() == opened, "F1 help")
+	hud._bound_char_id = "whale"
+	var info := GameState.get_char("whale")
+	hud._refresh_cards(info)
+	check(hud._skill_rows.Q[0].text.contains(info.skills.Q.name) and hud._skill_rows.Q[1].text == info.skills.Q.desc, "Q tooltip")
+	hud.rematch_requested.connect(func(): rematches += 1)
+	hud.return_lobby_requested.connect(func(): returns += 1)
+	hud.show_result("KO", "胜利", {"match_time": 72, "max_combo": 8, "damage_dealt": 312, "domain_count": 2})
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(hud._result_stats.visible and hud._stat_values.map(func(label): return label.text) == ["01:12", "8", "312", "2"], "stats")
+	var buttons := hud.result_panel.find_children("*", "Button", true, false)
+	check(buttons.size() == 2, "result buttons")
+	if buttons.size() != 2:
+		return
+	_click(buttons[0])
+	check(rematches == 1, "rematch click")
+	GameState.mode = GameState.GameMode.LAN_CLIENT
+	hud.show_result("KO", "联机")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(buttons[0].disabled and buttons[0].tooltip_text == "联机请返回大厅重新开局", "LAN tooltip")
+	_click(buttons[0])
+	_click(buttons[1])
+	check(rematches == 1 and returns == 1, "LAN lobby only")
+	GameState.mode = GameState.GameMode.VS_AI
+	hud.show_result("KO", "单机")
+	check(not buttons[0].disabled and buttons[0].tooltip_text.is_empty() and not hud._result_stats.visible, "reset result")
+
+	# Two-argument callers retain peak combo, healing-aware HP loss and one count per cast.
+	var me := FighterController.new()
+	var rival := FighterController.new()
+	me.char_id = "whale"
+	me.is_local_player = true
+	rival.char_id = "gemini"
+	rival.hp = 100
+	hud.bind_fighters(me, rival)
+	me.combo_changed.emit(6)
+	me.combo_changed.emit(0)
+	rival.hp_changed.emit(70, 100)
+	rival.hp_changed.emit(80, 100)
+	rival.hp_changed.emit(65, 100)
+	me.cast_slot = "F"
+	me.cast_fired = true
+	hud.update_timer(63.0)
+	hud.update_timer(63.1)
+	hud.show_result("KO", "单挑")
+	check(hud._result_stats.visible and hud._stat_values.map(func(label): return label.text) == ["01:03", "6", "≈45", "1"], "duel fallback")
+	hud.bind_all_fighters([])
+	me.free()
+	rival.free()

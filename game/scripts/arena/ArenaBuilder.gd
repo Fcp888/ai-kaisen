@@ -26,6 +26,13 @@ var _stage_fog_color: Color = DAY_FOG
 var _sun_base_color: Color = WARM_SUN
 var _rim_base_color: Color = Color(0.46, 0.74, 1.0)
 var _domain_blend: float = 0.0
+var _atmosphere: AtmosphereDecor
+var _frost_decor: FrostDecor
+var _bamboo_decor: BambooDecor
+var _stadium := Node3D.new()
+var _disc_mesh: CylinderMesh
+var _wall_mesh: CylinderMesh
+var _rim_mesh: TorusMesh
 var _cyber_skyline: Node3D = null
 var _skyline_dim_mats: Array[StandardMaterial3D] = []
 var _ring_mats: Array[StandardMaterial3D] = []
@@ -63,9 +70,7 @@ func _ready() -> void:
 	_build_environment()
 	_build_floor()
 	_build_boundary_wall()
-	_build_grand_arches()
-	_build_torch_pillars()
-	_build_banners()
+	add_child(_stadium)
 	_build_stands_and_audience()
 	_build_sky_rings_and_rocks()
 	_build_ambient_dust()
@@ -114,6 +119,9 @@ func query_hit_destructibles(pos: Vector3, radius: float, dmg: float) -> int:
 func _make_stage_mat(theme: String, accent: Color) -> StandardMaterial3D:
 	var m := StandardMaterial3D.new()
 	match theme:
+		"bamboo":
+			m.albedo_color = Color(0.17, 0.23, 0.18)
+			m.roughness = 0.84
 		"jade":
 			m.albedo_color = Color(0.11, 0.24, 0.24)
 			m.roughness = 0.36; m.metallic = 0.28
@@ -125,10 +133,10 @@ func _make_stage_mat(theme: String, accent: Color) -> StandardMaterial3D:
 			m.emission_enabled = true; m.emission = accent * 0.22
 			m.emission_energy_multiplier = 0.50
 		"frost":
-			m.albedo_color = Color(0.18, 0.30, 0.42)
-			m.roughness = 0.20; m.metallic = 0.42
+			m.albedo_color = Color(0.06, 0.11, 0.18)
+			m.roughness = 0.62; m.metallic = 0.18
 			m.emission_enabled = true; m.emission = accent * 0.20
-			m.emission_energy_multiplier = 0.48
+			m.emission_energy_multiplier = 0.22
 		_:
 			m.albedo_color = Color(0.13, 0.15, 0.24)
 			m.roughness = 0.48; m.metallic = 0.32
@@ -151,8 +159,365 @@ func _stage_mode_for(stage_id: String) -> int:
 			return 2
 		"frost_citadel":
 			return 3
+		"bamboo_valley":
+			return 4
 		_:
 			return 0
+
+class AtmosphereDecor extends Node3D:
+	var tint := StandardMaterial3D.new()
+	var rings: StandardMaterial3D
+	var elapsed := 0.0
+	var opacity: float
+
+	func setup(mode: int, radius: float) -> void:
+		name = ["StarDustDecor", "SkyMistDecor", "CyberRainDecor"][mode]
+		set_process(mode == 1)
+		var rain := mode == 2
+		var particles := GPUParticles3D.new()
+		particles.amount = 130 if rain else 90
+		particles.lifetime = 2.6 if rain else 12.0
+		particles.preprocess = particles.lifetime
+		particles.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var bounds := Vector3(radius + 14.0, 20.0, radius + 14.0)
+		particles.visibility_aabb = AABB(-bounds, bounds * 2.0)
+
+		var drift := ParticleProcessMaterial.new()
+		drift.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+		drift.gravity = Vector3.ZERO
+		drift.scale_min = 0.55
+		drift.scale_max = 1.0
+		var palette := GradientTexture1D.new()
+		palette.gradient = Gradient.new()
+		match mode:
+			0:
+				particles.position.y = 5.0
+				drift.emission_box_extents = Vector3(radius, 4.5, radius)
+				drift.direction = Vector3(0.8, 0.3, 0.2).normalized()
+				drift.spread = 35.0
+				drift.initial_velocity_min = 0.14
+				drift.initial_velocity_max = 0.32
+				palette.gradient.colors = PackedColorArray([Color(0.96, 0.73, 0.32), Color(0.38, 0.9, 0.96)])
+				palette.gradient.interpolation_mode = Gradient.GRADIENT_INTERPOLATE_CONSTANT
+				palette.gradient.set_offset(1, 0.5)
+			1:
+				particles.position.y = 0.5
+				drift.emission_box_extents = Vector3(radius + 3, 0.7, radius + 3)
+				drift.direction = Vector3.UP
+				drift.spread = 16.0
+				drift.initial_velocity_min = 0.55
+				drift.initial_velocity_max = 0.95
+				palette.gradient.colors = PackedColorArray([Color(0.12, 0.85, 0.48), Color(0.65, 0.96, 0.78)])
+				_build_lanterns(radius)
+			2:
+				particles.position = Vector3(-3, 14, 0)
+				drift.emission_box_extents = Vector3(radius + 4, 1, radius + 4)
+				drift.direction = Vector3(0.36, -1.0, 0.12).normalized()
+				drift.spread = 2.0
+				drift.initial_velocity_min = 6.4
+				drift.initial_velocity_max = 7.6
+				drift.particle_flag_align_y = true
+				palette.gradient.colors = PackedColorArray([Color(0.12, 0.9, 0.96), Color(0.74, 0.36, 0.96)])
+		drift.color_initial_ramp = palette
+		particles.process_material = drift
+
+		var mesh := BoxMesh.new()
+		mesh.size = Vector3(0.025, 0.82, 0.025) if rain else Vector3.ONE * 0.085
+		tint.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		tint.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		tint.vertex_color_use_as_albedo = true
+		opacity = 0.24 if rain else 0.46
+		mesh.material = tint
+		particles.draw_pass_1 = mesh
+		add_child(particles)
+
+	func _build_lanterns(radius: float) -> void:
+		rings = StandardMaterial3D.new()
+		rings.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		rings.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		var hoop := TorusMesh.new()
+		hoop.inner_radius = 0.49
+		hoop.outer_radius = 0.55
+		hoop.rings = 24
+		hoop.ring_segments = 6
+		hoop.material = rings
+		for i in range(12):
+			var angle := TAU * (i + 0.5) / 12.0
+			var ring := MeshInstance3D.new()
+			ring.mesh = hoop
+			ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			ring.position = Vector3(cos(angle), 0, sin(angle)) * (radius + 3.5)
+			ring.position.y = 3.8 + sin(angle * 3.0)
+			add_child(ring)
+
+	func _process(delta: float) -> void:
+		elapsed += delta
+		position.y = 0.32 * sin(elapsed * 0.8)
+
+	func set_domain_dim(blend: float) -> void:
+		var dim := lerpf(1.0, 0.1, blend)
+		tint.albedo_color = Color(0.96, 0.96, 0.96, opacity * dim)
+		if rings != null:
+			rings.albedo_color = Color(0.32, 0.96, 0.71, 0.36 * dim)
+
+class BambooDecor extends Node3D:
+	var _rng := RandomNumberGenerator.new()
+	var _batches := {}
+	var _tints := {}
+	var _lamp: StandardMaterial3D
+	var _leaf: StandardMaterial3D
+
+	func setup(radius: float) -> void:
+		_rng.seed = 7314
+		_lamp = StageProps._material(Color(0.96, 0.68, 0.28), 0.0, 0.65, 0.55)
+		var stone := StageProps._material(Color(0.24, 0.29, 0.23), 0.0, 0.92)
+		var stalk := StageProps._material(Color(0.25, 0.48, 0.15), 0.0, 0.69)
+		var nodes := StageProps._material(Color(0.51, 0.62, 0.24), 0.0, 0.82)
+		var blades := StageProps._material(Color(0.34, 0.59, 0.19), 0.0, 0.82)
+		var bark := StageProps._material(Color(0.25, 0.14, 0.08), 0.0, 0.91)
+		var pine := StageProps._material(Color(0.09, 0.31, 0.19), 0.0, 0.88)
+		var tips := StageProps._material(Color(0.17, 0.41, 0.21), 0.0, 0.86)
+		for i in range(36):
+			var angle := TAU * i / 36.0
+			var out := Vector3.RIGHT.rotated(Vector3.UP, angle)
+			var root := out * (radius + _rng.randf_range(2.6, 5.0)) - Vector3.UP * 0.6
+			for j in range(_rng.randi_range(3, 5)):
+				var base := root + out.cross(Vector3.UP) * (j - 2.0) * 0.56 + out * _rng.randf_range(-0.65, 0.65)
+				var axis := Basis(Vector3.UP, _rng.randf_range(0, TAU)) * Basis(Vector3.FORWARD, _rng.randf_range(0.02, 0.19))
+				var step := _rng.randf_range(0.84, 1.54)
+				_put(stalk, base + axis.y * step * 5.0, axis, Vector3(0.13, step * 10.0, 0.13))
+				for k in range(1, 11):
+					var joint := base + axis.y * step * k
+					_put(nodes, joint, axis, Vector3(0.155, 0.085, 0.155))
+					if k in [6, 8, 10]:
+						var yaw := _rng.randf_range(0, TAU)
+						for l in range(7):
+							var fan := Basis(Vector3.UP, yaw + l * 0.86) * Basis(Vector3.FORWARD, _rng.randf_range(0.85, 1.98))
+							var length := _rng.randf_range(1.0, 2.35)
+							_put(blades, joint + fan.y * length * 0.5, fan, Vector3(0.075, length, 0.24), 0.0)
+			if i % 2 == 0:
+				var foot := out.rotated(Vector3.UP, 0.09) * (radius + 5.2) - Vector3.UP
+				var height := _rng.randf_range(7.0, 13.0)
+				var trunk := Basis(Vector3.UP, angle + _rng.randf_range(-0.7, 0.7)) * Basis(Vector3.RIGHT, _rng.randf_range(-0.14, 0.14))
+				_put(bark, foot + trunk.y * height * 0.48, trunk, Vector3(0.56, height * 0.96, 0.56), 0.42)
+				for tier in range(4):
+					var crown := foot + trunk.y * height * (0.48 + tier * 0.16)
+					var width := height * (0.36 - tier * 0.063)
+					for lobe in range(3):
+						var plate := trunk * Basis(Vector3.UP, tier * 2.4 + lobe * TAU / 3.0)
+						_put(tips if tier >= 2 else pine, crown + plate.x * width * 0.45, plate, Vector3(width, 1.3, width * 0.72), 0.36)
+			if i % 3 == 0:
+				var foot := out * (radius + 1.0)
+				_put(stone, foot + Vector3.UP * 0.96, Basis.IDENTITY, Vector3(0.31, 1.92, 0.31))
+				_put(stone, foot + Vector3.UP * 1.92, Basis.IDENTITY, Vector3(0.76, 0.24, 0.76))
+				_put(_lamp, foot + Vector3.UP * 2.52, Basis.IDENTITY, Vector3(0.49, 0.96, 0.49))
+				_put(stone, foot + Vector3.UP * 3.27, Basis.IDENTITY, Vector3(0.98, 0.57, 0.98), 0.22)
+				_put(stone, foot + Vector3.UP * 3.68, Basis.IDENTITY, Vector3(0.17, 0.32, 0.17))
+		_flush()
+		_drift()
+
+	func _put(mat: StandardMaterial3D, pos: Vector3, axes: Basis, size: Vector3, taper: float = 1.0) -> void:
+		var key := [mat, taper]
+		if not _batches.has(key):
+			_batches[key] = {"mat": mat, "taper": taper, "poses": []}
+		_batches[key].poses.append(Transform3D(axes * Basis.from_scale(size), pos))
+
+	func _flush() -> void:
+		for batch in _batches.values():
+			var mat: StandardMaterial3D = batch.mat
+			_tints[mat] = mat.albedo_color
+			var group := MultiMeshInstance3D.new()
+			var multi := MultiMesh.new()
+			multi.transform_format = MultiMesh.TRANSFORM_3D
+			multi.mesh = StageProps._cylinder(batch.taper, 1.0, 1.0, 7)
+			multi.instance_count = batch.poses.size()
+			for i in range(multi.instance_count):
+				multi.set_instance_transform(i, batch.poses[i])
+			group.multimesh = multi
+			group.material_override = mat
+			add_child(group)
+		_batches.clear()
+
+	func _drift() -> void:
+		var leaves := GPUParticles3D.new()
+		leaves.amount = 110
+		leaves.lifetime = 12.0
+		leaves.preprocess = 8.0
+		leaves.position.y = 12.0
+		leaves.visibility_aabb = AABB(Vector3(-32, -17, -32), Vector3(64, 21, 64))
+		var wind := ParticleProcessMaterial.new()
+		wind.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+		wind.emission_box_extents = Vector3(23, 2, 23)
+		wind.direction = Vector3(0.55, -1.0, 0.15)
+		wind.spread = 18.0
+		wind.initial_velocity_min = 0.85
+		wind.initial_velocity_max = 1.35
+		wind.gravity = Vector3(0, -0.06, 0)
+		wind.angular_velocity_min = -125
+		wind.angular_velocity_max = 125
+		leaves.process_material = wind
+		var blade := StageProps._cylinder(0.0, 0.055, 0.32, 4)
+		_leaf = StageProps._material(Color(0.68, 0.94, 0.69, 0.44), 0.0, 0.76)
+		blade.material = _leaf
+		leaves.draw_pass_1 = blade
+		add_child(leaves)
+
+	func set_domain_dim(blend: float) -> void:
+		for mat in _tints:
+			mat.albedo_color = _tints[mat].darkened(blend * 0.78)
+		_lamp.emission_energy_multiplier = 0.55 * (1.0 - blend)
+		_leaf.albedo_color.a = 0.44 * (1.0 - blend)
+
+class FrostDecor extends Node3D:
+	var swords: Array[MeshInstance3D] = []
+	var ice := StandardMaterial3D.new()
+	var sword_mat: StandardMaterial3D
+	var snow := StandardMaterial3D.new()
+	var elapsed := 0.0
+
+	func setup(radius: float) -> void:
+		ice.vertex_color_use_as_albedo = true
+		ice.roughness = 0.38
+		ice.metallic_specular = 0.26
+		ice.emission_enabled = true
+		ice.emission = Color(0.09, 0.48, 0.51)
+		ice.emission_operator = BaseMaterial3D.EMISSION_OP_MULTIPLY
+		sword_mat = ice.duplicate() as StandardMaterial3D
+		sword_mat.emission = Color(0.18, 0.84, 1.0)
+		sword_mat.emission_energy_multiplier = 0.45
+		var blade := _sword_mesh()
+		for i in range(8):
+			var angle := TAU * (i + 0.5) / 8.0
+			var sword := _instance(blade, "Sword%d" % i)
+			sword.material_override = sword_mat
+			sword.position = Vector3(sin(angle), 0, cos(angle)) * (radius + 5.0 + 3.0 * (i % 2))
+			sword.rotation.y = angle
+			sword.scale = Vector3.ONE * (1.0 + 0.18 * (i % 2))
+			swords.append(sword)
+		_build_cliffs(radius)
+		_build_snow(radius)
+		_process(0.0)
+
+	func _instance(mesh: Mesh, label: String) -> MeshInstance3D:
+		var part := MeshInstance3D.new()
+		part.name = label
+		part.mesh = mesh
+		part.material_override = ice
+		part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(part)
+		return part
+
+	# 菱形截面保留剑脊和两侧不同的切面色。
+	func _sword_mesh() -> ArrayMesh:
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		st.set_smooth_group(-1)
+		var jade := Color(0.16, 0.74, 0.94)
+		var edge := Color(0.58, 0.94, 1.0)
+		var grip := Color(0.035, 0.075, 0.135)
+		# 高度、半宽、半厚
+		var sections: Array[Vector3] = [
+			Vector3(0, 0, 0), Vector3(3.4, 0.67, 0.31), Vector3(12, 0.93, 0.46),
+			Vector3(12.5, 3.0, 0.52), Vector3(13.1, 0.48, 0.42),
+			Vector3(13.4, 0.26, 0.26), Vector3(16, 0.26, 0.26),
+			Vector3(16.6, 0.62, 0.45), Vector3(17.7, 0, 0)]
+		var colors := [edge, jade, grip, grip, jade, grip, jade, edge]
+		var axes := [Vector3.RIGHT, Vector3.BACK, Vector3.LEFT, Vector3.FORWARD]
+		for j in range(sections.size() - 1):
+			for k in range(4):
+				var tint: Color = colors[j]
+				st.set_color(tint.darkened(0.28 if k % 2 else 0.0))
+				var a: Vector3 = axes[k]
+				var b: Vector3 = axes[(k + 1) % 4]
+				var lo := sections[j]
+				var hi := sections[j + 1]
+				var bottom := Vector3.UP * lo.x
+				var top := Vector3.UP * hi.x
+				var lower := Vector3(lo.y, 0, lo.z)
+				var upper := Vector3(hi.y, 0, hi.z)
+				if lo.y > 0:
+					st.add_vertex(bottom + a * lower)
+					st.add_vertex(bottom + b * lower)
+					st.add_vertex(top + a * upper)
+				if hi.y > 0:
+					st.add_vertex(top + a * upper)
+					st.add_vertex(bottom + b * lower)
+					st.add_vertex(top + b * upper)
+		st.generate_normals()
+		return st.commit()
+
+	func _build_cliffs(radius: float) -> void:
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		st.set_smooth_group(-1)
+		# 冰檐与深色岩壁共用一个网格。
+		var profile := [Vector2(1, -1.3), Vector2(3, -2), Vector2(-2, -10),
+			Vector2(1, -11), Vector2(-5, -23), Vector2(-2, -24), Vector2(-13, -50)]
+		for i in range(64):
+			var a := TAU * i / 64.0
+			var b := TAU * (i + 1) / 64.0
+			for j in range(profile.size() - 1):
+				var tint := Color(0.62, 0.86, 0.93) if j % 2 == 0 else Color(0.16, 0.37, 0.53)
+				st.set_color(tint.darkened(0.18 + 0.16 * sin(i * 13.7)))
+				var p := _cliff_point(radius, a, profile[j])
+				var q := _cliff_point(radius, b, profile[j])
+				var u := _cliff_point(radius, a, profile[j + 1])
+				var v := _cliff_point(radius, b, profile[j + 1])
+				for point in [p, u, q, q, u, v]:
+					st.add_vertex(point)
+		st.generate_normals()
+		_instance(st.commit(), "GlacialCliffs")
+
+	func _cliff_point(radius: float, angle: float, section: Vector2) -> Vector3:
+		var ridge := sin(19 * angle) + 0.5 * cos(27 * angle)
+		var r := radius + section.x + ridge * minf(1.4, -section.y * 0.14)
+		return Vector3(cos(angle) * r, section.y * (1.0 + ridge * 0.09), sin(angle) * r)
+
+	func _build_snow(radius: float) -> void:
+		var flakes := GPUParticles3D.new()
+		flakes.name = "Snowfall"
+		flakes.amount = 140
+		flakes.lifetime = 8.0
+		flakes.preprocess = flakes.lifetime
+		flakes.position = Vector3(-2.4, 10, -1.2)
+		var extent := Vector3(radius + 6, 14, radius + 6)
+		flakes.visibility_aabb = AABB(-extent, extent * 2)
+		flakes.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var drift := ParticleProcessMaterial.new()
+		drift.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+		drift.emission_box_extents = Vector3(radius, 0.3, radius)
+		drift.direction = Vector3(0.6, -1.4, 0.3).normalized()
+		drift.spread = 5.0
+		drift.gravity = Vector3.ZERO
+		drift.initial_velocity_min = 1.55
+		drift.initial_velocity_max = 1.75
+		drift.scale_min = 0.45
+		drift.scale_max = 1.0
+		flakes.process_material = drift
+		snow.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		snow.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		snow.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+		var flake := QuadMesh.new()
+		flake.size = Vector2(0.065, 0.08)
+		flake.material = snow
+		flakes.draw_pass_1 = flake
+		add_child(flakes)
+
+	func set_domain_dim(blend: float) -> void:
+		var dim := lerpf(1.0, 0.10, blend)
+		ice.albedo_color = Color(0.96, 0.96, 0.96) * dim
+		ice.emission_energy_multiplier = 0.64 * dim
+		sword_mat.albedo_color = ice.albedo_color
+		sword_mat.emission_energy_multiplier = 0.45 * dim
+		snow.albedo_color = Color(0.86, 0.94, 0.96, 0.38 * dim)
+
+	func _process(delta: float) -> void:
+		elapsed += delta
+		for i in range(swords.size()):
+			var phase := elapsed * 0.56 + i * 2.4
+			swords[i].position.y = 3.8 + 0.48 * sin(phase)
+			swords[i].rotation.z = 0.055 * cos(phase * 0.83)
+
 
 func _ensure_cyber_skyline() -> void:
 	if _cyber_skyline != null:
@@ -228,6 +593,23 @@ func _apply_stage_palette(stage_mode: int, accent: Color) -> void:
 			_stage_fog_color = Color(0.065, 0.052, 0.14)
 			_sun_base_color = Color(0.76, 0.86, 1.0)
 			_rim_base_color = Color(0.76, 0.38, 1.0)
+		4:
+			_stone_mat.albedo_color = Color(0.14, 0.21, 0.16)
+			_stone_mat.roughness = 0.82
+			_stone_mat.metallic = 0.08
+			_stone_dark_mat.albedo_color = Color(0.08, 0.12, 0.09)
+			_gold_mat.albedo_color = Color(0.72, 0.53, 0.22)
+			_stage_fog_color = Color(0.24, 0.34, 0.25)
+			_sun_base_color = Color(0.96, 0.82, 0.56)
+			_rim_base_color = Color(0.48, 0.89, 0.68)
+		3:
+			_stone_mat.albedo_color = Color(0.07, 0.15, 0.26)
+			_stone_mat.roughness = 0.52; _stone_mat.metallic = 0.36
+			_stone_dark_mat.albedo_color = Color(0.04, 0.08, 0.15)
+			_gold_mat.albedo_color = Color(0.58, 0.76, 0.88)
+			_stage_fog_color = Color(0.09, 0.16, 0.25)
+			_sun_base_color = Color(0.86, 0.94, 1.0)
+			_rim_base_color = Color(0.44, 0.82, 1.0)
 		_:
 			_stone_mat.albedo_color = Color(0.13, 0.15, 0.23)
 			_stone_mat.roughness = 0.58; _stone_mat.metallic = 0.28
@@ -246,14 +628,19 @@ func _apply_stage_palette(stage_mode: int, accent: Color) -> void:
 		barrier_mat.set_shader_parameter("u_stage_mode", stage_mode)
 	for i in range(_ring_mats.size()):
 		var rm: StandardMaterial3D = _ring_mats[i]
-		var rc: Color = accent if i % 2 == 0 else (Color(0.95, 0.88, 0.62) if stage_mode == 1 else (Color(0.28, 0.86, 1.0) if stage_mode == 2 else Color(0.85, 0.45, 1.0)))
+		var rc: Color = accent if i % 2 == 0 else (Color(0.95, 0.88, 0.62) if stage_mode == 1 else (Color(0.28, 0.86, 1.0) if stage_mode in [2, 3] else Color(0.85, 0.45, 1.0)))
 		rm.albedo_color = rc
 		rm.emission = rc
 	if sun_light != null:
 		sun_light.light_color = _sun_base_color
-		sun_light.light_energy = 1.32 if stage_mode == 1 else (1.28 if stage_mode == 2 else 1.45)
+		sun_light.light_specular = 0.35 if stage_mode == 3 else 1.0
+		sun_light.light_energy = 1.32 if stage_mode == 1 else (1.28 if stage_mode == 2 else (1.25 if stage_mode == 3 else 1.45))
 	if rim_light != null:
 		rim_light.light_color = _rim_base_color
+	if fill_light != null:
+		fill_light.light_color = Color(0.60, 0.80, 1.0) if stage_mode == 3 else Color(1.0, 0.78, 0.52)
+		fill_light.light_specular = 0.0 if stage_mode == 3 else 1.0
+		fill_light.light_energy = 0.20 if stage_mode == 3 else 0.42
 	if world_env != null and world_env.environment != null:
 		world_env.environment.fog_light_color = _stage_fog_color
 		world_env.environment.fog_density = 0.0028 if stage_mode == 1 else (0.0040 if stage_mode == 2 else 0.0036)
@@ -267,6 +654,16 @@ func build_stage(stage_id: String) -> void:
 	_stage_mode = _stage_mode_for(stage_id)
 	stage_info = StageCatalog.get_stage(stage_id)
 	arena_radius = float(stage_info.get("arena_radius", GameState.ARENA_RADIUS))
+	_stadium.visible = _stage_mode != 4
+	# 旧场地沿用原始看台尺寸，竹谷的石环与结界贴合实际边界。
+	var visual_radius := arena_radius if _stage_mode == 4 else GameState.ARENA_RADIUS
+	if _disc_mesh != null:
+		_disc_mesh.top_radius = visual_radius + 1.0
+		_disc_mesh.bottom_radius = visual_radius + 2.8
+		_rim_mesh.inner_radius = visual_radius - 0.1
+		_rim_mesh.outer_radius = visual_radius + 2.2
+		_wall_mesh.top_radius = visual_radius
+		_wall_mesh.bottom_radius = visual_radius
 	if _floor_col_shape != null:
 		_floor_col_shape.radius = arena_radius + 1.5
 	if floor_mat != null:
@@ -280,11 +677,46 @@ func build_stage(stage_id: String) -> void:
 		stage_root = Node3D.new()
 		stage_root.name = "StagePropsRoot"
 		add_child(stage_root)
+	if _atmosphere != null:
+		stage_root.remove_child(_atmosphere)
+		_atmosphere.queue_free()
+		_atmosphere = null
+	if _bamboo_decor != null:
+		stage_root.remove_child(_bamboo_decor)
+		_bamboo_decor.queue_free()
+		_bamboo_decor = null
+	if _frost_decor != null:
+		stage_root.remove_child(_frost_decor)
+		_frost_decor.queue_free()
+		_frost_decor = null
 	for c in stage_root.get_children():
 		c.queue_free()
 	jump_pads.clear()
 	destructibles.clear()
 	platform_bodies.clear()
+	pillars.clear()
+	flames.clear()
+	flame_phase.clear()
+	if _stage_mode == 4:
+		_bamboo_decor = BambooDecor.new()
+		_bamboo_decor.name = "BambooDecor"
+		_bamboo_decor.setup(arena_radius)
+		stage_root.add_child(_bamboo_decor)
+	else:
+		var lamp := _make_rim_lamp_material()
+		_build_grand_arches(lamp)
+		_build_torch_pillars(lamp)
+	if _stage_mode in [0, 1, 2]:
+		_atmosphere = AtmosphereDecor.new()
+		_atmosphere.setup(_stage_mode, arena_radius)
+		stage_root.add_child(_atmosphere)
+	if _stage_mode == 0:
+		_build_banners()
+	if _stage_mode == 3:
+		_frost_decor = FrostDecor.new()
+		_frost_decor.name = "FrostDecor"
+		_frost_decor.setup(arena_radius)
+		stage_root.add_child(_frost_decor)
 
 	# 1) 可攀爬高台 / 浮空仙岛 / 机房天台
 	var plats: Array = stage_info.get("platforms", [])
@@ -316,7 +748,12 @@ func build_stage(stage_id: String) -> void:
 		cmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		cmat.albedo_color = Color(accent.r, accent.g, accent.b, 0.50)
 		cap.mesh = cm; cap.material_override = cmat
-		cap.position.y = sz.y * 0.5 + 0.01
+		cap.position.y = sz.y * 0.5 + (-0.06 if th == "frost" else 0.01)
+		if th == "bamboo":
+			cmat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
+			cmat.albedo_color = Color(0.29, 0.43, 0.17, 0.88)
+			cm.size.y = 0.26
+			cap.position.y = sz.y * 0.5 - 0.12
 		sb.add_child(cap)
 		_register_dim_mat(cmat)
 
@@ -364,8 +801,7 @@ func build_stage(stage_id: String) -> void:
 				band.mesh = trm; band.material_override = truss_m
 				band.position.y = sz.y * ry
 				sb.add_child(band)
-		else:
-			# 星海神殿台阶挑檐
+		elif th not in ["frost", "bamboo"]:
 			var cornice2 := MeshInstance3D.new()
 			var cbm2 := BoxMesh.new()
 			cbm2.size = Vector3(sz.x + 0.38, 0.22, sz.z + 0.38)
@@ -409,6 +845,17 @@ func build_stage(stage_id: String) -> void:
 		rail_m.roughness = 0.32
 		rail_m.emission_enabled = true; rail_m.emission = accent * 0.28
 		rail_m.emission_energy_multiplier = 0.38
+		if th == "bamboo":
+			mi.material_override = _stone_dark_mat
+			rail_m.albedo_color = Color(0.29, 0.15, 0.06)
+			rail_m.emission_enabled = false
+			var boards := ceili(blen / 0.48)
+			var pitch := blen / boards
+			var plank := BoxMesh.new()
+			plank.size = Vector3(w, 0.08, pitch - 0.026)
+			var cedar := StageProps._material(Color(0.46, 0.27, 0.13), 0.0, 0.74)
+			for index in range(boards):
+				StageProps._part(sb, plank, cedar, Vector3(0, 0.15, (index + 0.5) * pitch - blen * 0.5))
 		_register_dim_mat(rail_m)
 		for side in [-1.0, 1.0]:
 			var kerb := MeshInstance3D.new()
@@ -567,19 +1014,31 @@ void sky() {
 		col = min(col, vec3(0.95));
 	} else if (u_stage_mode == 3) {
 		// ---- 玄冰剑阁：寒夜冰穹 + 冰青剑光极光 + 高山雪雾 ----
-		vec3 horizon_f = vec3(0.62, 0.80, 0.92);
-		vec3 mid_f     = vec3(0.16, 0.38, 0.58);
-		vec3 zenith_f  = vec3(0.040, 0.095, 0.220);
+		vec3 horizon_f = vec3(0.22, 0.38, 0.56);
+		vec3 mid_f     = vec3(0.08, 0.19, 0.34);
+		vec3 zenith_f  = vec3(0.018, 0.045, 0.115);
 		col = mix(horizon_f, mid_f, smoothstep(0.0, 0.28, th));
 		col = mix(col, zenith_f, smoothstep(0.18, 0.78, th));
 		col = mix(vec3(0.08, 0.14, 0.22), col, smoothstep(-0.20, 0.02, h));
 		float f_aur = smoothstep(-0.15, 0.85, sin(dir.x * 3.8 + u_time * 0.14) * cos(dir.z * 2.9 - u_time * 0.10));
 		float f_curtain = f_aur * smoothstep(0.08, 0.32, th) * (1.0 - smoothstep(0.50, 0.94, th));
-		col += mix(vec3(0.28, 0.88, 0.96), vec3(0.66, 0.84, 1.0), 0.5 + 0.5 * sin(dir.x * 2.2)) * f_curtain * 0.34;
+		col += mix(vec3(0.28, 0.88, 0.96), vec3(0.42, 0.44, 1.0), 0.5 + 0.5 * sin(dir.x * 2.2)) * f_curtain * 0.38;
 		col += vec3(0.90, 0.96, 1.0) * star * tw * smoothstep(0.14, 0.45, th) * 0.90;
 		float sun_f = clamp(dot(dir, normalize(vec3(-0.42, 0.42, -0.80))), 0.0, 1.0);
-		col += vec3(0.84, 0.94, 1.0) * (pow(sun_f, 40.0) * 0.36 + pow(sun_f, 320.0) * 0.65);
+		col += vec3(0.84, 0.94, 1.0) * (pow(sun_f, 40.0) * 0.16 + pow(sun_f, 320.0) * 0.32);
 		col = min(col, vec3(0.95));
+	} else if (u_stage_mode == 4) {
+		vec3 sun_dir = normalize(vec3(-0.48, 0.32, -0.82));
+		float sun = clamp(dot(dir, sun_dir), 0.0, 1.0);
+		float mist = fbm(dir.xz * 4.0 + h * 2.0);
+		vec3 haze = mix(vec3(0.32, 0.56, 0.42), vec3(0.86, 0.68, 0.36), sun * sun);
+		col = mix(haze, vec3(0.08, 0.29, 0.28), smoothstep(0.04, 0.48, h + mist * 0.09));
+		col = mix(col, vec3(0.035, 0.09, 0.16), smoothstep(0.32, 0.88, h));
+		col = mix(vec3(0.045, 0.12, 0.11), col, smoothstep(-0.12, 0.08, h));
+		vec2 ray = vec2(dot(dir, normalize(cross(sun_dir, vec3(0.0, 1.0, 0.0)))), h - sun_dir.y);
+		float shafts = pow(0.5 + 0.5 * sin(atan(ray.y, ray.x + 0.00001) * 19.0 + mist * 4.0), 6.0);
+		col += vec3(0.96, 0.70, 0.30) * (pow(sun, 14.0) * (0.24 + shafts * 0.16) + smoothstep(0.998, 0.999, sun));
+		col = min(col, vec3(0.96));
 	} else {
 		// ---- 星海神殿：黄昏星穹 + 蓝紫极光 + 星环皓月 ----
 		vec3 horizon_c = vec3(0.98, 0.50, 0.20);
@@ -782,7 +1241,7 @@ void fragment() {
 		float tile_a = abs(fract((ang + 3.14159) * 16.0 / 6.28318) - 0.5);
 		float seam = (1.0 - smoothstep(0.0, 0.026, tile_r)) * 0.42
 				   + (1.0 - smoothstep(0.0, 0.022, tile_a)) * smoothstep(2.6, 5.8, r) * 0.30;
-		vec3 base = mix(vec3(0.12, 0.19, 0.27), vec3(0.26, 0.38, 0.50), n1 * 0.46 + n3 * 0.38 + n2 * 0.16);
+		vec3 base = mix(vec3(0.055, 0.095, 0.150), vec3(0.115, 0.185, 0.265), n1 * 0.46 + n3 * 0.38 + n2 * 0.16);
 		base -= vec3(seam * 0.032);
 		float crack = 1.0 - smoothstep(0.0, 0.028, abs(fbm(p * 0.62 + 2.1) - 0.5));
 		vec3 frost_vein = vec3(0.48, 0.88, 1.0) * crack * 0.28;
@@ -795,7 +1254,21 @@ void fragment() {
 		albedo = base + frost_vein * 0.55 + inlay * 0.34;
 		emission = frost_vein * 0.40 + inlay * 0.28 + edge_col * edge * 0.44;
 		metal = 0.46 + clamp(sr1 + sr2 + sr3, 0.0, 1.0) * 0.22;
-		rough = mix(0.18, 0.40, n2);
+		rough = mix(0.28, 0.50, n2);
+	} else if (u_stage_mode == 4) {
+		vec2 tile = p / vec2(2.4, 1.2);
+		tile.x += mod(floor(tile.y), 2.0) * 0.5;
+		vec2 joint = abs(fract(tile) - 0.5) * vec2(2.4, 1.2);
+		float slab = smoothstep(0.012, 0.052, min(1.2 - joint.x, 0.6 - joint.y));
+		float path = abs(mod(r + 3.5, 7.0) - 3.5);
+		float gold = 1.0 - smoothstep(0.015, 0.055, abs(path - 1.15));
+		float shade = smoothstep(0.40, 0.62, n1 * 0.5 + n2 * 0.32 + n3 * 0.18);
+		vec3 moss = mix(vec3(0.075, 0.105, 0.08), vec3(0.12, 0.13, 0.11), 1.0 - smoothstep(0.96, 1.15, path));
+		albedo = moss * (0.65 + 0.35 * slab) * (1.0 - 0.32 * shade);
+		edge_col = vec3(0.36, 0.85, 0.49);
+		emission = vec3(0.34, 0.21, 0.06) * gold + edge_col * edge * 0.35;
+		metal = 0.06 + gold * 0.42;
+		rough = 0.74 + n2 * 0.14;
 	} else {
 		// ---- 星海神殿：深曜石蓝灰大理石 + 暖金青铜罗盘法阵 ----
 		float tile_r = abs(fract(r * 0.32) - 0.5);
@@ -863,6 +1336,7 @@ void fragment() {
 	mesh.bottom_radius = arena_radius + 2.8
 	mesh.height = 1.6
 	mesh.radial_segments = 96
+	_disc_mesh = mesh
 	disc.mesh = mesh
 	disc.position.y = -0.8
 	disc.material_override = floor_mat
@@ -875,6 +1349,7 @@ void fragment() {
 	torus.outer_radius = arena_radius + 2.2
 	torus.rings = 72
 	torus.ring_segments = 16
+	_rim_mesh = torus
 	rim_mesh.mesh = torus
 	rim_mesh.scale.y = 0.55
 	rim_mesh.position.y = 0.15
@@ -898,7 +1373,8 @@ void fragment() {
 	float fade = pow(1.0 - h, 2.2) * 0.52;
 	float band = 1.0 - smoothstep(0.0, 0.08, abs(fract(UV.x * 24.0) - 0.5));
 	float scan = 0.65 + 0.35 * sin(h * 26.0 - u_time * 3.0);
-	vec3 top_col = (u_stage_mode == 1) ? vec3(0.84, 0.94, 0.72) : ((u_stage_mode == 2) ? vec3(0.76, 0.32, 1.0) : vec3(0.82, 0.35, 1.0));
+	vec3 top_col = (u_stage_mode == 1) ? vec3(0.84, 0.94, 0.72) : ((u_stage_mode == 2) ? vec3(0.76, 0.32, 1.0) : ((u_stage_mode == 3) ? vec3(0.56, 0.84, 1.0) : vec3(0.82, 0.35, 1.0)));
+	if (u_stage_mode == 4) { top_col = vec3(0.92, 0.72, 0.34); }
 	vec3 col = mix(u_accent, top_col, h);
 	ALBEDO = col * (0.4 + 0.6 * band) * scan;
 	ALPHA = clamp(fade * (0.36 + 0.56 * band), 0.0, 0.42);
@@ -915,6 +1391,7 @@ void fragment() {
 	cyl.radial_segments = 96
 	cyl.cap_top = false
 	cyl.cap_bottom = false
+	_wall_mesh = cyl
 	wall.mesh = cyl
 	wall.position.y = 2.75
 	wall.material_override = barrier_mat
@@ -924,7 +1401,7 @@ void fragment() {
 # ============================================================
 # 3a. 东/南/西/北 四座巨型能量牌楼（高 ~16m，360° 方位感）
 # ============================================================
-func _build_grand_arches() -> void:
+func _build_grand_arches(lamp: StandardMaterial3D) -> void:
 	var arch_r: float = arena_radius + 5.2
 	for i in range(4):
 		var ang: float = TAU * float(i) / 4.0
@@ -998,7 +1475,7 @@ func _build_grand_arches() -> void:
 		strip_m.size = Vector3(7.6, 0.16, 0.10)
 		strip.mesh = strip_m
 		strip.position = Vector3(0.0, 13.55, -1.18)
-		strip.material_override = _gem_cyan_mat
+		strip.material_override = lamp
 		arch.add_child(strip)
 
 		# 中央悬浮阵纹宝石（青/紫交替）
@@ -1010,21 +1487,58 @@ func _build_grand_arches() -> void:
 		gm.rings = 3
 		gem.mesh = gm
 		gem.position = Vector3(0.0, 12.2, -0.4)
-		gem.material_override = _gem_cyan_mat if i % 2 == 0 else _gem_purple_mat
+		gem.material_override = lamp if _stage_mode in [1, 3] or i % 2 == 0 else _gem_purple_mat
 		arch.add_child(gem)
 
-		add_child(arch)
+		stage_root.add_child(arch)
 
 
 # ============================================================
 # 3b. 16 根复合火炬石柱（底座台阶→八棱柱身→金箍环→火盆晶核→火焰+火星粒子）
 # ============================================================
-func _build_torch_pillars() -> void:
+func _make_rim_lamp_material() -> StandardMaterial3D:
+	if _stage_mode == 0:
+		return _gem_cyan_mat
+	var mat := StandardMaterial3D.new()
+	match _stage_mode:
+		1:
+			mat.albedo_color = Color(0.54, 0.96, 0.76)
+			mat.emission_energy_multiplier = 0.68
+		2:
+			mat.albedo_color = Color(0.08, 0.90, 1.0)
+			mat.emission_energy_multiplier = 1.35
+		3:
+			mat.albedo_color = Color(0.32, 0.78, 1.0)
+			mat.emission_energy_multiplier = 0.52
+	mat.emission_enabled = true
+	mat.emission = mat.albedo_color
+	_register_dim_mat(mat)
+	return mat
+
+
+func _lamp_segment(parent: Node3D, mat: StandardMaterial3D, y: float, bottom: float, top: float, height: float) -> MeshInstance3D:
+	var mesh := CylinderMesh.new()
+	mesh.radial_segments = 6
+	mesh.bottom_radius = bottom
+	mesh.top_radius = top
+	mesh.height = height
+	var part := MeshInstance3D.new()
+	part.mesh = mesh
+	part.material_override = mat
+	part.position.y = y
+	part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(part)
+	return part
+
+
+func _build_torch_pillars(lamp: StandardMaterial3D) -> void:
 	var count := 16
 	var r: float = arena_radius + 3.0
 	for i in range(count):
 		var ang: float = TAU * float(i) / float(count)
 		var h: float = 11.5 if i % 2 == 0 else 8.2
+		if _stage_mode == 3:
+			h *= 0.56
 		var holder := Node3D.new()
 		holder.position = Vector3(cos(ang) * r, 0.0, sin(ang) * r)
 		holder.rotation.y = -ang
@@ -1081,6 +1595,27 @@ func _build_torch_pillars() -> void:
 		bowl.position.y = 0.70 + h + 0.42
 		bowl.material_override = _gold_mat
 		holder.add_child(bowl)
+		stage_root.add_child(holder)
+		pillars.append(holder)
+
+		var base_y := bowl.position.y + 0.275
+		match _stage_mode:
+			1:
+				_lamp_segment(holder, lamp, base_y + 0.48, 0.42, 0.51, 0.96)
+				_lamp_segment(holder, _gold_mat, base_y + 1.08, 0.66, 0.20, 0.24)
+				continue
+			2:
+				_lamp_segment(holder, lamp, base_y + 0.55, 0.23, 0.23, 1.10)
+				_lamp_segment(holder, _gem_purple_mat, base_y + 1.25, 0.36, 0.36, 0.14)
+				continue
+			3:
+				_lamp_segment(holder, lamp, base_y + 0.64, 0.34, 0.0, 1.28)
+				for j in range(6):
+					var angle := TAU * j / 6.0
+					var petal := _lamp_segment(holder, lamp, base_y + 0.33, 0.22, 0.0, 0.92)
+					petal.position += Vector3(sin(angle), 0.0, cos(angle)) * 0.42
+					petal.rotation = Vector3(0.76, angle, 0.0)
+				continue
 
 		# 暖金跳动火焰光球
 		var flame := MeshInstance3D.new()
@@ -1138,8 +1673,6 @@ func _build_torch_pillars() -> void:
 			ol.position.y = 0.70 + h + 0.9
 			holder.add_child(ol)
 
-		add_child(holder)
-		pillars.append(holder)
 
 
 # ============================================================
@@ -1192,7 +1725,7 @@ func _spawn_banner(anchor: Vector3, face_ang: float, mat: ShaderMaterial) -> voi
 	b.position = anchor + Vector3(0.0, -2.16, 0.0)
 	b.rotation.y = face_ang
 	b.material_override = mat
-	add_child(b)
+	stage_root.add_child(b)
 
 
 func _build_banners() -> void:
@@ -1249,7 +1782,7 @@ func _build_stands_and_audience() -> void:
 			blk.position = Vector3(cos(ang) * r_tier, h_tier * 0.5 - 0.4, sin(ang) * r_tier)
 			blk.rotation.y = -ang + PI * 0.5
 			blk.material_override = sm
-			add_child(blk)
+			_stadium.add_child(blk)
 		tier_data.append(Vector2(r_tier - 0.6, h_tier - 0.15))
 
 	# ---- 观众席灯海点阵（MultiMesh 高性能，暖金/星蓝呼吸闪烁）----
@@ -1303,7 +1836,7 @@ void fragment() {
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = mm
 	mmi.material_override = lamp_mat
-	add_child(mmi)
+	_stadium.add_child(mmi)
 
 
 # ============================================================
@@ -1325,7 +1858,7 @@ func _build_sky_rings_and_rocks() -> void:
 	halo.mesh = ht
 	halo.position.y = 22.5
 	halo.material_override = hmat
-	add_child(halo)
+	_stadium.add_child(halo)
 	ring_ornaments.append(halo)
 	_ring_mats.append(hmat)
 
@@ -1346,7 +1879,7 @@ func _build_sky_rings_and_rocks() -> void:
 		m.position.y = 26.0 + float(i) * 6.0
 		m.rotation_degrees = Vector3(14.0 if i == 0 else -18.0, 0.0, 9.0 if i == 0 else -12.0)
 		m.material_override = mat
-		add_child(m)
+		_stadium.add_child(m)
 		ring_ornaments.append(m)
 		_ring_mats.append(mat)
 
@@ -1371,7 +1904,7 @@ func _build_sky_rings_and_rocks() -> void:
 		rock.position = Vector3(cos(ang) * rr, ry, sin(ang) * rr)
 		rock.rotation = Vector3(randf() * PI, randf() * PI, randf() * PI)
 		rock.material_override = _stone_mat if i % 3 != 0 else rock_runemat
-		add_child(rock)
+		_stadium.add_child(rock)
 		rocks.append(rock)
 		rock_base_y.append(ry)
 		rock_phase.append(randf() * TAU)
@@ -1413,7 +1946,7 @@ func _build_ambient_dust() -> void:
 	dm.material = dmat
 	dust.draw_pass_1 = dm
 	dust.position.y = 7.0
-	add_child(dust)
+	_stadium.add_child(dust)
 
 
 # ============================================================
@@ -1422,15 +1955,21 @@ func _build_ambient_dust() -> void:
 func set_domain_blend(blend: float, accent_color: Color = Color(0.32, 0.78, 1.0), ink_color: Color = Color(0.02, 0.03, 0.08)) -> void:
 	var b: float = clampf(blend, 0.0, 1.0)
 	_domain_blend = b
+	if _atmosphere != null:
+		_atmosphere.set_domain_dim(b)
+	if _frost_decor != null:
+		_frost_decor.set_domain_dim(b)
+	if _bamboo_decor != null:
+		_bamboo_decor.set_domain_dim(b)
 	var dim_mul := lerpf(1.0, 0.10, b)
 	if floor_mat:
 		floor_mat.set_shader_parameter("u_domain", b)
 	if sky_mat:
 		sky_mat.set_shader_parameter("u_domain", b)
 	if sun_light:
-		var base_e := 1.32 if _stage_mode == 1 else (1.28 if _stage_mode == 2 else 1.45)
+		var base_e := 1.32 if _stage_mode == 1 else (1.28 if _stage_mode == 2 else (1.25 if _stage_mode == 3 else 1.45))
 		sun_light.light_energy = lerpf(base_e, 0.42, b)
-		sun_light.light_specular = lerpf(1.0, 0.06, b)
+		sun_light.light_specular = lerpf(0.35 if _stage_mode == 3 else 1.0, 0.06, b)
 		sun_light.light_color = _sun_base_color.lerp(VOID_SUN.lerp(Color.WHITE, 0.65), b)
 	if rim_light:
 		rim_light.light_energy = lerpf(0.92, 0.85, b)
@@ -1438,7 +1977,7 @@ func set_domain_blend(blend: float, accent_color: Color = Color(0.32, 0.78, 1.0)
 		var rim_tint := Color(0.80, 0.90, 1.0).lerp(accent_color, 0.30)
 		rim_light.light_color = _rim_base_color.lerp(rim_tint, b)
 	if fill_light:
-		fill_light.light_energy = lerpf(0.42, 0.22, b)
+		fill_light.light_energy = lerpf(0.20, 0.10, b) if _stage_mode == 3 else lerpf(0.42, 0.22, b)
 	if world_env and world_env.environment:
 		var env: Environment = world_env.environment
 		env.ambient_light_sky_contribution = lerpf(1.0, 0.12, b)

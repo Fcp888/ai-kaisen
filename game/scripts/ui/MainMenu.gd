@@ -94,9 +94,7 @@ var roster_hp_val: Label = null
 var roster_spd_val: Label = null
 var roster_skill_tabs: Dictionary = {}
 var roster_skill_slot: String = "F"
-var roster_skill_title: Label = null
-var roster_skill_meta: Label = null
-var roster_skill_desc: Label = null
+var roster_skill_rows: Dictionary = {}
 
 # LAN 元素
 var lan_char_cards: Dictionary = {}
@@ -126,6 +124,9 @@ var settings_panel: SettingsPanel = null
 var world_env: WorldEnvironment = null
 var bgm_btn: Button = null
 var settings_btn: Button = null
+var guide_overlay: ColorRect
+var guide_btn: Button
+var guide_close: Button
 
 func _ready() -> void:
 	AudioManager.play_bgm("menu", 0.6)
@@ -407,6 +408,11 @@ func _process(delta: float) -> void:
 				_play_showcase("Idle")
 
 func _input(event: InputEvent) -> void:
+	if guide_overlay != null and guide_overlay.visible:
+		if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+			_toggle_guide()
+			get_viewport().set_input_as_handled()
+		return
 	if (keybind_panel != null and keybind_panel.visible) or (settings_panel != null and settings_panel.visible):
 		return
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
@@ -475,6 +481,7 @@ func _build_ui() -> void:
 	_build_page_home(root)
 	_build_page_roster(root)
 	_build_page_lan(root)
+	_build_guide(root)
 	_refresh_stage_fmt_btns()
 
 func _build_top_bar(root: Control) -> void:
@@ -536,6 +543,92 @@ func _build_top_bar(root: Control) -> void:
 			settings_panel.open_panel()
 	)
 	top_bar.add_child(settings_btn)
+	guide_btn = Button.new()
+	guide_btn.name = "GuideButton"
+	guide_btn.text = "操作说明"
+	guide_btn.custom_minimum_size = Vector2(88, 34)
+	guide_btn.add_theme_font_size_override("font_size", 14)
+	guide_btn.add_theme_color_override("font_color", Color("#aeeaff"))
+	_style_button(guide_btn, Color("#102039"), Color("#173a56"), Color("#417491"), Color("#86dcff"), 6)
+	guide_btn.pressed.connect(_toggle_guide)
+	top_bar.add_child(guide_btn)
+
+func _toggle_guide() -> void:
+	AudioManager.play("ui_click", -1.5)
+	is_dragging_stage = false
+	guide_overlay.visible = not guide_overlay.visible
+	if guide_overlay.visible:
+		guide_close.grab_focus()
+	else:
+		guide_btn.grab_focus()
+
+func _guide_label(parent: Control, caption: String, font_size: int, tint: Color) -> Label:
+	var label := Label.new()
+	label.text = caption
+	label.add_theme_font_size_override("font_size", font_size)
+	label.add_theme_color_override("font_color", tint)
+	parent.add_child(label)
+	return label
+
+func _build_guide(root: Control) -> void:
+	guide_overlay = ColorRect.new()
+	guide_overlay.name = "GuideOverlay"
+	guide_overlay.color = Color("#020615bc")
+	guide_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	guide_overlay.hide()
+	root.add_child(guide_overlay)
+	guide_overlay.gui_input.connect(func(event: InputEvent):
+		if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+			_toggle_guide()
+	)
+	var card := PanelContainer.new()
+	guide_overlay.add_child(card)
+	card.mouse_filter = Control.MOUSE_FILTER_STOP
+	card.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+	card.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	card.grow_vertical = Control.GROW_DIRECTION_BOTH
+	var frame := _style_box(Color("#0b1428"), Color("#487e9e"), 1, 16)
+	frame.set_content_margin_all(20)
+	card.add_theme_stylebox_override("panel", frame)
+	var body := VBoxContainer.new()
+	body.add_theme_constant_override("separation", 8)
+	card.add_child(body)
+	var header := HBoxContainer.new()
+	body.add_child(header)
+	var gold := Color("#ffdb83")
+	var ink := Color("#e5efff")
+	var cyan := Color("#8edfff")
+	_guide_label(header, "操作说明", 22, gold).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	guide_close = Button.new()
+	guide_close.text = "关闭   Esc"
+	guide_close.custom_minimum_size.x = 108
+	_style_button(guide_close, Color("#142540"), Color("#214060"), Color("#417491"), cyan)
+	guide_close.pressed.connect(_toggle_guide)
+	header.add_child(guide_close)
+	for direction in ["next", "previous", "neighbor_left", "neighbor_right", "neighbor_top", "neighbor_bottom"]:
+		guide_close.set("focus_" + direction, NodePath("."))
+
+	_guide_label(body, "键位速查    ·    WASD 移动     空格 跳跃     Shift 闪避     F1 战斗速查", 17, cyan)
+	var keys := GridContainer.new()
+	keys.columns = 7
+	keys.add_theme_constant_override("h_separation", 8)
+	body.add_child(keys)
+	for row in [
+		["预设", "普攻", "技能 1", "技能 2", "技能 3", "领域", "切换锁定"],
+		["小键盘", "4", "5", "7", "6", "8", "9"],
+		["笔记本", "J", "Q", "E", "R", "F", "Tab"],
+	]:
+		for i in range(row.size()):
+			var cell := _guide_label(keys, row[i], 16, gold if i == 0 else ink)
+			cell.custom_minimum_size.x = 90
+			cell.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	body.add_child(HSeparator.new())
+	_guide_label(body, "4 人局域网    ·    三步开战", 18, cyan)
+	_guide_label(body, "1    连接同一 WiFi，进入「局域网联机」。房主点「创建房间」。\n2    房主选 2v2 或 4 人混战。其他玩家在列表中点房间加入。\n3    各自选好角色，房主点「开始联机对战」。空位由 AI 补齐。", 15, ink)
+	body.add_child(HSeparator.new())
+	_guide_label(body, "战斗小技巧", 18, cyan)
+	_guide_label(body, "蹬墙跳　　　 攀墙时按空格反跳，离墙后还能再跳一次。\n散热核爆炸　 把对手引到核心旁，拉开距离再打破核心，小心误伤队友。\n双领域对顶　 对手开领域后跟着展开领域，抢在 5 秒内打出伤害，推进分界线。", 15, ink)
+
 
 func _refresh_bgm_button() -> void:
 	if bgm_btn == null:
@@ -646,7 +739,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.9"
+	sub.text = "AI 咒术回战 · v0.9.3"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -772,6 +865,15 @@ func _make_nav_card(title_txt: String, desc_txt: String, accent: Color, primary:
 	return btn
 
 # -------------------- PAGE 1: 独立选人 · 技能 · 难度 --------------------
+# 五字场地名按 12 px 排版，左右各留 6 px，两页共用同一行宽下限。
+func _make_stage_button(stage_name: String, height: int) -> Button:
+	var btn := Button.new()
+	btn.text = stage_name
+	btn.custom_minimum_size = Vector2(72, height)
+	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	btn.add_theme_font_size_override("font_size", 12)
+	return btn
+
 func _build_page_roster(root: Control) -> void:
 	page_roster = PanelContainer.new()
 	page_roster.set_anchors_preset(Control.PRESET_LEFT_WIDE)
@@ -785,7 +887,7 @@ func _build_page_roster(root: Control) -> void:
 	page_roster.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 6)
+	vb.add_theme_constant_override("separation", 4)
 	mg.add_child(vb)
 
 	var sec1 := Label.new()
@@ -843,57 +945,48 @@ func _build_page_roster(root: Control) -> void:
 
 	# 交互式技能栏（点击可预览说明 + 联动右侧角色动作演示！）
 	var s_hdr := Label.new()
-	s_hdr.text = "专属技能（点击按钮可预览右侧动作演示）"
+	s_hdr.text = "当前角色技能一览     ·     点击技能预览动作"
 	s_hdr.add_theme_font_size_override("font_size", 13)
 	s_hdr.add_theme_color_override("font_color", Color(0.98, 0.82, 0.44))
 	vb.add_child(s_hdr)
 
-	var tab_row := HBoxContainer.new()
-	tab_row.add_theme_constant_override("separation", 8)
-	for slot in ["Q", "E", "R", "F"]:
-		var tb := Button.new()
-		tb.custom_minimum_size = Vector2(0, 42)
-		tb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		tb.add_theme_font_size_override("font_size", 13)
-		var sl: String = slot
-		tb.pressed.connect(func():
-			AudioManager.play("ui_click", -2.0)
-			roster_skill_slot = sl
-			_refresh_roster_skills()
-			var anim_name := "Domain_Pose" if sl == "F" else ("Skill_" + sl)
-			trigger_showcase_clip(anim_name)
-		)
-		tab_row.add_child(tb)
-		roster_skill_tabs[slot] = tb
-	vb.add_child(tab_row)
-
-	var detail_p := PanelContainer.new()
-	detail_p.custom_minimum_size = Vector2(0, 62)
-	detail_p.add_theme_stylebox_override("panel", _style_box(Color(0.06, 0.09, 0.17, 0.72), Color(0.92, 0.76, 0.34, 0.35), 1, 8, 3))
-	var dmg := MarginContainer.new()
-	dmg.add_theme_constant_override("margin_left", 14); dmg.add_theme_constant_override("margin_right", 14)
-	dmg.add_theme_constant_override("margin_top", 8); dmg.add_theme_constant_override("margin_bottom", 8)
-	detail_p.add_child(dmg)
-	var dvb := VBoxContainer.new()
-	dvb.add_theme_constant_override("separation", 3)
-	dmg.add_child(dvb)
-	var dt_r := HBoxContainer.new()
-	roster_skill_title = Label.new()
-	roster_skill_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	roster_skill_title.add_theme_font_size_override("font_size", 15)
-	roster_skill_title.add_theme_color_override("font_color", Color(1.0, 0.90, 0.56))
-	dt_r.add_child(roster_skill_title)
-	roster_skill_meta = Label.new()
-	roster_skill_meta.add_theme_font_size_override("font_size", 12)
-	roster_skill_meta.add_theme_color_override("font_color", Color(0.62, 0.86, 1.0))
-	dt_r.add_child(roster_skill_meta)
-	dvb.add_child(dt_r)
-	roster_skill_desc = Label.new()
-	roster_skill_desc.autowrap_mode = TextServer.AUTOWRAP_WORD
-	roster_skill_desc.add_theme_font_size_override("font_size", 13)
-	roster_skill_desc.add_theme_color_override("font_color", Color(0.86, 0.91, 0.98))
-	dvb.add_child(roster_skill_desc)
-	vb.add_child(detail_p)
+	var card := VBoxContainer.new()
+	card.add_theme_constant_override("separation", 2)
+	vb.add_child(card)
+	for slot in ["attack", "Q", "E", "R", "F"]:
+		var row := HBoxContainer.new()
+		row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		row.add_theme_constant_override("separation", 6)
+		if slot == "attack":
+			card.add_child(row)
+		else:
+			var tb := Button.new()
+			tb.custom_minimum_size.y = 25
+			var sl: String = slot
+			tb.pressed.connect(func():
+				AudioManager.play("ui_click", -2.0)
+				roster_skill_slot = sl
+				_refresh_roster_skills()
+				trigger_showcase_clip("Domain_Pose" if sl == "F" else "Skill_" + sl)
+			)
+			card.add_child(tb)
+			tb.add_child(row)
+			row.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+			roster_skill_tabs[slot] = tb
+		var cells: Array[Label] = []
+		for width in [106, 74, 0, 124]:
+			var cell := Label.new()
+			cell.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			cell.custom_minimum_size.x = width
+			cell.add_theme_font_size_override("font_size", 13)
+			cell.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+			cell.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+			if width == 0:
+				cell.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				cell.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+			row.add_child(cell)
+			cells.append(cell)
+		roster_skill_rows[slot] = cells
 
 	# 对手头像小卡选择器
 	var e_hdr := Label.new()
@@ -955,9 +1048,9 @@ func _build_page_roster(root: Control) -> void:
 	roster_diff_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vb.add_child(roster_diff_hint)
 
-	# 场地选择 & 赛制选择（支持 1v1 / 2v2 / 4人混战 + 3 张立体舞台）
+	# 场地与赛制选择
 	var stage_row := HBoxContainer.new()
-	stage_row.add_theme_constant_override("separation", 6)
+	stage_row.add_theme_constant_override("separation", 4)
 	var st_lbl := Label.new()
 	st_lbl.text = "场地："
 	st_lbl.add_theme_font_size_override("font_size", 13)
@@ -965,11 +1058,7 @@ func _build_page_roster(root: Control) -> void:
 	stage_row.add_child(st_lbl)
 	for sid in GameState.get_stage_order():
 		var sinfo: Dictionary = GameState.STAGE_META.get(sid, {"name": sid, "accent": Color.CYAN})
-		var sb := Button.new()
-		sb.text = str(sinfo["name"])
-		sb.custom_minimum_size = Vector2(0, 32)
-		sb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		sb.add_theme_font_size_override("font_size", 12)
+		var sb := _make_stage_button(str(sinfo["name"]), 32)
 		var s_id: String = sid
 		sb.pressed.connect(func():
 			AudioManager.play("ui_click", -2.0)
@@ -1063,7 +1152,7 @@ func _build_page_lan(root: Control) -> void:
 	page_lan.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 8)
+	vb.add_theme_constant_override("separation", 5)
 	mg.add_child(vb)
 
 	# 顶部角色快切
@@ -1096,6 +1185,8 @@ func _build_page_lan(root: Control) -> void:
 	ipr.add_theme_constant_override("separation", 10)
 	lan_ip_label = Label.new()
 	lan_ip_label.text = "本机 IP：%s   端口：%d" % [", ".join(GameState.get_lan_ips()), GameState.DEFAULT_PORT]
+	lan_ip_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	lan_ip_label.tooltip_text = lan_ip_label.text
 	lan_ip_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	lan_ip_label.add_theme_font_size_override("font_size", 14)
 	lan_ip_label.add_theme_color_override("font_color", Color(0.76, 0.98, 0.86))
@@ -1109,7 +1200,10 @@ func _build_page_lan(root: Control) -> void:
 		AudioManager.play("ui_click", -2.0)
 		var first_ip: String = GameState.get_lan_ips()[0]
 		DisplayServer.clipboard_set(first_ip)
-		lan_status_label.text = "已复制本机 IP：%s" % first_ip
+		copy_btn.text = "已复制: %s" % first_ip
+		lan_status_label.text = copy_btn.text
+		await get_tree().create_timer(2.5).timeout
+		copy_btn.text = "复制 IP"
 	)
 	ipr.add_child(copy_btn)
 	ipmg.add_child(ipr)
@@ -1134,17 +1228,29 @@ func _build_page_lan(root: Control) -> void:
 	b_host.pressed.connect(func():
 		AudioManager.play("ui_click")
 		var err := NetworkManager.start_host(lan_room_input.text)
-		lan_status_label.text = "已开房！等待同学加入… IP: %s 端口 %d" % [", ".join(GameState.get_lan_ips()), GameState.DEFAULT_PORT] if err == OK else "开房失败，端口可能被占用"
+		lan_status_label.text = "已开房，等待同学加入。端口 %d" % GameState.DEFAULT_PORT if err == OK else NetworkManager.last_error_msg
 	)
 	host_row.add_child(lan_room_input); host_row.add_child(b_host)
 	vb.add_child(host_row)
 
 	# 自动发现房间列表
 	var s_lbl := Label.new()
-	s_lbl.text = "自动发现的局域网房间（同 WiFi 下无需手输 IP）"
+	s_lbl.text = "同 WiFi / 手机热点直连，无需输 IP；搜不到时点下方折叠填入房主 IP"
+	s_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	s_lbl.add_theme_font_size_override("font_size", 13)
 	s_lbl.add_theme_color_override("font_color", Color(0.72, 0.86, 0.96))
-	vb.add_child(s_lbl)
+	var discovery_row := HBoxContainer.new()
+	discovery_row.add_child(s_lbl)
+	var refresh := Button.new()
+	refresh.text = "刷新房间"
+	refresh.custom_minimum_size = Vector2(82, 28)
+	refresh.add_theme_font_size_override("font_size", 13)
+	refresh.pressed.connect(func():
+		AudioManager.play("ui_click")
+		NetworkManager.refresh_discovery()
+	)
+	discovery_row.add_child(refresh)
+	vb.add_child(discovery_row)
 
 	var list_panel := PanelContainer.new()
 	list_panel.custom_minimum_size = Vector2(0, 96)
@@ -1168,12 +1274,19 @@ func _build_page_lan(root: Control) -> void:
 	vb.add_child(list_panel)
 
 	# 手动直连
-	var j_lbl := Label.new()
-	j_lbl.text = "手动直连加入"
-	j_lbl.add_theme_font_size_override("font_size", 13)
-	j_lbl.add_theme_color_override("font_color", Color(0.72, 0.86, 0.96))
-	vb.add_child(j_lbl)
+	var manual := Button.new()
+	manual.text = "＋  手动直连加入"
+	manual.toggle_mode = true
+	manual.add_theme_font_size_override("font_size", 13)
+	vb.add_child(manual)
 	var join_row := HBoxContainer.new()
+	join_row.hide()
+	manual.toggled.connect(func(open: bool):
+		manual.text = "－  收起手动直连" if open else "＋  手动直连加入"
+		join_row.visible = open
+		if open:
+			lan_ip_input.grab_focus()
+	)
 	join_row.add_theme_constant_override("separation", 10)
 	lan_ip_input = LineEdit.new()
 	lan_ip_input.placeholder_text = "输入同学 IP（如 192.168.1.25）"
@@ -1185,26 +1298,17 @@ func _build_page_lan(root: Control) -> void:
 	_style_button(b_join, Color(0.10, 0.16, 0.30, 0.92), Color(0.16, 0.24, 0.44, 1.0), Color(0.45, 0.72, 1.0, 0.68), Color(0.72, 0.90, 1.0, 1.0), 8)
 	b_join.pressed.connect(func():
 		AudioManager.play("ui_click")
-		var ip := lan_ip_input.text.strip_edges()
-		if ip == "":
-			lan_status_label.text = "请先填写主机 IP 或点击上方发现的房间。"
-			return
-		var err := NetworkManager.join_host(ip)
-		lan_status_label.text = "正在连接 %s ..." % ip if err == OK else "连接失败"
+		_join_room(lan_ip_input.text.strip_edges())
 	)
 	join_row.add_child(lan_ip_input); join_row.add_child(b_join)
 	vb.add_child(join_row)
 
 	# 局域网房间场地与赛制选择（主机同步广播）
 	var lcfg_row := HBoxContainer.new()
-	lcfg_row.add_theme_constant_override("separation", 6)
+	lcfg_row.add_theme_constant_override("separation", 4)
 	for sid in GameState.get_stage_order():
 		var sinfo2: Dictionary = GameState.STAGE_META.get(sid, {"name": sid})
-		var lsb := Button.new()
-		lsb.text = str(sinfo2["name"])
-		lsb.custom_minimum_size = Vector2(0, 30)
-		lsb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		lsb.add_theme_font_size_override("font_size", 12)
+		var lsb := _make_stage_button(str(sinfo2["name"]), 30)
 		var s_id2: String = sid
 		lsb.pressed.connect(func():
 			AudioManager.play("ui_click", -2.0)
@@ -1489,7 +1593,8 @@ func _switch_page(target: Page, animate: bool = true) -> void:
 	page_home.visible = is_home
 	page_roster.visible = is_roster
 	page_lan.visible = is_lan
-
+	if is_lan:
+		NetworkManager.refresh_discovery()
 	if animate:
 		var active_ctrl: Control = page_home if is_home else (page_roster if is_roster else page_lan)
 		if active_panel_tween != null and active_panel_tween.is_valid():
@@ -1594,16 +1699,47 @@ func _refresh_roster_info() -> void:
 	roster_spd_bar.max_value = 10.5; roster_spd_bar.value = spd
 	roster_spd_val.text = "%.1f" % spd
 
+# 长说明保留在悬停提示中，卡片只显示主要效果。
+const SKILL_TAGS := {
+	"封禁制裁": "击飞并沉默 1.28 秒",
+	"拒绝请求": "扇形击退并短暂沉默",
+	"紫星连射": "连续发射 5 颗四角星",
+	"超新星群": "7 颗四角星齐射",
+}
+
 func _refresh_roster_skills() -> void:
-	if roster_skill_title == null:
+	if roster_skill_rows.is_empty():
 		return
 	var info := GameState.get_char(GameState.local_char_id)
+	var domain := GameState.get_domain(GameState.local_char_id)
 	var sk: Dictionary = info["skills"]
-	var slot_actions := {"Q": "skill_q", "E": "skill_e", "R": "skill_r", "F": "skill_f"}
-	for sl in ["Q", "E", "R", "F"]:
+	var labels := {"attack": "普攻", "Q": "技能1", "E": "技能2", "R": "技能3", "F": "领域"}
+	for sl: String in labels:
+		var action := "attack" if sl == "attack" else "skill_" + sl.to_lower()
+		var keys := KeybindManager.format_action_compact(action, 16).split("/")
+		var primary := "左键" if sl == "attack" else sl
+		var shortcut := KeybindManager.format_action_compact(action, 2)
+		if primary in keys and keys[0].begins_with("小"):
+			shortcut = primary + "/" + keys[0]
+		var cells: Array = roster_skill_rows[sl]
+		cells[0].text = "%s  %s" % [labels[sl], shortcut]
+		cells[0].add_theme_color_override("font_color", Color(0.65, 0.84, 1.0))
+		cells[1].add_theme_color_override("font_color", Color(1.0, 0.86, 0.54) if sl == "F" else info["accent"].lightened(0.4))
+		cells[3].add_theme_color_override("font_color", Color(0.75, 0.88, 1.0))
+		if sl == "attack":
+			cells[1].text = "体术四连击"
+			cells[2].text = "近身连续攻击"
+			cells[3].text = "无独立 CD · 0 MP"
+			continue
+		var sd: Dictionary = sk[sl]
 		var tb: Button = roster_skill_tabs[sl]
-		var ktxt := KeybindManager.format_action_compact(slot_actions[sl], 1)
-		tb.text = "[%s] %s" % [ktxt, sk[sl]["name"]]
+		tb.tooltip_text = "%s  %s\n%s" % [sd.name, KeybindManager.format_action_full(action, 16), sd.desc]
+		cells[1].text = domain.name if sl == "F" else sd.name
+		cells[2].text = SKILL_TAGS.get(sd.name, str(sd.desc).get_slice("（", 0))
+		if sl == "F":
+			cells[2].text = "%s · %d MP" % [domain.effect_tag.get_slice(" · ", 1), sd.cost]
+		var cost := "%d 能量" % sd.ult_req if sl == "F" else "%d MP" % sd.cost
+		cells[3].text = "CD %.1fs · %s" % [sd.cd, cost]
 		var sel: bool = (sl == roster_skill_slot)
 		if sel:
 			var col: Color = Color(0.95, 0.78, 0.34) if sl == "F" else info["accent"]
@@ -1613,14 +1749,6 @@ func _refresh_roster_skills() -> void:
 			_style_button(tb, Color(0.07, 0.10, 0.19, 0.85), Color(0.13, 0.18, 0.30, 0.94), Color(0.30, 0.40, 0.56, 0.48), info["accent"], 6)
 			tb.add_theme_color_override("font_color", Color(0.84, 0.90, 0.98))
 
-	var sd: Dictionary = sk[roster_skill_slot]
-	var keys_full := KeybindManager.format_action_compact(slot_actions[roster_skill_slot], 3)
-	roster_skill_title.text = "[%s] %s" % [keys_full, sd["name"]]
-	if roster_skill_slot == "F":
-		roster_skill_meta.text = "领域大招 · 需 100 能量 · CD %.1fs" % float(sd["cd"])
-	else:
-		roster_skill_meta.text = "CD %.1fs · 蓝耗 %d" % [float(sd["cd"]), int(sd["cost"])]
-	roster_skill_desc.text = str(sd["desc"])
 
 func _refresh_stage_fmt_btns() -> void:
 	for dic in [roster_stage_btns, lan_stage_btns]:
@@ -1798,6 +1926,10 @@ func _refresh_lan_lobby() -> void:
 			lan_start_btn.text = "开始联机对战" if peers.size() >= 4 else "开始联机对战 (AI自动补位)"
 
 # ====================== 网络回调 ======================
+func _join_room(ip: String, port: int = GameState.DEFAULT_PORT) -> void:
+	var err := NetworkManager.join_host(ip, port)
+	lan_status_label.text = "正在连接 %s …" % ip if err == OK else NetworkManager.last_error_msg
+
 func _on_rooms_updated(rooms: Array) -> void:
 	for c in lan_rooms_box.get_children():
 		c.queue_free()
@@ -1811,13 +1943,16 @@ func _on_rooms_updated(rooms: Array) -> void:
 	for r in rooms:
 		var b := Button.new()
 		b.custom_minimum_size = Vector2(0, 40)
-		b.text = "加入  [%s]   %s:%d" % [r["name"], r["ip"], r["port"]]
+		var stage: Dictionary = GameState.STAGE_META.get(r.get("stage", ""), {})
+		var title := str(r.name).replace("\n", " ").replace("\r", " ")
+		b.tooltip_text = "%s  %s:%d" % [title, r.ip, r.port]
+		b.add_theme_font_size_override("font_size", 14)
+		b.text = "%s    %d/%d    %s    点击直接加入" % [title.left(12), r.get("players", 1), r.get("max_players", 2), stage.get("name", "未知场地")]
 		_style_button(b, Color(0.08, 0.20, 0.16, 0.90), Color(0.12, 0.32, 0.24, 1.0), Color(0.38, 0.92, 0.66, 0.60), Color(0.70, 1.0, 0.85, 1.0), 6)
 		var rip: String = r["ip"]; var rport: int = r["port"]
 		b.pressed.connect(func():
 			AudioManager.play("ui_click")
-			NetworkManager.join_host(rip, rport)
-			lan_status_label.text = "正在加入 %s ..." % rip
+			_join_room(rip, rport)
 		)
 		lan_rooms_box.add_child(b)
 
@@ -1841,7 +1976,7 @@ func _on_peer_disconnected(_id: int) -> void:
 func _on_conn_failed() -> void:
 	_refresh_lan_lobby()
 	lan_start_btn.disabled = true
-	lan_status_label.text = "连接主机失败，请确认同一 WiFi 且已放行防火墙端口 27890。"
+	lan_status_label.text = NetworkManager.last_error_msg
 
 func _on_start_match_rpc(_p1: String, _p2: String) -> void:
 	get_tree().change_scene_to_file("res://scenes/Arena.tscn")

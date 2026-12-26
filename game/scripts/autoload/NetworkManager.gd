@@ -11,6 +11,8 @@ signal ping_updated(ms: int)
 signal lobby_updated(peers: Dictionary, stage_id: String, fmt: int)
 signal match_config_changed(stage_id: String, fmt: int)
 
+var last_error_msg: String = ""
+var _netmasks: Dictionary = {}
 var peer: ENetMultiplayerPeer = null
 var _udp_listen: PacketPeerUDP = null
 var _udp_send: PacketPeerUDP = null
@@ -20,6 +22,8 @@ var _match_started: bool = false
 var _first_remote_char: String = ""
 var lobby_peers: Dictionary = {}  # peer_id -> {char, slot}，空字符串表示等待首次选角
 var peer_pings: Dictionary = {}  # peer_id -> 往返毫秒数
+var last_join_ip: String = ""
+var _last_join_port: int = GameState.DEFAULT_PORT
 var discovered_rooms: Dictionary = {}  # ip -> {ip, port, name, char, stage, format, time}
 var room_name: String = "AI拟人乱斗房间"
 var current_ping_ms: int = 0
@@ -39,17 +43,86 @@ func _setup_udp_listener() -> void:
 	if _udp_listen == null:
 		_udp_listen = PacketPeerUDP.new()
 		_udp_listen.set_broadcast_enabled(true)
+	if not _udp_listen.is_bound():
 		_udp_listen.bind(GameState.DISCOVERY_PORT)
+
+func _prune_rooms() -> bool:
+	var now := Time.get_ticks_msec()
+	var before := discovered_rooms.size()
+	for ip in discovered_rooms.keys():
+		if now - int(discovered_rooms[ip]["time"]) > 3500:
+			discovered_rooms.erase(ip)
+	return before != discovered_rooms.size()
+
+func get_discovered_rooms_sorted() -> Array:
+	var rooms := discovered_rooms.values()
+	rooms.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		if a["time"] == b["time"]:
+			return a["ip"] < b["ip"]
+		return a["time"] > b["time"]
+	)
+	return rooms
+
+func refresh_discovery() -> void:
+	_setup_udp_listener()
+	_prune_rooms()
+	rooms_updated.emit(discovered_rooms.values())
+
+func _exit_tree() -> void:
+	if _udp_listen != null:
+		_udp_listen.close()
+	if _udp_send != null:
+		_udp_send.close()
+	if peer != null:
+		peer.close()
+
+# Godot 4.4 只列出地址。Windows 开房时读取一次相邻的 IPv4 / 掩码行，不依赖系统语言。
+func _read_netmasks() -> Dictionary:
+	var masks := {}
+	if OS.get_name() != "Windows":
+		return masks
+	var output := []
+	var exe := OS.get_environment("SystemRoot").path_join("System32/ipconfig.exe")
+	if OS.execute(exe, [], output) != 0 or output.is_empty():
+		return masks
+	var previous := ""
+	for line in str(output[0]).split("\n"):
+		var value := line.get_slice(": ", 1).strip_edges()
+		if value.begins_with("255.") and previous.is_valid_ip_address():
+			masks[previous] = value
+		previous = value
+	return masks
+
+func _broadcast_targets() -> Dictionary:
+	var targets := {"255.255.255.255": true}
+	for iface in IP.get_local_interfaces():
+		for ip: String in iface.get("addresses", []):
+			if ip.contains(":") or ip.begins_with("127.") or ip.begins_with("169.254.") or not ip.is_valid_ip_address():
+				continue
+			var parts := ip.split(".")
+			targets["%s.%s.%s.255" % [parts[0], parts[1], parts[2]]] = true
+			var mask := str(iface.get("netmask", _netmasks.get(ip, "")))
+			if mask.contains(":") or not mask.is_valid_ip_address() or mask in ["255.255.255.254", "255.255.255.255"]:
+				continue
+			var octets := mask.split(".")
+			for i in range(4):
+				parts[i] = str(int(parts[i]) | (255 ^ int(octets[i])))
+			targets[".".join(parts)] = true
+	return targets
 
 func start_host(rname: String = "") -> Error:
 	close_connection()
+	last_error_msg = ""
 	if rname != "":
 		room_name = rname
 	peer = ENetMultiplayerPeer.new()
 	var err := peer.create_server(GameState.DEFAULT_PORT, 4)
 	if err != OK:
+		last_error_msg = "开房失败，端口 %d 可能已被占用，请关闭其他房间后重试。" % GameState.DEFAULT_PORT
+		peer = null
 		return err
 	multiplayer.multiplayer_peer = peer
+	_netmasks = _read_netmasks()
 	is_hosting = true
 	is_client_connected = false
 	GameState.mode = GameState.GameMode.LAN_HOST
@@ -60,11 +133,32 @@ func start_host(rname: String = "") -> Error:
 	_refresh_lobby()
 	return OK
 
+func retry_last_join() -> Error:
+	return join_host(last_join_ip, _last_join_port)
+
+func get_firewall_help_text() -> String:
+	return "若连不上：① 确认同一 WiFi/热点 ② 允许游戏通过 Windows 防火墙（端口 27890 UDP）"
+
 func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
+	last_error_msg = ""
+	ip = ip.strip_edges()
+	if ip.is_empty():
+		last_error_msg = "请先填写房主 IP，或点击上方房间直接加入。"
+		return ERR_INVALID_PARAMETER
+	if not ip.is_valid_ip_address():
+		last_error_msg = "IP 格式不正确，请填写房主 IP，例如 192.168.1.25。"
+		return ERR_INVALID_PARAMETER
+	if port < 1 or port > 65535:
+		last_error_msg = "房间端口无效，请刷新房间后重试。"
+		return ERR_INVALID_PARAMETER
+	last_join_ip = ip
+	_last_join_port = port
 	close_connection()
 	peer = ENetMultiplayerPeer.new()
-	var err := peer.create_client(ip.strip_edges(), port)
+	var err := peer.create_client(ip, port)
 	if err != OK:
+		last_error_msg = "无法连接 %s，请检查网络和房主 IP。" % ip
+		peer = null
 		return err
 	multiplayer.multiplayer_peer = peer
 	is_hosting = false
@@ -107,14 +201,13 @@ func _process(delta: float) -> void:
 				"port": GameState.DEFAULT_PORT,
 				"stage": GameState.selected_stage_id,
 				"format": GameState.match_format,
-			})
-			_udp_send.set_dest_address("255.255.255.255", GameState.DISCOVERY_PORT)
-			_udp_send.put_packet(payload.to_utf8_buffer())
-			for ip in GameState.get_lan_ips():
-				var parts := ip.split(".")
-				if parts.size() == 4:
-					_udp_send.set_dest_address("%s.%s.%s.255" % [parts[0], parts[1], parts[2]], GameState.DISCOVERY_PORT)
-					_udp_send.put_packet(payload.to_utf8_buffer())
+				"players": maxi(1, lobby_peers.size()),
+				"max_players": 2 if GameState.match_format == GameState.MatchFormat.DUEL_1V1 else 4,
+				"ver": "v0.9.3",
+			}).to_utf8_buffer()
+			for target in _broadcast_targets():
+				if _udp_send.set_dest_address(target, GameState.DISCOVERY_PORT) == OK:
+					_udp_send.put_packet(payload)
 
 	# 客户端监听 UDP 局域网房间广播
 	if _udp_listen != null and _udp_listen.is_bound():
@@ -122,24 +215,31 @@ func _process(delta: float) -> void:
 		while _udp_listen.get_available_packet_count() > 0:
 			var raw := _udp_listen.get_packet().get_string_from_utf8()
 			var src_ip := _udp_listen.get_packet_ip()
+			# 不让房主点击自己的广播，导致先关房再连接自己。
+			if is_hosting and src_ip in IP.get_local_addresses():
+				continue
 			var parsed: Variant = JSON.parse_string(raw)
 			if typeof(parsed) == TYPE_DICTIONARY and parsed.get("tag", "") == "AI_FIGHT_ROOM_V1":
-				discovered_rooms[src_ip] = {
+				var fmt := str(parsed.get("format", GameState.MatchFormat.DUEL_1V1)).to_int()
+				var capacity := 2 if fmt == GameState.MatchFormat.DUEL_1V1 else 4
+				var room := {
 					"ip": src_ip,
-					"port": int(parsed.get("port", GameState.DEFAULT_PORT)),
+					"port": str(parsed.get("port", GameState.DEFAULT_PORT)).to_int(),
 					"name": str(parsed.get("name", "AI角斗场房间")),
 					"char": str(parsed.get("char", "whale")),
 					"stage": str(parsed.get("stage", "star_temple")),
-					"format": int(parsed.get("format", GameState.MatchFormat.DUEL_1V1)),
-					"time": Time.get_ticks_msec(),
+					"format": fmt,
+					"players": maxi(1, str(parsed.get("players", 1)).to_int()),
+					"max_players": str(parsed.get("max_players", capacity)).to_int(),
+					"ver": str(parsed.get("ver", "")),
 				}
-				changed = true
-		var now := Time.get_ticks_msec()
-		for k in discovered_rooms.keys():
-			if now - int(discovered_rooms[k]["time"]) > 4000:
-				discovered_rooms.erase(k)
-				changed = true
-		if changed:
+				var previous: Dictionary = discovered_rooms.get(src_ip, {})
+				room["time"] = previous.get("time", 0)
+				if previous != room:
+					changed = true
+				room["time"] = Time.get_ticks_msec()
+				discovered_rooms[src_ip] = room
+		if _prune_rooms() or changed:
 			rooms_updated.emit(discovered_rooms.values())
 
 	# 实时 Ping 测量
@@ -192,6 +292,7 @@ func _on_connected_to_server() -> void:
 
 func _on_connection_failed() -> void:
 	close_connection()
+	last_error_msg = "连接失败，请确认同一 WiFi 或热点，且房主已开放端口 %d。" % GameState.DEFAULT_PORT
 	connection_failed_game.emit()
 
 func _on_server_disconnected() -> void:

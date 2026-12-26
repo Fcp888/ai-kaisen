@@ -4,6 +4,9 @@ extends Node
 var _streams: Dictionary = {}
 var _players: Array[AudioStreamPlayer] = []
 var master_volume: float = 0.85
+var sfx_volume_db: float = 0.0
+var sfx_muted: bool = false
+var camera_shake_enabled: bool = true
 var bgm_player: AudioStreamPlayer
 var bgm_volume_db: float = -10.0
 var bgm_muted: bool = false
@@ -36,6 +39,22 @@ func _ready() -> void:
 		_players.append(p)
 
 func play(sfx: String, volume_db: float = 0.0, pitch_jitter: float = 0.06) -> void:
+	if sfx_muted:
+		return
+	_play_sound(sfx, volume_db, pitch_jitter, 1.0)
+
+func play_ui(kind: String) -> void:
+	if sfx_muted:
+		return
+	var pitch := 1.0
+	match kind:
+		"hover": pitch = 1.12
+		"confirm": pitch = 1.04
+		"cancel": pitch = 0.95
+		"error": pitch = 0.86
+	_play_sound("ui_click", -9.0 if kind == "hover" else -1.5, 0.0, pitch)
+
+func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> void:
 	if not _streams.has(sfx):
 		return
 	var target: AudioStreamPlayer = null
@@ -45,20 +64,38 @@ func play(sfx: String, volume_db: float = 0.0, pitch_jitter: float = 0.06) -> vo
 			break
 	if target == null:
 		target = _players[0]
+	target.process_mode = PROCESS_MODE_ALWAYS if sfx == "ui_click" else PROCESS_MODE_INHERIT
 	target.stream = _streams[sfx]
-	target.volume_db = volume_db + linear_to_db(max(master_volume, 0.01))
+	target.volume_db = volume_db + sfx_volume_db + linear_to_db(max(master_volume, 0.01))
 	if pitch_jitter > 0.0:
 		target.pitch_scale = 1.0 + randf_range(-pitch_jitter, pitch_jitter)
 	else:
-		target.pitch_scale = 1.0
+		target.pitch_scale = pitch
 	target.play()
+
+func set_sfx_muted(muted: bool) -> void:
+	sfx_muted = muted
+	if muted:
+		for player in _players:
+			player.stop()
+
+func toggle_sfx_mute() -> bool:
+	set_sfx_muted(not sfx_muted)
+	return sfx_muted
+
+func set_sfx_volume_db(db: float) -> void:
+	var previous := sfx_volume_db
+	sfx_volume_db = clampf(db, -30.0, 6.0)
+	for player in _players:
+		if player.playing:
+			player.volume_db += sfx_volume_db - previous
 
 func _setup_bgm() -> void:
 	bgm_player = AudioStreamPlayer.new()
 	_outgoing = AudioStreamPlayer.new()
 	add_child(bgm_player)
 	add_child(_outgoing)
-	for track in ["menu", "star_temple", "sky_islands", "cyber_tower"]:
+	for track in ["menu", "star_temple", "sky_islands", "cyber_tower", "frost_citadel", "bamboo_valley"]:
 		var path := "res://assets/audio/bgm_%s.wav" % track
 		if not ResourceLoader.exists(path):
 			continue
@@ -66,9 +103,12 @@ func _setup_bgm() -> void:
 		if music == null:
 			continue
 		music.loop_begin = 0
-		music.loop_end = int(music.data.size() / 2)
+		# Imported WAVs may be compressed. Loop points use decoded frames.
+		music.loop_end = roundi(music.get_length() * music.mix_rate)
 		music.loop_mode = AudioStreamWAV.LOOP_FORWARD
 		_tracks[track] = music
+	if _tracks.has("star_temple"):
+		_tracks.get_or_add("frost_citadel", _tracks["star_temple"])
 
 func _mix_bgm() -> void:
 	if bgm_player == null:
@@ -151,3 +191,35 @@ func set_bgm_duck(active: bool) -> void:
 		_duck.kill()
 	_duck = create_tween()
 	_duck.tween_method(_set_duck, _duck_factor, -7.0 if active else 0.0, 0.2)
+
+func stop_all_audio() -> void:
+	if _fade != null:
+		_fade.kill()
+		_fade = null
+	if _duck != null:
+		_duck.kill()
+		_duck = null
+	for player in _players:
+		player.stop()
+		player.stream = null
+	for player in [bgm_player, _outgoing]:
+		if player != null:
+			player.stop()
+			player.stream = null
+	current_bgm = ""
+	_gain = 0.0
+	_out_gain = 0.0
+	_duck_factor = 0.0
+	_tracks.clear()
+	_streams.clear()
+
+func _exit_tree() -> void:
+	# 混音线程异步释放播放实例。只在仍有音频引用时等待，避免退出无限阻塞。
+	var pending: Array[WeakRef] = []
+	for stream in _tracks.values() + _streams.values():
+		pending.append(weakref(stream))
+	stop_all_audio()
+	var deadline := Time.get_ticks_msec() + 60
+	for ref in pending:
+		while ref.get_ref() != null and Time.get_ticks_msec() < deadline:
+			OS.delay_msec(1)

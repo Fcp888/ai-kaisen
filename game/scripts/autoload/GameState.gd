@@ -20,6 +20,7 @@ const STAGE_META := {
 	"sky_islands": {"id": "sky_islands", "name": "浮空仙岛", "tag": "凌霄栈道", "accent": Color(0.32, 0.94, 0.74)},
 	"cyber_tower": {"id": "cyber_tower", "name": "霓虹算力塔", "tag": "机房天台", "accent": Color(0.76, 0.42, 1.0)},
 	"frost_citadel": {"id": "frost_citadel", "name": "玄冰剑阁", "tag": "寒峰剑阵", "accent": Color(0.54, 0.88, 1.0)},
+	"bamboo_valley": {"id": "bamboo_valley", "name": "青竹林谷", "tag": "苍翠竹海 · 苔石古灯", "accent": Color(0.38, 0.88, 0.52)},
 }
 
 var mode: GameMode = GameMode.VS_AI
@@ -67,7 +68,7 @@ const CHARACTERS := {
 		"move_speed": 8.4,
 		"skills": {
 			"Q": {"name": "思维水弹", "cd": 2.4, "cost": 16, "ult": 14, "desc": "瞄准射出三连高速蓝水弹"},
-			"E": {"name": "巨鲸冲击", "cd": 8.9, "cost": 28, "ult": 18, "desc": "释放发光游动蓝鲸撞飞敌方（已下调伤害平衡）"},
+			"E": {"name": "巨鲸冲击", "cd": 8.9, "cost": 28, "ult": 18, "desc": "释放发光游动蓝鲸撞飞敌方"},
 			"R": {"name": "深海漩涡", "cd": 10.5, "cost": 30, "ult": 20, "desc": "在目标脚下召唤水漩涡拉扯并伤害"},
 			"F": {"name": "按量计费", "cd": 16.0, "cost": 0, "ult_req": 100, "desc": "【领域】展开算盘刻度大阵：对手移动/出招实时扣血扣蓝，自身回蓝增伤！"},
 		}
@@ -150,11 +151,11 @@ const CHARACTERS := {
 			"collapse_dmg": 115.0,
 			"effect_tag": "多模态星穹 · 星阵落击",
 		},
-		"max_hp": 1060.0,
+		"max_hp": 1020.0,
 		"move_speed": 9.3,
 		"skills": {
 			"Q": {"name": "紫星连射", "cd": 2.0, "cost": 14, "ult": 14, "desc": "连续发射 5 颗紫蓝渐变发光四角星攻击"},
-			"E": {"name": "超新星群", "cd": 8.5, "cost": 28, "ult": 18, "desc": "倾泻 7 颗蓝紫渐变四角星齐射（已下调伤害平衡）"},
+			"E": {"name": "超新星群", "cd": 8.5, "cost": 28, "ult": 18, "desc": "倾泻 7 颗蓝紫渐变四角星齐射"},
 			"R": {"name": "四角星雨", "cd": 9.5, "cost": 28, "ult": 22, "desc": "召唤紫星自天幕砸向敌方区域"},
 			"F": {"name": "多模态星穹", "cd": 16.0, "cost": 0, "ult_req": 100, "desc": "【领域】双星对称星图大阵：阵眼周期降下紫星精准打击，自身加速减CD！"},
 		}
@@ -164,7 +165,7 @@ const CHARACTERS := {
 const CHAR_ORDER := ["whale", "claude", "chatgpt", "gemini"]
 
 func get_stage_order() -> Array[String]:
-	return ["star_temple", "sky_islands", "cyber_tower", "frost_citadel"]
+	return ["star_temple", "sky_islands", "cyber_tower", "frost_citadel", "bamboo_valley"]
 
 func get_expected_fighter_count() -> int:
 	return 2 if match_format == MatchFormat.DUEL_1V1 else 4

@@ -149,9 +149,13 @@ var _ult_wait: float = 0.0            # 等硬直放大招已经等了多久
 var _counter_window: float = 0.0      # 闪避成功后的反击窗口
 var _was_stunned: bool = false
 var _clock: float = 0.0
+var _escape_pad: Node3D
+var _pad_ready_at := 0.0
+var _pad_until := 0.0
 
 # —— 领域对抗 ——
 var _last_skill_slot: String = ""     # 上一次成功释放的技能槽位（合规审查内主动错开连发）
+var _domain_kite_timer := 0.0
 var _domain_roll_done: bool = false   # 本轮敌方领域是否已掷过「对顶」骰子
 var _domain_roll_pass: bool = false   # 掷骰结果：是否对顶
 
@@ -211,7 +215,11 @@ func reset_state() -> void:
 	_counter_window = 0.0
 	_was_stunned = false
 	_clock = 0.0
+	_escape_pad = null
+	_pad_ready_at = 0.0
+	_pad_until = 0.0
 	_last_skill_slot = ""
+	_domain_kite_timer = 0.0
 	_domain_roll_done = false
 	_domain_roll_pass = false
 	_op = null
@@ -265,6 +273,7 @@ func _physics_process(delta: float) -> void:
 	if fighter.hitstun_timer > 0.0:
 		_was_stunned = true
 		return
+	var recovered := _was_stunned
 	if _was_stunned:
 		_was_stunned = false
 		_on_recovered_from_hit()
@@ -285,6 +294,16 @@ func _physics_process(delta: float) -> void:
 		scan_timer = SCAN_INTERVAL
 		_scan_threats()
 	if _try_evade(busy):
+		return
+
+	# 低血量时抢在常规思考和续段之前对顶，仍尊重受控、施法和闪避状态。
+	if difficulty >= 2 and not busy and fighter.hp < fighter.max_hp * 0.78 and fighter.ult >= 100.0:
+		if _opponent_domain_active() and not _clash_active() and _can_cast("F") and _cast("F"):
+			_ult_wait = 0.0
+			combo_left = 0
+			return
+
+	if difficulty >= 2 and not busy and _try_pad_escape(delta, recovered):
 		return
 
 	# —— 3.5 宗师及以上：抓对手闪避无敌尾帧，提前甩 Q/E 抓落地 ——
@@ -327,6 +346,7 @@ func _physics_process(delta: float) -> void:
 # ═══════════════════════ 计时与几何 ═══════════════════════
 func _tick_timers(delta: float) -> void:
 	_clock += delta
+	_domain_kite_timer = maxf(0.0, _domain_kite_timer - delta)
 	think_timer -= delta
 	strafe_timer -= delta
 	scan_timer -= delta
@@ -658,6 +678,57 @@ func _start_backslide() -> void:
 	slide_dir = (away + _side * randf_range(-0.55, 0.55)).normalized()
 	_spawn_dust()
 
+# 只锁定一次目标，保持当前朝向，风柱自动起跳后立即恢复常规移动。
+func _try_pad_escape(delta: float, recovered: bool) -> bool:
+	if not fighter.is_on_floor() or fighter.velocity.y > 0.0 or _clock >= _pad_until:
+		_escape_pad = null
+	if not is_instance_valid(_escape_pad):
+		if _clock < _pad_ready_at or not fighter.is_on_floor() or fighter.velocity.y > 0.0:
+			return false
+		if not is_instance_valid(fighter.arena_ref):
+			return false
+		var builder := fighter.arena_ref.get("arena_builder") as ArenaBuilder
+		if not is_instance_valid(builder):
+			return false
+		var pos := fighter.global_position
+		var low_recovery := recovered and fighter.hp < fighter.max_hp * 0.35
+		if not low_recovery and Vector2(pos.x, pos.z).length() <= builder.arena_radius - 3.5:
+			return false
+		if _clash_active() or _opponent_domain_active() or _opponent_execute():
+			return false
+		var best_sq := 6.5 * 6.5
+		for pad in builder.get_updraft_pads():
+			var offset := pad.global_position - pos
+			var dist_sq := offset.length_squared()
+			if absf(offset.y) <= 1.0 and dist_sq <= best_sq:
+				best_sq = dist_sq
+				_escape_pad = pad
+		if not is_instance_valid(_escape_pad):
+			return false
+		_pad_ready_at = _clock + 4.5
+		_pad_until = _clock + 1.0
+		combo_left = 0
+		slide_timer = 0.0
+		move_mode = "approach"
+	elif _clash_active() or _opponent_domain_active() or _opponent_execute():
+		_escape_pad = null
+		return false
+
+	var direction := _escape_pad.global_position - fighter.global_position
+	direction.y = 0.0
+	if direction.length_squared() < 0.25:
+		_escape_pad = null
+		return false
+	var speed := fighter.move_speed * SPEED_MUL[difficulty]
+	if fighter.overload_timer > 0.0:
+		speed *= 0.32
+	var target := direction.normalized() * speed
+	var blend := minf(1.0, delta * 14.0)
+	fighter.velocity.x = lerpf(fighter.velocity.x, target.x, blend)
+	fighter.velocity.z = lerpf(fighter.velocity.z, target.z, blend)
+	_play("Run", 0.12, 1.3 * speed / maxf(fighter.move_speed, 1.0))
+	return true
+
 func _on_recovered_from_hit() -> void:
 	if _opponent_execute():
 		if _dist_flat < 4.2:
@@ -748,10 +819,15 @@ func _think_execute() -> void:
 # ═══════════════════════ 决策 ═══════════════════════
 func _decide() -> void:
 	# —— 领域对抗 · 阵法对顶（最高优先）：对手开领域且自己 F 就绪时按难度掷骰对顶 ——
-	if _opponent_domain_active():
+	var clashing := difficulty >= 2 and _clash_active()
+	if not clashing and _opponent_domain_active():
 		if not _domain_roll_done:
+			if difficulty >= 2 and (fighter.ult < 100.0 or not _can_cast("F")):
+				_domain_kite_timer = 0.32
 			_domain_roll_done = true
 			_domain_roll_pass = randf() < DOMAIN_COUNTER[difficulty]
+		if _domain_kite_timer > 0.0 and not _opponent_execute() and not _can_cast("F"):
+			return
 		if _domain_roll_pass and _can_cast("F"):
 			_ult_wait = 0.0
 			if _cast("F"):
@@ -759,8 +835,9 @@ func _decide() -> void:
 	else:
 		_domain_roll_done = false
 		_domain_roll_pass = false
+		_domain_kite_timer = 0.0
 
-	if _try_ultimate():
+	if not clashing and _try_ultimate():
 		return
 	if _opponent_execute():
 		_think_execute()
@@ -966,6 +1043,11 @@ func _apply_movement(delta: float, busy: bool) -> void:
 		want = (_dir + _side * strafe_dir * 0.12).normalized() * spd
 		accel = 24.0
 		anim = "Run"
+	elif _domain_kite_timer > 0.0 and enemy_domain != "" and not _clash_active() and move_mode != "slide" and combo_left <= 0:
+		var retreat := _center_dir() if _cornered() else -_dir
+		var pace := 0.45 if enemy_domain == STYLE_WHALE else 0.85
+		want = (retreat * 0.65 + _side * strafe_dir).normalized() * spd * pace
+		anim = "Run"
 	elif pk != null:
 		var to_pk: Vector3 = pk.global_position - fighter.global_position
 		to_pk.y = 0.0
@@ -1014,7 +1096,7 @@ func _apply_movement(delta: float, busy: bool) -> void:
 			want = (_side * strafe_dir + _dir * radial).normalized() * spd * 0.85
 		anim = "Run"
 		# 若目标在高处且场地有上升风柱，优先借风柱追击高台
-		if _op.global_position.y - fighter.global_position.y > 2.2 and fighter.arena_ref != null and fighter.arena_ref.get("arena_builder") != null and fighter.arena_ref.arena_builder.has_method("get_updraft_pads"):
+		if _clock >= _pad_ready_at and _op.global_position.y - fighter.global_position.y > 2.2 and fighter.arena_ref != null and fighter.arena_ref.get("arena_builder") != null and fighter.arena_ref.arena_builder.has_method("get_updraft_pads"):
 			var near_pad: Node3D = null
 			var near_d: float = 18.0
 			for pd in fighter.arena_ref.arena_builder.get_updraft_pads():

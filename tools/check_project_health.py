@@ -225,7 +225,7 @@ def split_smoothstep_args(code: str, open_paren_idx: int) -> Tuple[List[str], in
 
 def check_resource_references() -> int:
     print("=" * 76)
-    print("[1/5] 资源引用完整性 (res:// references)")
+    print("[1/6] 资源引用完整性 (res:// references)")
     print("=" * 76)
     if not GAME_DIR.is_dir():
         print(f"  [ERROR] 缺少 game 目录: {GAME_DIR}")
@@ -296,7 +296,7 @@ def check_resource_references() -> int:
 
 def check_shader_smoothstep() -> int:
     print("=" * 76)
-    print("[2/5] RTX 5060 Vulkan 着色器红线 (smoothstep edge0 > edge1)")
+    print("[2/6] RTX 5060 Vulkan 着色器红线 (smoothstep edge0 > edge1)")
     print("=" * 76)
     gd_files = iter_project_files(GAME_DIR, (".gd",))
 
@@ -347,7 +347,7 @@ def check_shader_smoothstep() -> int:
 
 def check_license_files() -> int:
     print("=" * 76)
-    print("[3/5] 关键开源署名文件完好 (LICENSE / ATTRIBUTION)")
+    print("[3/6] 关键开源署名文件完好 (LICENSE / ATTRIBUTION)")
     print("=" * 76)
     errors: List[str] = []
     for rel in REQUIRED_LICENSE_FILES:
@@ -372,7 +372,7 @@ def check_license_files() -> int:
 
 def check_asset_manifest() -> int:
     print("=" * 76)
-    print("[4/5] 音频与模型清单 (Asset Manifest — 信息统计，不计 ERROR)")
+    print("[4/6] 音频与模型清单 (Asset Manifest — 信息统计，不计 ERROR)")
     print("=" * 76)
     for label, rel_dir, pattern in ASSET_MANIFEST_SPECS:
         directory = PROJECT_ROOT / rel_dir
@@ -393,7 +393,7 @@ def check_asset_manifest() -> int:
 
 def check_code_hygiene() -> int:
     print("=" * 76)
-    print("[5/5] 代码 Hygiene (冲突标记 & 空 .gd 文件)")
+    print("[5/6] 代码 Hygiene (冲突标记 & 空 .gd 文件)")
     print("=" * 76)
     gd_files = iter_project_files(GAME_DIR, (".gd",))
     tscn_files = iter_project_files(GAME_DIR, (".tscn",))
@@ -427,6 +427,73 @@ def check_code_hygiene() -> int:
     return len(errors)
 
 
+def check_stage_and_ai() -> int:
+    print("=" * 76)
+    print("[6/6] v0.9.3 五张舞台、六首 BGM、镜影 AI 与 UI 回归场景")
+    print("=" * 76)
+    errors = 0
+    scripts = GAME_DIR / "scripts"
+    checks = {
+        "arena/StageCatalog.gd": (
+            (r'\bSTAGE_ORDER\b[^\n]*\[[^\]]*"frost_citadel"', "舞台顺序"),
+            (r'\bSTAGE_ORDER\b[^\n]*\[[^\]]*"bamboo_valley"', "青竹林谷舞台顺序"),
+            (r'"frost_citadel"\s*:\s*return\s+_frost_citadel\(\)', "舞台配置分派"),
+            (r'"bamboo_valley"\s*:\s*return\s+_bamboo_valley\(\)', "青竹林谷舞台配置分派"),
+        ),
+        "autoload/GameState.gd": (
+            (r'"frost_citadel"\s*:\s*\{[^}]*"id"\s*:\s*"frost_citadel"', "舞台注册"),
+            (r'"bamboo_valley"\s*:\s*\{[^}]*"id"\s*:\s*"bamboo_valley"', "青竹林谷舞台注册"),
+            (r'\bget_stage_order\(\)[^\n]*\s+return\s*\[[^\]]*"frost_citadel"', "选场顺序"),
+            (r'\bget_stage_order\(\)[^\n]*\s+return\s*\[[^\]]*"bamboo_valley"', "青竹林谷选场顺序"),
+        ),
+        "arena/ArenaBuilder.gd": (
+            (r'"frost_citadel"\s*:\s*return\s+3\b', "舞台模式 3"),
+            (r'"bamboo_valley"\s*:\s*return\s+4\b', "青竹林谷舞台模式 4"),
+            (r'\bu_stage_mode\s*==\s*3\b', "着色器 u_stage_mode == 3"),
+            (r'\bu_stage_mode\s*==\s*4\b', "着色器 u_stage_mode == 4"),
+        ),
+        "ai/PlayerHabitTracker.gd": (),
+        "ai/FighterAI.gd": (
+            (r'\b(?:preload|load)\(\s*"res://scripts/ai/PlayerHabitTracker\.gd"\s*\)', "镜影统计引用"),
+        ),
+    }
+    for rel, rules in checks.items():
+        path = scripts / rel
+        if not path.is_file():
+            print(f"  [ERROR] 缺少脚本: {rel}")
+            errors += 1
+            continue
+        source = path.read_text(encoding="utf-8", errors="replace")
+        code = re.sub(r"#[^\n]*", "", source)
+        if path.name == "ArenaBuilder.gd":
+            code = mask_glsl_comments(code)
+        before = errors
+        for pattern, label in rules:
+            if not re.search(pattern, code):
+                print(f"  [ERROR] {rel} 缺少 {label}")
+                errors += 1
+        if errors == before:
+            print(f"         OK  {rel}")
+
+    for track in ("menu", "star_temple", "sky_islands", "cyber_tower", "frost_citadel", "bamboo_valley"):
+        wav = GAME_DIR / "assets/audio" / f"bgm_{track}.wav"
+        if not wav.is_file() or wav.stat().st_size <= 44:
+            print(f"  [ERROR] BGM 缺失或无音频数据: {wav.name}")
+            errors += 1
+        else:
+            print(f"         OK  {wav.name}")
+
+    scene = GAME_DIR / "scenes/UiSystemsQA.tscn"
+    if not scene.exists():
+        print("  [SKIP] UiSystemsQA.tscn 尚未加入工程")
+    elif not scene.is_file() or not scene.read_text(encoding="utf-8").lstrip().startswith("[gd_scene"):
+        print("  [ERROR] UiSystemsQA.tscn 不是有效的 Godot 场景文件")
+        errors += 1
+    else:
+        print("         OK  scenes/UiSystemsQA.tscn")
+    return errors
+
+
 def main() -> int:
     print("########################################################################")
     print("# Project Health Check — 静态体检与 RTX 5060 着色器红线")
@@ -439,6 +506,7 @@ def main() -> int:
     total_errors += check_license_files()
     total_errors += check_asset_manifest()
     total_errors += check_code_hygiene()
+    total_errors += check_stage_and_ai()
 
     print("=" * 76)
     if total_errors > 0:

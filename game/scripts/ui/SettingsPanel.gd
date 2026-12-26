@@ -1,7 +1,10 @@
 extends CanvasLayer
 class_name SettingsPanel
-## 精简设置弹窗：BGM 开关/音量与辉光开关即时生效，自动持久化到 user://settings.cfg
+## 菜单与对战共用设置。暂停和场景切换由调用方管理。
 
+signal restart_requested()
+signal return_menu_requested()
+signal sfx_mute_changed(muted: bool)
 signal glow_changed(enabled: bool)
 signal bgm_mute_changed(muted: bool)
 signal closed()
@@ -15,6 +18,17 @@ const DEFAULT_BGM_VOLUME_DB: float = -10.0
 var bgm_enabled: bool = true
 var glow_enabled: bool = true
 
+var in_match_mode: bool = false
+var _lan_live: bool = false
+var _badge: Label
+var _close_btn: Button
+var _restart_btn: Button
+var _menu_btn: Button
+var sfx_toggle: CheckButton
+var sfx_slider: HSlider
+var sfx_value_label: Label
+var shake_toggle: CheckButton
+
 var backdrop: ColorRect = null
 var bgm_toggle: CheckButton = null
 var volume_slider: HSlider = null
@@ -22,6 +36,7 @@ var volume_value_label: Label = null
 var glow_toggle: CheckButton = null
 
 func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
 	layer = 30
 	visible = false
 	_build_ui()
@@ -42,7 +57,7 @@ func _build_ui() -> void:
 
 	var panel := PanelContainer.new()
 	panel.name = "SettingsCard"
-	panel.custom_minimum_size = Vector2(520, 0)
+	panel.custom_minimum_size = Vector2(580, 0)
 	panel.add_theme_stylebox_override("panel", _box(Color(0.05, 0.07, 0.14, 0.96), Color(0.95, 0.78, 0.34, 0.86), 2, 14))
 	center.add_child(panel)
 
@@ -54,99 +69,75 @@ func _build_ui() -> void:
 	panel.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 12)
+	vb.add_theme_constant_override("separation", 8)
 	mg.add_child(vb)
 
-	var title := _label("设置", 24, Color(1.0, 0.88, 0.50))
-	vb.add_child(title)
+	var header := HBoxContainer.new()
+	vb.add_child(header)
+	header.add_child(_label("设置", 24, Color(1.0, 0.88, 0.50), true))
+	_badge = _label("", 14, Color(0.64, 0.88, 1.0))
+	header.add_child(_badge)
 	vb.add_child(_label("音频与画面偏好 · 修改即时生效并自动保存", 12, Color(0.68, 0.84, 1.0, 0.86)))
 
-	# 背景音乐开关（按钮按下 = 音乐开启）
-	var bgm_row := _make_row(vb)
-	bgm_row.add_child(_label("背景音乐开关", 16, Color(0.95, 0.97, 1.0), true))
-	bgm_toggle = CheckButton.new()
-	bgm_toggle.name = "BgmToggle"
-	bgm_toggle.custom_minimum_size = Vector2(112, 36)
-	bgm_toggle.text = "开启"
-	_style_check(bgm_toggle)
-	bgm_toggle.toggled.connect(_on_bgm_toggled)
-	bgm_row.add_child(bgm_toggle)
+	bgm_toggle = _make_toggle(vb, "背景音乐开关", "BgmToggle", _on_bgm_toggled)
+	volume_slider = _make_slider(vb, "背景音乐音量", "BgmVolumeSlider", MAX_VOLUME_DB, _on_volume_changed)
+	volume_value_label = _make_readout(volume_slider)
+	sfx_toggle = _make_toggle(vb, "音效开关", "SfxToggle", _on_sfx_toggled)
+	sfx_slider = _make_slider(vb, "音效音量", "SfxVolumeSlider", 6.0, _on_sfx_volume_changed)
+	sfx_value_label = _make_readout(sfx_slider)
+	glow_toggle = _make_toggle(vb, "辉光特效开关", "GlowToggle", _on_glow_toggled)
+	shake_toggle = _make_toggle(vb, "镜头震动", "ShakeToggle", _on_shake_toggled)
 
-	# 背景音乐音量（-30 ~ 0 dB）
-	var vol_row := _make_row(vb)
-	vol_row.add_child(_label("背景音乐音量", 16, Color(0.95, 0.97, 1.0)))
-	volume_slider = HSlider.new()
-	volume_slider.name = "BgmVolumeSlider"
-	volume_slider.min_value = MIN_VOLUME_DB
-	volume_slider.max_value = MAX_VOLUME_DB
-	volume_slider.step = 0.5
-	volume_slider.value = DEFAULT_BGM_VOLUME_DB
-	volume_slider.custom_minimum_size = Vector2(190, 30)
-	volume_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	volume_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	volume_slider.value_changed.connect(_on_volume_changed)
-	vol_row.add_child(volume_slider)
-	volume_value_label = _label("", 13, Color(1.0, 0.86, 0.44))
-	volume_value_label.custom_minimum_size = Vector2(132, 0)
-	volume_value_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	vol_row.add_child(volume_value_label)
+	var actions := HBoxContainer.new()
+	actions.alignment = BoxContainer.ALIGNMENT_END
+	actions.add_theme_constant_override("separation", 10)
+	vb.add_child(actions)
+	_make_button(actions, "ResetButton", "恢复默认", restore_defaults)
+	_close_btn = _make_button(actions, "CloseButton", "关闭", close_panel, true)
+	_restart_btn = _make_button(actions, "RestartButton", "重新开局", _request_restart)
+	_menu_btn = _make_button(actions, "ReturnMenuButton", "返回大厅", _request_menu)
+	set_in_match_mode(in_match_mode, _lan_live)
 
-	# 辉光特效开关
-	var glow_row := _make_row(vb)
-	glow_row.add_child(_label("辉光特效开关", 16, Color(0.95, 0.97, 1.0), true))
-	glow_toggle = CheckButton.new()
-	glow_toggle.name = "GlowToggle"
-	glow_toggle.custom_minimum_size = Vector2(112, 36)
-	glow_toggle.text = "开启"
-	_style_check(glow_toggle)
-	glow_toggle.toggled.connect(_on_glow_toggled)
-	glow_row.add_child(glow_toggle)
+func set_in_match_mode(enabled: bool, is_lan_live: bool = false) -> void:
+	in_match_mode = enabled
+	_lan_live = enabled and is_lan_live
+	if _badge == null:
+		return
+	_badge.visible = enabled
+	_badge.text = "联机对战中（背景不暂停）" if _lan_live else "单机已暂停"
+	_close_btn.text = "继续战斗" if enabled else "关闭"
+	_restart_btn.visible = enabled
+	_restart_btn.disabled = _lan_live
+	_restart_btn.tooltip_text = "联机对战中无法单方面重新开局" if _lan_live else ""
+	_menu_btn.visible = enabled
 
-	var btn_row := HBoxContainer.new()
-	btn_row.alignment = BoxContainer.ALIGNMENT_END
-	btn_row.add_theme_constant_override("separation", 14)
-	vb.add_child(btn_row)
+func _play_ui(kind: String) -> void:
+	if AudioManager.has_method("play_ui"):
+		AudioManager.play_ui(kind)
 
-	var reset_btn := Button.new()
-	reset_btn.name = "ResetButton"
-	reset_btn.text = "恢复默认"
-	reset_btn.custom_minimum_size = Vector2(118, 40)
-	reset_btn.add_theme_font_size_override("font_size", 14)
-	reset_btn.add_theme_color_override("font_color", Color(0.94, 0.90, 0.80))
-	_style_button(reset_btn, Color(0.08, 0.11, 0.20, 0.92), Color(0.15, 0.18, 0.28, 0.96), Color(0.95, 0.78, 0.34, 0.52), Color(1.0, 0.84, 0.40, 0.95))
-	reset_btn.pressed.connect(func():
-		AudioManager.play("ui_click", -1.5)
-		restore_defaults()
-	)
-	btn_row.add_child(reset_btn)
+func _request_restart() -> void:
+	if in_match_mode and not _lan_live:
+		_close_with_sound("confirm")
+		restart_requested.emit()
 
-	var close_btn := Button.new()
-	close_btn.name = "CloseButton"
-	close_btn.text = "关闭"
-	close_btn.custom_minimum_size = Vector2(118, 40)
-	close_btn.add_theme_font_size_override("font_size", 14)
-	close_btn.add_theme_color_override("font_color", Color(0.10, 0.07, 0.02))
-	_style_button(close_btn, Color(0.95, 0.78, 0.32, 0.96), Color(1.0, 0.88, 0.48, 1.0), Color(1.0, 0.92, 0.62, 0.95), Color(1.0, 0.98, 0.85, 1.0))
-	close_btn.pressed.connect(func():
-		AudioManager.play("ui_click", -1.5)
+func _request_menu() -> void:
+	if in_match_mode:
 		close_panel()
-	)
-	btn_row.add_child(close_btn)
-
-	_sync_controls()
+		return_menu_requested.emit()
 
 func open_panel() -> void:
-	# 顶栏快捷静音按钮可能已直接改过 AudioManager，打开时以运行时状态为准
-	sync_bgm_from_audio(false)
-	if glow_toggle != null:
-		glow_toggle.text = "开启" if glow_enabled else "关闭"
-		glow_toggle.set_pressed_no_signal(glow_enabled)
-	_update_volume_label()
-	visible = true
+	_sync_controls()
+	if not visible:
+		visible = true
+		_play_ui("confirm")
 
 func close_panel() -> void:
+	_close_with_sound("cancel")
+
+func _close_with_sound(kind: String) -> void:
 	if not visible:
 		return
+	_play_ui(kind)
 	save_settings()
 	visible = false
 	closed.emit()
@@ -167,6 +158,10 @@ func load_settings() -> void:
 		if cfg.has_section_key(CFG_SECTION, "glow_enabled"):
 			glow_enabled = bool(cfg.get_value(CFG_SECTION, "glow_enabled"))
 
+		AudioManager.set_sfx_muted(bool(cfg.get_value(CFG_SECTION, "sfx_muted", AudioManager.sfx_muted)))
+		AudioManager.set_sfx_volume_db(float(cfg.get_value(CFG_SECTION, "sfx_volume_db", AudioManager.sfx_volume_db)))
+		AudioManager.camera_shake_enabled = bool(cfg.get_value(CFG_SECTION, "camera_shake_enabled", AudioManager.camera_shake_enabled))
+
 	AudioManager.set_bgm_muted(not bgm_enabled)
 	AudioManager.set_bgm_volume_db(volume_db)
 	_sync_controls()
@@ -179,50 +174,75 @@ func save_settings() -> void:
 	cfg.set_value(CFG_SECTION, "bgm_muted", AudioManager.bgm_muted)
 	cfg.set_value(CFG_SECTION, "bgm_volume_db", clampf(AudioManager.bgm_volume_db, MIN_VOLUME_DB, MAX_VOLUME_DB))
 	cfg.set_value(CFG_SECTION, "glow_enabled", glow_enabled)
+	cfg.set_value(CFG_SECTION, "sfx_muted", AudioManager.sfx_muted)
+	cfg.set_value(CFG_SECTION, "sfx_volume_db", AudioManager.sfx_volume_db)
+	cfg.set_value(CFG_SECTION, "camera_shake_enabled", AudioManager.camera_shake_enabled)
 	cfg.save(SAVE_PATH)
 
 func restore_defaults() -> void:
 	bgm_enabled = true
 	glow_enabled = true
+	AudioManager.set_sfx_muted(false)
+	AudioManager.set_sfx_volume_db(0.0)
+	AudioManager.camera_shake_enabled = true
 	AudioManager.set_bgm_muted(false)
 	AudioManager.set_bgm_volume_db(DEFAULT_BGM_VOLUME_DB)
 	_sync_controls()
 	save_settings()
+	_play_ui("confirm")
 	glow_changed.emit(glow_enabled)
 	bgm_mute_changed.emit(AudioManager.bgm_muted)
+	sfx_mute_changed.emit(AudioManager.sfx_muted)
 
 func sync_bgm_from_audio(persist: bool = false) -> void:
 	bgm_enabled = not AudioManager.bgm_muted
 	if bgm_toggle != null:
-		bgm_toggle.set_pressed_no_signal(bgm_enabled)
-		bgm_toggle.text = "开启" if bgm_enabled else "关闭"
-	if volume_slider != null:
-		volume_slider.set_value_no_signal(clampf(AudioManager.bgm_volume_db, MIN_VOLUME_DB, MAX_VOLUME_DB))
-	_update_volume_label()
+		_sync_toggle(bgm_toggle, bgm_enabled)
+		volume_slider.set_value_no_signal(AudioManager.bgm_volume_db)
+		_update_volume_label(volume_slider, volume_value_label)
 	if persist:
 		save_settings()
 
-func _sync_controls() -> void:
-	if bgm_toggle != null:
-		bgm_toggle.set_pressed_no_signal(bgm_enabled)
-		bgm_toggle.text = "开启" if bgm_enabled else "关闭"
-	if volume_slider != null:
-		volume_slider.set_value_no_signal(clampf(AudioManager.bgm_volume_db, MIN_VOLUME_DB, MAX_VOLUME_DB))
-	if glow_toggle != null:
-		glow_toggle.set_pressed_no_signal(glow_enabled)
-		glow_toggle.text = "开启" if glow_enabled else "关闭"
-	_update_volume_label()
+func _sync_toggle(toggle: CheckButton, enabled: bool) -> void:
+	toggle.set_pressed_no_signal(enabled)
+	toggle.text = "开启" if enabled else "关闭"
 
-func _update_volume_label() -> void:
-	if volume_value_label == null or volume_slider == null:
+func _sync_controls() -> void:
+	sync_bgm_from_audio()
+	if sfx_toggle == null:
 		return
-	var db := float(volume_slider.value)
-	var pct := roundi((db - MIN_VOLUME_DB) / (MAX_VOLUME_DB - MIN_VOLUME_DB) * 100.0)
-	volume_value_label.text = "%d%% · %.1f dB" % [pct, db]
+	_sync_toggle(sfx_toggle, not AudioManager.sfx_muted)
+	_sync_toggle(glow_toggle, glow_enabled)
+	_sync_toggle(shake_toggle, AudioManager.camera_shake_enabled)
+	sfx_slider.set_value_no_signal(AudioManager.sfx_volume_db)
+	_update_volume_label(sfx_slider, sfx_value_label)
+
+func _update_volume_label(slider: HSlider, readout: Label) -> void:
+	var pct := roundi(slider.ratio * 100.0)
+	readout.text = "%d%% · %.1f dB" % [pct, slider.value]
+
+func _on_sfx_toggled(enabled: bool) -> void:
+	AudioManager.set_sfx_muted(not enabled)
+	_sync_toggle(sfx_toggle, enabled)
+	_play_ui("confirm")
+	save_settings()
+	sfx_mute_changed.emit(not enabled)
+
+func _on_sfx_volume_changed(value: float) -> void:
+	AudioManager.set_sfx_volume_db(value)
+	_update_volume_label(sfx_slider, sfx_value_label)
+	save_settings()
+
+func _on_shake_toggled(enabled: bool) -> void:
+	AudioManager.camera_shake_enabled = enabled
+	_sync_toggle(shake_toggle, enabled)
+	_play_ui("confirm")
+	save_settings()
 
 func _on_bgm_toggled(button_pressed: bool) -> void:
 	bgm_enabled = button_pressed
 	AudioManager.set_bgm_muted(not button_pressed)
+	_play_ui("confirm")
 	bgm_toggle.text = "开启" if button_pressed else "关闭"
 	save_settings()
 	bgm_mute_changed.emit(not button_pressed)
@@ -230,11 +250,12 @@ func _on_bgm_toggled(button_pressed: bool) -> void:
 func _on_volume_changed(value: float) -> void:
 	var db := clampf(value, MIN_VOLUME_DB, MAX_VOLUME_DB)
 	AudioManager.set_bgm_volume_db(db)
-	_update_volume_label()
+	_update_volume_label(volume_slider, volume_value_label)
 	save_settings()
 
 func _on_glow_toggled(button_pressed: bool) -> void:
 	glow_enabled = button_pressed
+	_play_ui("confirm")
 	glow_toggle.text = "开启" if button_pressed else "关闭"
 	save_settings()
 	glow_changed.emit(glow_enabled)
@@ -245,10 +266,65 @@ func _input(event: InputEvent) -> void:
 	var ke := event as InputEventKey
 	if ke.pressed and not ke.echo and (ke.keycode == KEY_ESCAPE or ke.physical_keycode == KEY_ESCAPE):
 		get_viewport().set_input_as_handled()
-		AudioManager.play("ui_click", -2.0)
 		close_panel()
 
 # ====================== 样式辅助 ======================
+func _make_toggle(parent: Control, caption: String, id: String, callback: Callable) -> CheckButton:
+	var row := _make_row(parent)
+	row.add_child(_label(caption, 16, Color(0.95, 0.97, 1.0), true))
+	var toggle := CheckButton.new()
+	toggle.name = id
+	toggle.custom_minimum_size = Vector2(112, 36)
+	_style_check(toggle)
+	toggle.toggled.connect(callback)
+	row.add_child(toggle)
+	return toggle
+
+func _make_slider(parent: Control, caption: String, id: String, maximum: float, callback: Callable) -> HSlider:
+	var row := _make_row(parent)
+	var title := _label(caption, 16, Color(0.95, 0.97, 1.0))
+	title.custom_minimum_size.x = 100
+	row.add_child(title)
+	var slider := HSlider.new()
+	slider.name = id
+	slider.min_value = MIN_VOLUME_DB
+	slider.max_value = maximum
+	slider.step = 0.5
+	slider.custom_minimum_size = Vector2(190, 30)
+	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	slider.value_changed.connect(callback)
+	row.add_child(slider)
+	return slider
+
+func _make_readout(slider: HSlider) -> Label:
+	var readout := _label("", 13, Color(1.0, 0.86, 0.44))
+	readout.custom_minimum_size.x = 132
+	readout.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	slider.get_parent().add_child(readout)
+	return readout
+
+func _make_button(parent: Control, id: String, caption: String, callback: Callable, primary: bool = false) -> Button:
+	var btn := Button.new()
+	btn.name = id
+	btn.text = caption
+	btn.custom_minimum_size = Vector2(118, 40)
+	btn.add_theme_font_size_override("font_size", 14)
+	if primary:
+		btn.add_theme_color_override("font_color", Color(0.10, 0.07, 0.02))
+		btn.add_theme_color_override("font_hover_color", Color(0.10, 0.07, 0.02))
+		_style_button(btn, Color(0.95, 0.78, 0.32), Color(1.0, 0.88, 0.48), Color(1.0, 0.92, 0.62), Color(1.0, 0.98, 0.85))
+	else:
+		btn.add_theme_color_override("font_color", Color(0.94, 0.90, 0.80))
+		_style_button(btn, Color(0.08, 0.11, 0.20), Color(0.15, 0.18, 0.28), Color(0.95, 0.78, 0.34, 0.52), Color(1.0, 0.84, 0.40))
+	btn.mouse_entered.connect(func():
+		if not btn.disabled:
+			_play_ui("hover")
+	)
+	btn.pressed.connect(callback)
+	parent.add_child(btn)
+	return btn
+
 func _make_row(parent: Control) -> HBoxContainer:
 	var card := PanelContainer.new()
 	card.add_theme_stylebox_override("panel", _box(Color(0.08, 0.11, 0.20, 0.88), Color(0.95, 0.78, 0.34, 0.24), 1, 8))

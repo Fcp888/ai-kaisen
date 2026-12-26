@@ -31,6 +31,7 @@ var _accent: Color
 var _ink: Color
 var _materials: Array[ShaderMaterial] = []
 var _floor_mat: ShaderMaterial
+var _mote_mat: ShaderMaterial
 var _curtain: MeshInstance3D
 var _canopy: Node3D
 
@@ -388,6 +389,87 @@ void fragment() {
 }
 """
 
+# Paired lanes keep 24 flecks on each side even at maximum pressure.
+const MOTES := """
+uniform int u_mode_a;
+uniform int u_mode_b;
+uniform float u_radius;
+varying flat int motif;
+varying vec3 tint;
+varying float visibility_gain;
+
+void vertex() {
+	float id = float(INSTANCE_ID);
+	float lane = mod(id, 2.0) * 2.0 - 1.0;
+	float phase = fract(id * 0.618034 + 0.13);
+	float life = fract(phase + u_time * (0.052 + 0.035 * fract(id * 0.413)));
+	float sway = sin(u_time * 0.86 + id * 4.1);
+	float split = u_clash > 0.5 ? u_split_x : 0.0;
+	// Leave clearance for ripple(), the lateral drift and the billboard.
+	float span = u_radius - 0.5;
+	float t = (floor(id * 0.5) + 0.5) / 24.0;
+	float x = mix(split + lane * 0.65, lane * span, t) + 0.14 * sway;
+	float z = sqrt(max(0.0, span * span - x * x)) * (fract(id * 0.37744 + 0.31) * 1.94 - 0.97);
+	bool b = side_b(vec2(x, z));
+	motif = b ? u_mode_b : u_mode_a;
+	tint = b ? u_primary_b.rgb : u_primary_a.rgb;
+	vec3 accent = b ? u_secondary_b.rgb : u_secondary_a.rgb;
+	if (motif == 0) {
+		tint = phase < 0.35 ? accent : mix(tint, vec3(0.0, 0.82, 0.96), 0.65);
+	} else if (motif == 2) {
+		tint = mix(tint, vec3(0.03, 0.90, 0.44), phase);
+	} else if (motif == 3) {
+		tint = mix(tint, accent, 0.19);
+	}
+	float pulse = 0.78 + 0.22 * sin(id + u_time * (motif == 3 ? 5.0 : 2.0));
+	visibility_gain = pulse * smoothstep(0.0, 0.12, life) * (1.0 - smoothstep(0.8, 1.0, life))
+		* smoothstep(0.56, 1.0, u_expand);
+	vec3 pos = vec3(x, 0.28 + life * 9.0, z);
+	pos += (INV_VIEW_MATRIX[0].xyz * VERTEX.x + INV_VIEW_MATRIX[1].xyz * VERTEX.y) * (0.8 + phase * 0.4);
+	VERTEX = pos;
+}
+
+void fragment() {
+	vec2 p = abs(UV * 2.0 - 1.0);
+	float d;
+	if (motif == 0) {
+		d = length(vec2(p.x, (p.y - 0.27) * 2.2));
+	} else if (motif == 1) {
+		d = p.x * 1.65 + p.y;
+	} else if (motif == 2) {
+		d = max(p.x * 2.8, p.y);
+	} else {
+		d = sqrt(p.x) + sqrt(p.y);
+	}
+	float aa = max(fwidth(d) * 0.5, 0.04);
+	float core = 1.0 - smoothstep(0.62 - aa, 0.62 + aa, d);
+	float glow = 1.0 - smoothstep(0.0, 1.0, length(p));
+	ALBEDO = min(tint + vec3(0.10 * core), vec3(0.96));
+	ALPHA = visibility_gain * (0.68 * core + 0.26 * glow);
+}
+"""
+
+func _build_motes() -> void:
+	var quad := QuadMesh.new()
+	quad.size = Vector2(0.22, 0.36)
+	var batch := MultiMesh.new()
+	batch.transform_format = MultiMesh.TRANSFORM_3D
+	batch.mesh = quad
+	batch.instance_count = 48
+	for i in range(batch.instance_count):
+		batch.set_instance_transform(i, Transform3D.IDENTITY)
+	# Positions are generated in the vertex shader, outside the source quad.
+	batch.custom_aabb = AABB(Vector3(-NODE_RADIUS, 0.0, -NODE_RADIUS), Vector3(NODE_RADIUS * 2.0, 10.0, NODE_RADIUS * 2.0))
+	_mote_mat = _material(_shader(MOTES, true))
+	_mote_mat.set_shader_parameter("u_radius", NODE_RADIUS)
+	var motes := MultiMeshInstance3D.new()
+	motes.name = "RisingMotes"
+	motes.multimesh = batch
+	motes.material_override = _mote_mat
+	motes.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_canopy.add_child(motes)
+
+
 func _ready() -> void:
 	_floor_mat = _material(_shader(VERTEX_WORLD + DIAL + GROUND))
 	_floor_mat.render_priority = -10
@@ -400,6 +482,7 @@ func _ready() -> void:
 	_halo(halo_shader, 16.0, 18.0, 6, -0.135)
 	_build_cage()
 	_build_curtain()
+	_build_motes()
 	visible = false
 	set_process(false)
 
@@ -544,8 +627,9 @@ func _begin(duration: float) -> void:
 		mat.set_shader_parameter("u_primary_b", b["primary"])
 		mat.set_shader_parameter("u_secondary_b", b["secondary"])
 		mat.set_shader_parameter("u_clash", 1.0 if clash_active else 0.0)
-	_floor_mat.set_shader_parameter("u_mode_a", a["mode"])
-	_floor_mat.set_shader_parameter("u_mode_b", b["mode"])
+	for mat in [_floor_mat, _mote_mat]:
+		mat.set_shader_parameter("u_mode_a", a["mode"])
+		mat.set_shader_parameter("u_mode_b", b["mode"])
 	_floor_mat.set_shader_parameter("u_ink_a", a["ink"])
 	_floor_mat.set_shader_parameter("u_ink_b", b["ink"])
 	_floor_mat.set_shader_parameter("u_origin", Vector2(center_pos.x, center_pos.z).limit_length(GameState.ARENA_RADIUS))

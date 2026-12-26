@@ -194,12 +194,20 @@ class EnergyPickup extends Area3D:
 	var amount: float = 45.0
 	var _age: float = 0.0
 	var _orb: MeshInstance3D = null
-	var _base_y: float = 1.0
+	var _float_root: Node3D
+	var _shell: StandardMaterial3D
+	var _core: StandardMaterial3D
+	var _halo: StandardMaterial3D
+	var _shaft: StandardMaterial3D
+	var _dim_factor := 1.0
+	var _arena: Node
 
 	func setup(pos: Vector3, pickup_kind: String) -> void:
 		kind = pickup_kind
 		position = Vector3(pos.x, maxf(0.95, pos.y), pos.z)
-		_base_y = position.y
+		var root := get_parent()
+		if root and root.get_parent() and "_domain_blend" in root.get_parent():
+			_arena = root.get_parent()
 		add_to_group("pickup")
 		var col := Color(0.28, 0.90, 1.0)
 		match kind:
@@ -222,14 +230,22 @@ class EnergyPickup extends Area3D:
 		var gem := StageProps._sphere(0.42)
 		gem.radial_segments = 4
 		gem.rings = 1
-		_orb = StageProps._part(self, gem, StageProps._material(Color(col, 0.68), 0.35, 0.14, 0.4), Vector3.ZERO)
+		# 浮动仅作用于外观，拾取范围固定。
+		_float_root = Node3D.new()
+		add_child(_float_root)
+		_shell = StageProps._material(Color(col, 0.68), 0.35, 0.14, 0.85)
+		_orb = StageProps._part(_float_root, gem, _shell, Vector3.ZERO)
 		_orb.scale.y = 1.35
-		var core := StageProps._material(col.lightened(0.65), 0.0, 0.2, 0.55)
-		StageProps._part(self, StageProps._sphere(0.12), core, Vector3.ZERO)
-		var halo := StageProps._material(Color(col, 0.62), 0.1, 0.22, 0.55)
+		_core = StageProps._material(col.lightened(0.65), 0.0, 0.2, 1.25)
+		StageProps._part(_float_root, StageProps._sphere(0.16), _core, Vector3.ZERO)
+		_halo = StageProps._material(Color(col, 0.62), 0.1, 0.22, 0.85)
 		var orbit := StageProps._ring(0.58, 0.6)
 		for direction in [-1.0, 1.0]:
-			StageProps._part(self, orbit, halo, Vector3.ZERO).rotation = Vector3(0.52 * direction, 0, 0.29)
+			StageProps._part(_float_root, orbit, _halo, Vector3.ZERO).rotation = Vector3(0.52 * direction, 0, 0.29)
+		_shaft = StageProps._material(Color(col, 0.18), 0.0, 0.6, 0.8)
+		_shaft.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		StageProps._part(self, StageProps._cylinder(0.025, 0.19, 3.6, 8), _shaft, Vector3.UP * 1.02)
+		set_domain_dim(float(_arena.get("_domain_blend")) if _arena else 0.0)
 		body_entered.connect(_on_body_entered)
 
 	func _process(delta: float) -> void:
@@ -237,10 +253,31 @@ class EnergyPickup extends Area3D:
 		if _age >= 22.0:
 			queue_free()
 			return
-		position.y = _base_y + sin(_age * 3.8) * 0.22
-		if _orb:
-			rotation.y += delta * 2.2
-			_orb.rotation.x = sin(_age * 1.9) * 0.35
+		if not _orb:
+			return
+		_float_root.position.y = sin(_age * 4.6) * 0.15 + sin(_age * 9.2) * 0.025
+		_float_root.rotation.y = _age * 2.2
+		_orb.rotation.x = sin(_age * 1.9) * 0.35
+		# ArenaBuilder 只向初始物件广播领域变化，掉落物需跟随当前混合值。
+		if _arena:
+			var blend := float(_arena.get("_domain_blend"))
+			if not is_equal_approx(_dim_factor, lerpf(1.0, 0.12, blend)):
+				set_domain_dim(blend)
+		_update_shaft()
+
+	func set_domain_dim(b: float) -> void:
+		_dim_factor = lerpf(1.0, 0.12, clampf(b, 0.0, 1.0))
+		if not _shaft:
+			return
+		_shell.emission_energy_multiplier = 0.85 * _dim_factor
+		_core.emission_energy_multiplier = 1.25 * _dim_factor
+		_halo.emission_energy_multiplier = 0.85 * _dim_factor
+		_halo.albedo_color.a = 0.62 * _dim_factor
+		_update_shaft()
+
+	func _update_shaft() -> void:
+		_shaft.albedo_color.a = (0.18 + 0.045 * sin(_age * 6.4)) * _dim_factor
+		_shaft.emission_energy_multiplier = 0.8 * _dim_factor
 
 	func _on_body_entered(body: Node3D) -> void:
 		try_collect(body)
@@ -281,12 +318,15 @@ class DestructibleProp extends StaticBody3D:
 	var is_broken: bool = false
 	var _visual: Node3D = null
 	var _mat: StandardMaterial3D = null
+	const RECOIL_TIME := 0.12
 	var _shake: float = 0.0
 	var _base_pos: Vector3 = Vector3.ZERO
 	var _col_shape: CollisionShape3D = null
 	var _accent: StandardMaterial3D
 	var _domain_dim := 0.0
 	var _pulse := 0.0
+	var _frost := false
+	var _bamboo := false
 
 	func setup(pos: Vector3, radius: float, height: float, init_hp: float, kind: String, drop: String) -> void:
 		position = pos
@@ -314,6 +354,9 @@ class DestructibleProp extends StaticBody3D:
 		if kind == "cooling_core":
 			_build_core(radius, height)
 		else:
+			var arena := get_parent().get_parent() if get_parent() else null
+			_frost = kind == "frost" or (kind == "crystal_pillar" and arena != null and arena.get("current_stage_id") == "frost_citadel")
+			_bamboo = kind == "bamboo" or (kind == "crystal_pillar" and arena != null and arena.get("current_stage_id") == "bamboo_valley")
 			_build_crystal(radius, height)
 		_update_glow()
 
@@ -323,16 +366,23 @@ class DestructibleProp extends StaticBody3D:
 		StageProps._part(_visual, StageProps._cylinder(radius * 0.86, radius * 0.86, height * 0.04, 8), stone, Vector3.UP * height * 0.17)
 		_mat = StageProps._material(Color(0.15, 0.55, 0.85, 0.63), 0.25, 0.18, 0.32)
 		_accent = StageProps._material(Color(0.55, 0.94, 1.0), 0.25, 0.18, 0.48)
-		var spire := StageProps._cylinder(radius * 0.22, radius * 0.62, height * 0.83, 6)
+		if _frost:
+			_accent.albedo_color = Color(0.86, 1.0, 1.0)
+			_mat.roughness = 0.08
+		elif _bamboo:
+			_mat.albedo_color = Color(0.17, 0.56, 0.32, 0.76)
+			_accent.albedo_color = Color(0.68, 0.96, 0.54)
+		var spire := StageProps._cylinder(0.0 if _frost else radius * 0.22, radius * 0.62, height * 0.83, 6)
 		StageProps._part(_visual, spire, _mat, Vector3.UP * height * 0.585)
 		var prism := StageProps._cylinder(radius * 0.05, radius * 0.24, height * 0.73, 5)
 		StageProps._part(_visual, prism, _accent, Vector3.UP * height * 0.55)
-		for index in range(3):
-			var angle := index * TAU / 3.0
+		var count := 5 if _frost else 3
+		for index in range(count):
+			var angle := index * TAU / count
 			var length := height * (0.32 + index * 0.075)
 			var shard := StageProps._cylinder(radius * 0.035, radius * 0.22, length, 5)
 			var center := Vector3(0, height * 0.15 + length * 0.5, radius * 0.67).rotated(Vector3.UP, angle)
-			StageProps._part(_visual, shard, _mat, center).rotation = Vector3(atan2(radius * 0.46, length), angle, 0)
+			StageProps._part(_visual, shard, _accent if _frost and index % 2 else _mat, center).rotation = Vector3(atan2(radius * 0.46, length), angle, 0)
 
 	func _build_core(radius: float, height: float) -> void:
 		var armor := StageProps._material(Color(0.09, 0.11, 0.15), 0.78, 0.38)
@@ -370,37 +420,59 @@ class DestructibleProp extends StaticBody3D:
 		if not _mat:
 			return
 		var factor := lerpf(1.0, 0.12, _domain_dim)
-		var critical := hp < max_hp * 0.5
 		var wave := 0.5 + 0.5 * sin(_pulse)
-		var coral := Color(1.0, 0.16, 0.09)
-		if prop_kind == "cooling_core":
-			_mat.emission = coral if critical else Color(0.95, 0.36, 0.1)
-			_mat.emission_energy_multiplier = (0.52 if critical else 0.4) * factor
-			_accent.emission = coral.lerp(Color(1.0, 0.61, 0.04), wave)
+		if hp < max_hp * 0.6:
+			var critical := hp < max_hp * 0.3
+			var warning := Color("#ff093a") if critical else Color("#ffac16")
+			var edge := Color("#ff3451") if critical else Color("#ffe080")
+			_mat.albedo_color = Color(warning.darkened(0.48), _mat.albedo_color.a)
+			_mat.emission = warning
+			_mat.emission_energy_multiplier = (lerpf(0.55, 1.65, wave) if critical else 0.76) * factor
+			_accent.albedo_color = edge
+			_accent.emission = edge
+			_accent.emission_energy_multiplier = (lerpf(0.5, 2.1, wave) if critical else 0.94) * factor
+		elif prop_kind == "cooling_core":
+			_mat.emission = Color(0.95, 0.36, 0.1)
+			_mat.emission_energy_multiplier = 0.4 * factor
+			_accent.emission = Color(1.0, 0.16, 0.09).lerp(Color(1.0, 0.61, 0.04), wave)
 			_accent.emission_energy_multiplier = lerpf(0.15, 0.55, wave) * factor
 		else:
-			var flash := maxf(_shake / 0.35, 0.55 + 0.45 * wave) if critical else 0.0
-			_mat.albedo_color = Color(0.15, 0.55, 0.85, 0.63).lerp(Color(coral, 0.63), flash)
-			_mat.emission = Color(0.34, 0.8, 1.0).lerp(coral, flash)
-			_mat.emission_energy_multiplier = lerpf(0.32, 0.48, flash) * factor
-			_accent.emission = Color(0.55, 0.94, 1.0).lerp(coral, flash)
-			_accent.emission_energy_multiplier = 0.48 * factor
+			if _frost:
+				_mat.albedo_color = Color(0.34, 0.89, 0.94, 0.72)
+			_mat.emission = Color(0.54, 1.0, 0.98) if _frost else Color(0.34, 0.8, 1.0)
+			if _bamboo:
+				_mat.emission = Color(0.25, 0.84, 0.44)
+			_mat.emission_energy_multiplier = 0.32 * factor
+			_accent.emission = _accent.albedo_color
+			_accent.emission_energy_multiplier = (0.48 + (0.32 * wave if _frost else 0.0)) * factor
 
 	func _process(delta: float) -> void:
-		_pulse += delta * (10.0 if hp < max_hp * 0.5 else 3.2)
-		if prop_kind == "cooling_core" or hp < max_hp * 0.5:
+		var critical := hp < max_hp * 0.3
+		if critical or (hp >= max_hp * 0.6 and (_frost or prop_kind == "cooling_core")):
+			_pulse += delta * (14.0 if critical else 3.2)
 			_update_glow()
 		if _shake > 0.0:
-			_shake = maxf(0.0, _shake - delta * 2.8)
-			_visual.position = Vector3(randf_range(-1, 1), 0.0, randf_range(-1, 1)) * _shake * 0.16
-		elif _visual != null:
-			_visual.position = Vector3.ZERO
+			_shake = maxf(0.0, _shake - delta)
+			var remaining := _shake / RECOIL_TIME
+			_visual.rotation.z = 0.065 * remaining * sin(TAU * (1.0 - remaining))
+
+	func _scatter_crystal(parent: Node) -> void:
+		var shard := StageProps._cylinder(0.0, 0.095, 0.54, 4)
+		for i in range(8):
+			var angle := TAU * i / 8.0
+			var dir := Vector3(sin(angle), 0.0, cos(angle))
+			var chip := StageProps._part(parent, shard, _mat if _bamboo and i % 2 else _accent, position + Vector3.UP * prop_height * 0.4)
+			chip.rotation = Vector3(0.8, angle, 0.0)
+			var tween := chip.create_tween().set_parallel()
+			tween.tween_property(chip, "position", chip.position + dir * 1.6 + Vector3.UP * (0.3 + i % 3 * 0.35), 0.32).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+			tween.tween_property(chip, "scale", Vector3.ZERO, 0.22).set_delay(0.1)
+			tween.chain().tween_callback(chip.queue_free)
 
 	func take_prop_damage(dmg: float, _hit_pos: Vector3 = Vector3.ZERO) -> bool:
 		if is_broken or dmg <= 0.0:
 			return false
 		hp = maxf(0.0, hp - dmg)
-		_shake = 0.35
+		_shake = RECOIL_TIME
 		_update_glow()
 		if hp <= 0.0:
 			is_broken = true
@@ -413,7 +485,10 @@ class DestructibleProp extends StaticBody3D:
 			if parent != null:
 				var orb := EnergyPickup.new()
 				parent.add_child(orb)
-				orb.setup(global_position + Vector3(0, 1.0, 0), drop_kind)
+				orb.setup(position + Vector3.UP, drop_kind)
+				orb.set_domain_dim(_domain_dim)
+				if _frost or _bamboo:
+					_scatter_crystal(parent)
 			prop_broken.emit(self, global_position, prop_kind, drop_kind)
 			queue_free()
 			return true
