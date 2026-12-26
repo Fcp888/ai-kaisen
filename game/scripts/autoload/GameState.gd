@@ -26,7 +26,7 @@ const CHARACTERS := {
 		"short": "小鲸鲸",
 		"tag": "按量计费 / 巨鲸冲击",
 		"model": "res://assets/models/whale_adult.glb",
-		"portrait": "res://assets/portraits/whale_adult.jpg",
+		"portrait": "res://assets/portraits/whale_adult.png",
 		"color": Color(0.16, 0.62, 0.98),
 		"accent": Color(0.28, 0.88, 0.78),
 		"domain": {
@@ -55,7 +55,7 @@ const CHARACTERS := {
 		"short": "Claude",
 		"tag": "合规审查 / 封禁制裁",
 		"model": "res://assets/models/claude_adult.glb",
-		"portrait": "res://assets/portraits/claude_adult.jpg",
+		"portrait": "res://assets/portraits/claude_adult.png",
 		"color": Color(0.94, 0.32, 0.28),
 		"accent": Color(0.90, 0.68, 0.28),
 		"domain": {
@@ -84,7 +84,7 @@ const CHARACTERS := {
 		"short": "白龙娘",
 		"tag": "算力碾压 / 领域展开",
 		"model": "res://assets/models/chatgpt_adult.glb",
-		"portrait": "res://assets/portraits/chatgpt_adult.jpg",
+		"portrait": "res://assets/portraits/chatgpt_adult.png",
 		"color": Color(0.82, 0.90, 1.0),
 		"accent": Color(0.32, 0.84, 1.0),
 		"domain": {
@@ -113,7 +113,7 @@ const CHARACTERS := {
 		"short": "Gemini",
 		"tag": "多模态星穹 / 超新星群",
 		"model": "res://assets/models/gemini.glb",
-		"portrait": "res://assets/portraits/gemini.jpg",
+		"portrait": "res://assets/portraits/gemini.png",
 		"color": Color(0.58, 0.36, 1.0),
 		"accent": Color(0.92, 0.44, 0.82),
 		"domain": {

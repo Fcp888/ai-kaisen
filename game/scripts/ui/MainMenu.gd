@@ -1,20 +1,102 @@
 extends Node3D
 class_name MainMenu
-## 3D 实时角色展示大厅 + 单人/训练场/局域网自动发现房间/直连 IP 四模式启动界面！
+## v0.5 精品 3D 大厅：极简导航主页 / 独立选人与技能难度页 / 独立局域网联机页 / 右侧轮播展示台
 
+enum Page { HOME, ROSTER, LAN }
+
+var current_page: Page = Page.HOME
+var roster_mode: GameState.GameMode = GameState.GameMode.VS_AI
+
+# ---- 3D 展示台 ----
+var camera: Camera3D = null
 var turntable: Node3D = null
 var preview_node: Node3D = null
-var rooms_list_box: VBoxContainer = null
-var status_label: Label = null
-var ip_input: LineEdit = null
-var room_input: LineEdit = null
-var enemy_opt: OptionButton = null
-var diff_opt: OptionButton = null
-var start_lan_btn: Button = null
-var char_buttons: Dictionary = {}
-var desc_label: Label = null
+var preview_ap: AnimationPlayer = null
 var menu_sky_mat: ShaderMaterial = null
+var ped_mat: StandardMaterial3D = null
+var rune_mat: StandardMaterial3D = null
+var dust_mat: StandardMaterial3D = null
 var menu_time: float = 0.0
+
+var cam_target_pos: Vector3 = Vector3(-0.22, 1.32, 3.22)
+var cam_target_look: Vector3 = Vector3(0.45, 0.96, 0.0)
+var cam_cur_pos: Vector3 = Vector3(-0.22, 1.32, 3.22)
+var cam_cur_look: Vector3 = Vector3(0.45, 0.96, 0.0)
+
+var is_dragging_stage: bool = false
+var drag_last_x: float = 0.0
+var drag_vel: float = 0.0
+var drag_idle_cooldown: float = 0.0
+
+# 轮播待机动作状态机
+const SHOWCASE_NAMES := {
+	"Idle": "待机呼吸",
+	"Victory": "登场致意",
+	"Melee_1": "体术起手",
+	"Melee_2": "连段展示",
+	"Melee_3": "重击变招",
+	"Melee_4": "终结招式",
+	"Skill_Q": "技能1 演示",
+	"Skill_E": "技能2 演示",
+	"Skill_R": "技能3 演示",
+	"Domain_Pose": "领域结印",
+}
+const SHOWCASE_REEL: Array[String] = ["Skill_R", "Melee_2", "Skill_Q", "Domain_Pose", "Victory", "Melee_3"]
+var showcase_idx: int = 0
+var showcase_idle_left: float = 3.8
+var showcase_clip_left: float = 0.0
+var showcase_active_clip: String = "Idle"
+
+# ---- UI 页面容器 ----
+var top_bar: Control = null
+var back_btn: Button = null
+var page_badge_label: Label = null
+var page_badge_panel: PanelContainer = null
+
+var page_home: Control = null
+var page_roster: Control = null
+var page_lan: Control = null
+var active_panel_tween: Tween = null
+
+# HOME 元素
+var home_cur_portrait: TextureRect = null
+var home_cur_label: Label = null
+
+# ROSTER 元素
+var roster_mode_cta: Button = null
+var roster_char_cards: Dictionary = {}
+var roster_enemy_cards: Dictionary = {}
+var roster_diff_btns: Dictionary = {}
+var roster_diff_row: Control = null
+var roster_hero_name: Label = null
+var roster_hero_tag: Label = null
+var roster_hp_bar: ProgressBar = null
+var roster_spd_bar: ProgressBar = null
+var roster_hp_val: Label = null
+var roster_spd_val: Label = null
+var roster_skill_tabs: Dictionary = {}
+var roster_skill_slot: String = "F"
+var roster_skill_title: Label = null
+var roster_skill_meta: Label = null
+var roster_skill_desc: Label = null
+
+# LAN 元素
+var lan_char_cards: Dictionary = {}
+var lan_ip_label: Label = null
+var lan_room_input: LineEdit = null
+var lan_ip_input: LineEdit = null
+var lan_rooms_box: VBoxContainer = null
+var lan_empty_label: Label = null
+var lan_matchup_label: Label = null
+var lan_status_label: Label = null
+var lan_start_btn: Button = null
+
+# 舞台铭牌
+var stage_name_label: Label = null
+var stage_tag_label: Label = null
+var stage_anim_label: Label = null
+var stage_accent_bar: ColorRect = null
+
 var keybind_panel: KeybindPanel = null
 
 func _ready() -> void:
@@ -22,15 +104,66 @@ func _ready() -> void:
 	_build_ui()
 	keybind_panel = KeybindPanel.new()
 	add_child(keybind_panel)
-	KeybindManager.bindings_changed.connect(_update_skill_desc)
-	_refresh_preview(GameState.local_char_id)
+	KeybindManager.bindings_changed.connect(_refresh_roster_skills)
+	_refresh_preview(GameState.local_char_id, true)
+	_switch_page(Page.HOME, false)
+
 	NetworkManager.rooms_updated.connect(_on_rooms_updated)
 	NetworkManager.peer_connected_game.connect(_on_peer_connected)
 	NetworkManager.peer_disconnected_game.connect(_on_peer_disconnected)
 	NetworkManager.connection_failed_game.connect(_on_conn_failed)
 	NetworkManager.start_match_signal.connect(_on_start_match_rpc)
-	NetworkManager.remote_char_selected.connect(func(cid): status_label.text = "对手已选：" + GameState.get_char(cid)["name"])
+	NetworkManager.remote_char_selected.connect(_on_remote_char_selected)
 
+# 供 QA 与外部脚本切换页面：home / roster / training / lan
+func show_page(page_name: String) -> void:
+	match page_name.to_lower():
+		"roster":
+			roster_mode = GameState.GameMode.VS_AI
+			_refresh_roster_mode_ui()
+			_switch_page(Page.ROSTER, false)
+		"training":
+			roster_mode = GameState.GameMode.TRAINING
+			_refresh_roster_mode_ui()
+			_switch_page(Page.ROSTER, false)
+		"lan":
+			_switch_page(Page.LAN, false)
+		_:
+			_switch_page(Page.HOME, false)
+
+# 供 QA 与玩家按钮手动触发下一段展示动作
+func trigger_showcase_clip(clip_name: String = "") -> void:
+	if preview_ap == null:
+		return
+	var target := clip_name
+	if target == "":
+		target = SHOWCASE_REEL[showcase_idx % SHOWCASE_REEL.size()]
+		showcase_idx += 1
+	if not preview_ap.has_animation(target):
+		target = "Idle"
+	_play_showcase(target)
+
+func _play_showcase(clip_name: String) -> void:
+	if preview_ap == null or not preview_ap.has_animation(clip_name):
+		return
+	var anim := preview_ap.get_animation(clip_name)
+	if anim != null:
+		anim.loop_mode = Animation.LOOP_LINEAR if clip_name in ["Idle", "Run", "Jump_Air", "Victory"] else Animation.LOOP_NONE
+	showcase_active_clip = clip_name
+	preview_ap.play(clip_name, 0.22, 1.0)
+	if clip_name == "Idle":
+		showcase_clip_left = 0.0
+		showcase_idle_left = 4.0
+	elif clip_name == "Victory":
+		showcase_clip_left = 2.4
+	elif anim != null:
+		showcase_clip_left = maxf(0.85, anim.length + 0.12)
+	else:
+		showcase_clip_left = 1.6
+	if stage_anim_label != null:
+		stage_anim_label.text = "动作：%s" % str(SHOWCASE_NAMES.get(clip_name, clip_name))
+
+# ====================== 3D 展示台 ======================
 func _build_3d_stage() -> void:
 	var env := WorldEnvironment.new()
 	var e := Environment.new()
@@ -42,23 +175,11 @@ func _build_3d_stage() -> void:
 shader_type sky;
 uniform float u_time = 0.0;
 float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float noise2(vec2 p) {
-	vec2 i = floor(p); vec2 f = fract(p);
-	f = f * f * (3.0 - 2.0 * f);
-	return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
-			   mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
-}
-float fbm(vec2 p) {
-	float v = 0.0; float a = 0.5;
-	for (int i = 0; i < 4; i++) { v += a * noise2(p); p = p * 2.03 + 11.7; a *= 0.5; }
-	return v;
-}
 void sky() {
 	vec3 dir = EYEDIR;
 	float th = clamp(dir.y, 0.0, 1.0);
-	vec3 col = mix(vec3(0.32, 0.16, 0.36), vec3(0.035, 0.055, 0.165), smoothstep(0.0, 0.55, th));
-	col = mix(vec3(0.025, 0.032, 0.085), col, smoothstep(-0.20, 0.03, dir.y));
-	// ---- 平滑球面极光（无网格接缝、无反向 smoothstep）----
+	vec3 col = mix(vec3(0.28, 0.14, 0.34), vec3(0.032, 0.050, 0.155), smoothstep(0.0, 0.55, th));
+	col = mix(vec3(0.022, 0.028, 0.078), col, smoothstep(-0.20, 0.03, dir.y));
 	float wave1 = sin(dir.x * 2.8 + u_time * 0.18) * cos(dir.z * 2.4 - u_time * 0.12);
 	float wave2 = sin(dir.x * 5.2 - dir.z * 3.6 + u_time * 0.25) * 0.5;
 	float aur = smoothstep(-0.25, 0.85, wave1 + wave2);
@@ -77,340 +198,1190 @@ void sky() {
 	sky.sky_material = menu_sky_mat
 	e.sky = sky
 	e.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	e.ambient_light_energy = 0.72
+	e.ambient_light_energy = 0.74
 	e.tonemap_mode = Environment.TONE_MAPPER_ACES
-	e.glow_enabled = true; e.glow_intensity = 0.45; e.glow_strength = 0.75; e.glow_bloom = 0.05
+	e.glow_enabled = true; e.glow_intensity = 0.42; e.glow_strength = 0.70; e.glow_bloom = 0.04
 	env.environment = e
 	add_child(env)
 
 	var sun := DirectionalLight3D.new()
 	sun.rotation_degrees = Vector3(-30, 34, 0)
-	sun.light_color = Color(1.0, 0.90, 0.76)
-	sun.light_energy = 1.65
+	sun.light_color = Color(1.0, 0.91, 0.78)
+	sun.light_energy = 1.68
 	add_child(sun)
 
 	var rim := DirectionalLight3D.new()
 	rim.rotation_degrees = Vector3(-18, -148, 0)
-	rim.light_color = Color(0.45, 0.76, 1.0)
-	rim.light_energy = 1.25
+	rim.light_color = Color(0.45, 0.78, 1.0)
+	rim.light_energy = 1.28
 	add_child(rim)
 
-	var cam := Camera3D.new()
-	add_child(cam)
-	cam.look_at_from_position(Vector3(-0.35, 1.38, 3.45), Vector3(0.42, 0.94, 0.0), Vector3.UP)
+	camera = Camera3D.new()
+	camera.fov = 52.0
+	add_child(camera)
+	camera.look_at_from_position(cam_cur_pos, cam_cur_look, Vector3.UP)
 
 	turntable = Node3D.new()
 	turntable.position = Vector3(1.12, 0.0, 0.0)
 	add_child(turntable)
 
-	# 下层黑曜石底座
 	var base_ped := MeshInstance3D.new()
 	var base_cyl := CylinderMesh.new()
-	base_cyl.top_radius = 1.24; base_cyl.bottom_radius = 1.46; base_cyl.height = 0.16; base_cyl.radial_segments = 48
+	base_cyl.top_radius = 1.26; base_cyl.bottom_radius = 1.48; base_cyl.height = 0.16; base_cyl.radial_segments = 48
 	var bmat := StandardMaterial3D.new()
-	bmat.albedo_color = Color(0.06, 0.08, 0.14)
-	bmat.roughness = 0.28; bmat.metallic = 0.65
+	bmat.albedo_color = Color(0.05, 0.07, 0.13)
+	bmat.roughness = 0.28; bmat.metallic = 0.68
 	base_ped.mesh = base_cyl; base_ped.position.y = -0.14; base_ped.material_override = bmat
 	turntable.add_child(base_ped)
 
-	# 上层星阵台面
 	var ped := MeshInstance3D.new()
 	var cyl := CylinderMesh.new()
-	cyl.top_radius = 1.02; cyl.bottom_radius = 1.12; cyl.height = 0.10; cyl.radial_segments = 48
-	var pmat := StandardMaterial3D.new()
-	pmat.albedo_color = Color(0.09, 0.12, 0.22)
-	pmat.roughness = 0.22; pmat.metallic = 0.75
-	pmat.emission_enabled = true; pmat.emission = Color(0.18, 0.45, 0.92)
-	pmat.emission_energy_multiplier = 0.35
-	ped.mesh = cyl; ped.position.y = -0.05; ped.material_override = pmat
+	cyl.top_radius = 1.04; cyl.bottom_radius = 1.14; cyl.height = 0.10; cyl.radial_segments = 48
+	ped_mat = StandardMaterial3D.new()
+	ped_mat.albedo_color = Color(0.08, 0.11, 0.20)
+	ped_mat.roughness = 0.22; ped_mat.metallic = 0.75
+	ped_mat.emission_enabled = true; ped_mat.emission = Color(0.18, 0.45, 0.92)
+	ped_mat.emission_energy_multiplier = 0.35
+	ped.mesh = cyl; ped.position.y = -0.05; ped.material_override = ped_mat
 	turntable.add_child(ped)
 
-	# 金色镶边圆环与外发光符文环
 	var gold_ring := MeshInstance3D.new()
 	var gtm := TorusMesh.new()
-	gtm.inner_radius = 1.02; gtm.outer_radius = 1.09; gtm.rings = 64; gtm.ring_segments = 12
+	gtm.inner_radius = 1.03; gtm.outer_radius = 1.09; gtm.rings = 64; gtm.ring_segments = 12
 	var gmat := StandardMaterial3D.new()
 	gmat.albedo_color = Color(0.95, 0.78, 0.34); gmat.metallic = 0.92; gmat.roughness = 0.25
-	gmat.emission_enabled = true; gmat.emission = Color(0.92, 0.72, 0.28); gmat.emission_energy_multiplier = 0.65
+	gmat.emission_enabled = true; gmat.emission = Color(0.92, 0.72, 0.28); gmat.emission_energy_multiplier = 0.60
 	gold_ring.mesh = gtm; gold_ring.position.y = -0.01; gold_ring.material_override = gmat
 	turntable.add_child(gold_ring)
 
 	var rune_ring := MeshInstance3D.new()
 	var rtm := TorusMesh.new()
-	rtm.inner_radius = 1.32; rtm.outer_radius = 1.36; rtm.rings = 64; rtm.ring_segments = 8
-	var rmat := StandardMaterial3D.new()
-	rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	rmat.albedo_color = Color(0.42, 0.84, 1.0)
-	rune_ring.mesh = rtm; rune_ring.position.y = -0.06; rune_ring.material_override = rmat
+	rtm.inner_radius = 1.33; rtm.outer_radius = 1.37; rtm.rings = 64; rtm.ring_segments = 8
+	rune_mat = StandardMaterial3D.new()
+	rune_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	rune_mat.albedo_color = Color(0.42, 0.84, 1.0)
+	rune_ring.mesh = rtm; rune_ring.position.y = -0.06; rune_ring.material_override = rune_mat
 	turntable.add_child(rune_ring)
 
-	# 展台飘浮星尘
 	var dust := GPUParticles3D.new()
-	dust.amount = 48; dust.lifetime = 5.5; dust.preprocess = 5.5
+	dust.amount = 52; dust.lifetime = 5.5; dust.preprocess = 5.5
 	var pm := ParticleProcessMaterial.new()
 	pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_RING
-	pm.emission_ring_radius = 1.35; pm.emission_ring_inner_radius = 0.9; pm.emission_ring_height = 0.2
+	pm.emission_ring_radius = 1.35; pm.emission_ring_inner_radius = 0.88; pm.emission_ring_height = 0.2
 	pm.direction = Vector3(0, 1, 0); pm.spread = 20.0; pm.gravity = Vector3(0, 0.08, 0)
-	pm.initial_velocity_min = 0.15; pm.initial_velocity_max = 0.45
-	pm.scale_min = 0.025; pm.scale_max = 0.055
+	pm.initial_velocity_min = 0.14; pm.initial_velocity_max = 0.42
+	pm.scale_min = 0.022; pm.scale_max = 0.052
 	pm.color = Color(0.75, 0.88, 1.0)
 	dust.process_material = pm
-	var dm := SphereMesh.new(); dm.radius = 0.03; dm.height = 0.06
-	var dmat := StandardMaterial3D.new(); dmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED; dmat.albedo_color = Color(0.85, 0.92, 1.0)
-	dm.material = dmat; dust.draw_pass_1 = dm
-	dust.position = Vector3(1.12, 0.05, 0.0)
-	add_child(dust)
+	var dm := SphereMesh.new(); dm.radius = 0.028; dm.height = 0.056
+	dust_mat = StandardMaterial3D.new()
+	dust_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	dust_mat.albedo_color = Color(0.85, 0.92, 1.0)
+	dm.material = dust_mat; dust.draw_pass_1 = dm
+	dust.position = Vector3(0.0, 0.05, 0.0)
+	turntable.add_child(dust)
 
-func _refresh_preview(char_id: String) -> void:
+func _refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
 	if preview_node != null:
 		preview_node.queue_free()
 	preview_node = Node3D.new()
 	turntable.add_child(preview_node)
+	preview_ap = null
 	var info := GameState.get_char(char_id)
+	var col: Color = info.get("color", Color(0.4, 0.8, 1.0))
+	var acc: Color = info.get("accent", col)
+	if ped_mat:
+		ped_mat.emission = col
+	if rune_mat:
+		rune_mat.albedo_color = acc
+	if dust_mat:
+		dust_mat.albedo_color = acc.lightened(0.35)
+
 	var path: String = info["model"]
 	if ResourceLoader.exists(path):
 		var sc: PackedScene = load(path)
 		var inst := sc.instantiate()
 		preview_node.add_child(inst)
-		var ap := _find_ap(inst)
-		if ap and ap.has_animation("Idle"):
-			var a := ap.get_animation("Idle")
-			if a: a.loop_mode = Animation.LOOP_LINEAR
-			ap.play("Idle")
-	_update_skill_desc()
-	for k in char_buttons.keys():
-		var st: StyleBoxFlat = char_buttons[k].get_theme_stylebox("normal")
-		st.border_color = info["accent"] if k == char_id else Color(0.32, 0.38, 0.55, 0.7)
-		st.set_border_width_all(3 if k == char_id else 1)
+		preview_ap = _find_ap(inst)
+		if preview_ap != null:
+			_play_showcase("Idle" if quiet_idle else "Victory")
+	showcase_idx = 0
+	if quiet_idle:
+		showcase_idle_left = 3.6
 
-func _update_skill_desc() -> void:
-	if desc_label == null:
-		return
-	var info := GameState.get_char(GameState.local_char_id)
-	var sk: Dictionary = info["skills"]
-	desc_label.text = "%s\n• [%s] %s：%s\n• [%s] %s：%s\n• [%s] %s：%s\n• [%s] %s：%s\n• [%s] 普攻4连击 · [%s] 移动 · [%s] 二段跳 · [%s] 闪避无敌/取消" % [
-		info["name"],
-		KeybindManager.format_action_compact("skill_q", 3), sk["Q"]["name"], sk["Q"]["desc"],
-		KeybindManager.format_action_compact("skill_e", 3), sk["E"]["name"], sk["E"]["desc"],
-		KeybindManager.format_action_compact("skill_r", 3), sk["R"]["name"], sk["R"]["desc"],
-		KeybindManager.format_action_compact("skill_f", 3), sk["F"]["name"], sk["F"]["desc"],
-		KeybindManager.format_action_compact("attack", 3),
-		KeybindManager.format_action_compact("move_forward", 1) + KeybindManager.format_action_compact("move_left", 1) + KeybindManager.format_action_compact("move_back", 1) + KeybindManager.format_action_compact("move_right", 1),
-		KeybindManager.format_action_compact("jump", 1),
-		KeybindManager.format_action_compact("dodge", 2),
-	]
+	_refresh_home_badge()
+	_refresh_roster_cards()
+	_refresh_roster_info()
+	_refresh_roster_skills()
+	_refresh_lan_cards()
+	_refresh_lan_matchup()
+	if stage_name_label:
+		stage_name_label.text = str(info["name"])
+	if stage_tag_label:
+		var sig_name := str(info["skills"]["E"]["name"])
+		stage_tag_label.text = "领域：%s  ·  招牌：%s" % [str(info["domain"]["name"]), sig_name]
+	if stage_accent_bar:
+		stage_accent_bar.color = acc
 
 func _find_ap(n: Node) -> AnimationPlayer:
-	if n is AnimationPlayer: return n
+	if n is AnimationPlayer:
+		return n
 	for c in n.get_children():
 		var f := _find_ap(c)
-		if f != null: return f
+		if f != null:
+			return f
 	return null
 
 func _process(delta: float) -> void:
 	menu_time += delta
 	if menu_sky_mat:
 		menu_sky_mat.set_shader_parameter("u_time", menu_time)
-	if turntable:
-		turntable.rotation.y += delta * 0.48
 
+	# 镜头平滑切换 + 呼吸微动
+	var breathe := Vector3(sin(menu_time * 0.55) * 0.04, cos(menu_time * 0.42) * 0.025, 0.0)
+	cam_cur_pos = cam_cur_pos.lerp(cam_target_pos + breathe, minf(1.0, delta * 5.2))
+	cam_cur_look = cam_cur_look.lerp(cam_target_look, minf(1.0, delta * 6.0))
+	if camera:
+		camera.look_at_from_position(cam_cur_pos, cam_cur_look, Vector3.UP)
+
+	# 转盘拖拽惯性 + 无操作时缓慢自转
+	if turntable:
+		if is_dragging_stage:
+			drag_idle_cooldown = 1.6
+		elif absf(drag_vel) > 0.002:
+			turntable.rotation.y += drag_vel * delta
+			drag_vel = lerpf(drag_vel, 0.0, minf(1.0, delta * 6.5))
+			drag_idle_cooldown = maxf(drag_idle_cooldown, 0.9)
+		else:
+			drag_idle_cooldown = maxf(0.0, drag_idle_cooldown - delta)
+			if drag_idle_cooldown <= 0.0:
+				turntable.rotation.y += delta * 0.28
+
+	# 展示动作自动轮播（Idle 停留几秒 -> 播放一段专属技能/连段/致意动作 -> 融合回 Idle）
+	if preview_ap != null and not (keybind_panel != null and keybind_panel.visible):
+		if showcase_active_clip == "Idle":
+			showcase_idle_left -= delta
+			if showcase_idle_left <= 0.0:
+				trigger_showcase_clip()
+		else:
+			showcase_clip_left -= delta
+			if showcase_clip_left <= 0.0:
+				_play_showcase("Idle")
+
+func _input(event: InputEvent) -> void:
+	if keybind_panel != null and keybind_panel.visible:
+		return
+	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+		if current_page != Page.HOME:
+			AudioManager.play("ui_click", -2.0)
+			_switch_page(Page.HOME)
+			get_viewport().set_input_as_handled()
+			return
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index == MOUSE_BUTTON_LEFT:
+			if mb.pressed and mb.position.x >= 620.0:
+				is_dragging_stage = true
+				drag_last_x = mb.position.x
+				drag_vel = 0.0
+			elif not mb.pressed:
+				is_dragging_stage = false
+	elif event is InputEventMouseMotion and is_dragging_stage:
+		var mm := event as InputEventMouseMotion
+		var dx := mm.position.x - drag_last_x
+		drag_last_x = mm.position.x
+		var delta_yaw := dx * 0.011
+		if turntable:
+			turntable.rotation.y += delta_yaw
+		drag_vel = clampf(delta_yaw * 40.0, -4.5, 4.5)
+
+# ====================== UI 风格辅助 ======================
+func _style_box(bg: Color, border: Color, bw: int = 1, radius: int = 10, left_accent: int = 0) -> StyleBoxFlat:
+	var st := StyleBoxFlat.new()
+	st.bg_color = bg
+	st.border_color = border
+	st.set_border_width_all(bw)
+	if left_accent > 0:
+		st.border_width_left = left_accent
+	st.set_corner_radius_all(radius)
+	return st
+
+func _style_button(btn: Button, bg: Color, hover_bg: Color, border: Color, hover_border: Color, radius: int = 8, left_bar: int = 0) -> void:
+	var n := _style_box(bg, border, 1, radius, left_bar)
+	var h := _style_box(hover_bg, hover_border, 2 if left_bar == 0 else 1, radius, left_bar)
+	var p := _style_box(hover_bg.darkened(0.12), hover_border.lightened(0.15), 2, radius, left_bar)
+	var d := _style_box(Color(0.06, 0.07, 0.11, 0.45), Color(0.22, 0.26, 0.34, 0.4), 1, radius, left_bar)
+	btn.add_theme_stylebox_override("normal", n)
+	btn.add_theme_stylebox_override("hover", h)
+	btn.add_theme_stylebox_override("pressed", p)
+	btn.add_theme_stylebox_override("focus", h)
+	btn.add_theme_stylebox_override("disabled", d)
+
+func _load_portrait(cid: String) -> Texture2D:
+	var p := str(GameState.get_char(cid).get("portrait", ""))
+	if p != "" and ResourceLoader.exists(p):
+		return load(p) as Texture2D
+	return null
+
+# ====================== 构建全部 UI ======================
 func _build_ui() -> void:
 	var canvas := CanvasLayer.new()
 	add_child(canvas)
 	var root := Control.new()
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
+	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	canvas.add_child(root)
 
-	# 左侧半透明控制面板
-	var panel := PanelContainer.new()
-	panel.set_anchors_preset(Control.PRESET_LEFT_WIDE)
-	panel.offset_left = 36; panel.offset_top = 30; panel.offset_bottom = -30; panel.offset_right = 630
-	var pst := StyleBoxFlat.new()
-	pst.bg_color = Color(0.06, 0.08, 0.16, 0.90)
-	pst.border_color = Color(0.32, 0.65, 1.0, 0.55)
-	pst.set_border_width_all(2); pst.set_corner_radius_all(16)
-	panel.add_theme_stylebox_override("panel", pst)
-	root.add_child(panel)
+	_build_top_bar(root)
+	_build_stage_plaque(root)
+	_build_page_home(root)
+	_build_page_roster(root)
+	_build_page_lan(root)
+
+func _build_top_bar(root: Control) -> void:
+	top_bar = HBoxContainer.new()
+	top_bar.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	top_bar.offset_left = 44; top_bar.offset_top = 24; top_bar.offset_right = 640; top_bar.offset_bottom = 66
+	top_bar.add_theme_constant_override("separation", 12)
+	root.add_child(top_bar)
+
+	back_btn = Button.new()
+	back_btn.text = "← 返回主页"
+	back_btn.custom_minimum_size = Vector2(118, 38)
+	back_btn.add_theme_font_size_override("font_size", 14)
+	back_btn.add_theme_color_override("font_color", Color(0.94, 0.90, 0.80))
+	_style_button(back_btn, Color(0.05, 0.07, 0.14, 0.82), Color(0.14, 0.12, 0.08, 0.92), Color(0.88, 0.72, 0.34, 0.55), Color(1.0, 0.84, 0.38, 0.95), 6)
+	back_btn.pressed.connect(func():
+		AudioManager.play("ui_click", -1.5)
+		_switch_page(Page.HOME)
+	)
+	top_bar.add_child(back_btn)
+
+	page_badge_panel = PanelContainer.new()
+	page_badge_panel.add_theme_stylebox_override("panel", _style_box(Color(0.05, 0.07, 0.14, 0.76), Color(0.92, 0.76, 0.34, 0.65), 1, 6, 3))
+	var mg := MarginContainer.new()
+	mg.add_theme_constant_override("margin_left", 14); mg.add_theme_constant_override("margin_right", 14)
+	mg.add_theme_constant_override("margin_top", 6); mg.add_theme_constant_override("margin_bottom", 6)
+	page_badge_panel.add_child(mg)
+	page_badge_label = Label.new()
+	page_badge_label.add_theme_font_size_override("font_size", 14)
+	page_badge_label.add_theme_color_override("font_color", Color(1.0, 0.88, 0.50))
+	mg.add_child(page_badge_label)
+	top_bar.add_child(page_badge_panel)
+
+func _build_stage_plaque(root: Control) -> void:
+	var plaque := PanelContainer.new()
+	plaque.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
+	plaque.offset_left = -430; plaque.offset_right = -36; plaque.offset_top = -124; plaque.offset_bottom = -28
+	plaque.add_theme_stylebox_override("panel", _style_box(Color(0.04, 0.05, 0.12, 0.72), Color(0.92, 0.76, 0.34, 0.45), 1, 10))
+	root.add_child(plaque)
+
+	var hb := HBoxContainer.new()
+	hb.add_theme_constant_override("separation", 0)
+	plaque.add_child(hb)
+
+	stage_accent_bar = ColorRect.new()
+	stage_accent_bar.custom_minimum_size = Vector2(5, 0)
+	stage_accent_bar.color = Color(0.28, 0.88, 0.78)
+	hb.add_child(stage_accent_bar)
 
 	var mg := MarginContainer.new()
-	mg.add_theme_constant_override("margin_left", 24)
-	mg.add_theme_constant_override("margin_right", 24)
-	mg.add_theme_constant_override("margin_top", 20)
-	mg.add_theme_constant_override("margin_bottom", 20)
-	panel.add_child(mg)
+	mg.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	mg.add_theme_constant_override("margin_left", 16); mg.add_theme_constant_override("margin_right", 14)
+	mg.add_theme_constant_override("margin_top", 10); mg.add_theme_constant_override("margin_bottom", 10)
+	hb.add_child(mg)
+
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 4)
+	mg.add_child(vb)
+
+	var top_r := HBoxContainer.new()
+	stage_name_label = Label.new()
+	stage_name_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	stage_name_label.add_theme_font_size_override("font_size", 21)
+	stage_name_label.add_theme_color_override("font_color", Color(0.97, 0.98, 1.0))
+	top_r.add_child(stage_name_label)
+	var pose_btn := Button.new()
+	pose_btn.text = "切换动作"
+	pose_btn.custom_minimum_size = Vector2(88, 30)
+	pose_btn.add_theme_font_size_override("font_size", 13)
+	pose_btn.add_theme_color_override("font_color", Color(1.0, 0.90, 0.56))
+	_style_button(pose_btn, Color(0.14, 0.11, 0.04, 0.86), Color(0.26, 0.20, 0.06, 0.96), Color(0.95, 0.78, 0.34, 0.65), Color(1.0, 0.88, 0.45, 1.0), 6)
+	pose_btn.pressed.connect(func():
+		AudioManager.play("ui_click", -2.0)
+		trigger_showcase_clip()
+	)
+	top_r.add_child(pose_btn)
+	vb.add_child(top_r)
+
+	stage_tag_label = Label.new()
+	stage_tag_label.add_theme_font_size_override("font_size", 13)
+	stage_tag_label.add_theme_color_override("font_color", Color(0.66, 0.86, 1.0))
+	vb.add_child(stage_tag_label)
+
+	var bot_r := HBoxContainer.new()
+	stage_anim_label = Label.new()
+	stage_anim_label.text = "动作：待机呼吸"
+	stage_anim_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	stage_anim_label.add_theme_font_size_override("font_size", 12)
+	stage_anim_label.add_theme_color_override("font_color", Color(0.95, 0.80, 0.42))
+	bot_r.add_child(stage_anim_label)
+	var drag_hint := Label.new()
+	drag_hint.text = "右侧拖拽 360° 旋转"
+	drag_hint.add_theme_font_size_override("font_size", 12)
+	drag_hint.add_theme_color_override("font_color", Color(0.68, 0.74, 0.84, 0.80))
+	bot_r.add_child(drag_hint)
+	vb.add_child(bot_r)
+
+# -------------------- PAGE 0: 极简导航主页 --------------------
+func _build_page_home(root: Control) -> void:
+	page_home = Control.new()
+	page_home.set_anchors_preset(Control.PRESET_LEFT_WIDE)
+	page_home.offset_left = 54; page_home.offset_top = 74; page_home.offset_right = 474; page_home.offset_bottom = -34
+	page_home.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(page_home)
+
+	var vb := VBoxContainer.new()
+	vb.set_anchors_preset(Control.PRESET_FULL_RECT)
+	vb.add_theme_constant_override("separation", 14)
+	page_home.add_child(vb)
+
+	# 标题区（留白玄墨，无厚重底框）
+	var t_box := VBoxContainer.new()
+	t_box.add_theme_constant_override("separation", 4)
+	var title := Label.new()
+	title.text = "AI 拟人乱斗"
+	title.add_theme_font_size_override("font_size", 52)
+	title.add_theme_color_override("font_color", Color(0.98, 0.99, 1.0))
+	title.add_theme_color_override("font_outline_color", Color(0.02, 0.04, 0.12, 0.90))
+	title.add_theme_constant_override("outline_size", 5)
+	title.add_theme_color_override("font_shadow_color", Color(0.02, 0.04, 0.12, 0.85))
+	title.add_theme_constant_override("shadow_offset_y", 4)
+	t_box.add_child(title)
+
+	var sub_row := HBoxContainer.new()
+	sub_row.add_theme_constant_override("separation", 10)
+	var gold_line := ColorRect.new()
+	gold_line.custom_minimum_size = Vector2(36, 3)
+	gold_line.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	gold_line.color = Color(0.95, 0.78, 0.34)
+	sub_row.add_child(gold_line)
+	var sub := Label.new()
+	sub.text = "AI 咒术回战  ·  v0.5"
+	sub.add_theme_font_size_override("font_size", 18)
+	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
+	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
+	sub.add_theme_constant_override("outline_size", 4)
+	sub_row.add_child(sub)
+	t_box.add_child(sub_row)
+
+	var slogan := Label.new()
+	slogan.text = "1:30 星海神殿角斗场 · 全员修仙大阵 · 局域网联机"
+	slogan.add_theme_font_size_override("font_size", 13)
+	slogan.add_theme_color_override("font_color", Color(0.82, 0.92, 1.0))
+	slogan.add_theme_color_override("font_outline_color", Color(0.02, 0.04, 0.12, 0.88))
+	slogan.add_theme_constant_override("outline_size", 3)
+	t_box.add_child(slogan)
+	vb.add_child(t_box)
+
+	var gap := Control.new(); gap.custom_minimum_size = Vector2(0, 14); vb.add_child(gap)
+
+	# 4 张精品斜切风格导航卡片
+	vb.add_child(_make_nav_card("单人对战", "选择角色 / 挑战对手与三档难度 AI", Color(0.95, 0.78, 0.34), true, func():
+		roster_mode = GameState.GameMode.VS_AI
+		_refresh_roster_mode_ui()
+		_switch_page(Page.ROSTER)
+	))
+	vb.add_child(_make_nav_card("训练场", "无限能量 · 自由连段与领域演练", Color(0.30, 0.84, 1.0), false, func():
+		roster_mode = GameState.GameMode.TRAINING
+		_refresh_roster_mode_ui()
+		_switch_page(Page.ROSTER)
+	))
+	vb.add_child(_make_nav_card("局域网联机", "同 WiFi / 热点 · 建房、发现与直连", Color(0.38, 0.92, 0.66), false, func():
+		_switch_page(Page.LAN)
+	))
+	vb.add_child(_make_nav_card("键位设置", "小键盘默认 · 键鼠全自定义自动保存", Color(0.76, 0.64, 1.0), false, func():
+		if keybind_panel:
+			keybind_panel.open_panel()
+	))
+
+	var quit_btn := Button.new()
+	quit_btn.text = "退出游戏"
+	quit_btn.custom_minimum_size = Vector2(126, 36)
+	quit_btn.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	quit_btn.add_theme_font_size_override("font_size", 14)
+	quit_btn.add_theme_color_override("font_color", Color(0.80, 0.84, 0.92))
+	_style_button(quit_btn, Color(0.05, 0.06, 0.12, 0.55), Color(0.24, 0.08, 0.10, 0.85), Color(0.42, 0.48, 0.62, 0.40), Color(1.0, 0.42, 0.42, 0.85), 6)
+	quit_btn.pressed.connect(func(): get_tree().quit())
+	vb.add_child(quit_btn)
+
+	var sp := Control.new(); sp.size_flags_vertical = Control.SIZE_EXPAND_FILL; vb.add_child(sp)
+
+	# 底部当前出战速览胶囊
+	var cur_card := PanelContainer.new()
+	cur_card.add_theme_stylebox_override("panel", _style_box(Color(0.04, 0.06, 0.13, 0.78), Color(0.95, 0.78, 0.34, 0.42), 1, 10, 3))
+	var cmg := MarginContainer.new()
+	cmg.add_theme_constant_override("margin_left", 10); cmg.add_theme_constant_override("margin_right", 14)
+	cmg.add_theme_constant_override("margin_top", 8); cmg.add_theme_constant_override("margin_bottom", 8)
+	cur_card.add_child(cmg)
+	var chb := HBoxContainer.new()
+	chb.add_theme_constant_override("separation", 12)
+	cmg.add_child(chb)
+	home_cur_portrait = TextureRect.new()
+	home_cur_portrait.custom_minimum_size = Vector2(46, 46)
+	home_cur_portrait.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	home_cur_portrait.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	chb.add_child(home_cur_portrait)
+	home_cur_label = Label.new()
+	home_cur_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	home_cur_label.add_theme_font_size_override("font_size", 14)
+	home_cur_label.add_theme_color_override("font_color", Color(0.92, 0.96, 1.0))
+	chb.add_child(home_cur_label)
+	var quick_btn := Button.new()
+	quick_btn.text = "速战"
+	quick_btn.custom_minimum_size = Vector2(72, 34)
+	quick_btn.add_theme_font_size_override("font_size", 14)
+	quick_btn.add_theme_color_override("font_color", Color(0.10, 0.07, 0.01))
+	_style_button(quick_btn, Color(0.95, 0.78, 0.32, 0.95), Color(1.0, 0.88, 0.46, 1.0), Color(1.0, 0.92, 0.62, 0.9), Color(1.0, 0.98, 0.85, 1.0), 6)
+	quick_btn.pressed.connect(func():
+		AudioManager.play("ui_click")
+		GameState.mode = GameState.GameMode.VS_AI
+		get_tree().change_scene_to_file("res://scenes/Arena.tscn")
+	)
+	chb.add_child(quick_btn)
+	vb.add_child(cur_card)
+
+func _make_nav_card(title_txt: String, desc_txt: String, accent: Color, primary: bool, on_click: Callable) -> Button:
+	var btn := Button.new()
+	btn.custom_minimum_size = Vector2(0, 74 if primary else 66)
+	btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	var bg := Color(0.10, 0.09, 0.06, 0.84) if primary else Color(0.05, 0.07, 0.14, 0.78)
+	var hbg := Color(0.18, 0.15, 0.06, 0.94) if primary else Color(0.09, 0.12, 0.22, 0.92)
+	_style_button(btn, bg, hbg, Color(accent.r, accent.g, accent.b, 0.55 if primary else 0.36), Color(accent.r, accent.g, accent.b, 0.98), 8, 5)
+
+	var mg := MarginContainer.new()
+	mg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	mg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	mg.add_theme_constant_override("margin_left", 20); mg.add_theme_constant_override("margin_right", 16)
+	mg.add_theme_constant_override("margin_top", 10); mg.add_theme_constant_override("margin_bottom", 10)
+	btn.add_child(mg)
+
+	var vb := VBoxContainer.new()
+	vb.alignment = BoxContainer.ALIGNMENT_CENTER
+	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_theme_constant_override("separation", 2)
+	mg.add_child(vb)
+
+	var tl := Label.new()
+	tl.text = title_txt
+	tl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tl.add_theme_font_size_override("font_size", 22 if primary else 19)
+	tl.add_theme_color_override("font_color", Color(1.0, 0.90, 0.54) if primary else Color(0.95, 0.97, 1.0))
+	vb.add_child(tl)
+
+	var dl := Label.new()
+	dl.text = desc_txt
+	dl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	dl.add_theme_font_size_override("font_size", 12)
+	dl.add_theme_color_override("font_color", Color(0.76, 0.84, 0.94, 0.88))
+	vb.add_child(dl)
+
+	btn.pressed.connect(func():
+		AudioManager.play("ui_click")
+		on_click.call()
+	)
+	return btn
+
+# -------------------- PAGE 1: 独立选人 · 技能 · 难度 --------------------
+func _build_page_roster(root: Control) -> void:
+	page_roster = PanelContainer.new()
+	page_roster.set_anchors_preset(Control.PRESET_LEFT_WIDE)
+	page_roster.offset_left = 44; page_roster.offset_top = 80; page_roster.offset_right = 620; page_roster.offset_bottom = -28
+	page_roster.add_theme_stylebox_override("panel", _style_box(Color(0.04, 0.06, 0.13, 0.84), Color(0.95, 0.78, 0.34, 0.45), 1, 12, 4))
+	root.add_child(page_roster)
+
+	var mg := MarginContainer.new()
+	mg.add_theme_constant_override("margin_left", 22); mg.add_theme_constant_override("margin_right", 22)
+	mg.add_theme_constant_override("margin_top", 18); mg.add_theme_constant_override("margin_bottom", 18)
+	page_roster.add_child(mg)
 
 	var vb := VBoxContainer.new()
 	vb.add_theme_constant_override("separation", 12)
 	mg.add_child(vb)
 
-	var title := Label.new()
-	title.text = "AI 拟人乱斗 · AI 咒术回战"
-	title.add_theme_font_size_override("font_size", 36)
-	title.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
-	vb.add_child(title)
+	var sec1 := Label.new()
+	sec1.text = "选择出战角色"
+	sec1.add_theme_font_size_override("font_size", 14)
+	sec1.add_theme_color_override("font_color", Color(0.98, 0.82, 0.44))
+	vb.add_child(sec1)
 
-	var sub := Label.new()
-	sub.text = "1:30 大圆形决斗场 · 全员国漫修仙大阵 · 阵法对顶 · 原生局域网联机"
-	sub.add_theme_font_size_override("font_size", 14)
-	sub.add_theme_color_override("font_color", Color(0.55, 0.85, 1.0))
-	vb.add_child(sub)
-
-	# 4 位角色选择卡
+	# 4 张带真实立绘缩略图的角色选择卡
 	var crow := HBoxContainer.new()
 	crow.add_theme_constant_override("separation", 10)
 	for cid in GameState.CHAR_ORDER:
-		var info := GameState.get_char(cid)
-		var btn := Button.new()
-		btn.custom_minimum_size = Vector2(128, 72)
-		btn.text = info["short"] + "\n" + str(info["tag"]).split(" / ")[0]
-		var bs := StyleBoxFlat.new()
-		bs.bg_color = Color(0.11, 0.14, 0.25, 0.95)
-		bs.border_color = Color(0.32, 0.38, 0.55, 0.7)
-		bs.set_border_width_all(1); bs.set_corner_radius_all(10)
-		btn.add_theme_stylebox_override("normal", bs)
-		btn.pressed.connect(func():
+		var card := _make_portrait_card(cid, 126, 152, true, func():
 			AudioManager.play("ui_click")
 			GameState.local_char_id = cid
 			NetworkManager.send_char_choice(cid)
-			_refresh_preview(cid)
+			_refresh_preview(cid, false)
 		)
-		crow.add_child(btn)
-		char_buttons[cid] = btn
+		crow.add_child(card)
+		roster_char_cards[cid] = card
 	vb.add_child(crow)
 
-	# 技能简介栏
-	desc_label = Label.new()
-	desc_label.autowrap_mode = TextServer.AUTOWRAP_WORD
-	desc_label.add_theme_font_size_override("font_size", 14)
-	desc_label.add_theme_color_override("font_color", Color(0.86, 0.91, 0.98))
-	vb.add_child(desc_label)
+	# 当前角色数据条
+	var info_panel := PanelContainer.new()
+	info_panel.add_theme_stylebox_override("panel", _style_box(Color(0.07, 0.10, 0.19, 0.76), Color(0.32, 0.48, 0.72, 0.38), 1, 8))
+	var img := MarginContainer.new()
+	img.add_theme_constant_override("margin_left", 14); img.add_theme_constant_override("margin_right", 14)
+	img.add_theme_constant_override("margin_top", 10); img.add_theme_constant_override("margin_bottom", 10)
+	info_panel.add_child(img)
+	var ivb := VBoxContainer.new()
+	ivb.add_theme_constant_override("separation", 6)
+	img.add_child(ivb)
 
-	# 单人 vs AI 与 训练场设置
-	var ai_row := HBoxContainer.new()
-	ai_row.add_theme_constant_override("separation", 12)
-	var e_lbl := Label.new(); e_lbl.text = "对手："
-	enemy_opt = OptionButton.new()
-	for idx in range(GameState.CHAR_ORDER.size()):
-		var cid: String = GameState.CHAR_ORDER[idx]
-		enemy_opt.add_item(GameState.get_char(cid)["short"], idx)
-	enemy_opt.selected = 2  # 默认打白龙娘
-	var d_lbl := Label.new(); d_lbl.text = "难度："
-	diff_opt = OptionButton.new()
-	diff_opt.add_item("简单", 0); diff_opt.add_item("标准", 1); diff_opt.add_item("地狱", 2)
-	diff_opt.selected = 1
-	ai_row.add_child(e_lbl); ai_row.add_child(enemy_opt); ai_row.add_child(d_lbl); ai_row.add_child(diff_opt)
-	vb.add_child(ai_row)
+	var name_r := HBoxContainer.new()
+	roster_hero_name = Label.new()
+	roster_hero_name.add_theme_font_size_override("font_size", 19)
+	roster_hero_name.add_theme_color_override("font_color", Color(0.96, 0.98, 1.0))
+	roster_hero_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	name_r.add_child(roster_hero_name)
+	roster_hero_tag = Label.new()
+	roster_hero_tag.add_theme_font_size_override("font_size", 13)
+	roster_hero_tag.add_theme_color_override("font_color", Color(0.55, 0.88, 1.0))
+	name_r.add_child(roster_hero_tag)
+	ivb.add_child(name_r)
 
-	var play_row := HBoxContainer.new()
-	play_row.add_theme_constant_override("separation", 10)
-	var b_ai := Button.new(); b_ai.text = "单人开打 (VS AI)"; b_ai.custom_minimum_size = Vector2(185, 48)
-	b_ai.pressed.connect(func():
+	var stats_r := HBoxContainer.new()
+	stats_r.add_theme_constant_override("separation", 18)
+	var hp_pair := _make_stat_bar("生命", Color(0.28, 0.84, 1.0))
+	roster_hp_bar = hp_pair["bar"]; roster_hp_val = hp_pair["val"]
+	var sp_pair := _make_stat_bar("机动", Color(0.96, 0.78, 0.34))
+	roster_spd_bar = sp_pair["bar"]; roster_spd_val = sp_pair["val"]
+	stats_r.add_child(hp_pair["box"]); stats_r.add_child(sp_pair["box"])
+	ivb.add_child(stats_r)
+	vb.add_child(info_panel)
+
+	# 交互式技能栏（点击可预览说明 + 联动右侧角色动作演示！）
+	var s_hdr := Label.new()
+	s_hdr.text = "专属技能（点击按钮可预览右侧动作演示）"
+	s_hdr.add_theme_font_size_override("font_size", 13)
+	s_hdr.add_theme_color_override("font_color", Color(0.98, 0.82, 0.44))
+	vb.add_child(s_hdr)
+
+	var tab_row := HBoxContainer.new()
+	tab_row.add_theme_constant_override("separation", 8)
+	for slot in ["Q", "E", "R", "F"]:
+		var tb := Button.new()
+		tb.custom_minimum_size = Vector2(0, 42)
+		tb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		tb.add_theme_font_size_override("font_size", 13)
+		var sl: String = slot
+		tb.pressed.connect(func():
+			AudioManager.play("ui_click", -2.0)
+			roster_skill_slot = sl
+			_refresh_roster_skills()
+			var anim_name := "Domain_Pose" if sl == "F" else ("Skill_" + sl)
+			trigger_showcase_clip(anim_name)
+		)
+		tab_row.add_child(tb)
+		roster_skill_tabs[slot] = tb
+	vb.add_child(tab_row)
+
+	var detail_p := PanelContainer.new()
+	detail_p.custom_minimum_size = Vector2(0, 82)
+	detail_p.add_theme_stylebox_override("panel", _style_box(Color(0.06, 0.09, 0.17, 0.72), Color(0.92, 0.76, 0.34, 0.35), 1, 8, 3))
+	var dmg := MarginContainer.new()
+	dmg.add_theme_constant_override("margin_left", 14); dmg.add_theme_constant_override("margin_right", 14)
+	dmg.add_theme_constant_override("margin_top", 8); dmg.add_theme_constant_override("margin_bottom", 8)
+	detail_p.add_child(dmg)
+	var dvb := VBoxContainer.new()
+	dvb.add_theme_constant_override("separation", 3)
+	dmg.add_child(dvb)
+	var dt_r := HBoxContainer.new()
+	roster_skill_title = Label.new()
+	roster_skill_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	roster_skill_title.add_theme_font_size_override("font_size", 15)
+	roster_skill_title.add_theme_color_override("font_color", Color(1.0, 0.90, 0.56))
+	dt_r.add_child(roster_skill_title)
+	roster_skill_meta = Label.new()
+	roster_skill_meta.add_theme_font_size_override("font_size", 12)
+	roster_skill_meta.add_theme_color_override("font_color", Color(0.62, 0.86, 1.0))
+	dt_r.add_child(roster_skill_meta)
+	dvb.add_child(dt_r)
+	roster_skill_desc = Label.new()
+	roster_skill_desc.autowrap_mode = TextServer.AUTOWRAP_WORD
+	roster_skill_desc.add_theme_font_size_override("font_size", 13)
+	roster_skill_desc.add_theme_color_override("font_color", Color(0.86, 0.91, 0.98))
+	dvb.add_child(roster_skill_desc)
+	vb.add_child(detail_p)
+
+	# 对手头像小卡选择器
+	var e_hdr := Label.new()
+	e_hdr.text = "选择对手"
+	e_hdr.add_theme_font_size_override("font_size", 13)
+	e_hdr.add_theme_color_override("font_color", Color(0.98, 0.82, 0.44))
+	vb.add_child(e_hdr)
+
+	var erow := HBoxContainer.new()
+	erow.add_theme_constant_override("separation", 8)
+	for cid in GameState.CHAR_ORDER:
+		var ec := _make_mini_avatar_btn(cid, func():
+			AudioManager.play("ui_click", -2.0)
+			GameState.remote_char_id = cid
+			_refresh_enemy_cards()
+		)
+		erow.add_child(ec)
+		roster_enemy_cards[cid] = ec
+	vb.add_child(erow)
+
+	# 难度分段开关（简单 | 标准 | 地狱）
+	roster_diff_row = HBoxContainer.new()
+	roster_diff_row.add_theme_constant_override("separation", 8)
+	var d_lbl := Label.new()
+	d_lbl.text = "AI 难度："
+	d_lbl.add_theme_font_size_override("font_size", 13)
+	d_lbl.add_theme_color_override("font_color", Color(0.85, 0.90, 0.96))
+	roster_diff_row.add_child(d_lbl)
+	var diff_names := ["简单", "标准", "地狱"]
+	for i in range(3):
+		var db := Button.new()
+		db.text = diff_names[i]
+		db.custom_minimum_size = Vector2(92, 34)
+		db.add_theme_font_size_override("font_size", 13)
+		var di := i
+		db.pressed.connect(func():
+			AudioManager.play("ui_click", -2.0)
+			GameState.ai_difficulty = di
+			_refresh_diff_btns()
+		)
+		roster_diff_row.add_child(db)
+		roster_diff_btns[i] = db
+	vb.add_child(roster_diff_row)
+
+	var sp := Control.new(); sp.size_flags_vertical = Control.SIZE_EXPAND_FILL; vb.add_child(sp)
+
+	# 底部主行动按钮
+	var act_row := HBoxContainer.new()
+	act_row.add_theme_constant_override("separation", 10)
+	roster_mode_cta = Button.new()
+	roster_mode_cta.custom_minimum_size = Vector2(0, 50)
+	roster_mode_cta.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	roster_mode_cta.add_theme_font_size_override("font_size", 18)
+	roster_mode_cta.add_theme_color_override("font_color", Color(0.08, 0.06, 0.02))
+	_style_button(roster_mode_cta, Color(0.95, 0.78, 0.32, 0.96), Color(1.0, 0.88, 0.48, 1.0), Color(1.0, 0.92, 0.62, 0.95), Color(1.0, 0.98, 0.85, 1.0), 8)
+	roster_mode_cta.pressed.connect(func():
 		AudioManager.play("ui_click")
-		GameState.mode = GameState.GameMode.VS_AI
-		GameState.remote_char_id = GameState.CHAR_ORDER[enemy_opt.selected]
-		GameState.ai_difficulty = diff_opt.selected
+		GameState.mode = roster_mode
 		get_tree().change_scene_to_file("res://scenes/Arena.tscn")
 	)
-	var b_tr := Button.new(); b_tr.text = "训练场 (无限蓝)"; b_tr.custom_minimum_size = Vector2(170, 48)
-	b_tr.pressed.connect(func():
-		AudioManager.play("ui_click")
-		GameState.mode = GameState.GameMode.TRAINING
-		GameState.remote_char_id = GameState.CHAR_ORDER[enemy_opt.selected]
-		get_tree().change_scene_to_file("res://scenes/Arena.tscn")
-	)
-	var b_kb := Button.new(); b_kb.text = "键位设置"; b_kb.custom_minimum_size = Vector2(120, 48)
-	b_kb.pressed.connect(func():
+	act_row.add_child(roster_mode_cta)
+	var kb_btn := Button.new()
+	kb_btn.text = "键位"
+	kb_btn.custom_minimum_size = Vector2(88, 50)
+	kb_btn.add_theme_font_size_override("font_size", 15)
+	_style_button(kb_btn, Color(0.09, 0.12, 0.22, 0.90), Color(0.16, 0.22, 0.36, 0.96), Color(0.45, 0.62, 0.90, 0.55), Color(0.70, 0.86, 1.0, 0.95), 8)
+	kb_btn.pressed.connect(func():
 		AudioManager.play("ui_click")
 		if keybind_panel:
 			keybind_panel.open_panel()
 	)
-	play_row.add_child(b_ai); play_row.add_child(b_tr); play_row.add_child(b_kb)
-	vb.add_child(play_row)
+	act_row.add_child(kb_btn)
+	vb.add_child(act_row)
 
-	# 局域网联机分区
-	var sep := HSeparator.new(); vb.add_child(sep)
-	var lan_title := Label.new()
-	lan_title.text = "局域网联机（同 WiFi / 热点） · 本机 IP：" + ", ".join(GameState.get_lan_ips())
-	lan_title.add_theme_font_size_override("font_size", 15)
-	lan_title.add_theme_color_override("font_color", Color(0.55, 0.96, 0.72))
-	vb.add_child(lan_title)
+	_refresh_enemy_cards()
+	_refresh_diff_btns()
+	_refresh_roster_mode_ui()
 
+# -------------------- PAGE 2: 独立局域网联机界面 --------------------
+func _build_page_lan(root: Control) -> void:
+	page_lan = PanelContainer.new()
+	page_lan.set_anchors_preset(Control.PRESET_LEFT_WIDE)
+	page_lan.offset_left = 44; page_lan.offset_top = 80; page_lan.offset_right = 620; page_lan.offset_bottom = -28
+	page_lan.add_theme_stylebox_override("panel", _style_box(Color(0.04, 0.06, 0.13, 0.84), Color(0.38, 0.92, 0.66, 0.48), 1, 12, 4))
+	root.add_child(page_lan)
+
+	var mg := MarginContainer.new()
+	mg.add_theme_constant_override("margin_left", 22); mg.add_theme_constant_override("margin_right", 22)
+	mg.add_theme_constant_override("margin_top", 18); mg.add_theme_constant_override("margin_bottom", 18)
+	page_lan.add_child(mg)
+
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 12)
+	mg.add_child(vb)
+
+	# 顶部角色快切
+	var my_hdr := Label.new()
+	my_hdr.text = "我方出战角色"
+	my_hdr.add_theme_font_size_override("font_size", 13)
+	my_hdr.add_theme_color_override("font_color", Color(0.55, 0.96, 0.74))
+	vb.add_child(my_hdr)
+	var crow := HBoxContainer.new()
+	crow.add_theme_constant_override("separation", 8)
+	for cid in GameState.CHAR_ORDER:
+		var mc := _make_mini_avatar_btn(cid, func():
+			AudioManager.play("ui_click", -2.0)
+			GameState.local_char_id = cid
+			NetworkManager.send_char_choice(cid)
+			_refresh_preview(cid, false)
+		)
+		crow.add_child(mc)
+		lan_char_cards[cid] = mc
+	vb.add_child(crow)
+
+	# 本机 IP 胶囊 + 复制
+	var ip_card := PanelContainer.new()
+	ip_card.add_theme_stylebox_override("panel", _style_box(Color(0.05, 0.11, 0.10, 0.80), Color(0.38, 0.92, 0.66, 0.42), 1, 8))
+	var ipmg := MarginContainer.new()
+	ipmg.add_theme_constant_override("margin_left", 14); ipmg.add_theme_constant_override("margin_right", 10)
+	ipmg.add_theme_constant_override("margin_top", 8); ipmg.add_theme_constant_override("margin_bottom", 8)
+	ip_card.add_child(ipmg)
+	var ipr := HBoxContainer.new()
+	ipr.add_theme_constant_override("separation", 10)
+	lan_ip_label = Label.new()
+	lan_ip_label.text = "本机 IP：%s   端口：%d" % [", ".join(GameState.get_lan_ips()), GameState.DEFAULT_PORT]
+	lan_ip_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lan_ip_label.add_theme_font_size_override("font_size", 14)
+	lan_ip_label.add_theme_color_override("font_color", Color(0.76, 0.98, 0.86))
+	ipr.add_child(lan_ip_label)
+	var copy_btn := Button.new()
+	copy_btn.text = "复制 IP"
+	copy_btn.custom_minimum_size = Vector2(82, 30)
+	copy_btn.add_theme_font_size_override("font_size", 12)
+	_style_button(copy_btn, Color(0.08, 0.22, 0.16, 0.9), Color(0.12, 0.34, 0.24, 1.0), Color(0.38, 0.92, 0.66, 0.65), Color(0.65, 1.0, 0.82, 1.0), 6)
+	copy_btn.pressed.connect(func():
+		AudioManager.play("ui_click", -2.0)
+		var first_ip: String = GameState.get_lan_ips()[0]
+		DisplayServer.clipboard_set(first_ip)
+		lan_status_label.text = "已复制本机 IP：%s" % first_ip
+	)
+	ipr.add_child(copy_btn)
+	ipmg.add_child(ipr)
+	vb.add_child(ip_card)
+
+	# 创建房间
+	var h_lbl := Label.new()
+	h_lbl.text = "创建房间（作为房主）"
+	h_lbl.add_theme_font_size_override("font_size", 13)
+	h_lbl.add_theme_color_override("font_color", Color(0.98, 0.82, 0.44))
+	vb.add_child(h_lbl)
 	var host_row := HBoxContainer.new()
 	host_row.add_theme_constant_override("separation", 10)
-	room_input = LineEdit.new(); room_input.placeholder_text = "房间名（默认 AI角斗场房间）"
-	room_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var b_host := Button.new(); b_host.text = "创建房间"; b_host.custom_minimum_size = Vector2(120, 38)
+	lan_room_input = LineEdit.new()
+	lan_room_input.placeholder_text = "房间名（默认 AI角斗场房间）"
+	lan_room_input.custom_minimum_size = Vector2(0, 40)
+	lan_room_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var b_host := Button.new()
+	b_host.text = "创建房间"
+	b_host.custom_minimum_size = Vector2(126, 40)
+	_style_button(b_host, Color(0.08, 0.24, 0.18, 0.92), Color(0.12, 0.36, 0.26, 1.0), Color(0.38, 0.92, 0.66, 0.72), Color(0.68, 1.0, 0.84, 1.0), 8)
 	b_host.pressed.connect(func():
 		AudioManager.play("ui_click")
-		var err := NetworkManager.start_host(room_input.text)
-		status_label.text = "已开房！等待同学加入… IP: %s 端口 %d" % [", ".join(GameState.get_lan_ips()), GameState.DEFAULT_PORT] if err == OK else "开房失败，端口可能被占用"
+		var err := NetworkManager.start_host(lan_room_input.text)
+		lan_status_label.text = "已开房！等待同学加入… IP: %s 端口 %d" % [", ".join(GameState.get_lan_ips()), GameState.DEFAULT_PORT] if err == OK else "开房失败，端口可能被占用"
 	)
-	start_lan_btn = Button.new(); start_lan_btn.text = "开始联机对战"; start_lan_btn.custom_minimum_size = Vector2(130, 38)
-	start_lan_btn.disabled = true
-	start_lan_btn.pressed.connect(func():
+	host_row.add_child(lan_room_input); host_row.add_child(b_host)
+	vb.add_child(host_row)
+
+	# 自动发现房间列表
+	var s_lbl := Label.new()
+	s_lbl.text = "自动发现的局域网房间（同 WiFi 下无需手输 IP）"
+	s_lbl.add_theme_font_size_override("font_size", 13)
+	s_lbl.add_theme_color_override("font_color", Color(0.72, 0.86, 0.96))
+	vb.add_child(s_lbl)
+
+	var list_panel := PanelContainer.new()
+	list_panel.custom_minimum_size = Vector2(0, 128)
+	list_panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	list_panel.add_theme_stylebox_override("panel", _style_box(Color(0.03, 0.05, 0.10, 0.72), Color(0.28, 0.44, 0.66, 0.42), 1, 8))
+	var lmg := MarginContainer.new()
+	lmg.add_theme_constant_override("margin_left", 10); lmg.add_theme_constant_override("margin_right", 10)
+	lmg.add_theme_constant_override("margin_top", 8); lmg.add_theme_constant_override("margin_bottom", 8)
+	list_panel.add_child(lmg)
+	var scroll := ScrollContainer.new()
+	lmg.add_child(scroll)
+	lan_rooms_box = VBoxContainer.new()
+	lan_rooms_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lan_rooms_box.add_theme_constant_override("separation", 6)
+	scroll.add_child(lan_rooms_box)
+	lan_empty_label = Label.new()
+	lan_empty_label.text = "正在扫描同 WiFi / 热点下的房间…\n（暂未发现时，可让房主报出 IP 在下方直连）"
+	lan_empty_label.add_theme_font_size_override("font_size", 13)
+	lan_empty_label.add_theme_color_override("font_color", Color(0.58, 0.68, 0.80))
+	lan_rooms_box.add_child(lan_empty_label)
+	vb.add_child(list_panel)
+
+	# 手动直连
+	var j_lbl := Label.new()
+	j_lbl.text = "手动直连加入"
+	j_lbl.add_theme_font_size_override("font_size", 13)
+	j_lbl.add_theme_color_override("font_color", Color(0.72, 0.86, 0.96))
+	vb.add_child(j_lbl)
+	var join_row := HBoxContainer.new()
+	join_row.add_theme_constant_override("separation", 10)
+	lan_ip_input = LineEdit.new()
+	lan_ip_input.placeholder_text = "输入同学 IP（如 192.168.1.25）"
+	lan_ip_input.custom_minimum_size = Vector2(0, 40)
+	lan_ip_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var b_join := Button.new()
+	b_join.text = "直连加入"
+	b_join.custom_minimum_size = Vector2(126, 40)
+	_style_button(b_join, Color(0.10, 0.16, 0.30, 0.92), Color(0.16, 0.24, 0.44, 1.0), Color(0.45, 0.72, 1.0, 0.68), Color(0.72, 0.90, 1.0, 1.0), 8)
+	b_join.pressed.connect(func():
+		AudioManager.play("ui_click")
+		var ip := lan_ip_input.text.strip_edges()
+		if ip == "":
+			lan_status_label.text = "请先填写主机 IP 或点击上方发现的房间。"
+			return
+		var err := NetworkManager.join_host(ip)
+		lan_status_label.text = "正在连接 %s ..." % ip if err == OK else "连接失败"
+	)
+	join_row.add_child(lan_ip_input); join_row.add_child(b_join)
+	vb.add_child(join_row)
+
+	# 对阵状态与开始按钮
+	var status_card := PanelContainer.new()
+	status_card.add_theme_stylebox_override("panel", _style_box(Color(0.06, 0.08, 0.16, 0.80), Color(0.95, 0.78, 0.34, 0.38), 1, 8))
+	var smg := MarginContainer.new()
+	smg.add_theme_constant_override("margin_left", 14); smg.add_theme_constant_override("margin_right", 14)
+	smg.add_theme_constant_override("margin_top", 8); smg.add_theme_constant_override("margin_bottom", 8)
+	status_card.add_child(smg)
+	var svb := VBoxContainer.new()
+	svb.add_theme_constant_override("separation", 3)
+	smg.add_child(svb)
+	lan_matchup_label = Label.new()
+	lan_matchup_label.add_theme_font_size_override("font_size", 14)
+	lan_matchup_label.add_theme_color_override("font_color", Color(0.94, 0.96, 1.0))
+	svb.add_child(lan_matchup_label)
+	lan_status_label = Label.new()
+	lan_status_label.text = "准备就绪：建房或加入房间后即可开战。"
+	lan_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD
+	lan_status_label.add_theme_font_size_override("font_size", 13)
+	lan_status_label.add_theme_color_override("font_color", Color(1.0, 0.86, 0.40))
+	svb.add_child(lan_status_label)
+	vb.add_child(status_card)
+
+	lan_start_btn = Button.new()
+	lan_start_btn.text = "开始联机对战"
+	lan_start_btn.custom_minimum_size = Vector2(0, 48)
+	lan_start_btn.disabled = true
+	lan_start_btn.add_theme_font_size_override("font_size", 17)
+	lan_start_btn.add_theme_color_override("font_color", Color(0.06, 0.10, 0.06))
+	_style_button(lan_start_btn, Color(0.38, 0.90, 0.62, 0.95), Color(0.54, 0.98, 0.74, 1.0), Color(0.75, 1.0, 0.88, 0.9), Color(0.95, 1.0, 0.96, 1.0), 8)
+	lan_start_btn.pressed.connect(func():
 		AudioManager.play("ui_click")
 		NetworkManager.host_start_match()
 	)
-	host_row.add_child(room_input); host_row.add_child(b_host); host_row.add_child(start_lan_btn)
-	vb.add_child(host_row)
+	vb.add_child(lan_start_btn)
 
-	var join_row := HBoxContainer.new()
-	join_row.add_theme_constant_override("separation", 10)
-	ip_input = LineEdit.new(); ip_input.placeholder_text = "输入同学 IP（如 10.102.231.242）"
-	ip_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var b_join := Button.new(); b_join.text = "直连加入"; b_join.custom_minimum_size = Vector2(120, 38)
-	b_join.pressed.connect(func():
-		AudioManager.play("ui_click")
-		var ip := ip_input.text.strip_edges()
-		if ip == "": status_label.text = "请先填写主机 IP 或点下方自动发现的房间！"; return
-		var err := NetworkManager.join_host(ip)
-		status_label.text = "正在连接 %s ..." % ip if err == OK else "连接失败"
-	)
-	join_row.add_child(ip_input); join_row.add_child(b_join)
-	vb.add_child(join_row)
+# -------------------- 卡片组件 --------------------
+func _make_portrait_card(cid: String, w: int, h: int, show_tag: bool, on_click: Callable) -> Button:
+	var info := GameState.get_char(cid)
+	var btn := Button.new()
+	btn.custom_minimum_size = Vector2(w, h)
+	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	btn.clip_contents = true
+	_style_button(btn, Color(0.08, 0.10, 0.19, 0.92), Color(0.14, 0.17, 0.28, 0.98), Color(0.34, 0.42, 0.60, 0.55), Color(info["accent"].r, info["accent"].g, info["accent"].b, 0.95), 10)
 
-	rooms_list_box = VBoxContainer.new()
-	var scan_hint := Label.new()
-	scan_hint.text = "自动扫描到的局域网房间（同 WiFi 下无需手输 IP）："
-	scan_hint.add_theme_font_size_override("font_size", 13)
-	scan_hint.add_theme_color_override("font_color", Color(0.70, 0.80, 0.92))
-	vb.add_child(scan_hint)
-	vb.add_child(rooms_list_box)
+	var bg_tex := TextureRect.new()
+	bg_tex.set_anchors_preset(Control.PRESET_FULL_RECT)
+	bg_tex.offset_left = 3; bg_tex.offset_top = 3; bg_tex.offset_right = -3; bg_tex.offset_bottom = -38 if show_tag else -28
+	bg_tex.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	bg_tex.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	bg_tex.texture = _load_portrait(cid)
+	bg_tex.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	btn.add_child(bg_tex)
 
-	status_label = Label.new()
-	status_label.text = "准备就绪！选好角色即可开战。"
-	status_label.add_theme_font_size_override("font_size", 14)
-	status_label.add_theme_color_override("font_color", Color(1.0, 0.88, 0.40))
-	vb.add_child(status_label)
+	var footer := ColorRect.new()
+	footer.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	footer.offset_top = -38 if show_tag else -28
+	footer.color = Color(0.04, 0.05, 0.12, 0.92)
+	footer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	btn.add_child(footer)
 
+	var accent_line := ColorRect.new()
+	accent_line.name = "AccentLine"
+	accent_line.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	accent_line.offset_top = -3
+	accent_line.color = info["accent"]
+	accent_line.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	btn.add_child(accent_line)
+
+	var fvb := VBoxContainer.new()
+	fvb.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	fvb.offset_top = -36 if show_tag else -26; fvb.offset_bottom = -4
+	fvb.alignment = BoxContainer.ALIGNMENT_CENTER
+	fvb.add_theme_constant_override("separation", 0)
+	fvb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var nm := Label.new()
+	nm.text = str(info["short"])
+	nm.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	nm.add_theme_font_size_override("font_size", 14)
+	nm.add_theme_color_override("font_color", Color(0.96, 0.98, 1.0))
+	nm.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	fvb.add_child(nm)
+	if show_tag:
+		var tg := Label.new()
+		tg.text = str(info["domain"]["name"])
+		tg.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		tg.add_theme_font_size_override("font_size", 11)
+		tg.add_theme_color_override("font_color", info["accent"].lightened(0.25))
+		tg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		fvb.add_child(tg)
+	btn.add_child(fvb)
+	btn.pressed.connect(on_click)
+	return btn
+
+func _make_mini_avatar_btn(cid: String, on_click: Callable) -> Button:
+	var info := GameState.get_char(cid)
+	var btn := Button.new()
+	btn.custom_minimum_size = Vector2(0, 44)
+	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_button(btn, Color(0.08, 0.10, 0.19, 0.88), Color(0.14, 0.18, 0.30, 0.96), Color(0.32, 0.40, 0.56, 0.55), info["accent"], 8)
+
+	var hb := HBoxContainer.new()
+	hb.set_anchors_preset(Control.PRESET_FULL_RECT)
+	hb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hb.add_theme_constant_override("separation", 8)
+	var mg := MarginContainer.new()
+	mg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	mg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	mg.add_theme_constant_override("margin_left", 6); mg.add_theme_constant_override("margin_right", 6)
+	mg.add_theme_constant_override("margin_top", 4); mg.add_theme_constant_override("margin_bottom", 4)
+	mg.add_child(hb)
+	btn.add_child(mg)
+
+	var tr := TextureRect.new()
+	tr.custom_minimum_size = Vector2(34, 34)
+	tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	tr.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	tr.texture = _load_portrait(cid)
+	tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hb.add_child(tr)
+
+	var lb := Label.new()
+	lb.text = str(info["short"])
+	lb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lb.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	lb.add_theme_font_size_override("font_size", 13)
+	lb.add_theme_color_override("font_color", Color(0.94, 0.96, 1.0))
+	lb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hb.add_child(lb)
+
+	btn.pressed.connect(on_click)
+	return btn
+
+func _make_stat_bar(title_txt: String, fill_col: Color) -> Dictionary:
+	var box := VBoxContainer.new()
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.add_theme_constant_override("separation", 2)
+	var row := HBoxContainer.new()
+	var lb := Label.new()
+	lb.text = title_txt
+	lb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lb.add_theme_font_size_override("font_size", 12)
+	lb.add_theme_color_override("font_color", Color(0.72, 0.80, 0.92))
+	var vl := Label.new()
+	vl.add_theme_font_size_override("font_size", 12)
+	vl.add_theme_color_override("font_color", fill_col.lightened(0.2))
+	row.add_child(lb); row.add_child(vl)
+	box.add_child(row)
+	var bar := ProgressBar.new()
+	bar.show_percentage = false
+	bar.custom_minimum_size = Vector2(0, 7)
+	bar.add_theme_stylebox_override("background", _style_box(Color(0.03, 0.05, 0.10, 0.9), Color(0, 0, 0, 0), 0, 4))
+	bar.add_theme_stylebox_override("fill", _style_box(fill_col, Color(0, 0, 0, 0), 0, 4))
+	box.add_child(bar)
+	return {"box": box, "bar": bar, "val": vl}
+
+# ====================== 页面切换与状态刷新 ======================
+func _switch_page(target: Page, animate: bool = true) -> void:
+	current_page = target
+	var is_home := target == Page.HOME
+	var is_roster := target == Page.ROSTER
+	var is_lan := target == Page.LAN
+
+	back_btn.visible = not is_home
+	page_badge_panel.visible = not is_home
+	if is_roster:
+		page_badge_label.text = "训练场 · 自由演练" if roster_mode == GameState.GameMode.TRAINING else "单人对战 · 战前整备"
+		cam_target_pos = Vector3(-0.42, 1.38, 3.60)
+		cam_target_look = Vector3(0.32, 0.94, 0.0)
+	elif is_lan:
+		page_badge_label.text = "局域网联机 · ENet"
+		cam_target_pos = Vector3(-0.42, 1.38, 3.60)
+		cam_target_look = Vector3(0.32, 0.94, 0.0)
+	else:
+		cam_target_pos = Vector3(-0.22, 1.30, 3.16)
+		cam_target_look = Vector3(0.45, 0.96, 0.0)
+
+	page_home.visible = is_home
+	page_roster.visible = is_roster
+	page_lan.visible = is_lan
+
+	if animate:
+		var active_ctrl: Control = page_home if is_home else (page_roster if is_roster else page_lan)
+		if active_panel_tween != null and active_panel_tween.is_valid():
+			active_panel_tween.kill()
+		active_ctrl.modulate.a = 0.0
+		var end_x := active_ctrl.position.x
+		active_ctrl.position.x = end_x - 24.0
+		active_panel_tween = create_tween().set_parallel(true)
+		active_panel_tween.tween_property(active_ctrl, "modulate:a", 1.0, 0.22).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+		active_panel_tween.tween_property(active_ctrl, "position:x", end_x, 0.24).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+
+func _refresh_home_badge() -> void:
+	if home_cur_label == null:
+		return
+	var info := GameState.get_char(GameState.local_char_id)
+	home_cur_label.text = "当前出战：%s\n领域：%s" % [info["short"], info["domain"]["name"]]
+	if home_cur_portrait:
+		home_cur_portrait.texture = _load_portrait(GameState.local_char_id)
+
+func _refresh_roster_mode_ui() -> void:
+	var is_tr := roster_mode == GameState.GameMode.TRAINING
+	if roster_diff_row:
+		roster_diff_row.visible = not is_tr
+	if roster_mode_cta:
+		roster_mode_cta.text = "进入训练场（无限蓝）" if is_tr else "进入角斗场开打"
+	if current_page == Page.ROSTER and page_badge_label:
+		page_badge_label.text = "训练场 · 自由演练" if is_tr else "单人对战 · 战前整备"
+
+func _refresh_roster_cards() -> void:
+	for cid in roster_char_cards.keys():
+		var btn: Button = roster_char_cards[cid]
+		var info := GameState.get_char(cid)
+		var sel: bool = (cid == GameState.local_char_id)
+		var st := btn.get_theme_stylebox("normal") as StyleBoxFlat
+		if st:
+			st.border_color = info["accent"] if sel else Color(0.32, 0.40, 0.56, 0.50)
+			st.set_border_width_all(3 if sel else 1)
+
+func _refresh_enemy_cards() -> void:
+	for cid in roster_enemy_cards.keys():
+		var btn: Button = roster_enemy_cards[cid]
+		var sel: bool = (cid == GameState.remote_char_id)
+		var st := btn.get_theme_stylebox("normal") as StyleBoxFlat
+		if st:
+			st.border_color = Color(1.0, 0.42, 0.42, 0.98) if sel else Color(0.32, 0.40, 0.56, 0.50)
+			st.set_border_width_all(2 if sel else 1)
+			st.bg_color = Color(0.24, 0.08, 0.10, 0.92) if sel else Color(0.08, 0.10, 0.19, 0.88)
+
+func _refresh_diff_btns() -> void:
+	for i in roster_diff_btns.keys():
+		var btn: Button = roster_diff_btns[i]
+		var sel: bool = (i == GameState.ai_difficulty)
+		if sel:
+			_style_button(btn, Color(0.95, 0.78, 0.32, 0.92), Color(1.0, 0.86, 0.44, 1.0), Color(1.0, 0.92, 0.62, 0.95), Color(1.0, 0.96, 0.78, 1.0), 6)
+			btn.add_theme_color_override("font_color", Color(0.08, 0.06, 0.02))
+		else:
+			_style_button(btn, Color(0.07, 0.09, 0.18, 0.86), Color(0.13, 0.17, 0.28, 0.95), Color(0.34, 0.42, 0.60, 0.50), Color(0.95, 0.78, 0.34, 0.80), 6)
+			btn.add_theme_color_override("font_color", Color(0.86, 0.90, 0.96))
+
+func _refresh_roster_info() -> void:
+	if roster_hero_name == null:
+		return
+	var info := GameState.get_char(GameState.local_char_id)
+	roster_hero_name.text = str(info["name"])
+	roster_hero_tag.text = str(info["tag"])
+	var hp := float(info["max_hp"])
+	var spd := float(info["move_speed"])
+	roster_hp_bar.max_value = 1250.0; roster_hp_bar.value = hp
+	roster_hp_val.text = str(int(hp))
+	roster_spd_bar.max_value = 10.5; roster_spd_bar.value = spd
+	roster_spd_val.text = "%.1f" % spd
+
+func _refresh_roster_skills() -> void:
+	if roster_skill_title == null:
+		return
+	var info := GameState.get_char(GameState.local_char_id)
+	var sk: Dictionary = info["skills"]
+	var slot_actions := {"Q": "skill_q", "E": "skill_e", "R": "skill_r", "F": "skill_f"}
+	for sl in ["Q", "E", "R", "F"]:
+		var tb: Button = roster_skill_tabs[sl]
+		var ktxt := KeybindManager.format_action_compact(slot_actions[sl], 1)
+		tb.text = "[%s] %s" % [ktxt, sk[sl]["name"]]
+		var sel: bool = (sl == roster_skill_slot)
+		if sel:
+			var col: Color = Color(0.95, 0.78, 0.34) if sl == "F" else info["accent"]
+			_style_button(tb, Color(col.r * 0.25, col.g * 0.25, col.b * 0.25, 0.95), Color(col.r * 0.32, col.g * 0.32, col.b * 0.32, 1.0), col, col.lightened(0.25), 6)
+			tb.add_theme_color_override("font_color", col.lightened(0.45))
+		else:
+			_style_button(tb, Color(0.07, 0.10, 0.19, 0.85), Color(0.13, 0.18, 0.30, 0.94), Color(0.30, 0.40, 0.56, 0.48), info["accent"], 6)
+			tb.add_theme_color_override("font_color", Color(0.84, 0.90, 0.98))
+
+	var sd: Dictionary = sk[roster_skill_slot]
+	var keys_full := KeybindManager.format_action_compact(slot_actions[roster_skill_slot], 3)
+	roster_skill_title.text = "[%s] %s" % [keys_full, sd["name"]]
+	if roster_skill_slot == "F":
+		roster_skill_meta.text = "领域大招 · 需 100 能量 · CD %.1fs" % float(sd["cd"])
+	else:
+		roster_skill_meta.text = "CD %.1fs · 蓝耗 %d" % [float(sd["cd"]), int(sd["cost"])]
+	roster_skill_desc.text = str(sd["desc"])
+
+func _refresh_lan_cards() -> void:
+	for cid in lan_char_cards.keys():
+		var btn: Button = lan_char_cards[cid]
+		var info := GameState.get_char(cid)
+		var sel: bool = (cid == GameState.local_char_id)
+		var st := btn.get_theme_stylebox("normal") as StyleBoxFlat
+		if st:
+			st.border_color = info["accent"] if sel else Color(0.32, 0.40, 0.56, 0.50)
+			st.set_border_width_all(2 if sel else 1)
+
+func _refresh_lan_matchup() -> void:
+	if lan_matchup_label == null:
+		return
+	var me := str(GameState.get_char(GameState.local_char_id)["short"])
+	var foe := str(GameState.get_char(GameState.remote_char_id)["short"]) if NetworkManager.is_lan_active() else "等待加入"
+	lan_matchup_label.text = "我方：%s   VS   对手：%s" % [me, foe]
+
+# ====================== 网络回调 ======================
 func _on_rooms_updated(rooms: Array) -> void:
-	for c in rooms_list_box.get_children():
+	for c in lan_rooms_box.get_children():
 		c.queue_free()
+	if rooms.is_empty():
+		lan_empty_label = Label.new()
+		lan_empty_label.text = "正在扫描同 WiFi / 热点下的房间…\n（暂未发现时，可让房主报出 IP 在下方直连）"
+		lan_empty_label.add_theme_font_size_override("font_size", 13)
+		lan_empty_label.add_theme_color_override("font_color", Color(0.58, 0.68, 0.80))
+		lan_rooms_box.add_child(lan_empty_label)
+		return
 	for r in rooms:
 		var b := Button.new()
-		b.text = "加入 [%s] (%s:%d)" % [r["name"], r["ip"], r["port"]]
+		b.custom_minimum_size = Vector2(0, 40)
+		b.text = "加入  [%s]   %s:%d" % [r["name"], r["ip"], r["port"]]
+		_style_button(b, Color(0.08, 0.20, 0.16, 0.90), Color(0.12, 0.32, 0.24, 1.0), Color(0.38, 0.92, 0.66, 0.60), Color(0.70, 1.0, 0.85, 1.0), 6)
 		var rip: String = r["ip"]; var rport: int = r["port"]
 		b.pressed.connect(func():
 			AudioManager.play("ui_click")
 			NetworkManager.join_host(rip, rport)
-			status_label.text = "正在加入 %s ..." % rip
+			lan_status_label.text = "正在加入 %s ..." % rip
 		)
-		rooms_list_box.add_child(b)
+		lan_rooms_box.add_child(b)
+
+func _on_remote_char_selected(cid: String) -> void:
+	GameState.remote_char_id = cid
+	_refresh_lan_matchup()
+	if lan_status_label:
+		lan_status_label.text = "对手已选：%s" % GameState.get_char(cid)["name"]
 
 func _on_peer_connected(id: int) -> void:
+	_refresh_lan_matchup()
 	if NetworkManager.is_hosting:
-		status_label.text = "同学已连入！(ID %d) 点【开始联机对战】即可开打！" % id
-		start_lan_btn.disabled = false
+		lan_status_label.text = "同学已连入！(ID %d) 点【开始联机对战】即可开打！" % id
+		lan_start_btn.disabled = false
 	else:
-		status_label.text = "已连入主机！等待房主开始对战……"
+		lan_status_label.text = "已连入主机！等待房主开始对战……"
 
 func _on_peer_disconnected(_id: int) -> void:
-	start_lan_btn.disabled = true
-	status_label.text = "对方已断开连接。"
+	lan_start_btn.disabled = true
+	_refresh_lan_matchup()
+	lan_status_label.text = "对方已断开连接。"
 
 func _on_conn_failed() -> void:
-	start_lan_btn.disabled = true
-	status_label.text = "连接主机失败，请确认同一 WiFi 且已放行防火墙端口 27890。"
+	lan_start_btn.disabled = true
+	lan_status_label.text = "连接主机失败，请确认同一 WiFi 且已放行防火墙端口 27890。"
 
 func _on_start_match_rpc(_p1: String, _p2: String) -> void:
 	get_tree().change_scene_to_file("res://scenes/Arena.tscn")
