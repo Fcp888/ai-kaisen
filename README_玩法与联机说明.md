@@ -1,4 +1,4 @@
-# AI 拟人乱斗 · AI 咒术回战（v0.3.1）· 玩法与局域网联机说明
+# AI 拟人乱斗 · AI 咒术回战（v0.4）· 玩法与局域网联机说明
 
 ## 一、快速启动
 - **双击 `启动游戏.bat`**（优先启动独立版 `build\AI娘化3D角斗场.exe`；若尚未导出则直接用自带便携版 Godot 4.4.1 原生窗口启动，**无需浏览器、100% 离线**）。
@@ -41,7 +41,11 @@
 2. 同学在 **“自动扫描到的局域网房间”** 一键加入，或填写 IP 点 **【直连加入】**（端口 `27890` UDP）。
 3. 选好角色后房主点 **【开始联机对战】** 开打！
 
-## 五、开源署名
+## 五、外挂领域动画投放槽（后期替换用）
+- 视频方式：将 `1440×810` 的 Ogg Theora（`.ogv`）文件放入 `game\assets\cutins\`（或 `%APPDATA%\Godot\app_userdata\AI拟人乱斗 · AI咒术回战\cutins\`），命名为 `whale_domain.ogv`、`claude_domain.ogv`、`chatgpt_domain.ogv`、`gemini_domain.ogv`，进游戏放领域自动播放（任意键/点击可跳过）。
+- 骨骼动作方式：在对应角色 `.glb` 的 `AnimationPlayer` 中新增 `Domain_Custom` 剪辑，控制器会自动优先播放。
+
+## 六、开源署名
 - 4 位 3D 角色基础资产：[`ningfangtianwai-pixel/ai-girls-3d`](https://github.com/ningfangtianwai-pixel/ai-girls-3d)（CC BY 4.0，详见 `assets\ATTRIBUTION.md`）。
 - 动作参考：[`Kinemiq/free-game-animations`](https://github.com/Kinemiq/free-game-animations)（CC0 1.0）。
 - 引擎与工具：Godot 4.4.1（MIT）；Blender 4.5.9 LTS（GPL）。

@@ -2,7 +2,7 @@
 
 基于 **Godot 4.4.1** 与 **Blender 4.5.9 LTS** 自动化管线制作的 **原生桌面 3D 格斗小游戏**（100% 离线可玩，支持**局域网 ENet 联机**）。
 
-> 当前为 **v0.3.1 锁敌/自由朝向切换与正朝向修复版**：修复 4 位角色 GLB 导入朝向反 180° 问题；按《异人之下》手游手感重做 **`Tab / 小键盘9` 开关式锁敌与自由朝向**（锁定=始终面对敌人+3D菱形准星；解锁=完全按方向键朝向、技能沿面朝方向释放、镜头不乱甩）；保留 v0.3 国漫修仙大阵与双领域「阵法对顶」、全自定义键位系统（默认小键盘 `4/5/6/7/8/9`）。
+> 当前为 **v0.4 全角色专属动作与外挂领域动画槽版**：为 4 位角色重做并烘焙各 **22 段专属骨骼动作（共 88 段）**——包含 4 方向闪避、起跳/滞空/落地、角色专属 4 段普攻及 Q/E/R/领域专属起手动作；修复旧版手臂权重被抹平与前倾符号反向问题；预留领域展开**外挂视频/自定义骨骼动作投放槽**（`game/assets/cutins/`）。
 
 ---
 
@@ -25,6 +25,13 @@
 | ![阵法对顶](docs/screenshots/qa_07_domain_clash.png) | ![巨鲸冲击技能2](docs/screenshots/qa_08_combat_skills.png) |
 
 ---
+
+## v0.4 动作与绑定大升级
+- **4 角色 × 22 段专属骨骼动作（共 88 段 · `tools/anim_clips.py`）**：保留并扩展 `Idle`（性格待机）、`Run`、`Jump_Rise`、`Jump_Air`、`Jump_Land`、`Dodge` / `Dodge_Back` / `Dodge_Left` / `Dodge_Right`（按方向键相对角色朝向切换）、`Hit_Light`、`Hit_Heavy`、`KO_Death`、`Victory`（性格胜利动作）、`Melee_1..4`（每人专属 4 段体术：小鲸鲸水掌→双推掌→甩尾勾拳→回旋鞭腿；Claude 挥袖→直刺→上挑→鞭腿；白龙娘刺拳→重龙拳→升龙拳→飞踢；Gemini 刺拳→垫踢→双星交叉斩→360°旋风踢），以及 16 套独立技能动作（`Skill_Q` / `Skill_E` / `Skill_R` / `Domain_Pose`）。
+- **根治手臂发僵与动作反向问题（`tools/rig_and_animate.py`）**：
+  - 修正旧版 `rig_and_animate.py` 躯干前倾符号相反的问题（Blender 世界 `+X` 右手定则：上行骨骼 `+rx` 才是前倾，下行四肢 `-rx` 才是前挥）。
+  - 修复 `whale-adult.glb` 原有 25 组手绘权重被清空的 Bug；针对 `claude / chatgpt / gemini` 自动对齐真实手臂 Y 轴质心并加入 `relax_seam_jumps()` 接缝权重过渡平滑，解决粘连袖口/裙摆拉丝并恢复手臂/尾巴/裙摆动态。
+- **领域外挂动画投放槽（`DomainCutin.gd` + `game/assets/cutins/README.txt`）**：后续拿到外部动画后，只需放入 `res://assets/cutins/<char_id>_domain.ogv`（或 `user://cutins/`）即可自动播放可跳过过场视频；也可在角色 GLB 中放入名为 `Domain_Custom` 的剪辑自动替代内置 `Domain_Pose`。未投放时不报错、不阻塞。
 
 ## v0.3.1 朝向与锁敌重做
 - **修复角色 180° 反向朝向（`FighterController.gd`）**：Blender 导出的 glTF 模型正前方为 Godot `+Z`，在 `model_root` 内对实例化节点应用 `inst.rotation.y = PI`，使 4 位角色正脸、四肢、尾巴与 15 段烘焙动作统一对齐 Godot `-Z` 前方（大厅展台仍正对镜头）。

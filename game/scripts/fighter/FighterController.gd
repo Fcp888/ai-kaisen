@@ -43,6 +43,7 @@ var overload_timer: float = 0.0
 var shield_timer: float = 0.0
 var deep_think_timer: float = 0.0
 var dodge_dir: Vector3 = Vector3.ZERO
+var dodge_clip: String = "Dodge"
 var attack_step: int = 0
 var attack_combo_window: float = 0.0
 var attack_hit_done: bool = false
@@ -567,7 +568,7 @@ func _perform_jump() -> void:
 	spring_stretch = minf(spring_stretch, -0.10)
 	spring_stretch_vel = 3.0
 	spring_y_vel = 1.2
-	_play_anim("Jump_Air", 0.06, 1.15 if second_jump else 0.85)
+	_play_anim("Jump_Rise", 0.05, 1.25 if second_jump else 1.15)
 	_spawn_dust(global_position + Vector3(0, 0.08, 0), _character_accent(), 1.1 if second_jump else 0.8)
 	AudioManager.play("whoosh_light", -4.0)
 
@@ -622,7 +623,10 @@ func _update_locomotion(dt: float) -> void:
 
 	if not is_on_floor():
 		state_name = "jump"
-		_play_anim("Jump_Air", 0.12, 1.0)
+		if velocity.y > 2.4:
+			_play_anim("Jump_Rise", 0.08, 1.1)
+		else:
+			_play_anim("Jump_Air", 0.12, 1.0)
 	elif flat.length() > 0.35:
 		state_name = "run"
 		if not is_ai:
@@ -630,7 +634,10 @@ func _update_locomotion(dt: float) -> void:
 	else:
 		state_name = "idle"
 		if not is_ai:
-			_play_anim("Idle", 0.14, 1.0)
+			if landing_timer > 0.06:
+				_play_anim("Jump_Land", 0.05, 1.25)
+			else:
+				_play_anim("Idle", 0.14, 1.0)
 
 func _start_brake(from_velocity: Vector3) -> void:
 	brake_timer = brake_duration
@@ -686,7 +693,7 @@ func _update_dodge(dt: float) -> void:
 	if ghost_count < 4 and ghost_timer <= 0.0:
 		_spawn_dodge_ghost()
 		ghost_timer = dodge_duration / 4.0
-	_play_anim("Dodge", 0.04, lerpf(1.85, 0.82, smoothstep(0.55, 1.0, p)))
+	_play_anim(dodge_clip, 0.04, lerpf(1.65, 0.88, smoothstep(0.55, 1.0, p)))
 	if p >= 1.0:
 		state_name = "idle"
 		state_timer = 0.0
@@ -712,7 +719,26 @@ func _attack_duration(step: int) -> float:
 		_:
 			return 0.86
 
+func _dodge_clip_for_dir(dir: Vector3) -> String:
+	var flat_dir: Vector3 = Vector3(dir.x, 0.0, dir.z).normalized()
+	if flat_dir.length_squared() < 0.01:
+		return "Dodge"
+	var fwd: Vector3 = -global_transform.basis.z
+	var right: Vector3 = global_transform.basis.x
+	var f_dot: float = flat_dir.dot(fwd)
+	var r_dot: float = flat_dir.dot(right)
+	if f_dot < -0.55 and anim_player != null and anim_player.has_animation("Dodge_Back"):
+		return "Dodge_Back"
+	if r_dot < -0.55 and anim_player != null and anim_player.has_animation("Dodge_Left"):
+		return "Dodge_Left"
+	if r_dot > 0.55 and anim_player != null and anim_player.has_animation("Dodge_Right"):
+		return "Dodge_Right"
+	return "Dodge"
+
 func _attack_clip(step: int) -> String:
+	var custom := "Melee_%d" % clampi(step, 1, 4)
+	if anim_player != null and anim_player.has_animation(custom):
+		return custom
 	match step:
 		1:
 			return "Punch_Jab"
@@ -783,13 +809,18 @@ func _begin_attack_active() -> void:
 		arena_ref.spawn_slash_arc(global_position + Vector3(0, 1.05, 0) + fwd * 1.15, rotation.y, _character_accent(), attack_step >= 3)
 
 func _skill_clip(slot: String) -> String:
+	if slot == "F":
+		if anim_player != null and anim_player.has_animation("Domain_Custom"):
+			return "Domain_Custom"
+		return "Domain_Pose"
+	var custom := "Skill_%s" % slot
+	if anim_player != null and anim_player.has_animation(custom):
+		return custom
 	if slot == "Q" and char_id == "claude":
 		return "Punch_Cross"
 	if slot == "E" and char_id == "chatgpt":
 		return "Dodge"
 	if slot == "R" and char_id in ["chatgpt", "gemini"]:
-		return "Domain_Pose"
-	if slot == "F":
 		return "Domain_Pose"
 	return "Cast_Forward"
 
@@ -797,8 +828,19 @@ func _begin_cast(slot: String, aim: Vector3) -> void:
 	cast_slot = slot
 	cast_aim = aim.normalized()
 	cast_elapsed = 0.0
-	cast_release_at = 0.15 if slot == "F" else 0.12
-	cast_duration = 0.88 if slot == "F" else 0.52
+	match slot:
+		"F":
+			cast_release_at = 0.24
+			cast_duration = 0.96
+		"E":
+			cast_release_at = 0.11 if char_id == "chatgpt" else 0.22
+			cast_duration = 0.62 if char_id == "chatgpt" else 0.72
+		"R":
+			cast_release_at = 0.20
+			cast_duration = 0.66
+		_:
+			cast_release_at = 0.14
+			cast_duration = 0.58
 	cast_fired = false
 	state_name = "cast"
 	state_timer = cast_duration
@@ -809,7 +851,7 @@ func _begin_cast(slot: String, aim: Vector3) -> void:
 			velocity.y = maxf(velocity.y, 1.6)
 	spring_pitch_vel += 1.0
 	spring_y_vel += 0.9 if slot == "F" else 0.35
-	_play_anim(_skill_clip(slot), 0.06, 0.65)
+	_play_anim(_skill_clip(slot), 0.06, 1.05 if slot == "F" else 1.25)
 
 func _update_cast(dt: float) -> void:
 	cast_elapsed += dt
@@ -833,8 +875,8 @@ func _update_cast(dt: float) -> void:
 		velocity.x = move_toward(velocity.x, target.x, 22.0 * dt)
 		velocity.z = move_toward(velocity.z, target.z, 22.0 * dt)
 
-	var anim_speed: float = 0.65 if not cast_fired else (1.85 if cast_elapsed - cast_release_at < 0.16 else 0.75)
-	_play_anim(_skill_clip(cast_slot), 0.04, anim_speed)
+	var anim_speed: float = 1.05 if not cast_fired else (1.35 if cast_elapsed - cast_release_at < 0.22 else 0.92)
+	_play_anim(_skill_clip(cast_slot), 0.05, anim_speed)
 	if cast_elapsed >= cast_duration:
 		state_name = "idle"
 		state_timer = 0.0
@@ -863,8 +905,8 @@ func _tick_remote_action(dt: float) -> void:
 			cast_fired = true
 			_execute_skill(cast_slot, cast_aim)
 		if state_name == "cast":
-			var anim_speed: float = 0.65 if not cast_fired else (1.85 if cast_elapsed - cast_release_at < 0.16 else 0.75)
-			_play_anim(_skill_clip(cast_slot), 0.04, anim_speed)
+			var anim_speed: float = 1.05 if not cast_fired else (1.35 if cast_elapsed - cast_release_at < 0.22 else 0.92)
+			_play_anim(_skill_clip(cast_slot), 0.05, anim_speed)
 		if state_name == "cast" and cast_elapsed >= cast_duration:
 			state_name = "idle"
 			remote_action_only = false
@@ -1089,6 +1131,10 @@ func _spawn_dust(pos: Vector3, col: Color, radius: float) -> void:
 	elif arena_ref.has_method("spawn_fx_burst"):
 		arena_ref.spawn_fx_burst(pos, Color(col, 0.55), maxi(4, int(radius * 5.0)), 0.24, 0.32)
 
+func _face_free_input() -> void:
+	if wish_dir.length_squared() > 0.04:
+		rotation.y = atan2(-wish_dir.x, -wish_dir.z)
+
 func get_aim_direction() -> Vector3:
 	if aim_dir_override.length_squared() > 0.01:
 		return aim_dir_override.normalized()
@@ -1109,7 +1155,7 @@ func try_dodge(dir_hint: Vector3) -> bool:
 		if not cast_fired or p < 0.65:
 			return false
 
-	if dir_hint.length_squared() < 0.1:
+	if Vector2(dir_hint.x, dir_hint.z).is_zero_approx():
 		dir_hint = -global_transform.basis.z
 	dodge_dir = Vector3(dir_hint.x, 0.0, dir_hint.z).normalized()
 	if dodge_dir.length_squared() < 0.01:
@@ -1129,10 +1175,11 @@ func try_dodge(dir_hint: Vector3) -> bool:
 	spring_pitch_vel -= 2.2
 	spring_stretch_vel -= 1.2
 	_spawn_dodge_ghost()
-	_play_anim("Dodge", 0.04, 1.85)
+	dodge_clip = _dodge_clip_for_dir(dodge_dir)
+	_play_anim(dodge_clip, 0.04, 1.65)
 	AudioManager.play("dodge", -1.0)
 	if NetworkManager.is_lan_active() and is_local_player:
-		rpc("_rpc_anim_event", "dodge", global_position, rotation.y, Vector3.ZERO)
+		rpc("_rpc_anim_event", "dodge", global_position, rotation.y, dodge_dir)
 	return true
 
 func try_attack() -> bool:
@@ -1147,10 +1194,10 @@ func try_attack() -> bool:
 	if is_ai or lock_on:
 		if opponent != null and is_instance_valid(opponent):
 			var to_op: Vector3 = opponent.global_position - global_position
-			if to_op.length() < 16.0:
+			if to_op.length() <= 16.0 and not Vector2(to_op.x, to_op.z).is_zero_approx():
 				rotation.y = atan2(-to_op.x, -to_op.z)
-	elif wish_dir.length_squared() > 0.04:
-		rotation.y = atan2(-wish_dir.x, -wish_dir.z)
+	else:
+		_face_free_input()
 
 	attack_step = (attack_step % 4) + 1
 	attack_combo_window = 0.0
@@ -1226,12 +1273,11 @@ func try_skill(slot: String) -> bool:
 		ult = minf(max_ult, ult + float(sdata.get("ult", 10.0)))
 	cooldowns[slot] = float(sdata.get("cd", 3.0))
 	last_cast_slot = slot
+	if not is_ai and not lock_on:
+		_face_free_input()
 	var aim: Vector3 = get_aim_direction()
-	if not is_ai and not lock_on and wish_dir.length_squared() > 0.04:
-		aim = wish_dir.normalized()
-	var flat_aim: Vector3 = Vector3(aim.x, 0.0, aim.z).normalized()
-	if flat_aim.length_squared() > 0.01 and (is_ai or lock_on or wish_dir.length_squared() > 0.04):
-		rotation.y = atan2(-flat_aim.x, -flat_aim.z)
+	if (is_ai or lock_on) and not Vector2(aim.x, aim.z).is_zero_approx():
+		rotation.y = atan2(-aim.x, -aim.z)
 	remote_action_only = false
 	_begin_cast(slot, aim)
 	if NetworkManager.is_lan_active() and is_local_player:
@@ -1244,7 +1290,7 @@ func _activate_domain() -> void:
 	state_timer = maxf(state_timer, 0.72)
 	cast_duration = maxf(cast_duration, cast_elapsed + 0.72)
 	invuln_timer = 1.1
-	_play_anim("Domain_Pose", 0.05, 0.95)
+	_play_anim(_skill_clip("F"), 0.05, 1.0)
 	AudioManager.play("skill_domain", 4.0)
 	if arena_ref != null and arena_ref.has_method("activate_domain"):
 		arena_ref.activate_domain(self, global_position)
@@ -1259,13 +1305,11 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 	match char_id:
 		"whale":
 			if slot == "Q":
-				_play_anim("Cast_Forward", 0.05, 1.5)
 				AudioManager.play("whoosh_light", 0.5)
 				for i in range(-1, 2):
 					var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 7.5))
 					_spawn_proj("orb", spawn_pos, d, 29.0, 52.0 * dmg_mul, 0.72, 2.2, 5.5, 1.2, 0.0, false, Color(0.22, 0.85, 1.0))
 			elif slot == "E":
-				_play_anim("Cast_Forward", 0.04, 1.05)
 				AudioManager.play("skill_whale", 3.5)
 				var w_pos: Vector3 = global_position + Vector3(0, 2.0, 0) + aim * 3.1
 				_spawn_proj("giant_whale", w_pos, aim, 23.0, 125.0 * dmg_mul, 2.15, 2.4, 14.0, 5.5, 0.0, true, Color(0.25, 0.86, 1.0), 2.2)
@@ -1277,7 +1321,6 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
 						arena_ref.hud.set_screen_fx("ult_flash", 0.30)
 			elif slot == "R":
-				_play_anim("Cast_Forward", 0.05, 1.4)
 				AudioManager.play("impact_whale", -2.0)
 				if opponent != null and is_instance_valid(opponent):
 					var center: Vector3 = opponent.global_position
@@ -1292,13 +1335,11 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 
 		"claude":
 			if slot == "Q":
-				_play_anim("Punch_Cross", 0.05, 1.45)
 				AudioManager.play("whoosh_heavy", 0.5)
 				for i in [-1, 1]:
 					var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 4.0))
 					_spawn_proj("blade", spawn_pos + Vector3(0, float(i) * 0.15, 0), d, 32.0, 62.0 * dmg_mul, 0.9, 2.0, 6.5, 1.0, 0.0, false, Color(1.0, 0.42, 0.30))
 			elif slot == "E":
-				_play_anim("Cast_Forward", 0.04, 1.0)
 				AudioManager.play("skill_fengjin", 3.5)
 				var fj_pos: Vector3 = global_position + Vector3(0, 2.0, 0) + aim * 3.0
 				_spawn_proj("fengjin", fj_pos, aim, 24.5, 118.0 * dmg_mul, 2.15, 2.4, 14.5, 4.5, 1.25, true, Color(1.0, 0.12, 0.16), 2.0)
@@ -1310,7 +1351,6 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
 						arena_ref.hud.set_screen_fx("ult_flash", 0.30)
 			elif slot == "R":
-				_play_anim("Cast_Forward", 0.05, 1.4)
 				AudioManager.play("skill_fengjin", -3.0)
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.5, 0), Color(1.0, 0.15, 0.20), 8.5)
@@ -1322,11 +1362,11 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 
 		"chatgpt":
 			if slot == "Q":
-				_play_anim("Cast_Forward", 0.05, 1.5)
 				AudioManager.play("whoosh_light", 1.0)
 				_spawn_proj("orb", spawn_pos, aim, 28.0, 88.0 * dmg_mul, 0.85, 2.5, 7.0, 2.0, 0.0, false, Color(0.86, 0.94, 1.0), 4.5)
 			elif slot == "E":
-				_play_anim("Dodge", 0.04, 1.7)
+				dodge_clip = _skill_clip("E")
+				_play_anim(dodge_clip, 0.04, 1.35)
 				AudioManager.play("dodge", 2.0)
 				state_name = "dodge"
 				dodge_duration = 0.36
@@ -1340,7 +1380,6 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				if arena_ref != null:
 					arena_ref.spawn_fx_burst(global_position + Vector3(0, 1.0, 0), Color(0.85, 0.95, 1.0), 18, 0.42, 0.5)
 			elif slot == "R":
-				_play_anim("Domain_Pose", 0.06, 1.3)
 				AudioManager.play("shield", 1.5)
 				_spawn_orbit_orbs()
 			elif slot == "F":
@@ -1348,13 +1387,11 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 
 		"gemini":
 			if slot == "Q":
-				_play_anim("Cast_Forward", 0.05, 1.7)
 				AudioManager.play("skill_star", 1.5)
 				for i in range(-2, 3):
 					var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 6.5))
 					_spawn_proj("gemini_star", spawn_pos + Vector3(0, absi(i) * 0.08, 0), d, 31.0, 38.0 * dmg_mul, 0.65, 2.2, 4.0, 0.8, 0.0, false, Color(0.76, 0.42, 1.0), 2.8)
 			elif slot == "E":
-				_play_anim("Cast_Forward", 0.04, 1.05)
 				AudioManager.play("skill_supernova", 3.5)
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(0.78, 0.42, 1.0), 7.5)
@@ -1364,7 +1401,6 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
 						arena_ref.hud.set_screen_fx("ult_flash", 0.30)
 			elif slot == "R":
-				_play_anim("Domain_Pose", 0.05, 1.4)
 				AudioManager.play("skill_supernova", 0.5)
 				if arena_ref != null and opponent != null and is_instance_valid(opponent):
 					arena_ref.spawn_star_rain(self, opponent.global_position, 11, 36.0 * dmg_mul)
@@ -1531,9 +1567,10 @@ func _rpc_anim_event(ev: String, pos: Vector3, yaw: float, _extra: Vector3) -> v
 		state_timer = dodge_duration
 		ghost_timer = 0.0
 		ghost_count = 0
-		dodge_dir = -global_transform.basis.z
+		dodge_dir = _extra.normalized() if _extra.length_squared() > 0.01 else -global_transform.basis.z
+		dodge_clip = _dodge_clip_for_dir(dodge_dir)
 		_spawn_dodge_ghost()
-		_play_anim("Dodge", 0.04, 1.85)
+		_play_anim(dodge_clip, 0.04, 1.65)
 		AudioManager.play("dodge", -1.0)
 	elif ev.begins_with("attack_"):
 		attack_step = int(ev.split("_")[1])

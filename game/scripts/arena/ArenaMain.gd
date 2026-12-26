@@ -4,6 +4,7 @@ class_name ArenaMain
 
 var arena_builder: ArenaBuilder = null
 var domain_overlay: DomainOverlay = null
+var domain_cutin: DomainCutin = null
 var p1: FighterController = null
 var p2: FighterController = null
 var p2_ai: FighterAI = null
@@ -57,6 +58,8 @@ func _ready() -> void:
 	hud = HUD.new()
 	add_child(hud)
 	hud.bind_fighters(p1, p2)
+	domain_cutin = DomainCutin.new()
+	add_child(domain_cutin)
 	_update_camera(0.0, true)
 	hud.rematch_pressed.connect(_on_rematch)
 	hud.menu_pressed.connect(_on_back_to_menu)
@@ -315,6 +318,8 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 
 	# 若对方已经展开单人领域 → 触发「阵法对顶 / 双领域对抗」！
 	if domain_overlay.is_active and not domain_overlay.clash_active and domain_overlay.owner_fighter != null and is_instance_valid(domain_overlay.owner_fighter) and domain_overlay.owner_fighter != caster:
+		if domain_cutin != null:
+			domain_cutin.try_play(cid)
 		domain_overlay.start_clash(domain_overlay.owner_fighter, caster, 5.0)
 		clash_tick_timer = 0.0
 		hud.show_banner("阵法对顶 · 双领域展开！", Color(1.0, 0.90, 0.45), 1.6)
@@ -329,6 +334,8 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 	if domain_overlay.clash_active:
 		return
 
+	if domain_cutin != null:
+		domain_cutin.try_play(cid)
 	domain_overlay.activate(caster, center, float(d_info.get("duration", 6.0)), cid)
 	gemini_node_timer = 0.0
 	claude_pulse_timer = 0.0

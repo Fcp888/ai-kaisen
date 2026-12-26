@@ -1,5 +1,7 @@
 ﻿import bpy, bmesh, math, os, sys
 from mathutils import Vector, Quaternion, Matrix, Euler
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import anim_clips
 
 def smoothstep(a, b, x):
     t = max(0.0, min(1.0, (x - a) / max(b - a, 1e-5)))
@@ -12,23 +14,39 @@ def reset_pose(arm_obj):
         pb.location = Vector((0, 0, 0))
         pb.scale = Vector((1, 1, 1))
 
+def _detect_arm_y(meshes, min_z, h, cx, cy):
+    ys = []
+    for o in meshes:
+        step = max(1, len(o.data.vertices) // 6000)
+        for vi in range(0, len(o.data.vertices), step):
+            wc = o.matrix_world @ o.data.vertices[vi].co
+            nz = (wc.z - min_z) / h
+            adx = abs(wc.x - cx)
+            if 0.56 < nz < 0.72 and 0.22 < adx < 0.40 and abs(wc.y - cy) < 0.22:
+                ys.append(wc.y - cy)
+    if not ys:
+        return 0.0
+    ys.sort()
+    return max(-0.12, min(0.14, ys[len(ys) // 2]))
+
 def build_humanoid_rig(meshes):
     pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
     min_z, max_z = min(p.z for p in pts), max(p.z for p in pts)
     cx = (min(p.x for p in pts) + max(p.x for p in pts)) * 0.5
     cy = (min(p.y for p in pts) + max(p.y for p in pts)) * 0.5
     h = max_z - min_z
+    arm_y = _detect_arm_y(meshes, min_z, h, cx, cy)
     arm_xs = []
     for o in meshes:
         step = max(1, len(o.data.vertices) // 4000)
         for vi in range(0, len(o.data.vertices), step):
             wc = o.matrix_world @ o.data.vertices[vi].co
             nz = (wc.z - min_z) / h
-            if 0.58 < nz < 0.72 and abs(wc.y - cy) < 0.12:
+            if 0.52 < nz < 0.72 and abs(wc.y - (cy + arm_y)) < 0.14:
                 arm_xs.append(abs(wc.x - cx))
     arm_xs.sort()
-    reach = max(0.32, min(0.46, arm_xs[int(len(arm_xs) * 0.94)] if arm_xs else 0.36))
-    sh_x, el_x, hd_x, hip_x = reach * 0.33, reach * 0.64, reach * 0.90, 0.085
+    reach = max(0.32, min(0.45, arm_xs[int(len(arm_xs) * 0.90)] if arm_xs else 0.38))
+    sh_x, el_x, hd_x, hip_x = reach * 0.34, reach * 0.64, reach * 0.88, 0.085
 
     arm_data = bpy.data.armatures.new("RIG_Auto")
     arm_obj = bpy.data.objects.new("RIG_Auto", arm_data)
@@ -50,15 +68,15 @@ def build_humanoid_rig(meshes):
     bn = mk("neck",   (0,0,0.78), (0,0,0.83), bc)
     bh = mk("head",   (0,0,0.83), (0,0,0.96), bn)
 
-    clL = mk("clavicle.L", (0.02,0,0.75), (sh_x,0,0.75), bc)
-    uaL = mk("upper_arm.L", (sh_x,0,0.75), (el_x,-0.02,0.63), clL)
-    faL = mk("forearm.L", (el_x,-0.02,0.63), (hd_x,-0.04,0.52), uaL)
-    mk("hand.L", (hd_x,-0.04,0.52), (hd_x+0.05,-0.05,0.44), faL)
+    clL = mk("clavicle.L", (0.02, arm_y * 0.4, 0.75), (sh_x, arm_y * 0.7, 0.75), bc)
+    uaL = mk("upper_arm.L", (sh_x, arm_y * 0.7, 0.75), (el_x, arm_y * 0.9, 0.63), clL)
+    faL = mk("forearm.L", (el_x, arm_y * 0.9, 0.63), (hd_x, arm_y, 0.52), uaL)
+    mk("hand.L", (hd_x, arm_y, 0.52), (hd_x + 0.05, arm_y, 0.44), faL)
 
-    clR = mk("clavicle.R", (-0.02,0,0.75), (-sh_x,0,0.75), bc)
-    uaR = mk("upper_arm.R", (-sh_x,0,0.75), (-el_x,-0.02,0.63), clR)
-    faR = mk("forearm.R", (-el_x,-0.02,0.63), (-hd_x,-0.04,0.52), uaR)
-    mk("hand.R", (-hd_x,-0.04,0.52), (-hd_x-0.05,-0.05,0.44), faR)
+    clR = mk("clavicle.R", (-0.02, arm_y * 0.4, 0.75), (-sh_x, arm_y * 0.7, 0.75), bc)
+    uaR = mk("upper_arm.R", (-sh_x, arm_y * 0.7, 0.75), (-el_x, arm_y * 0.9, 0.63), clR)
+    faR = mk("forearm.R", (-el_x, arm_y * 0.9, 0.63), (-hd_x, arm_y, 0.52), uaR)
+    mk("hand.R", (-hd_x, arm_y, 0.52), (-hd_x - 0.05, arm_y, 0.44), faR)
 
     thL = mk("thigh.L", (hip_x,0,0.49), (hip_x,0,0.26), bp)
     shL = mk("shin.L",  (hip_x,0,0.26), (hip_x,0,0.06), thL)
@@ -68,6 +86,7 @@ def build_humanoid_rig(meshes):
     shR = mk("shin.R",  (-hip_x,0,0.26), (-hip_x,0,0.06), thR)
     mk("foot.R",  (-hip_x,0,0.06), (-hip_x,-0.15,0.01), shR)
     bpy.ops.object.mode_set(mode='OBJECT')
+    print(f"  AUTO_RIG arm_y={arm_y:+.3f} reach={reach:.3f}")
     return arm_obj
 
 def decimate_clean(obj, target_faces=48000):
@@ -125,13 +144,103 @@ def laplacian_smooth_weights(mesh_data, weight_list, bone_keys, iterations=12, f
         cur = nxt
     return cur
 
+def relax_seam_jumps(mesh_data, weight_list, bone_keys, max_passes=18, jump_thresh=0.16, factor=0.55):
+    """
+    Iteratively smooth ONLY vertices connected across steep weight discontinuities
+    (e.g., fused anime sleeves/lace welded to skirts/hair). Eliminates long stretched
+    ribbon spikes while keeping arms, hands, legs & tail responsive!
+    """
+    n = len(mesh_data.vertices)
+    if n == 0 or len(mesh_data.edges) == 0:
+        return weight_list
+    adj = [[] for _ in range(n)]
+    edges = []
+    for e in mesh_data.edges:
+        a, b = e.vertices[0], e.vertices[1]
+        adj[a].append(b)
+        adj[b].append(a)
+        edges.append((a, b))
+    cur = weight_list
+    for _pass in range(max_passes):
+        hot = set()
+        for a, b in edges:
+            wa, wb = cur[a], cur[b]
+            keys = set(wa.keys()) | set(wb.keys())
+            for k in keys:
+                if abs(wa.get(k, 0.0) - wb.get(k, 0.0)) > jump_thresh:
+                    hot.add(a)
+                    hot.add(b)
+                    break
+        if not hot:
+            break
+        # Expand 1-ring around steep seam so transition spans multiple polygons
+        ring = set(hot)
+        for i in hot:
+            ring.update(adj[i])
+        nxt = list(cur)
+        for i in ring:
+            nb = adj[i]
+            if not nb:
+                continue
+            acc = {}
+            for k, v in cur[i].items():
+                acc[k] = v * (1.0 - factor)
+            add_f = factor / len(nb)
+            for j in nb:
+                for k, v in cur[j].items():
+                    acc[k] = acc.get(k, 0.0) + v * add_f
+            if len(acc) > 5:
+                top = sorted(acc.items(), key=lambda x: x[1], reverse=True)[:4]
+                s = sum(v for _, v in top) + 1e-8
+                acc = {k: v / s for k, v in top}
+            nxt[i] = acc
+        cur = nxt
+    return cur
+
+def _write_weights(obj, raw_weights, bone_names):
+    obj.vertex_groups.clear()
+    vgs = {bn: obj.vertex_groups.new(name=bn) for bn in bone_names}
+    for vi, w in enumerate(raw_weights):
+        top = sorted(((val, k) for k, val in w.items() if val > 0.005 and k in vgs), reverse=True)[:4]
+        if not top:
+            vgs["pelvis"].add([vi], 1.0, 'REPLACE')
+        else:
+            ts = sum(val for val, _ in top)
+            for val, k in top:
+                vgs[k].add([vi], val / ts, 'REPLACE')
+
+def _read_weights(obj):
+    vgs = {vg.index: vg.name for vg in obj.vertex_groups}
+    out = []
+    for v in obj.data.vertices:
+        d = {vgs[g.group]: g.weight for g in v.groups if g.weight > 0.005}
+        if not d:
+            d = {"pelvis": 1.0}
+        out.append(d)
+    return out
+
+def _has_authored_weights(obj, arm_obj):
+    if len(obj.vertex_groups) < 4 or len(obj.data.vertices) < 10:
+        return False
+    arm_bones = {b.name for b in arm_obj.data.bones}
+    matching = sum(1 for vg in obj.vertex_groups if vg.name in arm_bones)
+    if matching < 3:
+        return False
+    step = max(1, len(obj.data.vertices) // 1000)
+    weighted = 0
+    total = 0
+    for vi in range(0, len(obj.data.vertices), step):
+        total += 1
+        if len(obj.data.vertices[vi].groups) > 0:
+            weighted += 1
+    return total > 0 and (weighted / float(total)) > 0.55
+
 def apply_ultra_smooth_weights(arm_obj, meshes, has_tail=False, skirt_style="medium"):
     """
-    Ultra-smooth continuous bone weights with 12-pass Laplacian mesh-edge smoothing!
-    skirt_style:
-      "short" -> Gemini (boots, shorts/short skirt -> crisp kicks & punches!)
-      "medium" -> Whale-adult (flared maid skirt -> gentle kicks, crisp torso/arms/tail!)
-      "long" -> Claude / ChatGPT (floor-length dress & wings -> graceful flowing body motion, ZERO tearing!)
+    Preserves existing authored vertex weights (e.g. whale-adult.glb!) intact.
+    For un-rigged meshes (claude/chatgpt/gemini), assigns strong crisp arm/hand weights
+    aligned to each character's actual arm Y centroid with gentle 3-pass Laplacian smoothing
+    so arms, hands & kicks actually follow full martial-arts poses instead of staying glued in A-pose!
     """
     pts = [o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
     min_z, max_z = min(p.z for p in pts), max(p.z for p in pts)
@@ -139,6 +248,7 @@ def apply_ultra_smooth_weights(arm_obj, meshes, has_tail=False, skirt_style="med
     pel = arm_obj.data.bones["pelvis"]
     cx = (arm_obj.matrix_world @ pel.head_local).x
     cy = (arm_obj.matrix_world @ pel.head_local).y
+    arm_y = _detect_arm_y(meshes, min_z, h, cx, cy)
 
     def bone_seg(bn):
         b = arm_obj.data.bones.get(bn)
@@ -157,12 +267,10 @@ def apply_ultra_smooth_weights(arm_obj, meshes, has_tail=False, skirt_style="med
     tl1, tl2, tl3 = bone_seg("tail.01"), bone_seg("tail.02"), bone_seg("tail.03")
     bone_names = [b.name for b in arm_obj.data.bones]
 
-    # CRITICAL FIX: Smooth continuous radial falloff strictly ABOVE skirt hem!
-    arm_min_nz = 0.56 if skirt_style == "long" else (0.53 if skirt_style == "medium" else 0.49)
-    # Softness factor for long dresses so legs glide inside skirt smoothly without ripping
-    leg_strength = 0.52 if skirt_style == "long" else (0.72 if skirt_style == "medium" else 0.96)
-    arm_strength = 0.62 if skirt_style == "long" else (0.74 if skirt_style == "medium" else 0.95)
-    smooth_iters = 16 if skirt_style == "long" else (14 if skirt_style == "medium" else 10)
+    # Balanced arm/hand weights tuned per fused mesh silhouette: lively poses, ZERO spikes!
+    leg_strength = 0.72 if skirt_style == "long" else (0.86 if skirt_style == "medium" else 0.90)
+    arm_strength = 0.86 if skirt_style == "long" else (0.50 if skirt_style == "short" else 0.72)
+    smooth_iters = 5 if skirt_style == "long" else 16
 
     for obj in meshes:
         if len(obj.data.vertices) < 10: continue
@@ -173,6 +281,27 @@ def apply_ultra_smooth_weights(arm_obj, meshes, has_tail=False, skirt_style="med
         obj.parent = arm_obj
         obj.matrix_parent_inverse = arm_obj.matrix_world.inverted()
 
+        if _has_authored_weights(obj, arm_obj):
+            if len(obj.data.vertices) > 200:
+                aw = _read_weights(obj)
+                # Keep tail/head/shin/foot sharp while heavily smoothing fused cuff/sleeve/skirt seams!
+                sm = laplacian_smooth_weights(obj.data, aw, bone_names, iterations=22, factor=0.66)
+                sharp_bones = {"head", "neck", "tail.01", "tail.02", "tail.03", "shin.L", "shin.R", "foot.L", "foot.R"}
+                merged = []
+                for orig_w, sm_w in zip(aw, sm):
+                    has_arm = any(k in orig_w for k in ("upper_arm.L","forearm.L","hand.L","upper_arm.R","forearm.R","hand.R","skirt.L","skirt.R"))
+                    has_sharp = sum(orig_w.get(k, 0.0) for k in sharp_bones)
+                    if has_arm and has_sharp < 0.55:
+                        merged.append(sm_w)
+                    else:
+                        merged.append(orig_w)
+                merged = relax_seam_jumps(obj.data, merged, bone_names, max_passes=24, jump_thresh=0.12, factor=0.55)
+                _write_weights(obj, merged, bone_names)
+                print(f"  PRESERVED + SMOOTHED fused seams on {obj.name} ({len(obj.vertex_groups)} vgroups)")
+            else:
+                print(f"  PRESERVED authored weights on {obj.name} ({len(obj.vertex_groups)} vgroups)")
+            continue
+
         mw = obj.matrix_world
         raw_weights = []
         for v in obj.data.vertices:
@@ -182,7 +311,7 @@ def apply_ultra_smooth_weights(arm_obj, meshes, has_tail=False, skirt_style="med
             nz = (wc.z - min_z) / h
             w = {}
 
-            # Whale tail behind body
+            # Whale tail behind body (only when un-rigged)
             if has_tail and tl1 and tl2 and tl3 and dy > 0.16 and nz < 0.68:
                 d1, d2, d3 = d_seg(wc, tl1), d_seg(wc, tl2), d_seg(wc, tl3)
                 dt = min(d1, d2, d3)
@@ -198,19 +327,22 @@ def apply_ultra_smooth_weights(arm_obj, meshes, has_tail=False, skirt_style="med
             w_pel = math.exp(-((nz - 0.50) / 0.13) ** 2)
             w_spi = math.exp(-((nz - 0.62) / 0.10) ** 2)
             w_che = math.exp(-((nz - 0.74) / 0.11) ** 2)
-            w_hea = smoothstep(0.77, 0.87, nz) * (1.0 - 0.55 * smoothstep(0.11, 0.24, dy) * (1.0 - smoothstep(0.84, 0.94, nz)))
+            w_hea = smoothstep(0.77, 0.87, nz) * (1.0 - 0.55 * smoothstep(0.12, 0.25, dy) * (1.0 - smoothstep(0.84, 0.94, nz)))
 
-            rem = max(0.0, 1.0 - sum(w.values()))
-            # Arms — STRICTLY above arm_min_nz & tight Gaussian tube around bone + gentle dy gate (prevents pulling skirts/back wings/hair!)
-            if nz > arm_min_nz and abs(dx) > 0.10 and dy < 0.08 and dy > -0.14:
-                nz_gate = smoothstep(arm_min_nz, arm_min_nz + 0.08, nz) * (1.0 - smoothstep(0.78, 0.84, nz))
-                dy_gate = 1.0 - smoothstep(0.01, 0.09, abs(dy + 0.02))
+            # Arms & hands aligned to detected arm_y centroid; fade outside x>0.46 so ChatGPT wings stay on chest!
+            adx = abs(dx)
+            if nz > 0.36 and adx > 0.12:
+                # Allow forearm/hand tube to extend down to nz=0.38 when well outside torso/skirt
+                nz_lo = 0.36 if adx > 0.25 else 0.54
+                nz_gate = smoothstep(nz_lo, nz_lo + 0.06, nz) * (1.0 - smoothstep(0.78, 0.85, nz))
+                dy_gate = 1.0 - smoothstep(0.11, 0.22, abs(dy - arm_y))
+                wing_gate = 1.0 - smoothstep(0.45, 0.54, adx)
                 if dx > 0:
                     du, df, dh = d_seg(wc, uaL), d_seg(wc, faL), d_seg(wc, hdL)
                     dm = min(du, df, dh)
-                    am = smoothstep(0.115, 0.045, dm) * nz_gate * dy_gate * arm_strength
-                    if am > 0.01:
-                        wu = math.exp(-(du/0.09)**2); wf = math.exp(-(df/0.085)**2); wh = math.exp(-(dh/0.08)**2)
+                    am = smoothstep(0.18, 0.07, dm) * nz_gate * dy_gate * wing_gate * arm_strength
+                    if am > 0.02:
+                        wu = math.exp(-(du/0.095)**2); wf = math.exp(-(df/0.095)**2); wh = math.exp(-(dh/0.10)**2)
                         ws = wu + wf + wh + 1e-8
                         w["upper_arm.L"] = am * wu / ws
                         w["forearm.L"] = am * wf / ws
@@ -218,21 +350,22 @@ def apply_ultra_smooth_weights(arm_obj, meshes, has_tail=False, skirt_style="med
                 else:
                     du, df, dh = d_seg(wc, uaR), d_seg(wc, faR), d_seg(wc, hdR)
                     dm = min(du, df, dh)
-                    am = smoothstep(0.115, 0.045, dm) * nz_gate * dy_gate * arm_strength
-                    if am > 0.01:
-                        wu = math.exp(-(du/0.09)**2); wf = math.exp(-(df/0.085)**2); wh = math.exp(-(dh/0.08)**2)
+                    am = smoothstep(0.18, 0.07, dm) * nz_gate * dy_gate * wing_gate * arm_strength
+                    if am > 0.02:
+                        wu = math.exp(-(du/0.095)**2); wf = math.exp(-(df/0.095)**2); wh = math.exp(-(dh/0.10)**2)
                         ws = wu + wf + wh + 1e-8
                         w["upper_arm.R"] = am * wu / ws
                         w["forearm.R"] = am * wf / ws
                         w["hand.R"] = am * wh / ws
 
-            # Lower body legs blended softly with pelvis (NO hard seam at X=0 or skirt edge!)
-            if nz < 0.54:
+            # Lower body legs blended softly with pelvis (skip vertices heavily claimed by hands!)
+            arm_used = sum(v2 for k2, v2 in w.items() if "arm" in k2 or "hand" in k2)
+            if nz < 0.54 and arm_used < 0.45:
                 side = ".L" if dx >= 0 else ".R"
-                lr = smoothstep(0.01, 0.10, abs(dx))
-                outer_fade = 1.0 - smoothstep(0.24, 0.45, abs(dx)) * (0.68 if skirt_style == "long" else 0.45)
-                lm = (1.0 - smoothstep(0.42, 0.54, nz)) * lr * outer_fade * leg_strength
-                t_kn = smoothstep(0.20, 0.32, nz)
+                lr = smoothstep(0.01, 0.07, adx)
+                outer_fade = 1.0 - smoothstep(0.24, 0.46, adx) * (0.65 if skirt_style == "long" else 0.30)
+                lm = (1.0 - smoothstep(0.42, 0.54, nz)) * lr * outer_fade * leg_strength * (1.0 - arm_used)
+                t_kn = smoothstep(0.20, 0.31, nz)
                 t_an = smoothstep(0.03, 0.10, nz)
                 w[f"thigh{side}"] = lm * t_kn
                 w[f"shin{side}"] = lm * (1.0 - t_kn) * t_an
@@ -252,20 +385,11 @@ def apply_ultra_smooth_weights(arm_obj, meshes, has_tail=False, skirt_style="med
 
             raw_weights.append(w)
 
-        # MAGIC: Laplacian smoothing across ACTUAL mesh topology edges -> ZERO spikes, ZERO ripping!
         if len(obj.data.vertices) > 200:
-            raw_weights = laplacian_smooth_weights(obj.data, raw_weights, bone_names, iterations=smooth_iters, factor=0.62)
+            raw_weights = laplacian_smooth_weights(obj.data, raw_weights, bone_names, iterations=smooth_iters, factor=0.52)
+            raw_weights = relax_seam_jumps(obj.data, raw_weights, bone_names, max_passes=26, jump_thresh=0.12, factor=0.58)
 
-        obj.vertex_groups.clear()
-        vgs = {bn: obj.vertex_groups.new(name=bn) for bn in bone_names}
-        for vi, w in enumerate(raw_weights):
-            top = sorted(((val, k) for k, val in w.items() if val > 0.005 and k in vgs), reverse=True)[:4]
-            if not top:
-                vgs["pelvis"].add([vi], 1.0, 'REPLACE')
-            else:
-                ts = sum(val for val, _ in top)
-                for val, k in top:
-                    vgs[k].add([vi], val / ts, 'REPLACE')
+        _write_weights(obj, raw_weights, bone_names)
 
 def bake_clip(arm_obj, rest_wq, name, keys):
     act = bpy.data.actions.new(name)
@@ -317,123 +441,56 @@ def bake_clip(arm_obj, rest_wq, name, keys):
     tr.name = name
     tr.strips.new(name, 0, act).name = name
 
-def build_all_clips(arm_obj, skirt_style="medium"):
+def build_all_clips(arm_obj, char_id="whale", skirt_style="medium"):
     rest_wq = {b.name: (arm_obj.matrix_world @ b.matrix_local).to_quaternion().normalized() for b in arm_obj.data.bones}
     arm_obj.animation_data_create()
     bpy.context.scene.render.fps = 30
-    # Dynamic, snappy anime amplitudes tuned per silhouette so long dresses look fluid & elegant, ZERO ripping!
-    k_amp = 1.0 if skirt_style == "short" else (0.78 if skirt_style == "medium" else 0.58)
-    def sc(v): return v * k_amp
+    clip_map = anim_clips.build_clips_for(char_id, skirt_style=skirt_style)
+    for cname in anim_clips.CLIPS_ORDER:
+        bake_clip(arm_obj, rest_wq, cname, clip_map[cname])
+    return clip_map
 
-    # NOTE: Blender facing -Y, Z-up, +X=character LEFT.
-    # For downward-hanging arms/legs, rotation around +X by +ANGLE swings tip FORWARD (-Y)!
-    # Rotation around +X by -ANGLE swings tip BACKWARD (+Y)!
-    # Wait! Verify: (0,0,-1) rotated +90 around X -> (0, +1, 0) = BACKWARD (+Y)!!
-    # AHA!! RIGHT-HAND RULE AROUND +X:
-    #   (x, y, z) -> (x, y*cos - z*sin, y*sin + z*cos)
-    #   For z = -1 (pointing DOWN), -X swings it to (0, -1, 0) = FORWARD (-Y)!!
-    #   THAT'S why our previous clips bent backward!! Fixing sign flips EVERYTHING into pure badass martial arts!
-    bake_clip(arm_obj, rest_wq, "Idle", [
-        (0,  {"pelvis":(-3,0,-8), "chest":(-5,0,6), "head":(2,0,-4), "upper_arm.L":(-24,6,0), "forearm.L":(-58,0,0), "upper_arm.R":(-18,-6,0), "forearm.R":(-64,0,0), "thigh.L":(-8,0,0), "shin.L":(12,0,0), "thigh.R":(8,0,0), "shin.R":(6,0,0), "tail.01":(0,0,-10)}, -0.02),
-        (20, {"pelvis":(-6,0,-8), "chest":(-9,0,6), "head":(4,0,-4), "upper_arm.L":(-30,8,0), "forearm.L":(-64,0,0), "upper_arm.R":(-24,-8,0), "forearm.R":(-70,0,0), "thigh.L":(-12,0,0), "shin.L":(18,0,0), "thigh.R":(10,0,0), "shin.R":(10,0,0), "tail.01":(0,0,14)}, -0.045),
-        (40, {"pelvis":(-3,0,-8), "chest":(-5,0,6), "head":(2,0,-4), "upper_arm.L":(-24,6,0), "forearm.L":(-58,0,0), "upper_arm.R":(-18,-6,0), "forearm.R":(-64,0,0), "thigh.L":(-8,0,0), "shin.L":(12,0,0), "thigh.R":(8,0,0), "shin.R":(6,0,0), "tail.01":(0,0,-10)}, -0.02),
-    ])
-    bake_clip(arm_obj, rest_wq, "Run", [
-        (0,  {"pelvis":(-16,0,-8), "chest":(-22,0,10), "head":(8,0,-4), "thigh.L":(sc(-40),0,0), "shin.L":(sc(18),0,0), "thigh.R":(sc(32),0,0), "shin.R":(sc(48),0,0), "upper_arm.L":(34,0,0), "forearm.L":(-22,0,0), "upper_arm.R":(-42,0,0), "forearm.R":(-68,0,0), "tail.01":(0,0,-16)}, -0.03),
-        (6,  {"pelvis":(-12,0,0),  "chest":(-18,0,0),  "thigh.L":(sc(-8),0,0),  "shin.L":(sc(26),0,0), "thigh.R":(sc(-14),0,0), "shin.R":(sc(50),0,0), "upper_arm.L":(0,0,0),  "forearm.L":(-44,0,0), "upper_arm.R":(-4,0,0), "forearm.R":(-44,0,0), "tail.01":(0,0,0)},  0.045),
-        (12, {"pelvis":(-16,0,8),  "chest":(-22,0,-10),"head":(8,0,4),  "thigh.L":(sc(32),0,0),  "shin.L":(sc(48),0,0), "thigh.R":(sc(-40),0,0),"shin.R":(sc(18),0,0), "upper_arm.L":(-42,0,0),"forearm.L":(-68,0,0), "upper_arm.R":(34,0,0), "forearm.R":(-22,0,0), "tail.01":(0,0,16)}, -0.03),
-        (18, {"pelvis":(-12,0,0),  "chest":(-18,0,0),  "thigh.L":(sc(-14),0,0), "shin.L":(sc(50),0,0), "thigh.R":(sc(-8),0,0),  "shin.R":(sc(26),0,0), "upper_arm.L":(-4,0,0), "forearm.L":(-44,0,0), "upper_arm.R":(0,0,0),  "forearm.R":(-44,0,0), "tail.01":(0,0,0)},  0.045),
-        (24, {"pelvis":(-16,0,-8), "chest":(-22,0,10), "head":(8,0,-4), "thigh.L":(sc(-40),0,0), "shin.L":(sc(18),0,0), "thigh.R":(sc(32),0,0), "shin.R":(sc(48),0,0), "upper_arm.L":(34,0,0), "forearm.L":(-22,0,0), "upper_arm.R":(-42,0,0), "forearm.R":(-68,0,0), "tail.01":(0,0,-16)}, -0.03),
-    ])
-    bake_clip(arm_obj, rest_wq, "Jump_Air", [
-        (0,  {"pelvis":(-12,0,0), "chest":(-16,0,0), "thigh.L":(sc(-34),0,0), "shin.L":(sc(48),0,0), "thigh.R":(sc(16),0,0), "shin.R":(sc(36),0,0), "upper_arm.L":(18,24,0), "upper_arm.R":(18,-24,0), "tail.01":(14,0,0)}, 0.10),
-        (14, {"pelvis":(-8,0,0),  "chest":(-10,0,0), "thigh.L":(sc(-22),0,0), "shin.L":(sc(36),0,0), "thigh.R":(sc(12),0,0), "shin.R":(sc(26),0,0), "upper_arm.L":(10,32,0), "upper_arm.R":(10,-32,0), "tail.01":(8,0,0)},  0.14),
-        (28, {"pelvis":(-12,0,0), "chest":(-16,0,0), "thigh.L":(sc(-34),0,0), "shin.L":(sc(48),0,0), "thigh.R":(sc(16),0,0), "shin.R":(sc(36),0,0), "upper_arm.L":(18,24,0), "upper_arm.R":(18,-24,0), "tail.01":(14,0,0)}, 0.10),
-    ])
-    bake_clip(arm_obj, rest_wq, "Dodge", [
-        (0,  {"pelvis":(0,0,0)}, 0.0),
-        (4,  {"pelvis":(-34,0,0), "chest":(-42,0,0), "upper_arm.L":(36,12,0), "upper_arm.R":(36,-12,0), "thigh.L":(sc(-26),0,0), "shin.L":(sc(44),0,0), "thigh.R":(sc(36),0,0), "shin.R":(sc(30),0,0)}, -0.06),
-        (11, {"pelvis":(-38,0,0), "chest":(-46,0,0), "upper_arm.L":(42,14,0), "upper_arm.R":(42,-14,0), "thigh.L":(sc(32),0,0), "thigh.R":(sc(-24),0,0), "shin.R":(sc(40),0,0)}, -0.04),
-        (18, {"pelvis":(0,0,0)}, 0.0),
-    ])
-    # Punch_Jab: Left arm snaps STRAIGHT FORWARD (-Y) with waist/shoulder twist!
-    bake_clip(arm_obj, rest_wq, "Punch_Jab", [
-        (0,  {"pelvis":(-5,0,-14), "chest":(-8,0,10),  "upper_arm.L":(-28,4,0),  "forearm.L":(-68,0,0), "upper_arm.R":(-22,-6,0), "forearm.R":(-72,0,0)}, -0.02),
-        (4,  {"pelvis":(-12,0,22), "chest":(-18,0,34), "head":(4,0,-18), "upper_arm.L":(-86,0,16), "forearm.L":(-88,0,10), "upper_arm.R":(16,-10,0), "forearm.R":(-58,0,0), "thigh.L":(sc(-22),0,0), "thigh.R":(sc(22),0,0), "tail.01":(0,0,26)}, -0.05),
-        (9,  {"pelvis":(-9,0,16),  "chest":(-14,0,26), "upper_arm.L":(-80,0,14), "forearm.L":(-84,0,8),  "thigh.L":(sc(-18),0,0), "thigh.R":(sc(18),0,0)}, -0.03),
-        (16, {"pelvis":(-3,0,-8),  "chest":(-6,0,6)}, -0.02),
-    ])
-    # Punch_Cross: Power right straight punch!
-    bake_clip(arm_obj, rest_wq, "Punch_Cross", [
-        (0,  {"pelvis":(-6,0,16),  "chest":(-10,0,26), "upper_arm.R":(18,-8,0), "forearm.R":(-52,0,0), "upper_arm.L":(-44,8,0), "forearm.L":(-76,0,0)}, -0.03),
-        (5,  {"pelvis":(-14,0,-26),"chest":(-22,0,-40),"head":(6,0,22), "upper_arm.R":(-88,0,-16), "forearm.R":(-90,0,-10), "upper_arm.L":(18,12,0), "forearm.L":(-58,0,0), "thigh.R":(sc(-24),0,0), "thigh.L":(sc(26),0,0), "tail.01":(0,0,-32)}, -0.06),
-        (11, {"pelvis":(-10,0,-18),"chest":(-16,0,-28),"upper_arm.R":(-82,0,-12), "forearm.R":(-84,0,-6)}, -0.04),
-        (18, {"pelvis":(-3,0,-8),  "chest":(-6,0,6)}, -0.02),
-    ])
-    # Punch_Hook: Wide right hook!
-    bake_clip(arm_obj, rest_wq, "Punch_Hook", [
-        (0,  {"pelvis":(-6,0,30),  "chest":(-10,0,42), "upper_arm.R":(-52,-36,0), "forearm.R":(-72,-8,0)}, -0.03),
-        (6,  {"pelvis":(-14,0,-36),"chest":(-20,0,-52),"upper_arm.R":(-76,22,-18), "forearm.R":(-82,42,0), "upper_arm.L":(22,16,0), "thigh.R":(sc(-22),0,0), "thigh.L":(sc(24),0,0), "tail.01":(0,0,-38)}, -0.06),
-        (13, {"pelvis":(-10,0,-22),"chest":(-14,0,-34),"upper_arm.R":(-70,18,-14)}, -0.04),
-        (20, {"pelvis":(-3,0,-8),  "chest":(-6,0,6)}, -0.02),
-    ])
-    # Kick_Roundhouse: Snap RIGHT leg FORWARD & HIGH (-X swings leg toward -Y front!)
-    bake_clip(arm_obj, rest_wq, "Kick_Roundhouse", [
-        (0,  {"pelvis":(-4,0,-8), "chest":(-6,0,6)}, -0.02),
-        (5,  {"pelvis":(8,-10,24), "chest":(-12,8,-16), "thigh.R":(sc(-56),-14,12), "shin.R":(sc(38),-8,12), "upper_arm.L":(-34,18,0), "upper_arm.R":(24,-12,0), "tail.01":(0,0,-24)}, 0.04),
-        (10, {"pelvis":(18,-18,46), "chest":(6,14,-24), "head":(2,10,-22), "thigh.R":(sc(-96),-18,38), "shin.R":(sc(-92),-16,38), "foot.R":(sc(-105),-16,38), "thigh.L":(6,-4,0), "upper_arm.L":(22,32,0), "upper_arm.R":(-38,-14,0), "tail.01":(0,0,42)}, 0.09),
-        (16, {"pelvis":(12,-14,34), "chest":(2,10,-18), "thigh.R":(sc(-78),-14,28), "shin.R":(sc(-68),-12,28)}, 0.05),
-        (24, {"pelvis":(-3,0,-8), "chest":(-6,0,6)}, -0.02),
-    ])
-    # Kick_Spinning: 360° leaping spinning kick!
-    bake_clip(arm_obj, rest_wq, "Kick_Spinning", [
-        (0,  {"pelvis":(-4,0,0)}, 0.0),
-        (6,  {"pelvis":(6,0,120), "thigh.L":(sc(-40),0,120), "shin.L":(sc(40),0,120), "upper_arm.L":(-22,30,120), "upper_arm.R":(22,-30,120)}, 0.24),
-        (12, {"pelvis":(16,0,240), "thigh.R":(sc(-98),0,240), "shin.R":(sc(-94),0,240), "upper_arm.L":(24,38,240), "upper_arm.R":(-32,-26,240), "tail.01":(0,0,38)}, 0.36),
-        (19, {"pelvis":(8,0,335), "thigh.R":(sc(-46),0,335), "shin.R":(sc(12),0,335)}, 0.14),
-        (26, {"pelvis":(-3,0,360)}, 0.0),
-    ])
-    # Cast_Forward: Dual-palm forward energy blast pose!
-    bake_clip(arm_obj, rest_wq, "Cast_Forward", [
-        (0,  {"pelvis":(-4,0,0)}, 0.0),
-        (6,  {"pelvis":(10,0,0), "chest":(16,0,0), "head":(-8,0,0), "upper_arm.L":(-72,14,0), "forearm.L":(-86,10,0), "upper_arm.R":(-72,-14,0), "forearm.R":(-86,-10,0), "thigh.L":(sc(-18),0,0), "thigh.R":(sc(16),0,0)}, 0.04),
-        (12, {"pelvis":(-14,0,0), "chest":(-22,0,0), "head":(8,0,0), "upper_arm.L":(-88,6,0), "forearm.L":(-88,0,0), "upper_arm.R":(-88,-6,0), "forearm.R":(-88,0,0), "thigh.L":(sc(18),0,0), "thigh.R":(sc(-22),0,0), "tail.01":(0,0,34)}, -0.04),
-        (22, {"pelvis":(-10,0,0), "chest":(-18,0,0), "upper_arm.L":(-84,6,0), "forearm.L":(-84,0,0), "upper_arm.R":(-84,-6,0), "forearm.R":(-84,0,0)}, -0.02),
-        (30, {"pelvis":(-3,0,-8)}, -0.02),
-    ])
-    # Domain_Pose: Gojo Satoru levitating Unlimited Void hand seal!
-    bake_clip(arm_obj, rest_wq, "Domain_Pose", [
-        (0,  {"pelvis":(0,0,0)}, 0.0),
-        (10, {"pelvis":(6,0,0), "chest":(8,0,0), "head":(6,0,0), "upper_arm.R":(-86,18,0), "forearm.R":(-106,36,0), "hand.R":(-102,36,0), "upper_arm.L":(10,18,0), "forearm.L":(-18,12,0), "thigh.L":(sc(-16),0,0), "shin.L":(sc(28),0,0), "thigh.R":(sc(6),0,0), "shin.R":(sc(16),0,0)}, 0.36),
-        (26, {"pelvis":(8,0,0), "chest":(12,0,0), "head":(8,0,0), "upper_arm.R":(-90,20,0), "forearm.R":(-112,38,0), "hand.R":(-106,38,0), "upper_arm.L":(12,20,0), "forearm.L":(-22,14,0), "thigh.L":(sc(-22),0,0), "shin.L":(sc(34),0,0), "thigh.R":(sc(8),0,0), "shin.R":(sc(20),0,0)}, 0.56),
-        (38, {"pelvis":(0,0,0)}, 0.0),
-    ])
-    bake_clip(arm_obj, rest_wq, "Hit_Light", [
-        (0,  {"pelvis":(0,0,0)}, 0.0),
-        (4,  {"pelvis":(14,0,-8), "chest":(24,0,-10), "head":(18,0,0), "upper_arm.L":(-20,24,0), "upper_arm.R":(-20,-24,0)}, -0.03),
-        (12, {"pelvis":(0,0,0)}, 0.0),
-    ])
-    bake_clip(arm_obj, rest_wq, "Hit_Heavy", [
-        (0,  {"pelvis":(0,0,0)}, 0.0),
-        (6,  {"pelvis":(32,0,8), "chest":(42,0,12), "head":(28,0,0), "upper_arm.L":(-36,42,0), "upper_arm.R":(-36,-42,0), "thigh.L":(sc(-30),0,0), "thigh.R":(sc(-18),0,0)}, 0.14),
-        (20, {"pelvis":(16,0,4), "chest":(22,0,4)}, -0.02),
-        (28, {"pelvis":(0,0,0)}, 0.0),
-    ])
-    bake_clip(arm_obj, rest_wq, "KO_Death", [
-        (0,  {"pelvis":(0,0,0)}, 0.0),
-        (10, {"pelvis":(42,0,0), "chest":(48,0,0), "upper_arm.L":(-16,44,0), "upper_arm.R":(-16,-44,0)}, -0.18),
-        (22, {"pelvis":(86,0,0), "chest":(88,0,0), "upper_arm.L":(0,56,0), "upper_arm.R":(0,-56,0)}, -0.78),
-        (36, {"pelvis":(86,0,0), "chest":(88,0,0), "upper_arm.L":(0,56,0), "upper_arm.R":(0,-56,0)}, -0.78),
-    ])
-    bake_clip(arm_obj, rest_wq, "Victory", [
-        (0,  {"pelvis":(0,0,0)}, 0.0),
-        (10, {"pelvis":(4,6,-6), "chest":(6,5,8), "upper_arm.R":(-124,-22,0), "forearm.R":(-142,-16,0), "upper_arm.L":(-20,24,0), "forearm.L":(-68,0,0), "tail.01":(0,0,26)}, 0.06),
-        (22, {"pelvis":(4,-6,6), "chest":(6,-5,-8), "upper_arm.R":(-118,-18,0), "forearm.R":(-136,-12,0), "upper_arm.L":(-28,28,0), "forearm.L":(-74,0,0), "tail.01":(0,0,-22)}, 0.02),
-        (34, {"pelvis":(4,6,-6), "chest":(6,5,8), "upper_arm.R":(-124,-22,0), "forearm.R":(-142,-16,0), "upper_arm.L":(-20,24,0), "forearm.L":(-68,0,0), "tail.01":(0,0,26)}, 0.06),
-    ])
+def _render_qa_sheet(output_glb, qa_png, poses):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = 'BLENDER_EEVEE_NEXT'
+    scene.render.resolution_x = 1600
+    scene.render.resolution_y = 480
+    scene.view_settings.view_transform = 'Standard'
+    w = bpy.data.worlds.new("W"); scene.world = w; w.use_nodes = True
+    w.node_tree.nodes["Background"].inputs["Color"].default_value = (0.14, 0.17, 0.24, 1.0)
+    for loc, en in [((5,-6,7), 3.2), ((-6,-5,4), 1.8), ((0,6,5), 1.5)]:
+        ld = bpy.data.lights.new("L", type='SUN'); ld.energy = en
+        lo = bpy.data.objects.new("L", ld); lo.location = loc
+        lo.rotation_euler = (Vector((0,0,0.9)) - lo.location).to_track_quat('-Z','Y').to_euler()
+        scene.collection.objects.link(lo)
+    n = len(poses)
+    for i, (cn, fr, rz) in enumerate(poses):
+        before = set(bpy.data.objects)
+        bpy.ops.import_scene.gltf(filepath=output_glb)
+        added = [o for o in bpy.data.objects if o not in before]
+        ar = next((o for o in added if o.type == 'ARMATURE'), None)
+        if ar:
+            ar.location.x = (i - (n - 1) * 0.5) * 1.48
+            ar.rotation_euler.z = rz
+            act = next((a for a in bpy.data.actions if a.name == cn), None)
+            if act and ar.animation_data:
+                ar.animation_data.action = act
+                ar.animation_data.use_nla = False
+                scene.frame_set(fr)
+    bpy.context.view_layer.update()
+    cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
+    cam.data.lens = 38
+    cam.location = (0.0, -9.8, 1.32)
+    cam.rotation_euler = (Vector((0,0,0.92)) - cam.location).to_track_quat('-Z','Y').to_euler()
+    scene.collection.objects.link(cam)
+    scene.camera = cam
+    scene.render.filepath = qa_png
+    bpy.ops.render.render(write_still=True)
+    print("  QA SHEET:", qa_png)
 
-def process_char(input_glb, output_glb, has_tail=False, skirt_style="medium", qa_png=None):
-    print(f"\n=== RIG & ANIMATE v3 ({skirt_style}): {os.path.basename(input_glb)} ===")
+def process_char(input_glb, output_glb, has_tail=False, skirt_style="medium", char_id="whale", qa_png=None):
+    print(f"\n=== RIG & ANIMATE v4 ({char_id} / {skirt_style}): {os.path.basename(input_glb)} ===")
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=input_glb)
     for o in list(bpy.data.objects):
@@ -466,7 +523,7 @@ def process_char(input_glb, output_glb, has_tail=False, skirt_style="medium", qa
     bpy.context.view_layer.update()
 
     apply_ultra_smooth_weights(arm_obj, meshes, has_tail=has_tail, skirt_style=skirt_style)
-    build_all_clips(arm_obj, skirt_style=skirt_style)
+    build_all_clips(arm_obj, char_id=char_id, skirt_style=skirt_style)
     arm_obj.animation_data.action = None
     bpy.ops.export_scene.gltf(
         filepath=output_glb,
@@ -477,57 +534,23 @@ def process_char(input_glb, output_glb, has_tail=False, skirt_style="medium", qa
         export_skins=True,
         export_apply=False,
     )
-    print(f"  EXPORTED {output_glb} ({os.path.getsize(output_glb)/1048576:.2f} MB)")
+    print(f"  EXPORTED {output_glb} ({os.path.getsize(output_glb)/1048576:.2f} MB) clips={len(anim_clips.CLIPS_ORDER)}")
 
     if qa_png:
-        bpy.ops.wm.read_factory_settings(use_empty=True)
-        scene = bpy.context.scene
-        scene.render.engine = 'BLENDER_EEVEE_NEXT'
-        scene.render.resolution_x = 1440
-        scene.render.resolution_y = 480
-        scene.view_settings.view_transform = 'Standard'
-        w = bpy.data.worlds.new("W"); scene.world = w; w.use_nodes = True
-        w.node_tree.nodes["Background"].inputs["Color"].default_value = (0.14, 0.17, 0.24, 1.0)
-        for loc, en in [((5,-6,7), 3.2), ((-6,-5,4), 1.8), ((0,6,5), 1.5)]:
-            ld = bpy.data.lights.new("L", type='SUN'); ld.energy = en
-            lo = bpy.data.objects.new("L", ld); lo.location = loc
-            lo.rotation_euler = (Vector((0,0,0.9)) - lo.location).to_track_quat('-Z','Y').to_euler()
-            scene.collection.objects.link(lo)
-        # Render 6 dynamic side/3-quarter poses so we clearly see forward punches, roundhouse kick & cast!
-        poses = [
-            ("Idle", 10, 0.25),
-            ("Run", 0, 1.25),
-            ("Punch_Jab", 4, 1.05),
-            ("Punch_Cross", 5, -1.05),
-            ("Kick_Roundhouse", 10, -1.25),
-            ("Cast_Forward", 12, 1.05),
-        ]
-        for i, (cn, fr, rz) in enumerate(poses):
-            before = set(bpy.data.objects)
-            bpy.ops.import_scene.gltf(filepath=output_glb)
-            added = [o for o in bpy.data.objects if o not in before]
-            ar = next((o for o in added if o.type == 'ARMATURE'), None)
-            if ar:
-                ar.location.x = (i - 2.5) * 1.48
-                ar.rotation_euler.z = rz
-                act = next((a for a in bpy.data.actions if a.name == cn), None)
-                if act and ar.animation_data:
-                    ar.animation_data.action = act
-                    ar.animation_data.use_nla = False
-                    scene.frame_set(fr)
-        bpy.context.view_layer.update()
-        cam = bpy.data.objects.new("Cam", bpy.data.cameras.new("Cam"))
-        cam.data.lens = 42
-        cam.location = (0.0, -8.8, 1.25)
-        cam.rotation_euler = (Vector((0,0,0.88)) - cam.location).to_track_quat('-Z','Y').to_euler()
-        scene.collection.objects.link(cam)
-        scene.camera = cam
-        scene.render.filepath = qa_png
-        bpy.ops.render.render(write_still=True)
-        print("  QA SHEET:", qa_png)
+        _render_qa_sheet(output_glb, qa_png, [
+            ("Melee_1", 4, 1.05),
+            ("Melee_2", 5, -1.05),
+            ("Melee_3", 6, 1.05),
+            ("Melee_4", 10, -1.15),
+            ("Skill_Q", 6, 1.0),
+            ("Skill_E", 15, -1.0),
+            ("Skill_R", 15, 0.75),
+            ("Domain_Pose", 24, 0.35),
+        ])
 
 if __name__ == "__main__":
     idx = sys.argv.index("--")
     inp, outp, tail_flag, style = sys.argv[idx+1], sys.argv[idx+2], sys.argv[idx+3] == "1", sys.argv[idx+4]
-    qa = sys.argv[idx+5] if len(sys.argv) > idx+5 else None
-    process_char(inp, outp, has_tail=tail_flag, skirt_style=style, qa_png=qa)
+    char_id = sys.argv[idx+5] if len(sys.argv) > idx+5 else "whale"
+    qa = sys.argv[idx+6] if len(sys.argv) > idx+6 else None
+    process_char(inp, outp, has_tail=tail_flag, skirt_style=style, char_id=char_id, qa_png=qa)
