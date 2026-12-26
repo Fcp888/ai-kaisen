@@ -114,6 +114,8 @@ func get_cam_basis() -> Basis:
 	return camera.global_transform.basis
 
 func _unhandled_input(event: InputEvent) -> void:
+	if KeybindManager.is_rebind_open:
+		return
 	if event is InputEventMouseMotion and Input.is_key_pressed(KEY_ALT):
 		cam_user_yaw -= event.relative.x * 0.0055
 		cam_user_pitch = clampf(cam_user_pitch - event.relative.y * 0.004, -0.55, 0.25)

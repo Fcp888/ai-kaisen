@@ -1,0 +1,282 @@
+extends CanvasLayer
+class_name KeybindPanel
+## 通用自定义键位弹窗（大厅与战斗内共用；支持点击替换、添加多键、删除、冲突提示与恢复默认）
+
+signal closed()
+
+var backdrop: ColorRect = null
+var rows_box: VBoxContainer = null
+var status_label: Label = null
+
+var listening_action: String = ""
+var listening_idx: int = -1
+var listen_armed: bool = false
+
+func _ready() -> void:
+	layer = 20
+	visible = false
+	_build_ui()
+	KeybindManager.bindings_changed.connect(_rebuild_rows)
+
+func _build_ui() -> void:
+	backdrop = ColorRect.new()
+	backdrop.set_anchors_preset(Control.PRESET_FULL_RECT)
+	backdrop.color = Color(0.02, 0.03, 0.08, 0.72)
+	add_child(backdrop)
+
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	backdrop.add_child(center)
+
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(920, 650)
+	var pst := StyleBoxFlat.new()
+	pst.bg_color = Color(0.06, 0.08, 0.16, 0.96)
+	pst.border_color = Color(0.45, 0.80, 1.0, 0.78)
+	pst.set_border_width_all(2)
+	pst.set_corner_radius_all(16)
+	pst.shadow_color = Color(0, 0, 0, 0.55)
+	pst.shadow_size = 12
+	panel.add_theme_stylebox_override("panel", pst)
+	center.add_child(panel)
+
+	var mg := MarginContainer.new()
+	mg.add_theme_constant_override("margin_left", 24)
+	mg.add_theme_constant_override("margin_right", 24)
+	mg.add_theme_constant_override("margin_top", 18)
+	mg.add_theme_constant_override("margin_bottom", 18)
+	panel.add_child(mg)
+
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 10)
+	mg.add_child(vb)
+
+	var title := Label.new()
+	title.text = "键位设置 · 支持小键盘与鼠标任意绑定（修改立即自动保存）"
+	title.add_theme_font_size_override("font_size", 22)
+	title.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
+	vb.add_child(title)
+
+	var note := Label.new()
+	note.text = "默认小键盘：4=普攻 · 5=技能1 · 6=技能3（原U）· 7=技能2（原E/L）· 8=大招；点击任一键胶囊可替换，×可删除，+绑定可追加。"
+	note.autowrap_mode = TextServer.AUTOWRAP_WORD
+	note.add_theme_font_size_override("font_size", 13)
+	note.add_theme_color_override("font_color", Color(0.62, 0.88, 1.0))
+	vb.add_child(note)
+
+	status_label = Label.new()
+	status_label.text = "点击任意键位开始修改（监听时按 ESC 取消）。"
+	status_label.add_theme_font_size_override("font_size", 14)
+	status_label.add_theme_color_override("font_color", Color(1.0, 0.86, 0.36))
+	vb.add_child(status_label)
+
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	vb.add_child(scroll)
+
+	rows_box = VBoxContainer.new()
+	rows_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	rows_box.add_theme_constant_override("separation", 8)
+	scroll.add_child(rows_box)
+
+	var btn_row := HBoxContainer.new()
+	btn_row.alignment = BoxContainer.ALIGNMENT_END
+	btn_row.add_theme_constant_override("separation", 14)
+	vb.add_child(btn_row)
+
+	var b_reset_all := Button.new()
+	b_reset_all.text = "恢复全部默认"
+	b_reset_all.custom_minimum_size = Vector2(150, 42)
+	b_reset_all.pressed.connect(func():
+		AudioManager.play("ui_click")
+		_cancel_listen()
+		KeybindManager.reset_all()
+		status_label.text = "已恢复全部默认键位（含小键盘 4/5/6/7/8）。"
+	)
+	btn_row.add_child(b_reset_all)
+
+	var b_close := Button.new()
+	b_close.text = "关闭（已自动保存）"
+	b_close.custom_minimum_size = Vector2(180, 42)
+	b_close.pressed.connect(func():
+		AudioManager.play("ui_click")
+		close_panel()
+	)
+	btn_row.add_child(b_close)
+
+	_rebuild_rows()
+
+func open_panel() -> void:
+	_cancel_listen()
+	_rebuild_rows()
+	visible = true
+	KeybindManager.is_rebind_open = true
+	status_label.text = "点击任意键位开始修改（按 ESC 取消监听或关闭窗口）。"
+
+func close_panel() -> void:
+	_cancel_listen()
+	visible = false
+	KeybindManager.is_rebind_open = false
+	closed.emit()
+
+func _cancel_listen() -> void:
+	listening_action = ""
+	listening_idx = -1
+	listen_armed = false
+
+func _start_listen(action: String, idx: int) -> void:
+	listening_action = action
+	listening_idx = idx
+	listen_armed = false
+	status_label.text = "正在等待按键：请为「%s」按下任意键盘或鼠标键（按 ESC 取消）…" % KeybindManager.get_action_label(action)
+	_rebuild_rows()
+	call_deferred("_arm_listen")
+
+func _arm_listen() -> void:
+	if listening_action != "":
+		listen_armed = true
+
+func _input(event: InputEvent) -> void:
+	if not visible:
+		return
+	if listening_action == "":
+		if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+			get_viewport().set_input_as_handled()
+			close_panel()
+		return
+	if not listen_armed:
+		return
+	if event is InputEventKey:
+		var ke := event as InputEventKey
+		if not ke.pressed or ke.echo:
+			return
+		get_viewport().set_input_as_handled()
+		if ke.keycode == KEY_ESCAPE or ke.physical_keycode == KEY_ESCAPE:
+			_cancel_listen()
+			status_label.text = "已取消修改。"
+			_rebuild_rows()
+			return
+		var spec := KeybindManager.event_to_spec(ke)
+		if spec != "":
+			_commit_spec(spec)
+	elif event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if not mb.pressed:
+			return
+		var spec := KeybindManager.event_to_spec(mb)
+		if spec == "":
+			return
+		get_viewport().set_input_as_handled()
+		_commit_spec(spec)
+
+func _commit_spec(spec: String) -> void:
+	var aid := listening_action
+	var idx := listening_idx
+	var a_lbl := KeybindManager.get_action_label(aid)
+	var k_lbl := KeybindManager.format_spec_full(spec)
+	_cancel_listen()
+	var conflict := KeybindManager.set_binding_at(aid, idx, spec)
+	if conflict != "":
+		status_label.text = "已将「%s」设为 %s（自动从「%s」移除冲突键）。" % [a_lbl, k_lbl, conflict]
+	else:
+		status_label.text = "已将「%s」绑定为 %s。" % [a_lbl, k_lbl]
+	AudioManager.play("ui_click")
+
+func _rebuild_rows() -> void:
+	if rows_box == null:
+		return
+	for c in rows_box.get_children():
+		c.queue_free()
+
+	for item in KeybindManager.ACTION_META:
+		var aid: String = str(item["id"])
+		var row_panel := PanelContainer.new()
+		var rs := StyleBoxFlat.new()
+		rs.bg_color = Color(0.09, 0.12, 0.22, 0.88)
+		rs.border_color = Color(0.32, 0.44, 0.66, 0.45)
+		rs.set_border_width_all(1)
+		rs.set_corner_radius_all(8)
+		rs.content_margin_left = 12
+		rs.content_margin_right = 12
+		rs.content_margin_top = 8
+		rs.content_margin_bottom = 8
+		row_panel.add_theme_stylebox_override("panel", rs)
+
+		var hb := HBoxContainer.new()
+		hb.add_theme_constant_override("separation", 10)
+		row_panel.add_child(hb)
+
+		var name_lb := Label.new()
+		name_lb.text = str(item["label"])
+		name_lb.custom_minimum_size = Vector2(185, 0)
+		name_lb.add_theme_font_size_override("font_size", 15)
+		name_lb.add_theme_color_override("font_color", Color(0.94, 0.97, 1.0))
+		hb.add_child(name_lb)
+
+		var flow := HFlowContainer.new()
+		flow.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		flow.add_theme_constant_override("h_separation", 6)
+		flow.add_theme_constant_override("v_separation", 6)
+		hb.add_child(flow)
+
+		var specs := KeybindManager.get_specs(aid)
+		if specs.is_empty():
+			var empty_lb := Label.new()
+			empty_lb.text = "（未绑定）"
+			empty_lb.add_theme_font_size_override("font_size", 13)
+			empty_lb.add_theme_color_override("font_color", Color(1.0, 0.55, 0.45))
+			flow.add_child(empty_lb)
+
+		for i in range(specs.size()):
+			var sp := specs[i]
+			var pill := HBoxContainer.new()
+			pill.add_theme_constant_override("separation", 1)
+			var is_listening := (listening_action == aid and listening_idx == i)
+			var kb := Button.new()
+			kb.text = "按下按键…" if is_listening else KeybindManager.format_spec_full(sp)
+			kb.custom_minimum_size = Vector2(74, 30)
+			kb.add_theme_font_size_override("font_size", 13)
+			var bs := StyleBoxFlat.new()
+			bs.bg_color = Color(0.36, 0.24, 0.06, 0.96) if is_listening else Color(0.14, 0.22, 0.36, 0.95)
+			bs.border_color = Color(1.0, 0.84, 0.28, 0.95) if is_listening else Color(0.45, 0.78, 1.0, 0.65)
+			bs.set_border_width_all(1)
+			bs.set_corner_radius_all(6)
+			kb.add_theme_stylebox_override("normal", bs)
+			var cap_idx := i
+			kb.pressed.connect(func(): _start_listen(aid, cap_idx))
+			pill.add_child(kb)
+
+			var del_b := Button.new()
+			del_b.text = "×"
+			del_b.custom_minimum_size = Vector2(24, 30)
+			del_b.add_theme_font_size_override("font_size", 13)
+			del_b.pressed.connect(func():
+				AudioManager.play("ui_click")
+				_cancel_listen()
+				KeybindManager.remove_binding_at(aid, cap_idx)
+				status_label.text = "已从「%s」删除 %s。" % [KeybindManager.get_action_label(aid), KeybindManager.format_spec_full(sp)]
+			)
+			pill.add_child(del_b)
+			flow.add_child(pill)
+
+		var add_b := Button.new()
+		add_b.text = "等待按键…" if (listening_action == aid and listening_idx == -1) else "+ 绑定"
+		add_b.custom_minimum_size = Vector2(78, 30)
+		add_b.add_theme_font_size_override("font_size", 13)
+		add_b.pressed.connect(func(): _start_listen(aid, -1))
+		hb.add_child(add_b)
+
+		var rst_b := Button.new()
+		rst_b.text = "重置"
+		rst_b.custom_minimum_size = Vector2(56, 30)
+		rst_b.add_theme_font_size_override("font_size", 13)
+		rst_b.pressed.connect(func():
+			AudioManager.play("ui_click")
+			_cancel_listen()
+			KeybindManager.reset_action(aid)
+			status_label.text = "已重置「%s」为默认键位。" % KeybindManager.get_action_label(aid)
+		)
+		hb.add_child(rst_b)
+
+		rows_box.add_child(row_panel)

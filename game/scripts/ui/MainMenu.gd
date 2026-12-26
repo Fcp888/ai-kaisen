@@ -15,10 +15,14 @@ var char_buttons: Dictionary = {}
 var desc_label: Label = null
 var menu_sky_mat: ShaderMaterial = null
 var menu_time: float = 0.0
+var keybind_panel: KeybindPanel = null
 
 func _ready() -> void:
 	_build_3d_stage()
 	_build_ui()
+	keybind_panel = KeybindPanel.new()
+	add_child(keybind_panel)
+	KeybindManager.bindings_changed.connect(_update_skill_desc)
 	_refresh_preview(GameState.local_char_id)
 	NetworkManager.rooms_updated.connect(_on_rooms_updated)
 	NetworkManager.peer_connected_game.connect(_on_peer_connected)
@@ -173,19 +177,28 @@ func _refresh_preview(char_id: String) -> void:
 			var a := ap.get_animation("Idle")
 			if a: a.loop_mode = Animation.LOOP_LINEAR
 			ap.play("Idle")
-	if desc_label:
-		var sk: Dictionary = info["skills"]
-		desc_label.text = "%s\n• [右键 / K / Q] %s：%s\n• [E / L] %s：%s\n• [R / U] %s：%s\n• [F / I / 中键] %s：%s\n• [左键 / J] 体术4连击 · [WASD] 移动 · [空格] 二段跳 · [Shift] 闪避无敌/取消" % [
-			info["name"],
-			sk["Q"]["name"], sk["Q"]["desc"],
-			sk["E"]["name"], sk["E"]["desc"],
-			sk["R"]["name"], sk["R"]["desc"],
-			sk["F"]["name"], sk["F"]["desc"],
-		]
+	_update_skill_desc()
 	for k in char_buttons.keys():
 		var st: StyleBoxFlat = char_buttons[k].get_theme_stylebox("normal")
 		st.border_color = info["accent"] if k == char_id else Color(0.32, 0.38, 0.55, 0.7)
 		st.set_border_width_all(3 if k == char_id else 1)
+
+func _update_skill_desc() -> void:
+	if desc_label == null:
+		return
+	var info := GameState.get_char(GameState.local_char_id)
+	var sk: Dictionary = info["skills"]
+	desc_label.text = "%s\n• [%s] %s：%s\n• [%s] %s：%s\n• [%s] %s：%s\n• [%s] %s：%s\n• [%s] 普攻4连击 · [%s] 移动 · [%s] 二段跳 · [%s] 闪避无敌/取消" % [
+		info["name"],
+		KeybindManager.format_action_compact("skill_q", 3), sk["Q"]["name"], sk["Q"]["desc"],
+		KeybindManager.format_action_compact("skill_e", 3), sk["E"]["name"], sk["E"]["desc"],
+		KeybindManager.format_action_compact("skill_r", 3), sk["R"]["name"], sk["R"]["desc"],
+		KeybindManager.format_action_compact("skill_f", 3), sk["F"]["name"], sk["F"]["desc"],
+		KeybindManager.format_action_compact("attack", 3),
+		KeybindManager.format_action_compact("move_forward", 1) + KeybindManager.format_action_compact("move_left", 1) + KeybindManager.format_action_compact("move_back", 1) + KeybindManager.format_action_compact("move_right", 1),
+		KeybindManager.format_action_compact("jump", 1),
+		KeybindManager.format_action_compact("dodge", 2),
+	]
 
 func _find_ap(n: Node) -> AnimationPlayer:
 	if n is AnimationPlayer: return n
@@ -289,8 +302,8 @@ func _build_ui() -> void:
 	vb.add_child(ai_row)
 
 	var play_row := HBoxContainer.new()
-	play_row.add_theme_constant_override("separation", 12)
-	var b_ai := Button.new(); b_ai.text = "单人开打 (VS AI)"; b_ai.custom_minimum_size = Vector2(220, 48)
+	play_row.add_theme_constant_override("separation", 10)
+	var b_ai := Button.new(); b_ai.text = "单人开打 (VS AI)"; b_ai.custom_minimum_size = Vector2(185, 48)
 	b_ai.pressed.connect(func():
 		AudioManager.play("ui_click")
 		GameState.mode = GameState.GameMode.VS_AI
@@ -298,14 +311,20 @@ func _build_ui() -> void:
 		GameState.ai_difficulty = diff_opt.selected
 		get_tree().change_scene_to_file("res://scenes/Arena.tscn")
 	)
-	var b_tr := Button.new(); b_tr.text = "训练场 (无限蓝零CD)"; b_tr.custom_minimum_size = Vector2(210, 48)
+	var b_tr := Button.new(); b_tr.text = "训练场 (无限蓝)"; b_tr.custom_minimum_size = Vector2(170, 48)
 	b_tr.pressed.connect(func():
 		AudioManager.play("ui_click")
 		GameState.mode = GameState.GameMode.TRAINING
 		GameState.remote_char_id = GameState.CHAR_ORDER[enemy_opt.selected]
 		get_tree().change_scene_to_file("res://scenes/Arena.tscn")
 	)
-	play_row.add_child(b_ai); play_row.add_child(b_tr)
+	var b_kb := Button.new(); b_kb.text = "键位设置"; b_kb.custom_minimum_size = Vector2(120, 48)
+	b_kb.pressed.connect(func():
+		AudioManager.play("ui_click")
+		if keybind_panel:
+			keybind_panel.open_panel()
+	)
+	play_row.add_child(b_ai); play_row.add_child(b_tr); play_row.add_child(b_kb)
 	vb.add_child(play_row)
 
 	# 局域网联机分区

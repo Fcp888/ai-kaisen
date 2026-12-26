@@ -27,6 +27,10 @@ var skill_cards: Dictionary = {}
 var result_panel: PanelContainer
 var result_title: Label
 var result_sub: Label
+var melee_title_label: Label = null
+var hint_line1: Label = null
+var hint_line2: Label = null
+var keybind_panel: KeybindPanel = null
 
 # 延迟残影血条状态
 var p1_ghost_val: float = -1.0
@@ -35,8 +39,7 @@ var p1_ghost_delay: float = 0.0
 var p2_ghost_delay: float = 0.0
 const GHOST_DELAY: float = 0.35   # 残影延迟 0.35s 后丝滑追上
 
-# 双手舒适键位映射（鼠标流 / 纯键盘流）
-const SLOT_KEYS := {"Q": "右键/K/Q", "E": "E/L", "R": "R/U", "F": "F/I/中键"}
+const SLOT_ACTIONS := {"Q": "skill_q", "E": "skill_e", "R": "skill_r", "F": "skill_f"}
 
 # 全屏氛围暗角叠加层
 var fx_rect: ColorRect = null
@@ -50,6 +53,10 @@ var ui_time: float = 0.0
 
 func _ready() -> void:
 	_build_ui()
+	keybind_panel = KeybindPanel.new()
+	add_child(keybind_panel)
+	KeybindManager.bindings_changed.connect(_refresh_keybind_labels)
+	_refresh_keybind_labels()
 
 func _make_bar(bg_col: Color, fill_col: Color, size: Vector2) -> ProgressBar:
 	var bar := ProgressBar.new()
@@ -201,9 +208,9 @@ func _build_ui() -> void:
 	skill_row.add_theme_constant_override("separation", 12)
 	bottom.add_child(skill_row)
 
-	# [左键 / J] 体术4连击徽章（左手鼠标键 / 右手 J，静态无CD）
+	# 普攻徽章（动态显示当前键位，默认小键盘4 / 左键 / J）
 	var melee_card := PanelContainer.new()
-	melee_card.custom_minimum_size = Vector2(150, 72)
+	melee_card.custom_minimum_size = Vector2(168, 72)
 	var melee_st := StyleBoxFlat.new()
 	melee_st.bg_color = Color(0.08, 0.14, 0.16, 0.88)
 	melee_st.border_color = Color(0.45, 0.90, 0.80, 0.75)
@@ -212,23 +219,23 @@ func _build_ui() -> void:
 	melee_card.add_theme_stylebox_override("panel", melee_st)
 	var melee_vb := VBoxContainer.new()
 	melee_vb.alignment = BoxContainer.ALIGNMENT_CENTER
-	var melee_title := Label.new()
-	melee_title.text = "[左键/J] 体术4连击"
-	melee_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	melee_title.add_theme_font_size_override("font_size", 16)
+	melee_title_label = Label.new()
+	melee_title_label.text = "[%s] 体术4连击" % KeybindManager.format_action_compact("attack", 3)
+	melee_title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	melee_title_label.add_theme_font_size_override("font_size", 15)
 	var melee_sub := Label.new()
 	melee_sub.text = "近身连段"
 	melee_sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	melee_sub.add_theme_font_size_override("font_size", 13)
 	melee_sub.add_theme_color_override("font_color", Color(0.75, 0.95, 0.88))
-	melee_vb.add_child(melee_title); melee_vb.add_child(melee_sub)
+	melee_vb.add_child(melee_title_label); melee_vb.add_child(melee_sub)
 	melee_card.add_child(melee_vb)
 	skill_row.add_child(melee_card)
 
-	# Q / E / R / F 技能徽章（标注双手键位：右手键盘区 + 左手鼠标键）
+	# Q / E / R / F 技能徽章（动态读取自定义键位）
 	for slot in ["Q", "E", "R", "F"]:
 		var card := PanelContainer.new()
-		card.custom_minimum_size = Vector2(196 if slot == "F" else 156, 72)
+		card.custom_minimum_size = Vector2(210 if slot == "F" else 174, 72)
 		var st := StyleBoxFlat.new()
 		st.bg_color = Color(0.10, 0.12, 0.20, 0.86) if slot != "F" else Color(0.18, 0.08, 0.22, 0.90)
 		st.border_color = Color(0.45, 0.78, 1.0, 0.75) if slot != "F" else Color(1.0, 0.82, 0.25, 0.95)
@@ -239,7 +246,7 @@ func _build_ui() -> void:
 		vb.alignment = BoxContainer.ALIGNMENT_CENTER
 		var k_lb := Label.new()
 		k_lb.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		k_lb.add_theme_font_size_override("font_size", 16)
+		k_lb.add_theme_font_size_override("font_size", 15)
 		var cd_lb := Label.new()
 		cd_lb.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		cd_lb.add_theme_font_size_override("font_size", 14)
@@ -249,7 +256,7 @@ func _build_ui() -> void:
 		skill_row.add_child(card)
 		skill_cards[slot] = {"panel": card, "style": st, "title": k_lb, "sub": cd_lb}
 
-	# 底部操作提示条：鼠标流 / 纯键盘流两套键位，简明不臃肿
+	# 底部操作提示条（动态显示当前键位）
 	var hint_bg := PanelContainer.new()
 	var hst := StyleBoxFlat.new()
 	hst.bg_color = Color(0.04, 0.06, 0.12, 0.78)
@@ -260,19 +267,35 @@ func _build_ui() -> void:
 	hint_bg.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	var hint_vb := VBoxContainer.new()
 	hint_vb.add_theme_constant_override("separation", 1)
-	var hint1 := Label.new()
-	hint1.text = "鼠标流：WASD 移动 · 空格 二段跳 · Shift 闪避无敌 · 左键 连击 · 右键 技能1 · E/R 技能2/3 · F/中键 大招 · Tab 锁定"
-	hint1.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	hint1.add_theme_font_size_override("font_size", 12)
-	hint1.add_theme_color_override("font_color", Color(0.88, 0.93, 1.0, 0.95))
-	var hint2 := Label.new()
-	hint2.text = "纯键盘流：J 连击 · K/Q 技能1 · L 技能2 · U 技能3 · I 大招（左手 WASD，右手 JKLUIO 人体工学分区）· ESC 返回"
-	hint2.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	hint2.add_theme_font_size_override("font_size", 12)
-	hint2.add_theme_color_override("font_color", Color(0.72, 0.82, 0.95, 0.85))
-	hint_vb.add_child(hint1); hint_vb.add_child(hint2)
+	hint_line1 = Label.new()
+	hint_line1.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hint_line1.add_theme_font_size_override("font_size", 12)
+	hint_line1.add_theme_color_override("font_color", Color(0.88, 0.93, 1.0, 0.95))
+	hint_line2 = Label.new()
+	hint_line2.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	hint_line2.add_theme_font_size_override("font_size", 12)
+	hint_line2.add_theme_color_override("font_color", Color(0.72, 0.82, 0.95, 0.85))
+	hint_vb.add_child(hint_line1); hint_vb.add_child(hint_line2)
 	hint_bg.add_child(hint_vb)
 	bottom.add_child(hint_bg)
+
+	# 右下角快捷「键位」设置按钮
+	var kb_btn := Button.new()
+	kb_btn.text = "键位设置"
+	kb_btn.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
+	kb_btn.offset_left = -126; kb_btn.offset_top = -54; kb_btn.offset_right = -24; kb_btn.offset_bottom = -18
+	kb_btn.mouse_filter = Control.MOUSE_FILTER_STOP
+	var kbs := StyleBoxFlat.new()
+	kbs.bg_color = Color(0.06, 0.10, 0.18, 0.88)
+	kbs.border_color = Color(0.45, 0.80, 1.0, 0.72)
+	kbs.set_border_width_all(1); kbs.set_corner_radius_all(8)
+	kb_btn.add_theme_stylebox_override("normal", kbs)
+	kb_btn.pressed.connect(func():
+		AudioManager.play("ui_click")
+		if keybind_panel:
+			keybind_panel.open_panel()
+	)
+	root.add_child(kb_btn)
 
 	# 胜负结算弹窗
 	result_panel = PanelContainer.new()
@@ -364,9 +387,31 @@ func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 	p2_name.text = c2["name"]
 	var me := p1 if p1.is_local_player else p2
 	me.combo_changed.connect(func(c): combo_label.text = ("%d COMBO!" % c) if c >= 2 else "")
-	var mc := GameState.get_char(me.char_id)
-	for slot in ["Q", "E", "R", "F"]:
-		skill_cards[slot]["title"].text = "[%s] %s" % [SLOT_KEYS[slot], mc["skills"][slot]["name"]]
+	_refresh_keybind_labels()
+
+func _refresh_keybind_labels() -> void:
+	if melee_title_label:
+		melee_title_label.text = "[%s] 体术4连击" % KeybindManager.format_action_compact("attack", 3)
+	var me := p1 if (p1 and p1.is_local_player) else p2
+	if me and is_instance_valid(me):
+		var mc := GameState.get_char(me.char_id)
+		for slot in ["Q", "E", "R", "F"]:
+			if skill_cards.has(slot):
+				skill_cards[slot]["title"].text = "[%s] %s" % [KeybindManager.format_action_compact(SLOT_ACTIONS[slot], 3), mc["skills"][slot]["name"]]
+	if hint_line1:
+		hint_line1.text = "当前键位：移动 WASD/↑↓←→ · 跳 %s · 闪避 %s · 锁定 %s · Alt+鼠标 视角 · ESC 返回" % [
+			KeybindManager.format_action_compact("jump", 1),
+			KeybindManager.format_action_compact("dodge", 2),
+			KeybindManager.format_action_compact("lock_toggle", 1),
+		]
+	if hint_line2:
+		hint_line2.text = "普攻 [%s] · 技能1 [%s] · 技能2 [%s] · 技能3(原U) [%s] · 大招 [%s]（点右下「键位设置」随时自定义）" % [
+			KeybindManager.format_action_compact("attack", 3),
+			KeybindManager.format_action_compact("skill_q", 3),
+			KeybindManager.format_action_compact("skill_e", 3),
+			KeybindManager.format_action_compact("skill_r", 3),
+			KeybindManager.format_action_compact("skill_f", 3),
+		]
 
 ## 残影血条驱动：主血条立即缩短，残影延迟 GHOST_DELAY 后丝滑追上
 func _update_ghost_bar(fighter: FighterController, ghost: ProgressBar, ghost_val: float, delay_acc: float, delta: float) -> Vector2:

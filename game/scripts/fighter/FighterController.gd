@@ -426,6 +426,9 @@ func _action_just_pressed(action: String) -> bool:
 	return InputMap.has_action(action) and Input.is_action_just_pressed(action)
 
 func _handle_player_input(_dt: float) -> void:
+	if KeybindManager.is_rebind_open:
+		wish_dir = Vector3.ZERO
+		return
 	if _action_just_pressed("lock_toggle"):
 		lock_on = not lock_on
 	wish_dir = _read_wish_direction()
