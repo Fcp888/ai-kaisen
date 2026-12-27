@@ -56,6 +56,10 @@ func _run() -> void:
 	arena.hud.add_child(arena.settings_panel)
 	arena.settings_panel.closed.connect(arena._on_settings_closed)
 	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+	for legacy in ["", "unknown_legacy"]:
+		var stage := StageCatalog.get_stage(legacy)
+		check(stage.get("id") == "star_temple" and stage == StageCatalog.get_stage("star_temple"),
+			"legacy stage fallback [%s]" % legacy)
 	check(with_empty_history(_match_history), "history fixture and cleanup")
 	_lan_ips()
 	_lan_lobby()
@@ -185,13 +189,33 @@ func _match_history() -> bool:
 	check(is_equal_approx(stats.win_rate, 100.0 / 3.0), "career win percentage")
 	check(stats.best_combo == 25 and stats.best_damage == 800.5, "evicted personal bests survive")
 
+	for malformed in ['[]', '{"entries":{}}', '{"entries":[null,42,{}]}']:
+		var invalid := FileAccess.open(History.PATH, FileAccess.WRITE)
+		if invalid == null:
+			return false
+		var stored := invalid.store_string(malformed)
+		invalid.close()
+		check(stored and History.load_entries().is_empty() and History.get_career_summary().total == 0
+			and History._read().get("corrupt", false) and FileAccess.get_file_as_string(History.PATH) == malformed,
+			"invalid history protected " + malformed)
+	var existing := DirAccess.get_files_at(History.PATH.get_base_dir())
 	var file := FileAccess.open(History.PATH, FileAccess.WRITE)
 	if file == null:
 		return false
 	var written := file.store_string('{"entries":[')
 	file.close()
 	check(written and History.load_entries().is_empty() and History.get_career_summary().total == 0, "corrupt JSON fallback")
+	check(FileAccess.get_file_as_string(History.PATH) == '{"entries":[', "reading preserves corrupt JSON")
 	check(History.record_match({"result": "胜", "rank": "S+", "max_combo": 5, "damage_dealt": 90}) == OK, "record after corruption")
+	var copies := 0
+	for filename in DirAccess.get_files_at(History.PATH.get_base_dir()):
+		if filename in existing or not filename.begins_with(History.PATH.get_file() + ".corrupt-"):
+			continue
+		var copy_path := History.PATH.get_base_dir().path_join(filename)
+		if FileAccess.get_file_as_string(copy_path) == '{"entries":[':
+			copies += 1
+			check(DirAccess.remove_absolute(copy_path) == OK, "remove QA corruption backup")
+	check(copies == 1, "recovery preserves one exact copy of corrupt JSON")
 	stats = History.get_career_summary()
 	check(History.load_entries().size() == 1 and stats.total == 1 and stats.wins == 1, "fresh history after recovery")
 	# 已有一胜，再写入负、胜、胜，确保连胜在负场截断，评级仍跨负场累计。
@@ -323,12 +347,23 @@ func _settings(arena: ArenaMain) -> void:
 func _keys(panel: KeybindPanel) -> void:
 	# Presets save immediately. Preserve custom bindings and even the absence of a file.
 	var path := KeybindManager.SAVE_PATH
+	if FileAccess.file_exists(path + ".tmp"):
+		check(false, "keybinding temporary file already exists")
+		return
 	var existed := FileAccess.file_exists(path)
 	var original := FileAccess.get_file_as_bytes(path) if existed else PackedByteArray()
 	if existed and FileAccess.get_open_error() != OK:
 		check(false, "cannot snapshot keybindings")
 		return
 	var bindings := KeybindManager.current_bindings.duplicate(true)
+	var damaged := ConfigFile.new()
+	damaged.set_value(KeybindManager.CFG_SECTION, "move_forward", ["key:90"])
+	damaged.set_value(KeybindManager.CFG_SECTION, "skill_q", ["key:invalid"])
+	var saved := damaged.save(path)
+	KeybindManager.current_bindings["attack"] = []
+	KeybindManager.load_bindings()
+	check(saved == OK and KeybindManager.current_bindings == KeybindManager.DEFAULT_BINDINGS,
+		"invalid key config drops stale and partially loaded bindings")
 	panel.open_panel()
 	for laptop in [false, true, false]:
 		panel._apply_preset(laptop)

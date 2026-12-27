@@ -65,6 +65,20 @@ func _run() -> void:
 		GameState.apply_haptics_enabled(true)
 		sp.load_settings()
 		_expect(not GameState.is_haptics_enabled() and hbtn.text == "触觉震动: 关", "重新加载保留关闭状态")
+		var narrow := SubViewport.new()
+		narrow.size = Vector2i(360, 640)
+		add_child(narrow)
+		for host: Node in [narrow, self]:
+			sp.get_parent().remove_child(sp)
+			_expect(not GameState.haptics_changed.is_connected(sp._sync_haptics_btn), "设置离树时断开震动监听")
+			GameState.apply_haptics_enabled(true)
+			host.add_child(sp)
+			_expect(sp.haptics_btn == hbtn and hbtn.text == "触觉震动: 开", "重新挂树立即同步震动状态")
+			sp.open_panel()
+			GameState.apply_haptics_enabled(false)
+			_expect(sp.visible and hbtn.text == "触觉震动: 关", "打开设置后震动按钮继续响应")
+			sp.visible = false
+		narrow.free()
 	var tbtn := sp.find_child("TouchModeButton", true, false) as Button
 	var tsbtn := sp.find_child("TouchScaleButton", true, false) as Button
 	_expect(tbtn != null, "SettingsPanel 包含 TouchModeButton")
@@ -147,6 +161,36 @@ func _run() -> void:
 
 	mtc.reset_touches()
 	_expect(mtc.get_stick_vector() == Vector2.ZERO, "MobileTouchControls.reset_touches 清空全部活跃手指并归零摇杆")
+	var initial_size := mtc.size
+	for cause in ["隐藏", "缩放", "取消"]:
+		mtc._input(t0_down)
+		mtc._input(t1_down)
+		_expect(mtc.get_stick_vector() != Vector2.ZERO and mtc._button_fingers.get(1) == "attack", cause + "前摇杆和普攻同时按住")
+		var move_count := moves.size()
+		var action_count := acts.size()
+		match cause:
+			"隐藏":
+				mtc.hide()
+			"缩放":
+				mtc.size = initial_size + Vector2(16, 8)
+			"取消":
+				for down in [t0_down, t1_down]:
+					var cancel := down.duplicate() as InputEventScreenTouch
+					cancel.canceled = true
+					mtc._input(cancel)
+		_expect(mtc._stick_finger == -1 and mtc._button_fingers.is_empty()
+			and mtc.get_stick_vector() == Vector2.ZERO and moves.size() == move_count + 1
+			and moves.back() == Vector2.ZERO, cause + "释放按住状态并仅发送一次归零")
+		mtc.show()
+		mtc.size = initial_size
+		var stale := InputEventScreenDrag.new()
+		stale.index = 0
+		stale.position = t0_down.position
+		mtc._input(stale)
+		mtc._process(0.5)
+		_expect(moves.size() == move_count + 1 and acts.size() == action_count
+			and mtc.get_stick_vector() == Vector2.ZERO, cause + "后残留拖动不产生幽灵输入")
+		mtc.reset_touches()
 
 	var t2_up := InputEventScreenTouch.new()
 	t2_up.index = 2
