@@ -36,7 +36,7 @@ var shake_toggle: CheckButton
 var perf_mode_toggle: CheckButton
 
 var backdrop: ColorRect = null
-var _safe_center: CenterContainer = null
+var _safe_center: ScrollContainer = null
 var bgm_toggle: CheckButton = null
 var volume_slider: HSlider = null
 var volume_value_label: Label = null
@@ -47,16 +47,26 @@ var touch_opacity_btn: Button = null
 var touch_scale_btn: Button = null
 var touch_stick_mode_btn: Button = null
 
+func _enter_tree() -> void:
+	# 同一实例重新挂树时不会再次执行 _ready。
+	if is_instance_valid(backdrop):
+		_bind_settings_signals()
+		_sync_controls()
+
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	layer = 30
 	visible = false
 	_build_ui()
+	load_settings()
+	_bind_settings_signals()
+
+func _bind_settings_signals() -> void:
 	_apply_safe_area()
 	if get_viewport() != null and not get_viewport().size_changed.is_connected(_apply_safe_area):
 		get_viewport().size_changed.connect(_apply_safe_area)
-	load_settings()
-	GameState.haptics_changed.connect(_sync_haptics_btn)
+	if not GameState.haptics_changed.is_connected(_sync_haptics_btn):
+		GameState.haptics_changed.connect(_sync_haptics_btn)
 	if not GameState.touch_mode_changed.is_connected(_on_touch_mode_changed):
 		GameState.touch_mode_changed.connect(_on_touch_mode_changed)
 	if GameState.has_signal("touch_prefs_changed") and not GameState.is_connected("touch_prefs_changed", _on_touch_prefs_changed):
@@ -81,11 +91,17 @@ func _build_ui() -> void:
 	backdrop.mouse_filter = Control.MOUSE_FILTER_STOP
 	add_child(backdrop)
 
+	# 安全区不足时允许双向滚动，保留按钮热区和居中布局。
+	_safe_center = ScrollContainer.new()
+	_safe_center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_safe_center.follow_focus = true
+	_safe_center.scroll_deadzone = 8
+	backdrop.add_child(_safe_center)
 	var center := CenterContainer.new()
-	_safe_center = center
-	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	center.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	center.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	backdrop.add_child(center)
+	_safe_center.add_child(center)
 
 	var panel := PanelContainer.new()
 	panel.name = "SettingsCard"
@@ -447,7 +463,7 @@ func _make_toggle(parent: Control, caption: String, id: String, callback: Callab
 	row.add_child(_label(caption, 16, Color(0.95, 0.97, 1.0), true))
 	var toggle := CheckButton.new()
 	toggle.name = id
-	toggle.custom_minimum_size = Vector2(112, 32)
+	toggle.custom_minimum_size = Vector2(112, 40)
 	_style_check(toggle)
 	toggle.toggled.connect(callback)
 	row.add_child(toggle)
@@ -472,7 +488,7 @@ func _make_touch_mode_button(parent: Control) -> Button:
 func _make_touch_sub_button(parent: Control, id: String, min_size: Vector2, font_size: int, tip: String) -> Button:
 	var btn := Button.new()
 	btn.name = id
-	btn.custom_minimum_size = min_size
+	btn.custom_minimum_size = Vector2(min_size.x, maxf(min_size.y, 40.0))
 	btn.size_flags_horizontal = Control.SIZE_SHRINK_END
 	btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	btn.add_theme_font_size_override("font_size", font_size)
@@ -498,7 +514,7 @@ func _make_slider(parent: Control, caption: String, id: String, maximum: float, 
 	slider.min_value = MIN_VOLUME_DB
 	slider.max_value = maximum
 	slider.step = 0.5
-	slider.custom_minimum_size = Vector2(190, 28)
+	slider.custom_minimum_size = Vector2(190, 40)
 	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	slider.value_changed.connect(callback)
@@ -516,7 +532,7 @@ func _make_button(parent: Control, id: String, caption: String, callback: Callab
 	var btn := Button.new()
 	btn.name = id
 	btn.text = caption
-	btn.custom_minimum_size = Vector2(118, 36)
+	btn.custom_minimum_size = Vector2(118, 44)
 	btn.add_theme_font_size_override("font_size", 14)
 	if primary:
 		btn.add_theme_color_override("font_color", Color(0.10, 0.07, 0.02))

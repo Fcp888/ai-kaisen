@@ -50,7 +50,8 @@ func _ready() -> void:
 	set_anchors_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	visible = false
-	resized.connect(_rebuild_aux_layout)
+	resized.connect(_on_controls_resized)
+	hidden.connect(reset_touches)
 	_rebuild_aux_layout()
 	_dynamic_stick_center = get_stick_center()
 	_sync_touch_prefs()
@@ -58,8 +59,19 @@ func _ready() -> void:
 		GameState.connect("touch_prefs_changed", _on_touch_prefs_changed)
 
 func _exit_tree() -> void:
+	reset_touches()
 	if GameState.touch_prefs_changed.is_connected(_on_touch_prefs_changed):
 		GameState.touch_prefs_changed.disconnect(_on_touch_prefs_changed)
+
+func _notification(what: int) -> void:
+	if what in [NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED,
+			NOTIFICATION_WM_WINDOW_FOCUS_OUT, NOTIFICATION_PAUSED]:
+		reset_touches()
+
+func _on_controls_resized() -> void:
+	reset_touches()
+	_dynamic_stick_center = get_stick_center()
+	_rebuild_aux_layout()
 
 func set_controls_active(active: bool) -> void:
 	if active:
@@ -108,6 +120,8 @@ func set_skill_disc_rects(rects: Dictionary) -> void:
 		var r: Variant = rects[action_key]
 		if r is Rect2:
 			var rect := r as Rect2
+			if not rect.is_finite() or not rect.has_area():
+				continue
 			_skill_hit_circles[str(action_key)] = {
 				"center": rect.get_center(),
 				"radius": maxf(rect.size.x, rect.size.y) * 0.5 + 10.0,
@@ -150,6 +164,8 @@ func _sync_touch_prefs() -> void:
 	var floating_val: Variant = GameState.get("touch_floating_stick")
 	_floating_stick_enabled = bool(floating_val) if floating_val != null else false
 	var next_scale := GameState.get_touch_scale_factor()
+	if not is_finite(next_scale) or next_scale <= 0.0:
+		next_scale = 1.0
 	if next_scale != _touch_scale:
 		_touch_scale = next_scale
 		_rebuild_aux_layout()
@@ -251,15 +267,19 @@ func _process(delta: float) -> void:
 func _input(event: InputEvent) -> void:
 	if not controls_active or not is_visible_in_tree():
 		return
+	if not size.is_finite() or size.x <= 0.0 or size.y <= 0.0 or is_zero_approx(get_global_transform_with_canvas().determinant()):
+		reset_touches()
+		return
+	# Android 首指生成的模拟鼠标事件不能再占用一个指针。
+	if event is InputEventMouse and event.device == InputEvent.DEVICE_ID_EMULATION:
+		return
 	if event is InputEventScreenTouch:
 		var te := event as InputEventScreenTouch
-		var local_pos := _to_local_pos(te.position)
-		if te.pressed:
-			if _handle_pointer_down(te.index, local_pos):
+		if te.canceled or not te.pressed:
+			if _handle_pointer_up(te.index, te.canceled):
 				get_viewport().set_input_as_handled()
-		else:
-			if _handle_pointer_up(te.index):
-				get_viewport().set_input_as_handled()
+		elif _handle_pointer_down(te.index, _to_local_pos(te.position)):
+			get_viewport().set_input_as_handled()
 	elif event is InputEventScreenDrag:
 		var de := event as InputEventScreenDrag
 		var local_pos := _to_local_pos(de.position)
@@ -308,6 +328,8 @@ func _hit_test_action(pos: Vector2) -> String:
 	return best_act
 
 func _handle_pointer_down(finger_id: int, pos: Vector2, is_mouse: bool = false) -> bool:
+	# 系统漏发抬起后复用 ID，仅撤销该指，保留其他手指的输入。
+	_handle_pointer_up(finger_id, true)
 	# 避开顶部 112px 血条与右上设置/帮助按钮区，绝不抢占顶部点击
 	if pos.y < 116.0:
 		return false
@@ -354,7 +376,7 @@ func _handle_pointer_drag(finger_id: int, pos: Vector2, relative: Vector2) -> bo
 		return true
 	return false
 
-func _handle_pointer_up(finger_id: int) -> bool:
+func _handle_pointer_up(finger_id: int, canceled: bool = false) -> bool:
 	if finger_id == _stick_finger:
 		_stick_finger = -1
 		_stick_vec = Vector2.ZERO
@@ -363,7 +385,7 @@ func _handle_pointer_up(finger_id: int) -> bool:
 		return true
 	if finger_id == _cam_finger:
 		_cam_finger = -1
-		if _cam_drag_dist >= 18.0:
+		if canceled or _cam_drag_dist >= 18.0:
 			_last_cam_tap_ms = 0
 			return true
 		var now := Time.get_ticks_msec()
@@ -385,7 +407,7 @@ func _handle_pointer_up(finger_id: int) -> bool:
 func _update_stick_from_pos(pos: Vector2) -> void:
 	var offset := pos - _get_active_stick_center()
 	var dist := offset.length()
-	var norm := clampf(dist / _stick_radius(), 0.0, 1.0)
+	var norm := clampf(dist / maxf(_stick_radius(), 0.001), 0.0, 1.0)
 	var next_vec := Vector2.ZERO
 	if norm > STICK_DEADZONE:
 		var scaled := (norm - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)
@@ -405,7 +427,7 @@ func _trigger_haptic(action: String) -> void:
 		Input.vibrate_handheld(ms)
 
 func _draw() -> void:
-	if not controls_active:
+	if not controls_active or not size.is_finite() or size.x <= 0.0 or size.y <= 0.0:
 		return
 	var font := get_theme_default_font()
 

@@ -41,6 +41,7 @@ var _banner_wrap: Control = null
 var _cutin_canvas: _CutinVeil = null
 var _banner_bar: _SlantRibbon = null
 var _fx_clip: Control = null
+var _content := Control.new()
 var _banner_vb: VBoxContainer = null
 var _seal: _SealEmblem = null
 var _portrait_root: Node2D = null
@@ -140,12 +141,14 @@ func _ready() -> void:
 		_speedlines.append(streak)
 
 	# 四角短折线围住「篆印 + 文字」整组，左右从中心向外展开。
+	_content.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_banner_bar.add_child(_content)
 	for x in [-1, 1]:
 		for y in [-1, 1]:
 			for length in [Vector2(44, 2), Vector2(2, 16)]:
 				var bar := ColorRect.new()
 				bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
-				_banner_bar.add_child(bar)
+				_content.add_child(bar)
 				bar.size = length
 				_brackets.append(bar)
 
@@ -153,13 +156,13 @@ func _ready() -> void:
 	_seal = _SealEmblem.new()
 	_seal.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_seal.size = Vector2(SEAL_SIZE, SEAL_SIZE)
-	_banner_bar.add_child(_seal)
+	_content.add_child(_seal)
 
 	_banner_vb = VBoxContainer.new()
 	_banner_vb.alignment = BoxContainer.ALIGNMENT_CENTER
 	_banner_vb.add_theme_constant_override("separation", 3)
 	_banner_vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_banner_bar.add_child(_banner_vb)
+	_content.add_child(_banner_vb)
 
 	_banner_sub = Label.new()
 	_banner_sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -229,9 +232,12 @@ func _ready() -> void:
 	call_deferred("_layout_banner")
 
 func _exit_tree() -> void:
-	if _banner_tween != null and _banner_tween.is_valid():
-		_banner_tween.kill()
-	_banner_tween = null
+	_active = false
+	_active_char = ""
+	_stop_banner_only()
+	if is_instance_valid(_player):
+		_player.stop()
+		_player.stream = null
 	var vp := get_viewport()
 	if vp != null and vp.size_changed.is_connected(_on_viewport_size_changed):
 		vp.size_changed.disconnect(_on_viewport_size_changed)
@@ -279,7 +285,7 @@ func _compute_safe_insets() -> Vector4:
 
 ## 按当前视口逻辑尺寸 + SafeArea 重新排布：暗幕/斜切色带/立绘全屏铺满，文字组居中于安全区。
 func _layout_banner() -> void:
-	if _banner_wrap == null or _banner_bar == null:
+	if not is_inside_tree() or is_queued_for_deletion() or not is_instance_valid(_banner_wrap) or not is_instance_valid(_banner_bar):
 		return
 	var w := _banner_wrap.size.x
 	var h := _banner_wrap.size.y
@@ -299,14 +305,22 @@ func _layout_banner() -> void:
 	_banner_bar.offset_bottom = cy + BAND_H * 0.5
 	_banner_bar.pivot_offset = Vector2(0.0, BAND_H * 0.5)
 	# 「篆印 + 文字」整组：在安全区内水平居中。
-	var group_w := SEAL_SIZE + SEAL_GAP + TEXT_BLOCK_W
+	var minimum := _banner_vb.get_combined_minimum_size()
+	var text_w := maxf(TEXT_BLOCK_W, minimum.x)
+	var text_h := maxf(BAND_H, minimum.y)
+	var group_w := SEAL_SIZE + SEAL_GAP + text_w
+	var safe_w := maxf(1.0, w - safe_l - safe_r - 12.0)
+	var safe_h := maxf(1.0, h - safe_t - safe_b - 12.0)
+	var fit := minf(1.0, minf(safe_w / (group_w + BRACKET_PAD_X * 2.0), safe_h / (text_h * 1.15)))
+	_content.pivot_offset = Vector2(cx, BAND_H * 0.5)
+	_content.scale = Vector2.ONE * fit
 	var group_left := cx - group_w * 0.5
 	var bracket_hw := group_w * 0.5 + BRACKET_PAD_X
 	_seal.position = Vector2(group_left, BAND_H * 0.5 - SEAL_SIZE * 0.5)
 	_seal.size = Vector2(SEAL_SIZE, SEAL_SIZE)
 	_seal.pivot_offset = Vector2(SEAL_SIZE, SEAL_SIZE) * 0.5
-	_banner_vb.position = Vector2(group_left + SEAL_SIZE + SEAL_GAP, 0.0)
-	_banner_vb.size = Vector2(TEXT_BLOCK_W, BAND_H)
+	_banner_vb.position = Vector2(group_left + SEAL_SIZE + SEAL_GAP, (BAND_H - text_h) * 0.5)
+	_banner_vb.size = Vector2(text_w, text_h)
 	# 四角短折线：围住整组，留出等距呼吸区。
 	for i in _brackets.size():
 		var bar := _brackets[i]
@@ -322,8 +336,10 @@ func _layout_banner() -> void:
 			bar.position = Vector2(corner_x - 1.0, corner_y if side_y < 0.0 else corner_y - bar.size.y)
 		bar.pivot_offset = Vector2(bar.size.x if side_x < 0.0 else 0.0, 0.0)
 	# 立绘窗贴右安全边；跳过提示同步避让。
-	_layout_portrait(w, h, cx + bracket_hw, safe_r, cy)
+	_layout_portrait(w, safe_h, cx + bracket_hw * fit, safe_r, cy)
 	if _skip_label != null:
+		_skip_label.pivot_offset = Vector2(236.0, 28.0)
+		_skip_label.scale = Vector2.ONE * clampf((safe_w - 24.0) / 236.0, 0.01, 1.0)
 		_skip_label.offset_left = -260.0 - safe_r
 		_skip_label.offset_right = -24.0 - safe_r
 		_skip_label.offset_top = -44.0 - safe_b
@@ -418,6 +434,11 @@ static func has_cutin(char_id: String) -> bool:
 	return resolve_cutin_path(char_id) != ""
 
 func try_play(char_id: String, clash_counter: bool = false) -> bool:
+	if not is_inside_tree() or is_queued_for_deletion() or not is_instance_valid(_player):
+		return false
+	stop_cutin()
+	if not is_inside_tree() or is_queued_for_deletion() or is_playing_cutin():
+		return false
 	var path := resolve_cutin_path(char_id)
 	if path == "":
 		_play_banner_cutin(char_id, clash_counter)
@@ -432,7 +453,6 @@ func try_play(char_id: String, clash_counter: bool = false) -> bool:
 	if stream == null:
 		_play_banner_cutin(char_id, clash_counter)
 		return false
-	_stop_banner_only()
 	_layout_banner()
 	_backdrop.visible = true
 	_player.visible = true
@@ -447,25 +467,27 @@ func try_play(char_id: String, clash_counter: bool = false) -> bool:
 	return true
 
 func _play_banner_sound(force_clash: bool = false) -> void:
-	if _active or not AudioManager.has_method("play"):
+	if _active or not is_instance_valid(AudioManager) or AudioManager.is_queued_for_deletion() or not AudioManager.has_method("play"):
 		return
+	var sound := "impact_domain" if force_clash else "skill_domain"
+	for player in AudioManager.get_children():
+		if player is AudioStreamPlayer and not player.is_queued_for_deletion() and player.playing and player.stream != null:
+			if player.stream.resource_path == "res://assets/audio/%s.wav" % sound:
+				return
 	if force_clash:
 		AudioManager.play("impact_domain", -1.5, 0.04)
 		return
-	# 同一时间只保留一条领域展开提示音，避免连放叠音。
-	for player in AudioManager.get_children():
-		if player is AudioStreamPlayer and player.playing and player.stream != null:
-			if player.stream.resource_path == "res://assets/audio/skill_domain.wav":
-				return
 	AudioManager.play("skill_domain", -3.0)
 
 func _move_speedlines(progress: float) -> void:
-	if _banner_bar == null:
+	if is_queued_for_deletion() or not is_instance_valid(_banner_bar):
 		return
 	# 速度线横穿整个视口宽度（20:9 超宽屏也一路滑到最右缘），首尾循环无缝。
 	var span := _banner_bar.size.x + 280.0
 	for i in _speedlines.size():
 		var phase := fposmod(STREAK_OFFSETS[i] + progress, 1.0)
+		if not is_instance_valid(_speedlines[i]):
+			continue
 		_speedlines[i].position = Vector2(phase * span, -44.0)
 
 func _is_closed_domain_mode() -> bool:
@@ -526,17 +548,15 @@ func _play_banner_cutin(char_id: String, clash_counter: bool = false) -> void:
 	# 立绘与全屏布局（按当前视口比例 + SafeArea 实时换算，不写死 16:9 像素）。
 	_portrait_pri = pri
 	_portrait_sec = sec
+	_banner_wrap.visible = true
 	_load_portrait(c_info)
 	_layout_banner()
 	_move_speedlines(0.0)
 	_backdrop.visible = false
 	_player.visible = false
 	_skip_label.visible = false
-	_banner_wrap.visible = true
 	_banner_active = true
 	visible = true
-	if _banner_tween != null and _banner_tween.is_valid():
-		_banner_tween.kill()
 	_banner_wrap.modulate.a = 0.0
 	_banner_bar.scale = Vector2(1.0, 0.12)
 	_banner_bar.pivot_offset = Vector2(0.0, BAND_H * 0.5)
@@ -558,13 +578,17 @@ func _play_banner_cutin(char_id: String, clash_counter: bool = false) -> void:
 	_banner_tween.set_parallel(false)
 	_banner_tween.tween_property(_banner_wrap, "modulate:a", 0.0, 0.24).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 	_banner_tween.parallel().tween_property(_banner_bar, "scale:y", 0.08, 0.24).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
-	_banner_tween.tween_callback(_stop_banner_only)
+	_banner_tween.finished.connect(_stop_banner_only, CONNECT_ONE_SHOT)
 
 func _stop_banner_only() -> void:
 	if _banner_tween != null and _banner_tween.is_valid():
 		_banner_tween.kill()
+	_banner_tween = null
 	_banner_active = false
-	if _banner_wrap != null:
+	_portrait_tex = null
+	if is_instance_valid(_portrait_poly):
+		_portrait_poly.texture = null
+	if is_instance_valid(_banner_wrap):
 		_banner_wrap.visible = false
 	if not _active:
 		visible = false
@@ -577,8 +601,9 @@ func stop_cutin() -> void:
 	var done_char := _active_char
 	_active = false
 	_active_char = ""
-	if _player != null:
+	if is_instance_valid(_player):
 		_player.stop()
+		_player.stream = null
 	visible = _banner_active
 	finished.emit(done_char)
 
@@ -589,7 +614,7 @@ func _process(delta: float) -> void:
 	if not _active:
 		return
 	_elapsed += delta
-	if _elapsed >= MAX_DURATION or not _player.is_playing():
+	if _elapsed >= MAX_DURATION or not is_instance_valid(_player) or not _player.is_playing():
 		stop_cutin()
 
 func _input(event: InputEvent) -> void:
@@ -598,14 +623,14 @@ func _input(event: InputEvent) -> void:
 	if _elapsed < 0.2:
 		return
 	if event is InputEventKey and event.pressed and not event.echo:
-		stop_cutin()
 		get_viewport().set_input_as_handled()
+		stop_cutin()
 	elif event is InputEventMouseButton and event.pressed:
-		stop_cutin()
 		get_viewport().set_input_as_handled()
+		stop_cutin()
 	elif event is InputEventScreenTouch and event.pressed:
-		stop_cutin()
 		get_viewport().set_input_as_handled()
+		stop_cutin()
 
 # ====================== 纯 _draw() 抗锯齿矢量层 ======================
 

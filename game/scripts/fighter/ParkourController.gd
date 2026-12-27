@@ -34,13 +34,17 @@ var _step_sfx_timer: float = 0.0
 func setup(target_body: CharacterBody3D) -> void:
 	body = target_body
 	stamina = MAX_STAMINA
-	is_climbing = false
-	is_mantling = false
-	grab_cooldown = 0.0
-	_wall_grace = 0.0
-	_wall_jump_anim_timer = 0.0
+	cancel_traversal(0.0)
 
-func cancel_traversal() -> void:
+# 受击和 KO 时角色会跳过 step_traversal，仍需清空蹬墙宽限期。
+func _physics_process(_delta: float) -> void:
+	if _interrupted():
+		cancel_traversal(0.0)
+
+func _interrupted() -> bool:
+	return is_instance_valid(body) and (body.get("is_dead") == true or ("hitstun_timer" in body and float(body.get("hitstun_timer")) > 0.0))
+
+func cancel_traversal(cooldown: float = 0.24) -> void:
 	var was_climbing := is_climbing
 	is_climbing = false
 	is_mantling = false
@@ -51,15 +55,14 @@ func cancel_traversal() -> void:
 	_wall_contact = Vector3.ZERO
 	_wall_jump_anim_timer = 0.0
 	_step_sfx_timer = 0.0
-	grab_cooldown = maxf(grab_cooldown, 0.24)
+	wall_normal = Vector3.FORWARD
+	grab_cooldown = cooldown
 	if was_climbing:
 		climb_ended.emit()
 
 func reset_for_new_round() -> void:
-	cancel_traversal()
-	grab_cooldown = 0.0
+	cancel_traversal(0.0)
 	stamina = MAX_STAMINA
-	wall_normal = Vector3.FORWARD
 	stamina_changed.emit(stamina, MAX_STAMINA)
 
 func is_busy() -> bool:
@@ -95,7 +98,7 @@ func _is_valid_climb_hit(hit: Dictionary) -> bool:
 	if hit.is_empty():
 		return false
 	var n: Vector3 = hit.get("normal", Vector3.UP)
-	if absf(n.y) > 0.28:
+	if not n.is_finite() or n.length_squared() < 0.000001 or absf(n.normalized().y) > 0.28:
 		return false
 	var col = hit.get("collider", null)
 	if col is Node and (col as Node).is_in_group("climbable"):
@@ -116,26 +119,38 @@ func _probe_ledge_top(normal: Vector3, wall_hit_pos: Vector3) -> Dictionary:
 	if top_hit.is_empty():
 		return {}
 	var tn: Vector3 = top_hit.get("normal", Vector3.ZERO)
-	if tn.y < 0.72:
+	if not tn.is_finite() or tn.y < 0.72:
 		return {}
 	return top_hit
 
 func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bool:
-	if body == null or not is_instance_valid(body):
+	if not is_instance_valid(body) or not body.is_inside_tree() or body.is_queued_for_deletion() or _interrupted():
+		cancel_traversal(0.0)
 		return false
+	if not is_finite(dt) or dt <= 0.0:
+		return false
+	if not wall_normal.is_finite() or Vector2(wall_normal.x, wall_normal.z).length_squared() < 0.000001:
+		cancel_traversal(0.0)
+		return false
+	wish_dir = wish_dir.limit_length() if wish_dir.is_finite() else Vector3.ZERO
 	grab_cooldown = maxf(0.0, grab_cooldown - dt)
 	_wall_jump_anim_timer = maxf(0.0, _wall_jump_anim_timer - dt)
 
 	# 1) 正在翻越台沿
 	if is_mantling:
-		mantle_elapsed += dt
-		var t := clampf(mantle_elapsed / MANTLE_DURATION, 0.0, 1.0)
-		var ease_t := 1.0 - pow(1.0 - t, 3.0)
-		var next_pos := mantle_start.lerp(mantle_target, ease_t)
-		next_pos.y += sin(t * PI) * 0.32
-		body.global_position = next_pos
+		mantle_elapsed = minf(MANTLE_DURATION, mantle_elapsed + dt)
+		var t := mantle_elapsed / MANTLE_DURATION
+		# 先抬升再前移，避免掉帧时斜穿台沿。
+		var raised := Vector3(mantle_start.x, mantle_target.y, mantle_start.z)
+		var next_pos := mantle_start.lerp(raised, minf(t * 2.0, 1.0))
+		if t > 0.5 and body.global_position.y >= raised.y - 0.001:
+			next_pos = raised.lerp(mantle_target, t * 2.0 - 1.0)
 		body.velocity = Vector3.ZERO
-		if t >= 1.0:
+		var motion := (next_pos - body.global_position).limit_length(0.36)
+		if body.move_and_collide(motion) != null:
+			cancel_traversal()
+			return true
+		if t >= 1.0 and body.global_position.distance_squared_to(mantle_target) < 0.000001:
 			is_mantling = false
 			body.velocity = Vector3(-wall_normal.x, 0.0, -wall_normal.z).normalized() * 3.5
 			if body.get("jumps_left") != null:
@@ -190,9 +205,10 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 			_spawn_traversal_fx(false)
 			return true
 
+		into = -Vector3(wall_normal.x, 0.0, wall_normal.z).normalized()
 		var tangent := Vector3.UP.cross(wall_normal).normalized()
 		var lateral := wish_dir.dot(tangent) * 3.6
-		body.velocity = tangent * lateral + Vector3(0, CLIMB_SPEED, 0) + into * 1.4
+		body.velocity = (tangent * lateral + Vector3.UP * CLIMB_SPEED + into * 1.4).limit_length(0.30 / dt)
 		body.rotation.y = lerp_angle(body.rotation.y, atan2(-into.x, -into.z), minf(1.0, dt * 14.0))
 		stamina = maxf(0.0, stamina - dt * 14.0)
 		stamina_changed.emit(stamina, MAX_STAMINA)
@@ -236,6 +252,7 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 	wall_normal = wn
 	_wall_contact = hit["position"]
 	is_climbing = true
+	body.velocity = Vector3.ZERO
 	_step_sfx_timer = 0.05
 	climb_started.emit()
 	return true

@@ -71,24 +71,40 @@ func load_bindings() -> void:
 	var cfg := ConfigFile.new()
 	if cfg.load(SAVE_PATH) != OK:
 		return
-	for item in ACTION_META:
-		var aid: String = str(item["id"])
-		if cfg.has_section_key(CFG_SECTION, aid):
-			var raw = cfg.get_value(CFG_SECTION, aid)
-			if typeof(raw) == TYPE_ARRAY:
-				var cleaned: Array[String] = []
-				for s in raw:
-					var sp := str(s).strip_edges()
-					if sp != "" and (sp.begins_with("key:") or sp.begins_with("mouse:")) and sp not in cleaned:
-						cleaned.append(sp)
-				current_bindings[aid] = cleaned
+	# Validate before committing. Empty arrays are intentional unbindings.
+	var pending := _clone_defaults()
+	var used := {}
+	for aid in pending:
+		var raw: Variant = cfg.get_value(CFG_SECTION, aid, pending[aid])
+		if not raw is Array:
+			return
+		var cleaned: Array[String] = []
+		for entry in raw:
+			if not entry is String:
+				return
+			var spec := str(entry).strip_edges()
+			if not _valid_spec(spec):
+				return
+			if spec in cleaned:
+				continue
+			if used.has(spec):
+				return
+			used[spec] = true
+			cleaned.append(spec)
+		pending[aid] = cleaned
+	current_bindings = pending
 
 func save_bindings() -> void:
 	var cfg := ConfigFile.new()
 	for item in ACTION_META:
 		var aid: String = str(item["id"])
 		cfg.set_value(CFG_SECTION, aid, current_bindings.get(aid, []))
-	cfg.save(SAVE_PATH)
+	var temp := SAVE_PATH + ".tmp"
+	var err := cfg.save(temp)
+	if err == OK:
+		err = DirAccess.rename_absolute(temp, SAVE_PATH)
+	if err != OK:
+		push_warning("Could not save key bindings: %s" % error_string(err))
 
 func apply_all() -> void:
 	for item in ACTION_META:
@@ -106,18 +122,31 @@ func _apply_action(action: String) -> void:
 		if ev != null:
 			InputMap.action_add_event(action, ev)
 
+func _valid_spec(spec: String) -> bool:
+	if spec.begins_with("mouse:"):
+		return spec in ["mouse:1", "mouse:2", "mouse:3", "mouse:8", "mouse:9"]
+	if not spec.begins_with("key:") or spec.length() > 11:
+		return false
+	var digits := spec.substr(4)
+	if not digits.is_valid_int():
+		return false
+	var code := int(digits)
+	if str(code) != digits:
+		return false
+	if code >= KEY_ESCAPE and code < KEY_UNKNOWN:
+		return OS.get_keycode_string(code as Key) != ""
+	return (code >= 32 and code <= 126) or (code >= 160 and code <= 0x10FFFF and (code < 0xD800 or code > 0xDFFF))
+
 func spec_to_event(spec: String) -> InputEvent:
+	if not _valid_spec(spec):
+		return null
 	if spec.begins_with("key:"):
 		var code := int(spec.substr(4))
-		if code <= 0:
-			return null
 		var ev := InputEventKey.new()
 		ev.physical_keycode = code as Key
 		return ev
 	elif spec.begins_with("mouse:"):
 		var btn := int(spec.substr(6))
-		if btn <= 0:
-			return null
 		var mb := InputEventMouseButton.new()
 		mb.button_index = btn as MouseButton
 		return mb
@@ -127,15 +156,11 @@ func event_to_spec(event: InputEvent) -> String:
 	if event is InputEventKey:
 		var ke := event as InputEventKey
 		var code: int = int(ke.physical_keycode) if ke.physical_keycode != 0 else int(ke.keycode)
-		if code <= 0:
-			return ""
-		return "key:%d" % code
+		var key_spec := "key:%d" % code
+		return key_spec if _valid_spec(key_spec) else ""
 	elif event is InputEventMouseButton:
-		var mb := event as InputEventMouseButton
-		var btn: int = int(mb.button_index)
-		if btn in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN, MOUSE_BUTTON_WHEEL_LEFT, MOUSE_BUTTON_WHEEL_RIGHT]:
-			return ""
-		return "mouse:%d" % btn
+		var mouse_spec := "mouse:%d" % int(event.button_index)
+		return mouse_spec if _valid_spec(mouse_spec) else ""
 	return ""
 
 func _strip_conflict(spec: String, skip_action: String) -> String:
@@ -153,7 +178,7 @@ func _strip_conflict(spec: String, skip_action: String) -> String:
 	return "、".join(removed_from)
 
 func set_binding_at(action: String, idx: int, spec: String) -> String:
-	if spec == "":
+	if not DEFAULT_BINDINGS.has(action) or not _valid_spec(spec):
 		return ""
 	var conflict := _strip_conflict(spec, action)
 	var arr: Array[String] = get_specs(action)

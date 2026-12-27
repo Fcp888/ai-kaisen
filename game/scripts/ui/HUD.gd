@@ -584,8 +584,8 @@ class OverheadPlate:
 	func _sync_state(delta: float) -> void:
 		if fighter == null or not is_instance_valid(fighter):
 			return
-		var mx := maxf(fighter.max_hp, 1.0)
-		var hp := clampf(fighter.hp, 0.0, mx)
+		var mx := HUD._meter_max(fighter.max_hp)
+		var hp := HUD._meter_value(fighter.hp, fighter.max_hp)
 		if _last_hp < 0.0 or ghost_value < 0.0:
 			_last_hp = hp
 			ghost_value = hp
@@ -656,8 +656,8 @@ class OverheadPlate:
 		var mx := 1.0
 		var cur_ratio := 0.0
 		if fighter != null and is_instance_valid(fighter):
-			mx = maxf(fighter.max_hp, 1.0)
-			cur_ratio = clampf(fighter.hp / mx, 0.0, 1.0)
+			mx = HUD._meter_max(fighter.max_hp)
+			cur_ratio = HUD._meter_value(fighter.hp, fighter.max_hp) / mx
 		var cur_w := BAR_W * cur_ratio
 		var ghost_w := maxf(cur_w, BAR_W * clampf(maxf(ghost_value, 0.0) / mx, 0.0, 1.0))
 		draw_rect(Rect2(BAR_X, BAR_Y, BAR_W, BAR_H), Color(0.035, 0.045, 0.072, 0.98))
@@ -716,7 +716,7 @@ class DomainClashBar:
 		add_child(title_label)
 
 	func set_state(p1_txt: String, p2_txt: String, p1_col: Color, p2_col: Color, new_balance: float, time_left: float) -> void:
-		balance_value = clampf(new_balance, -1.0, 1.0)
+		balance_value = clampf(new_balance, -1.0, 1.0) if is_finite(new_balance) else 0.0
 		left_color = p1_col
 		right_color = p2_col
 		left_label.text = p1_txt
@@ -724,7 +724,7 @@ class DomainClashBar:
 		left_label.add_theme_color_override("font_color", left_color.lightened(0.32))
 		right_label.add_theme_color_override("font_color", right_color.lightened(0.32))
 		var shares := get_share_percentages()
-		title_label.text = "%d%%  ·  %.1fs  ·  %d%%" % [shares.x, maxf(time_left, 0.0), shares.y]
+		title_label.text = "%d%%  ·  %.1fs  ·  %d%%" % [shares.x, maxf(time_left, 0.0) if is_finite(time_left) else 0.0, shares.y]
 		queue_redraw()
 
 	func get_share_percentages() -> Vector2i:
@@ -1503,6 +1503,18 @@ var fx_time: float = 0.0
 var fx_flash_left: float = 0.0  # ult_flash 0.2s 自动衰减
 
 var ui_time: float = 0.0
+
+static func _meter_max(limit: float) -> float:
+	return limit if is_finite(limit) and limit > 0.0 else 1.0
+
+static func _meter_value(amount: float, limit: float) -> float:
+	if not is_finite(amount) or not is_finite(limit) or limit <= 0.0:
+		return 0.0
+	return clampf(amount, 0.0, limit)
+
+static func _set_meter(bar: ProgressBar, amount: float, limit: float) -> void:
+	bar.max_value = _meter_max(limit)
+	bar.value = _meter_value(amount, limit)
 
 func _ready() -> void:
 	_build_ui()
@@ -2667,7 +2679,7 @@ void fragment() {
 		a = (vig * 0.28 * pulse + scan * 0.010 * vig) * u_intensity;
 	} else if (u_mode == 3) {
 		// 大招释放瞬间：最大 alpha 限制为 0.28，保留大阵线条锐度
-		float ang = atan(c.y, c.x);
+		float ang = atan(c.y, (c.x == 0.0 && c.y == 0.0) ? 1.0 : c.x);
 		float seg = floor((ang / 6.28318 + 0.5) * 40.0);
 		float rnd = hash(vec2(seg, 1.0));
 		float lines = step(0.45, rnd) * pow(max(0.0, sin(ang * 40.0)), 3.0);
@@ -2938,10 +2950,7 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 	if _minimap != null:
 		_minimap.clear_snapshot()
 	_refresh_minimap_visibility()
-	if is_instance_valid(_local_fighter) and _local_fighter.combo_changed.is_connected(_on_combo_changed):
-		_local_fighter.combo_changed.disconnect(_on_combo_changed)
-	if is_instance_valid(_duel_target):
-		_duel_target.hp_changed.disconnect(_track_duel_hp)
+	_disconnect_fighters()
 	_duel_target = null
 	_duel_damage = 0.0
 	_peak_combo = 0
@@ -3049,8 +3058,7 @@ func _add_extra_card(f: FighterController) -> void:
 
 	var bar := _make_bar(Color(0, 0, 0, 0), color, Vector2(0, 8))
 	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	bar.max_value = maxf(f.max_hp, 1.0)
-	bar.value = clampf(f.hp, 0.0, bar.max_value)
+	_set_meter(bar, f.hp, f.max_hp)
 	var bar_bg := bar.get_theme_stylebox("background") as StyleBoxFlat
 	if bar_bg != null:
 		bar_bg.border_color = Color(1.0, 1.0, 1.0, 0.24)
@@ -3291,7 +3299,7 @@ func _refresh_keybind_labels() -> void:
 		card["full_name"] = full_name
 		if disc != null:
 			disc.skill_name = "领域" if slot == "F" else _format_skill_name(full_name)
-			disc.base_cd = maxf(cd_max, 0.5)
+			disc.base_cd = maxf(cd_max, 0.5) if is_finite(cd_max) else 0.5
 			disc.cd_total = maxf(disc.base_cd, disc.cd_value)
 			disc.sync_now()
 
@@ -3350,7 +3358,7 @@ func _sync_hp_visual_state(f: FighterController, hp_bar: ProgressBar, ghost_bar:
 		p2_ghost_val = cb.ghost_value
 		p2_ghost_delay = 0.0
 	if ghost_bar != null and is_instance_valid(ghost_bar):
-		ghost_bar.max_value = f.max_hp
+		ghost_bar.max_value = hp_bar.max_value
 		ghost_bar.value = maxf(cb.ghost_value, 0.0)
 		ghost_bar.visible = false
 
@@ -3373,13 +3381,13 @@ func _process(delta: float) -> void:
 	_update_hover()
 	_update_edges(delta)
 	if p1 and is_instance_valid(p1):
-		p1_hp.max_value = p1.max_hp; p1_hp.value = p1.hp
-		p1_mp.max_value = p1.max_mp; p1_mp.value = p1.mp
-		p1_ult.max_value = p1.max_ult; p1_ult.value = p1.ult
+		_set_meter(p1_hp, p1.hp, p1.max_hp)
+		_set_meter(p1_mp, p1.mp, p1.max_mp)
+		_set_meter(p1_ult, p1.ult, p1.max_ult)
 		_sync_hp_visual_state(p1, p1_hp, p1_hp_ghost, true)
 	if p2 and is_instance_valid(p2):
-		p2_hp.max_value = p2.max_hp; p2_hp.value = p2.hp
-		p2_ult.max_value = p2.max_ult; p2_ult.value = p2.ult
+		_set_meter(p2_hp, p2.hp, p2.max_hp)
+		_set_meter(p2_ult, p2.ult, p2.max_ult)
 		_sync_hp_visual_state(p2, p2_hp, p2_hp_ghost, false)
 
 	var me := _local_fighter
@@ -3404,9 +3412,9 @@ func _process(delta: float) -> void:
 		var ef: FighterController = eb["fighter"]
 		var ebar: ProgressBar = eb["bar"]
 		if ef != null and is_instance_valid(ef):
-			var mx := maxf(ef.max_hp, 1.0)
+			var mx := _meter_max(ef.max_hp)
 			ebar.max_value = mx
-			ebar.value = clampf(ef.hp, 0.0, mx)
+			ebar.value = _meter_value(ef.hp, ef.max_hp)
 			var eghost: ProgressBar = eb.get("ghost") as ProgressBar
 			if eghost != null and is_instance_valid(eghost):
 				var hp := ebar.value
@@ -3479,6 +3487,7 @@ func _process(delta: float) -> void:
 			if disc == null:
 				continue
 			var cd: float = float(me.cooldowns.get(slot, 0.0))
+			cd = maxf(cd, 0.0) if is_finite(cd) else 0.0
 			var sd: Dictionary = skills_now.get(slot, {})
 			var cost: float = float(sd.get("cost", 0.0))
 			disc.update_cooldown(cd, delta, slot != "F")
@@ -3487,10 +3496,11 @@ func _process(delta: float) -> void:
 			disc.mp_enough = me.mp >= cost
 			if slot == "F":
 				var ult_req := float(sd.get("ult_req", 100.0))
-				if ult_req <= 0.0:
+				if not is_finite(ult_req) or ult_req <= 0.0:
 					ult_req = 100.0
-				disc.ult_ratio = clampf(me.ult / maxf(me.max_ult, 1.0), 0.0, 1.0)
-				disc.ult_full = (me.ult >= ult_req)
+				var charge := _meter_value(me.ult, me.max_ult)
+				disc.ult_ratio = charge / _meter_max(me.max_ult)
+				disc.ult_full = charge >= ult_req
 				disc.critical_ult = me.hp > 0.0 and me.hp < me.max_hp * 0.28 and me.ult >= 100.0
 				if not ult_char_switched:
 					# 与领域盘冷却/封禁状态联动：满能且冷却归零、未封禁可释放时才点亮触控外环
@@ -3603,7 +3613,14 @@ func _clear_events() -> void:
 	while not _event_rows.is_empty():
 		_drop_event()
 
+func _disconnect_fighters() -> void:
+	if is_instance_valid(_local_fighter) and _local_fighter.combo_changed.is_connected(_on_combo_changed):
+		_local_fighter.combo_changed.disconnect(_on_combo_changed)
+	if is_instance_valid(_duel_target) and _duel_target.hp_changed.is_connected(_track_duel_hp):
+		_duel_target.hp_changed.disconnect(_track_duel_hp)
+
 func _exit_tree() -> void:
+	_disconnect_fighters()
 	_clear_events()
 	for tween: Tween in [_ko_fade, _cutin_fade, _banner_tween, _result_tween, _result_rank_tween, _combo_tween, _combo_dmg_tween]:
 		if tween != null and tween.is_valid():
@@ -3779,7 +3796,7 @@ func _compute_result_rank(title: String, sub: String, combo: int, damage: float,
 	var hp_ratio := 0.0
 	if is_instance_valid(_local_fighter) and _local_fighter.max_hp > 0.0:
 		has_hp = true
-		hp_ratio = clampf(_local_fighter.hp / _local_fighter.max_hp, 0.0, 1.0)
+		hp_ratio = _meter_value(_local_fighter.hp, _local_fighter.max_hp) / _meter_max(_local_fighter.max_hp)
 	var score := 22.0
 	if not is_loss and not is_draw:
 		score = 46.0

@@ -7,8 +7,11 @@ const STAGE_ORDER: Array[String] = ["star_temple", "sky_islands", "cyber_tower",
 static func get_all_ids() -> Array[String]:
 	return STAGE_ORDER.duplicate()
 
-static func get_stage(stage_id: String) -> Dictionary:
-	match stage_id:
+## 旧存档、空值和未知类型统一回退星海神殿，每次构造独立配置。
+static func get_stage(stage_id: Variant = null) -> Dictionary:
+	if typeof(stage_id) not in [TYPE_STRING, TYPE_STRING_NAME]:
+		return _star_temple()
+	match String(stage_id):
 		"sky_islands":
 			return _sky_islands()
 		"cyber_tower":

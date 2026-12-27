@@ -4,6 +4,8 @@ class_name PlayerHabitTracker
 ## 每个本地真人一个记录器。只持久化累计次数和开领域时的血量百分比。
 const PATH := "user://ai_profile.json"
 const TEMP := PATH + ".tmp"
+const MAX_BYTES := 65536
+const MAX_COUNT := 2147483647
 const EMPTY := {
 	"dodge_left_count": 0, "dodge_right_count": 0, "dodge_back_count": 0,
 	"engage_close_count": 0, "engage_mid_count": 0, "engage_long_count": 0,
@@ -24,21 +26,32 @@ var _step := 0
 var _length := 0
 
 static func _count(value: Variant) -> int:
-	if typeof(value) in [TYPE_INT, TYPE_FLOAT] and is_finite(value) and value >= 0 and value <= 2147483647:
-		return int(value)
+	if typeof(value) in [TYPE_INT, TYPE_FLOAT] and is_finite(value):
+		return int(clampf(value, 0.0, MAX_COUNT))
 	return 0
 
 static func load_profile() -> Dictionary:
-	var data := EMPTY.duplicate(true)
 	if not FileAccess.file_exists(PATH):
-		return data
+		return EMPTY.duplicate(true)
 	var file := FileAccess.open(PATH, FileAccess.READ)
-	if file == null or file.get_length() > 65536:
-		return data
+	if file == null:
+		return EMPTY.duplicate(true)
+	var size := file.get_length()
+	if size < 2 or size > MAX_BYTES:
+		file.close()
+		return EMPTY.duplicate(true)
+	var bytes := file.get_buffer(size)
+	var err := file.get_error()
+	file.close()
+	if err != OK or bytes.size() != size or bytes.has(0):
+		return EMPTY.duplicate(true)
 	var json := JSON.new()
-	if json.parse(file.get_as_text()) != OK or not json.data is Dictionary:
-		return data
-	var raw: Dictionary = json.data
+	if json.parse(bytes.get_string_from_utf8()) != OK or not json.data is Dictionary:
+		return EMPTY.duplicate(true)
+	return _sanitize(json.data)
+
+static func _sanitize(raw: Dictionary) -> Dictionary:
+	var data := EMPTY.duplicate(true)
 	for key in data:
 		if data[key] is int:
 			data[key] = _count(raw.get(key))
@@ -59,17 +72,19 @@ static func load_profile() -> Dictionary:
 
 ## 返回领先距离段相对次高段的优势，正值拉距，负值压进。中距或并列保持原位。
 static func spacing_bias(data: Dictionary) -> float:
-	var close: int = data.engage_close_count
-	var mid: int = data.engage_mid_count
-	var far: int = data.engage_long_count
+	var close := _count(data.get("engage_close_count"))
+	var mid := _count(data.get("engage_mid_count"))
+	var far := _count(data.get("engage_long_count"))
 	var lead := maxi(close, far) - maxi(mid, mini(close, far))
-	if data.matches_learned < 1 or lead <= 0:
+	if _count(data.get("matches_learned")) < 1 or lead <= 0:
 		return 0.0
 	return signf(close - far) * lead / (close + mid + far + 2.0)
 
 static func get_opening_tendency(data: Dictionary) -> String:
 	const LABELS := {"melee": "体术突脸", "Q": "技能1试探", "E": "招牌技能", "R": "技能3控场"}
-	var hist: Dictionary = data.get("opening_skill_hist", {})
+	var hist = data.get("opening_skill_hist")
+	if not hist is Dictionary:
+		return ""
 	var counts: Array[int] = []
 	for slot in LABELS:
 		counts.append(_count(hist.get(slot)))
@@ -80,6 +95,7 @@ static func get_opening_tendency(data: Dictionary) -> String:
 	return LABELS.values()[counts.find(peak)]
 
 static func get_counter_tip(data: Dictionary = load_profile()) -> String:
+	data = _sanitize(data)
 	if data.matches_learned < 1:
 		return "样本不足：再打 1–2 局即可生成针对策略"
 	var dodges := [data.dodge_left_count, data.dodge_right_count, data.dodge_back_count]
@@ -134,13 +150,25 @@ static func reset_profile() -> Error:
 	return OK
 
 static func _save(data: Dictionary) -> Error:
+	var payload := JSON.stringify(_sanitize(data)).to_utf8_buffer()
 	var file := FileAccess.open(TEMP, FileAccess.WRITE)
 	if file == null:
 		return FileAccess.get_open_error()
-	file.store_string(JSON.stringify(data))
-	file.flush()
+	file.store_buffer(payload)
 	var err := file.get_error()
+	file.flush()
+	if err == OK:
+		err = file.get_error()
 	file.close()
+	# 关闭后回读，短写或刷盘失败时保留原档。
+	if err == OK:
+		var check := FileAccess.open(TEMP, FileAccess.READ)
+		if check == null:
+			err = FileAccess.get_open_error()
+		else:
+			if check.get_length() != payload.size() or check.get_buffer(payload.size()) != payload:
+				err = ERR_FILE_CANT_WRITE
+			check.close()
 	if err == OK:
 		err = DirAccess.rename_absolute(TEMP, PATH)
 	if err != OK:
@@ -179,8 +207,9 @@ func _physics_process(_delta: float) -> void:
 			_open(_player.cast_slot)
 		if _player.cast_slot == "F" and _player.cast_fired and not _domain_recorded:
 			_domain_recorded = true
-			_data.domain_hp_sum += clampf(100.0 * _player.hp / maxf(_player.max_hp, 1.0), 0.0, 100.0)
-			_data.domain_count += 1
+			if is_finite(_player.hp) and is_finite(_player.max_hp) and _player.max_hp > 0.0 and _data.domain_count < MAX_COUNT:
+				_data.domain_hp_sum += clampf(_player.hp / float(_player.max_hp), 0.0, 1.0) * 100.0
+				_data.domain_count += 1
 	else:
 		if state == "dodge" and _previous != state:
 			# ChatGPT 的 E 也会进入 dodge，它属于技能位移。

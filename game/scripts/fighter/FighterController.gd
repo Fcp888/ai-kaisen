@@ -82,6 +82,7 @@ var domain_status_text: String = ""
 
 var cooldowns: Dictionary = {"Q": 0.0, "E": 0.0, "R": 0.0, "F": 0.0}
 var char_info: Dictionary = {}
+var _fighter_ring: MeshInstance3D
 var shield_mesh: MeshInstance3D = null
 var think_ring: MeshInstance3D = null
 var silence_label: Label3D = null
@@ -191,8 +192,11 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	_domain_ready_guard = 0.0
 	move_speed = float(char_info["move_speed"])
 
-	if model_root != null and is_instance_valid(model_root):
-		model_root.queue_free()
+	for old_node in [model_root, _fighter_ring, shield_mesh, think_ring, silence_label]:
+		if is_instance_valid(old_node):
+			old_node.queue_free()
+	anim_player = null
+	anim_cur = ""
 	model_root = Node3D.new()
 	add_child(model_root)
 	_reset_feel_state()
@@ -223,6 +227,7 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	ring.mesh = tm
 	ring.position.y = 0.06
 	ring.material_override = rm
+	_fighter_ring = ring
 	add_child(ring)
 
 	shield_mesh = MeshInstance3D.new()
@@ -971,7 +976,7 @@ func _attack_duration(step: int) -> float:
 			return 0.86
 
 func _dodge_clip_for_dir(dir: Vector3) -> String:
-	var flat_dir: Vector3 = Vector3(dir.x, 0.0, dir.z).normalized()
+	var flat_dir: Vector3 = _unit_or(Vector3(dir.x, 0.0, dir.z), Vector3.ZERO)
 	if flat_dir.length_squared() < 0.01:
 		return "Dodge"
 	var fwd: Vector3 = -global_transform.basis.z
@@ -1077,7 +1082,7 @@ func _skill_clip(slot: String) -> String:
 
 func _begin_cast(slot: String, aim: Vector3) -> void:
 	cast_slot = slot
-	cast_aim = aim.normalized()
+	cast_aim = _unit_or(aim, -global_transform.basis.z)
 	cast_elapsed = 0.0
 	match slot:
 		"F":
@@ -1108,7 +1113,7 @@ func _begin_cast(slot: String, aim: Vector3) -> void:
 func _update_cast(dt: float) -> void:
 	cast_elapsed += dt
 	state_timer = maxf(0.0, cast_duration - cast_elapsed)
-	var flat_aim: Vector3 = Vector3(cast_aim.x, 0.0, cast_aim.z).normalized()
+	var flat_aim: Vector3 = _unit_or(Vector3(cast_aim.x, 0.0, cast_aim.z), Vector3.ZERO)
 	if not cast_fired:
 		velocity.x = move_toward(velocity.x, 0.0, 20.0 * dt)
 		velocity.z = move_toward(velocity.z, 0.0, 20.0 * dt)
@@ -1389,13 +1394,26 @@ func _face_free_input() -> void:
 	if wish_dir.length_squared() > 0.04:
 		rotation.y = atan2(-wish_dir.x, -wish_dir.z)
 
+func _unit_or(direction: Vector3, fallback: Vector3) -> Vector3:
+	if not direction.is_finite() or direction.is_zero_approx():
+		return fallback
+	return direction.normalized()
+
+func _flat_dodge_direction(direction: Vector3) -> Vector3:
+	var flat := Vector3(direction.x, 0.0, direction.z)
+	if not flat.is_finite() or flat.is_zero_approx():
+		flat = -global_transform.basis.z
+		flat.y = 0.0
+	return _unit_or(flat, Vector3.FORWARD)
+
 func get_aim_direction() -> Vector3:
-	if aim_dir_override.length_squared() > 0.01:
+	if aim_dir_override.is_finite() and aim_dir_override.length_squared() > 0.01:
 		return aim_dir_override.normalized()
 	if (is_ai or lock_on) and opponent != null and is_instance_valid(opponent):
 		var to_op: Vector3 = (opponent.global_position + Vector3(0, 1.0, 0)) - (global_position + Vector3(0, 1.1, 0))
-		return to_op.normalized()
-	return (-global_transform.basis.z).normalized()
+		if to_op.is_finite() and not to_op.is_zero_approx():
+			return to_op.normalized()
+	return _unit_or(-global_transform.basis.z, Vector3.FORWARD)
 
 func try_dodge(dir_hint: Vector3) -> bool:
 	if is_dead or hitstun_timer > 0.0 or state_name == "dodge" or state_name == "victory":
@@ -1409,11 +1427,7 @@ func try_dodge(dir_hint: Vector3) -> bool:
 		if not cast_fired or p < 0.65:
 			return false
 
-	if Vector2(dir_hint.x, dir_hint.z).is_zero_approx():
-		dir_hint = -global_transform.basis.z
-	dodge_dir = Vector3(dir_hint.x, 0.0, dir_hint.z).normalized()
-	if dodge_dir.length_squared() < 0.01:
-		dodge_dir = -global_transform.basis.z
+	dodge_dir = _flat_dodge_direction(dir_hint)
 	if is_ai or not lock_on:
 		rotation.y = atan2(-dodge_dir.x, -dodge_dir.z)
 	state_name = "dodge"
@@ -1639,7 +1653,7 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 						arena_ref.spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.18, 0.72, 1.0), 7.5)
 						arena_ref.spawn_fx_burst(center + Vector3(0, 0.9, 0), Color(0.32, 0.88, 1.0), 22, 0.52, 0.65)
 					if not target_w._blocks_hit(self):
-						var pull: Vector3 = (global_position - target_w.global_position).normalized() * 9.0 + Vector3(0, 4.5, 0)
+						var pull: Vector3 = _unit_or(global_position - target_w.global_position, Vector3.ZERO) * 9.0 + Vector3(0, 4.5, 0)
 						target_w.take_hit(92.0 * dmg_mul, pull, true, self, 0.0)
 			elif slot == "F":
 				_activate_domain()
@@ -1696,7 +1710,7 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				invuln_timer = 0.42
 				ghost_count = 0
 				ghost_timer = 0.0
-				dodge_dir = Vector3(aim.x, 0.0, aim.z).normalized()
+				dodge_dir = _flat_dodge_direction(aim)
 				_spawn_dodge_ghost()
 				if arena_ref != null:
 					arena_ref.spawn_fx_burst(global_position + Vector3(0, 1.0, 0), Color(0.85, 0.95, 1.0), 18, 0.42, 0.5)
@@ -1920,6 +1934,8 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 				show_combat_status("护盾减伤", Color("#78F2FF"), false)
 	else:
 		_flash_body(0.09 if heavy else 0.13, Color(1.0, 0.88, 0.70) if heavy else Color(1.0, 0.85, 0.74), 1.9 if heavy else 0.85)
+	if not impulse.is_finite():
+		impulse = Vector3.ZERO
 	_spawn_directional_hit_sparks(impulse, heavy)
 	if heavy:
 		_vibrate_mobile(18)
@@ -1931,7 +1947,7 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 		if parkour != null and (parkour.is_climbing or parkour.is_mantling):
 			parkour.cancel_traversal()
 		velocity = impulse
-		hit_direction = Vector3(impulse.x, 0.0, impulse.z).normalized()
+		hit_direction = _unit_or(Vector3(impulse.x, 0.0, impulse.z), Vector3.ZERO)
 		hitstun_timer = 0.42 if heavy else 0.18
 		hitstun_duration = hitstun_timer
 		state_name = "hit"
@@ -2054,7 +2070,7 @@ func _rpc_anim_event(ev: String, pos: Vector3, yaw: float, _extra: Vector3) -> v
 		state_timer = dodge_duration
 		ghost_timer = 0.0
 		ghost_count = 0
-		dodge_dir = _extra.normalized() if _extra.length_squared() > 0.01 else -global_transform.basis.z
+		dodge_dir = _flat_dodge_direction(_extra if _extra.length_squared() > 0.01 else Vector3.ZERO)
 		dodge_clip = _dodge_clip_for_dir(dodge_dir)
 		_spawn_dodge_ghost()
 		_play_anim(dodge_clip, 0.04, 1.65)
