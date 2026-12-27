@@ -436,11 +436,14 @@ func _stage_domain_showcase(arena: ArenaMain, char_id: String) -> void:
 func _open_sample_history(home: MainMenu) -> bool:
 	var samples := [
 		{"result": "平", "time_str": "2026-12-26 19:12:40", "enemy_char": "Gemini · 双子星",
-			"stage_name": "霓虹算力塔", "diff_name": "困难", "duration_sec": 90, "max_combo": 6, "damage_dealt": 712, "domains": 1},
+			"stage_name": "霓虹算力塔", "diff_name": "困难", "duration_sec": 90, "max_combo": 6, "damage_dealt": 712, "domains": 1,
+			"rank": "A", "rule_tag": "开放·4.5×"},
 		{"result": "负", "time_str": "2026-12-26 19:16:02", "enemy_char": "Claude · 克劳德",
-			"stage_name": "浮空仙岛", "diff_name": "宗师", "duration_sec": 62, "max_combo": 4, "damage_dealt": 586, "domains": 1},
+			"stage_name": "浮空仙岛", "diff_name": "宗师", "duration_sec": 62, "max_combo": 4, "damage_dealt": 586, "domains": 1,
+			"rank": "B", "rule_tag": "封闭·1×"},
 		{"result": "胜", "time_str": "2026-12-26 19:20:18", "enemy_char": "ChatGPT · 白龙娘",
-			"stage_name": "星海神殿", "diff_name": "镜影", "duration_sec": 48, "max_combo": 9, "damage_dealt": 1080, "domains": 2},
+			"stage_name": "星海神殿", "diff_name": "镜影", "duration_sec": 48, "max_combo": 9, "damage_dealt": 1080, "domains": 2,
+			"rank": "S+", "rule_tag": "封闭·4.5×"},
 	]
 	for entry in samples:
 		entry.player_char = "小鲸鲸 · DeepSeek"

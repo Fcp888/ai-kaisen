@@ -3,8 +3,9 @@ extends RefCounted
 
 const PATH := "user://match_history.json"
 const LIMIT := 20
-const TEXT_FIELDS := ["time_str", "player_char", "enemy_char", "stage_name", "format_label", "diff_name"]
+const TEXT_FIELDS := ["time_str", "player_char", "enemy_char", "stage_name", "format_label", "diff_name", "rule_tag"]
 const STAT_FIELDS := ["duration_sec", "max_combo", "damage_dealt", "domains"]
+const RANKS: Array[String] = ["S+", "S", "A", "B"]
 
 static func _number(value: Variant) -> float:
 	if (value is float or value is int) and is_finite(float(value)):
@@ -17,6 +18,9 @@ static func _normalize(entry: Dictionary) -> Dictionary:
 	var row := {"result": entry.result}
 	for key in TEXT_FIELDS:
 		row[key] = entry[key] if entry.get(key) is String else ""
+	var rank_value: Variant = entry.get("rank", "")
+	var clean_rank: String = rank_value.strip_edges() if rank_value is String else ""
+	row["rank"] = clean_rank if clean_rank in RANKS else ""
 	for key in STAT_FIELDS:
 		row[key] = _number(entry.get(key))
 	row.max_combo = int(row.max_combo)
@@ -112,9 +116,27 @@ static func format_share_summary() -> String:
 	var stats := get_career_summary()
 	if stats.total == 0:
 		return "AI拟人乱斗：暂无战绩，来开一局！"
-	return "AI拟人乱斗 v0.10.2 生涯战绩：%d 场 · 胜 %d（%.1f%%）· 最高连击 %d · 单局最高伤害 %s" % [
+	var summary := "AI拟人乱斗 v0.10.2 生涯战绩：%d 场 · 胜 %d（%.1f%%）· 最高连击 %d · 单局最高伤害 %s" % [
 		stats.total, stats.wins, stats.win_rate, stats.best_combo, String.num(stats.best_damage, 1)
 	]
+	var highlights: Array[String] = []
+	var seen := {}
+	for row in load_entries():
+		var rank := str(row.get("rank", ""))
+		var rule_tag := str(row.get("rule_tag", ""))
+		var item := ""
+		if not rank.is_empty() and not rule_tag.is_empty():
+			item = "%s（%s）" % [rank, rule_tag]
+		elif not rank.is_empty():
+			item = rank
+		elif not rule_tag.is_empty():
+			item = rule_tag
+		if not item.is_empty() and not seen.has(item):
+			seen[item] = true
+			highlights.append(item)
+	if not highlights.is_empty():
+		summary += " · 近期对局：" + " / ".join(highlights)
+	return summary
 
 static func clear_history() -> Error:
 	return _save(_empty())

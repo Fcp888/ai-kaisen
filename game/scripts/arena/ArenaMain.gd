@@ -2018,9 +2018,37 @@ func _queue_match_history(me: FighterController, result: String) -> void:
 		"enemy_char": "、".join(enemies), "stage_name": GameState.STAGE_META.get(stage_id, {}).get("name", stage_id),
 		"format_label": _format_label, "diff_name": diff, "duration_sec": match_time,
 		"max_combo": me.max_combo_reached, "damage_dealt": me.total_damage_dealt, "domains": me.domains_cast_count,
+		"rank": _compute_history_rank(me, result), "rule_tag": _history_rule_tag(),
 	}
 	_history_queued = true
 	_save_match.call_deferred(entry)
+
+# 与 HUD._compute_result_rank 同一套权重和阈值，使用本局本地角色实时结算数据。
+func _compute_history_rank(me: FighterController, result: String) -> String:
+	if not is_instance_valid(me):
+		return ""
+	var has_hp := me.max_hp > 0.0
+	var hp_ratio := clampf(me.hp / me.max_hp, 0.0, 1.0) if has_hp else 0.0
+	var score := 46.0 if result == "胜" else (30.0 if result == "平" else 22.0)
+	score += hp_ratio * 24.0 if has_hp else 16.0
+	score += clampf(float(maxi(me.max_combo_reached, 0)) / 12.0, 0.0, 1.0) * 15.0
+	score += clampf(float(roundi(me.total_damage_dealt)) / 800.0, 0.0, 1.0) * 10.0
+	score += clampf(float(maxi(me.domains_cast_count, 0)) / 2.0, 0.0, 1.0) * 5.0
+	var rank := "B"
+	if score >= 88.0:
+		rank = "S+"
+	elif score >= 74.0:
+		rank = "S"
+	elif score >= 58.0:
+		rank = "A"
+	if result in ["负", "平"] and rank in ["S+", "S"]:
+		rank = "A" if score >= 58.0 else "B"
+	return rank
+
+func _history_rule_tag() -> String:
+	var domain_tag := "封闭" if GameState.domain_barrier_mode == GameState.DomainBarrierMode.CLOSED else "开放"
+	var scale_tag := "1×" if GameState.arena_scale_mode == GameState.ArenaScaleMode.STANDARD else "4.5×"
+	return domain_tag + "·" + scale_tag
 
 static func _save_match(entry: Dictionary) -> void:
 	var err := HistoryStore.record_match(entry)

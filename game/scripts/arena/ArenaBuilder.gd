@@ -1561,6 +1561,10 @@ func build_stage(stage_id: String) -> void:
 		stage_root.add_child(prop)
 		prop.setup(d["pos"], float(d.get("radius", 1.0)), float(d.get("height", 3.4)), float(d.get("hp", 110.0)), str(d.get("kind", "crystal_pillar")), str(d.get("drop_kind", "mp")))
 		destructibles.append(prop)
+	# 5) 超大场专属视觉导引：外圈 12 座方位界碑细柱 + 地面领域参考细环 + 风柱地面导引刻线（纯视觉无碰撞）
+	if arena_radius > 40.0:
+		_build_giant_boundary_steles(accent)
+		_build_giant_ground_guides()
 	set_domain_blend(_domain_blend)
 	if AudioManager != null and AudioManager.has_method("play_bgm") and is_inside_tree():
 		AudioManager.play_bgm(stage_id, 0.6)
@@ -2354,6 +2358,185 @@ func _build_torch_pillars(lamp: StandardMaterial3D) -> void:
 			ol.position.y = 0.70 + h + 0.9
 			holder.add_child(ol)
 
+
+# ============================================================
+# 3g. 超大场方位界碑细柱与地面同心/风柱导引细环（纯视觉、零碰撞、不投影）
+# ============================================================
+func _add_guide_part(parent: Node3D, mesh: Mesh, mat: Material, pos: Vector3, label: String, scl: Vector3 = Vector3.ONE) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.name = label
+	mi.mesh = mesh
+	mi.material_override = mat
+	mi.position = pos
+	mi.scale = scl
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(mi)
+	return mi
+
+
+func _flat_ring_strip(st: SurfaceTool, inner_r: float, outer_r: float, segs: int) -> void:
+	for i in range(segs):
+		var a0 := TAU * float(i) / float(segs)
+		var a1 := TAU * float(i + 1) / float(segs)
+		var d0 := Vector3(cos(a0), 0.0, sin(a0))
+		var d1 := Vector3(cos(a1), 0.0, sin(a1))
+		var p00 := d0 * inner_r
+		var p01 := d0 * outer_r
+		var p10 := d1 * inner_r
+		var p11 := d1 * outer_r
+		for v in [p00, p10, p11, p00, p11, p01]:
+			st.add_vertex(v)
+
+
+func _flat_tick_quad(st: SurfaceTool, angle: float, r0: float, r1: float, half_w: float) -> void:
+	var dir := Vector3(cos(angle), 0.0, sin(angle))
+	var side := Vector3(-sin(angle), 0.0, cos(angle)) * half_w
+	var a := dir * r0
+	var b := dir * r1
+	for v in [a - side, a + side, b + side, a - side, b + side, b - side]:
+		st.add_vertex(v)
+
+
+func _make_ground_guide_material(tint: Color, alpha: float) -> StandardMaterial3D:
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	mat.albedo_color = Color(clampf(tint.r, 0.0, 0.80), clampf(tint.g, 0.0, 0.80), clampf(tint.b, 0.0, 0.80), clampf(alpha, 0.0, 0.22))
+	_register_dim_mat(mat)
+	return mat
+
+
+func _build_giant_boundary_steles(accent: Color) -> void:
+	if arena_radius <= 40.0 or stage_root == null:
+		return
+	var root := Node3D.new()
+	root.name = "OuterBoundarySteles"
+	stage_root.add_child(root)
+
+	var ring_r: float = arena_radius - 0.6
+	var base_h := 4.2
+	var cardinal_boost := 1.2
+
+	# 纤细暗金柱身（略带舞台主题色倾向），顶冠/底座沿用舞台金箍材质。
+	var shaft_mat := StandardMaterial3D.new()
+	shaft_mat.albedo_color = Color(0.42, 0.33, 0.18).lerp(accent.darkened(0.55), 0.20)
+	shaft_mat.metallic = 0.68
+	shaft_mat.roughness = 0.40
+
+	# 主题色内嵌细竖条（微亮，领域展开同步压暗）。
+	var strip_mat := StandardMaterial3D.new()
+	strip_mat.albedo_color = Color(minf(accent.r, 0.78) * 0.72, minf(accent.g, 0.78) * 0.72, minf(accent.b, 0.78) * 0.72)
+	strip_mat.emission_enabled = true
+	strip_mat.emission = Color(minf(accent.r, 0.80), minf(accent.g, 0.80), minf(accent.b, 0.80))
+	strip_mat.emission_energy_multiplier = 0.38
+	_register_dim_mat(strip_mat)
+
+	# 主方位晶环：微亮主题色，低发光能量防过曝，领域展开同步压暗。
+	var crystal_col := Color(minf(accent.r, 0.80), minf(accent.g, 0.80), minf(accent.b, 0.80))
+	var ring_glow_mat := StandardMaterial3D.new()
+	ring_glow_mat.albedo_color = crystal_col
+	ring_glow_mat.roughness = 0.26
+	ring_glow_mat.metallic = 0.18
+	ring_glow_mat.emission_enabled = true
+	ring_glow_mat.emission = crystal_col
+	ring_glow_mat.emission_energy_multiplier = 0.85
+	_register_dim_mat(ring_glow_mat)
+
+	var plinth_mesh := CylinderMesh.new()
+	plinth_mesh.top_radius = 0.32
+	plinth_mesh.bottom_radius = 0.36
+	plinth_mesh.height = 0.18
+	plinth_mesh.radial_segments = 8
+
+	var shaft_mesh := CylinderMesh.new()
+	shaft_mesh.top_radius = 0.18
+	shaft_mesh.bottom_radius = 0.18
+	shaft_mesh.height = 1.0
+	shaft_mesh.radial_segments = 8
+
+	var cap_mesh := CylinderMesh.new()
+	cap_mesh.top_radius = 0.22
+	cap_mesh.bottom_radius = 0.19
+	cap_mesh.height = 0.14
+	cap_mesh.radial_segments = 8
+
+	var strip_mesh := BoxMesh.new()
+	strip_mesh.size = Vector3(0.04, 1.0, 0.05)
+
+	var crystal_ring_mesh := TorusMesh.new()
+	crystal_ring_mesh.inner_radius = 0.16
+	crystal_ring_mesh.outer_radius = 0.29
+	crystal_ring_mesh.rings = 32
+	crystal_ring_mesh.ring_segments = 8
+
+	for i in range(12):
+		var is_cardinal: bool = (i % 3 == 0)
+		var ang: float = TAU * float(i) / 12.0
+		var h: float = base_h + (cardinal_boost if is_cardinal else 0.0)
+		var holder := Node3D.new()
+		holder.name = ("CardinalStele_%02d" if is_cardinal else "Stele_%02d") % i
+		holder.position = Vector3(cos(ang) * ring_r, 0.0, sin(ang) * ring_r)
+		holder.rotation.y = -ang
+		root.add_child(holder)
+
+		_add_guide_part(holder, plinth_mesh, _gold_mat, Vector3(0.0, 0.09, 0.0), "Plinth")
+		var shaft_h: float = h - 0.32
+		_add_guide_part(holder, shaft_mesh, shaft_mat, Vector3(0.0, 0.18 + shaft_h * 0.5, 0.0), "Shaft", Vector3(1.0, shaft_h, 1.0))
+		_add_guide_part(holder, cap_mesh, _gold_mat, Vector3(0.0, h - 0.07, 0.0), "Cap")
+		# 面向场心（局部 -X）的内嵌主题色细条，嵌入柱身不留缝隙。
+		var strip_h: float = h - 0.95
+		_add_guide_part(holder, strip_mesh, strip_mat, Vector3(-0.170, 0.45 + strip_h * 0.5, 0.0), "AccentStrip", Vector3(1.0, strip_h, 1.0))
+		if is_cardinal:
+			# 每 90° 主方位晶环嵌于加高柱冠下方（内径 0.16 嵌入 0.18 半径柱身）。
+			_add_guide_part(holder, crystal_ring_mesh, ring_glow_mat, Vector3(0.0, h - 0.48, 0.0), "CrystalRing")
+
+
+func _build_giant_ground_guides() -> void:
+	if arena_radius <= 40.0 or stage_root == null:
+		return
+	var root := Node3D.new()
+	root.name = "GroundGuideRings"
+	stage_root.add_child(root)
+
+	# 1) 封闭结界 r=17.5m 与开放领域 r=25.5m 参考刻线（暗金 alpha=0.20 <= 0.22，绝不抢戏）。
+	var dark_gold := Color(0.60, 0.47, 0.22, 1.0)
+	var ref_mat := _make_ground_guide_material(dark_gold, 0.20)
+	var ref_radii: Array[float] = [17.5, 25.5]
+	var ref_names: Array[String] = ["ClosedDomainRefRing", "OpenDomainRefRing"]
+	for idx in range(ref_radii.size()):
+		var rr: float = ref_radii[idx]
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		_flat_ring_strip(st, rr - 0.05, rr + 0.05, 144 if idx == 0 else 160)
+		var mi := MeshInstance3D.new()
+		mi.name = ref_names[idx]
+		mi.mesh = st.commit()
+		mi.material_override = ref_mat
+		mi.position = Vector3(0.0, 0.025, 0.0)
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		root.add_child(mi)
+
+	# 2) 风柱地面导引细环 + 四向短刻度（超大场中外圈风柱更易定位；贴地视觉无碰撞，领域压暗同步生效）。
+	for idx in range(jump_pads.size()):
+		var pad := jump_pads[idx]
+		if pad == null or not is_instance_valid(pad):
+			continue
+		var pr: float = maxf(pad.pad_radius, 0.8)
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		_flat_ring_strip(st, pr + 0.42, pr + 0.50, 48)
+		for k in range(4):
+			_flat_tick_quad(st, TAU * float(k) / 4.0, pr + 0.68, pr + 1.32, 0.04)
+		var guide_mat := _make_ground_guide_material(pad.pad_color.lerp(dark_gold, 0.35), 0.22)
+		var gmi := MeshInstance3D.new()
+		gmi.name = "UpdraftGuide_%02d" % idx
+		gmi.mesh = st.commit()
+		gmi.material_override = guide_mat
+		gmi.position = Vector3(pad.position.x, pad.position.y - 0.05 + 0.022, pad.position.z)
+		gmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		root.add_child(gmi)
 
 
 # ============================================================

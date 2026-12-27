@@ -1501,7 +1501,10 @@ func _resolve_melee_hit() -> void:
 		max_combo_reached = maxi(max_combo_reached, combo_count)
 		combo_decay = 3.2
 		combo_changed.emit(combo_count)
-		AudioManager.play("hit_heavy" if attack_step >= 3 else "hit_light", 1.0)
+		if AudioManager.has_method("play_hit_combo"):
+			AudioManager.play_hit_combo(attack_step >= 3, combo_count)
+		else:
+			AudioManager.play("hit_heavy" if attack_step >= 3 else "hit_light", 1.0)
 		# 本地玩家差异化震动：轻击 10ms，重击/第4段终结 24ms
 		_vibrate_mobile(24 if attack_step >= 3 else 10)
 		if arena_ref != null:

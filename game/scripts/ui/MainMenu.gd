@@ -900,24 +900,78 @@ func _history_row(rows: Control, entry: Dictionary) -> void:
 	panel.add_theme_stylebox_override("panel", style)
 	rows.add_child(panel)
 	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 12)
+	row.add_theme_constant_override("separation", 10)
 	panel.add_child(row)
 	var ink := Color("#e8edf8")
 	var muted := Color("#abb9d0")
-	_guide_label(row, entry.result, 19, tint)
+	var result_col := VBoxContainer.new()
+	result_col.add_theme_constant_override("separation", 2)
+	result_col.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(result_col)
+	var result_label := _guide_label(result_col, entry.result, 18, tint)
+	result_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	var raw_rank: Variant = entry.get("rank", "")
+	var rank: String = raw_rank if raw_rank is String else ""
+	var rank_colors := {
+		"S+": Color("#FFD15C"),
+		"S": Color("#F2A93B"),
+		"A": Color("#4FE6F2"),
+		"B": Color("#A7C4E4"),
+	}
+	if rank_colors.has(rank):
+		var rank_col: Color = rank_colors[rank]
+		var badge := PanelContainer.new()
+		badge.name = "RankBadge"
+		badge.custom_minimum_size = Vector2(38, 26)
+		badge.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+		badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		badge.tooltip_text = "本场评级 " + rank
+		badge.set_meta("rank", rank)
+		var badge_style := _style_box(Color("#192032").lerp(rank_col, 0.16), rank_col, 1, 6)
+		badge_style.content_margin_left = 6.0
+		badge_style.content_margin_right = 6.0
+		badge_style.content_margin_top = 1.0
+		badge_style.content_margin_bottom = 1.0
+		badge.add_theme_stylebox_override("panel", badge_style)
+		result_col.add_child(badge)
+		var badge_label := Label.new()
+		badge_label.name = "RankBadgeLabel"
+		badge_label.text = rank
+		badge_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		badge_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		badge_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		badge_label.add_theme_font_size_override("font_size", 14)
+		badge_label.add_theme_color_override("font_color", rank_col)
+		badge.add_child(badge_label)
 	var info := VBoxContainer.new()
 	info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	row.add_child(info)
 	var duel := _guide_label(info, "%s   VS   %s" % [entry.player_char, entry.enemy_char], 16, ink)
-	var detail := _guide_label(info, "%s    ·    %s    %s    %s" % [entry.time_str, entry.stage_name, entry.format_label, entry.diff_name], 13, muted)
+	var raw_rule_tag: Variant = entry.get("rule_tag", "")
+	var rule_tag: String = raw_rule_tag.strip_edges() if raw_rule_tag is String else ""
+	var stage_part := str(entry.get("stage_name", ""))
+	if not rule_tag.is_empty():
+		stage_part += " [%s]" % rule_tag
+	var detail_text := "%s  ·  %s  ·  %s  ·  %s" % [
+		str(entry.get("time_str", "")), stage_part, str(entry.get("format_label", "")), str(entry.get("diff_name", ""))
+	]
+	var detail := _guide_label(info, detail_text, 13, muted)
+	duel.tooltip_text = duel.text
+	detail.tooltip_text = detail_text
 	for label in [duel, detail]:
 		label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		label.clip_text = true
 		label.max_lines_visible = 1
-	var seconds := int(entry.duration_sec)
-	_guide_label(row, "%02d:%02d     连击 %d     伤害 %.1f     领域 %d" % [floori(seconds / 60.0), seconds % 60, entry.max_combo, entry.damage_dealt, entry.domains], 14, ink)
+	var stats_col := VBoxContainer.new()
+	stats_col.add_theme_constant_override("separation", 0)
+	stats_col.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(stats_col)
+	var seconds := int(entry.get("duration_sec", 0))
+	_guide_label(stats_col, "%02d:%02d  ·  连击 %d" % [floori(seconds / 60.0), seconds % 60, int(entry.get("max_combo", 0))], 13, ink)
+	_guide_label(stats_col, "伤害 %.1f  ·  领域 %d" % [float(entry.get("damage_dealt", 0.0)), int(entry.get("domains", 0))], 13, ink)
 
-	var practice := _history_button(row, "练招", 64, _train_from_history.bind(entry), 22)
+	var practice := _history_button(row, "练招", 56, _train_from_history.bind(entry), 22)
 	practice.custom_minimum_size.y = 30
 	practice.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 
@@ -1134,7 +1188,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.11.5"
+	sub.text = "AI 咒术回战 · v0.11.6"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -1856,7 +1910,7 @@ func _build_page_lan(root: Control) -> void:
 		var format_btn: Button = lan_fmt_btns[GameState.match_format]
 		var domain_txt := "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
 		var scale_txt := "标准 1×" if _get_arena_scale_mode() == 0 else "超大 4.5×"
-		var invite := "AI拟人乱斗 v0.11.5 · 房间 %s · %s · %s · %s · IP: %s:%d（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0], GameState.DEFAULT_PORT]
+		var invite := "AI拟人乱斗 v0.11.6 · 房间 %s · %s · %s · %s · IP: %s:%d（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0], GameState.DEFAULT_PORT]
 		DisplayServer.clipboard_set(invite)
 		invite_btn.text = "已复制邀请 ✓" if DisplayServer.clipboard_get() == invite else "复制失败"
 		invite_timer.start(1.6)

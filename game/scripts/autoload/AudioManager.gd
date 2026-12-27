@@ -23,6 +23,7 @@ var _ko_active := false
 var _base_pitch: Dictionary = {}
 var _gain: float = 0.0
 var _out_gain: float = 0.0
+var _last_sfx_ms: Dictionary = {}
 
 const SFX_LIST := [
 	"whoosh_light", "whoosh_heavy", "hit_light", "hit_heavy",
@@ -31,6 +32,12 @@ const SFX_LIST := [
 	"dodge", "shield", "buff", "ui_click", "ko",
 	"climb_step", "mantle", "jump_pad", "pillar_break", "pickup_orb"
 ]
+const SFX_THROTTLE_MS := 35
+const THROTTLED_SFX := {
+	"hit_light": true, "hit_heavy": true,
+	"whoosh_light": true, "whoosh_heavy": true,
+	"climb_step": true, "ui_click": true,
+}
 
 func _ready() -> void:
 	_setup_bgm()
@@ -116,9 +123,24 @@ func play_ui(kind: String) -> void:
 		"error": pitch = 0.86
 	_play_sound("ui_click", -9.0 if kind == "hover" else -1.5, 0.0, pitch)
 
+func play_hit_combo(heavy: bool, combo_count: int) -> void:
+	var step := clampi(combo_count, 1, 15)
+	var pitch := lerpf(1.0, 1.18, float(step - 1) / 14.0)
+	var bonus_db := 0.0
+	if step >= 10:
+		bonus_db = 1.6
+	elif step >= 5:
+		bonus_db = 0.8
+	_play_sound("hit_heavy" if heavy else "hit_light", bonus_db, 0.0, pitch)
+
 func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> void:
 	if sfx_muted or _players.is_empty() or not _streams.has(sfx):
 		return
+	if THROTTLED_SFX.has(sfx):
+		var now_ms := Time.get_ticks_msec()
+		if _last_sfx_ms.has(sfx) and now_ms - int(_last_sfx_ms[sfx]) < SFX_THROTTLE_MS:
+			return
+		_last_sfx_ms[sfx] = now_ms
 	var target: AudioStreamPlayer = null
 	for p in _players:
 		if not p.playing:
