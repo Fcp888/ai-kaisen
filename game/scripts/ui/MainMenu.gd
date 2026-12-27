@@ -170,6 +170,7 @@ var settings_btn: Button = null
 const HistoryStore = preload("res://scripts/autoload/MatchHistory.gd")
 var history_overlay: ColorRect
 var history_btn: Button
+var history_close: Button
 var guide_overlay: ColorRect
 var guide_btn: Button
 var guide_close: Button
@@ -703,6 +704,13 @@ func _open_input_mode_settings() -> void:
 
 func _on_touch_mode_changed(_active: bool = false) -> void:
 	_refresh_input_mode_capsules()
+	if is_instance_valid(guide_close):
+		guide_close.text = _modal_close_text()
+	if is_instance_valid(history_close):
+		history_close.text = _modal_close_text()
+
+func _modal_close_text() -> String:
+	return "关闭" if GameState.is_touch_controls_active() else "关闭   Esc"
 
 func _is_touch_input_active() -> bool:
 	if GameState.has_method("is_touch_controls_active"):
@@ -807,6 +815,7 @@ func _close_history() -> void:
 	history_overlay.hide()
 	history_overlay.queue_free()
 	history_overlay = null
+	history_close = null
 	history_btn.grab_focus()
 
 func _open_history() -> void:
@@ -829,7 +838,8 @@ func _open_history() -> void:
 	card.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
 	card.grow_horizontal = Control.GROW_DIRECTION_BOTH
 	card.grow_vertical = Control.GROW_DIRECTION_BOTH
-	card.custom_minimum_size = Vector2(960, 704)
+	var vp := get_viewport().get_visible_rect().size
+	card.custom_minimum_size = Vector2(minf(960.0, maxf(520.0, vp.x - 48.0)), minf(648.0, maxf(460.0, vp.y - 44.0)))
 	var frame := _style_box(Color("#101420"), Color("#ac8549"), 1, 16)
 	frame.set_content_margin_all(18)
 	card.add_theme_stylebox_override("panel", frame)
@@ -840,12 +850,18 @@ func _open_history() -> void:
 	var muted := Color("#adb7ca")
 	var header := HBoxContainer.new()
 	body.add_child(header)
-	_guide_label(header, "历史战绩 · 生涯统计", 24, gold).size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var close := _history_button(header, "关闭   Esc", 108, _close_history)
+	var stats := HistoryStore.get_career_summary()
+	var title := "历史战绩 · 生涯统计"
+	if stats.win_streak >= 2:
+		title += " · %d连胜" % stats.win_streak
+	var s_plus := int(stats.rank_counts.get("S+", 0))
+	if s_plus > 0:
+		title += " · S+×%d" % s_plus
+	_guide_label(header, title, 24, gold).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	history_close = _history_button(header, _modal_close_text(), 108, _close_history)
 	var summary := HBoxContainer.new()
 	summary.add_theme_constant_override("separation", 10)
 	body.add_child(summary)
-	var stats := HistoryStore.get_career_summary()
 	var titles := ["总场次", "胜场", "胜率", "最高连击", "单局最高伤害"]
 	var values := [str(stats.total), str(stats.wins), "%.1f%%" % stats.win_rate, str(stats.best_combo), "%.1f" % stats.best_damage]
 	for i in titles.size():
@@ -942,7 +958,7 @@ func _open_history() -> void:
 	)
 	var clear := _history_button(footer, "清空战绩", 112, _request_clear_history.bind(notice))
 	clear.disabled = stats.total == 0
-	var controls: Array[Button] = [close]
+	var controls: Array[Button] = [history_close]
 	controls.append_array(pills)
 	if not copy.disabled:
 		controls.append(copy)
@@ -954,7 +970,7 @@ func _open_history() -> void:
 		btn.focus_previous = btn.get_path_to(controls[i - 1])
 		btn.focus_neighbor_left = btn.focus_previous
 		btn.focus_neighbor_right = btn.focus_next
-	close.grab_focus()
+	history_close.grab_focus()
 
 func _request_clear_history(notice: Label) -> void:
 	if notice.text.is_empty():
@@ -1080,6 +1096,7 @@ func _toggle_guide() -> void:
 	_cancel_stage_drag()
 	guide_overlay.visible = not guide_overlay.visible
 	if guide_overlay.visible:
+		guide_close.text = _modal_close_text()
 		guide_close.grab_focus()
 	else:
 		guide_btn.grab_focus()
@@ -1122,7 +1139,7 @@ func _build_guide(root: Control) -> void:
 	var cyan := Color("#8edfff")
 	_guide_label(header, "操作说明", 22, gold).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	guide_close = Button.new()
-	guide_close.text = "关闭   Esc"
+	guide_close.text = _modal_close_text()
 	guide_close.custom_minimum_size.x = 108
 	_style_button(guide_close, Color("#142540"), Color("#214060"), Color("#417491"), cyan)
 	guide_close.pressed.connect(_toggle_guide)
@@ -1262,7 +1279,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.13.0"
+	sub.text = "AI 咒术回战 · %s" % GameState.APP_VERSION
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -2000,7 +2017,7 @@ func _build_page_lan(root: Control) -> void:
 		var format_btn: Button = lan_fmt_btns[GameState.match_format]
 		var domain_txt := "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
 		var scale_txt := "标准 1×" if _get_arena_scale_mode() == 0 else "超大 4.5×"
-		var invite := "AI拟人乱斗 v0.13.0 · 房间 %s · %s · %s · %s · IP: %s:%d（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0], GameState.DEFAULT_PORT]
+		var invite := "AI拟人乱斗 %s · 房间 %s · %s · %s · %s · IP: %s:%d（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）" % [GameState.APP_VERSION, stage.name, format_btn.text, domain_txt, scale_txt, ips[0], GameState.DEFAULT_PORT]
 		DisplayServer.clipboard_set(invite)
 		invite_btn.text = "已复制邀请 ✓" if DisplayServer.clipboard_get() == invite else "复制失败"
 		invite_timer.start(1.6)

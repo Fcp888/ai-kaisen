@@ -1,6 +1,7 @@
 class_name MatchHistory
 extends RefCounted
 
+const _GAME_STATE_SCRIPT = preload("res://scripts/autoload/GameState.gd")
 const PATH := "user://match_history.json"
 const LIMIT := 20
 const TEXT_FIELDS := ["time_str", "player_char", "enemy_char", "stage_name", "format_label", "diff_name", "rule_tag"]
@@ -108,17 +109,34 @@ static func load_entries() -> Array:
 	return _read().entries
 
 static func get_career_summary() -> Dictionary:
-	var stats: Dictionary = _read().career
+	var data := _read()
+	var stats: Dictionary = data.career
 	stats.win_rate = 100.0 * stats.wins / stats.total if stats.total else 0.0
+	var win_streak := 0
+	var rank_counts := {"S+": 0, "S": 0, "A": 0, "B": 0}
+	var entries: Array = data.entries
+	for i in entries.size():
+		var row: Dictionary = entries[i]
+		if i == win_streak and row.result == "胜":
+			win_streak += 1
+		if rank_counts.has(row.rank):
+			rank_counts[row.rank] += 1
+	stats.win_streak = win_streak
+	stats.rank_counts = rank_counts
 	return stats
 
 static func format_share_summary() -> String:
 	var stats := get_career_summary()
 	if stats.total == 0:
 		return "AI拟人乱斗：暂无战绩，来开一局！"
-	var summary := "AI拟人乱斗 v0.10.2 生涯战绩：%d 场 · 胜 %d（%.1f%%）· 最高连击 %d · 单局最高伤害 %s" % [
-		stats.total, stats.wins, stats.win_rate, stats.best_combo, String.num(stats.best_damage, 1)
+	var summary := "AI拟人乱斗 %s 生涯战绩：%d 场 · 胜 %d（%.1f%%）· 最高连击 %d · 单局最高伤害 %s" % [
+		_GAME_STATE_SCRIPT.APP_VERSION, stats.total, stats.wins, stats.win_rate, stats.best_combo, String.num(stats.best_damage, 1)
 	]
+	if stats.win_streak >= 2:
+		summary += " · 当前 %d 连胜" % stats.win_streak
+	var s_plus := int(stats.rank_counts.get("S+", 0))
+	if s_plus > 0:
+		summary += " · S+×%d" % s_plus
 	var highlights: Array[String] = []
 	var seen := {}
 	for row in load_entries():
