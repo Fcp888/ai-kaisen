@@ -36,6 +36,7 @@ var bgm_toggle: CheckButton = null
 var volume_slider: HSlider = null
 var volume_value_label: Label = null
 var glow_toggle: CheckButton = null
+var touch_mode_btn: Button = null
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -66,12 +67,12 @@ func _build_ui() -> void:
 	var mg := MarginContainer.new()
 	mg.add_theme_constant_override("margin_left", 26)
 	mg.add_theme_constant_override("margin_right", 26)
-	mg.add_theme_constant_override("margin_top", 20)
-	mg.add_theme_constant_override("margin_bottom", 20)
+	mg.add_theme_constant_override("margin_top", 14)
+	mg.add_theme_constant_override("margin_bottom", 14)
 	panel.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 8)
+	vb.add_theme_constant_override("separation", 6)
 	mg.add_child(vb)
 
 	var header := HBoxContainer.new()
@@ -91,6 +92,7 @@ func _build_ui() -> void:
 	glow_toggle = _make_toggle(vb, "辉光特效开关", "GlowToggle", _on_glow_toggled)
 	shake_toggle = _make_toggle(vb, "镜头震动", "ShakeToggle", _on_shake_toggled)
 	perf_mode_toggle = _make_toggle(vb, "流畅画质（核显推荐）", "PerfModeToggle", _on_perf_mode_toggled)
+	touch_mode_btn = _make_touch_mode_button(vb)
 
 	var actions := HBoxContainer.new()
 	actions.alignment = BoxContainer.ALIGNMENT_END
@@ -153,6 +155,8 @@ func load_settings() -> void:
 	bgm_enabled = not AudioManager.bgm_muted
 	glow_enabled = true
 	perf_mode_enabled = false
+	var has_saved_touch_mode := false
+	var touch_mode := int(GameState.touch_control_mode)
 	var volume_db := clampf(AudioManager.bgm_volume_db, MIN_VOLUME_DB, MAX_VOLUME_DB)
 
 	var cfg := ConfigFile.new()
@@ -166,6 +170,9 @@ func load_settings() -> void:
 		if cfg.has_section_key(CFG_SECTION, "glow_enabled"):
 			glow_enabled = bool(cfg.get_value(CFG_SECTION, "glow_enabled"))
 		perf_mode_enabled = bool(cfg.get_value(CFG_SECTION, "perf_mode_enabled", false))
+		if cfg.has_section_key(CFG_SECTION, "touch_control_mode"):
+			has_saved_touch_mode = true
+			touch_mode = int(cfg.get_value(CFG_SECTION, "touch_control_mode", GameState.TouchControlMode.AUTO))
 
 		AudioManager.set_sfx_muted(bool(cfg.get_value(CFG_SECTION, "sfx_muted", AudioManager.sfx_muted)))
 		AudioManager.set_sfx_volume_db(float(cfg.get_value(CFG_SECTION, "sfx_volume_db", AudioManager.sfx_volume_db)))
@@ -173,6 +180,8 @@ func load_settings() -> void:
 
 	AudioManager.set_bgm_muted(not bgm_enabled)
 	AudioManager.set_bgm_volume_db(volume_db)
+	if has_saved_touch_mode:
+		GameState.set_touch_control_mode(touch_mode)
 	_apply_perf_mode()
 	_sync_controls()
 
@@ -185,6 +194,7 @@ func save_settings() -> void:
 	cfg.set_value(CFG_SECTION, "bgm_volume_db", clampf(AudioManager.bgm_volume_db, MIN_VOLUME_DB, MAX_VOLUME_DB))
 	cfg.set_value(CFG_SECTION, "glow_enabled", glow_enabled)
 	cfg.set_value(CFG_SECTION, "perf_mode_enabled", perf_mode_enabled)
+	cfg.set_value(CFG_SECTION, "touch_control_mode", int(GameState.touch_control_mode))
 	cfg.set_value(CFG_SECTION, "sfx_muted", AudioManager.sfx_muted)
 	cfg.set_value(CFG_SECTION, "sfx_volume_db", AudioManager.sfx_volume_db)
 	cfg.set_value(CFG_SECTION, "camera_shake_enabled", AudioManager.camera_shake_enabled)
@@ -194,6 +204,7 @@ func restore_defaults() -> void:
 	bgm_enabled = true
 	glow_enabled = true
 	perf_mode_enabled = false
+	GameState.set_touch_control_mode(GameState.TouchControlMode.AUTO)
 	_apply_perf_mode()
 	AudioManager.set_sfx_muted(false)
 	AudioManager.set_sfx_volume_db(0.0)
@@ -222,6 +233,7 @@ func _sync_toggle(toggle: CheckButton, enabled: bool) -> void:
 
 func _sync_controls() -> void:
 	sync_bgm_from_audio()
+	_sync_touch_mode_btn()
 	if sfx_toggle == null:
 		return
 	_sync_toggle(sfx_toggle, not AudioManager.sfx_muted)
@@ -263,6 +275,17 @@ func _on_perf_mode_toggled(enabled: bool) -> void:
 	_sync_toggle(perf_mode_toggle, enabled)
 	_play_ui("confirm")
 	save_settings()
+
+func _on_touch_mode_pressed() -> void:
+	var next_mode := (int(GameState.touch_control_mode) + 1) % 3
+	GameState.set_touch_control_mode(next_mode)
+	_sync_touch_mode_btn()
+	_play_ui("confirm")
+	save_settings()
+
+func _sync_touch_mode_btn() -> void:
+	if touch_mode_btn != null:
+		touch_mode_btn.text = GameState.get_touch_mode_label()
 
 func _apply_perf_mode() -> void:
 	if DisplayServer.get_name() == "headless" or not is_inside_tree():
@@ -314,11 +337,33 @@ func _make_toggle(parent: Control, caption: String, id: String, callback: Callab
 	row.add_child(_label(caption, 16, Color(0.95, 0.97, 1.0), true))
 	var toggle := CheckButton.new()
 	toggle.name = id
-	toggle.custom_minimum_size = Vector2(112, 36)
+	toggle.custom_minimum_size = Vector2(112, 32)
 	_style_check(toggle)
 	toggle.toggled.connect(callback)
 	row.add_child(toggle)
 	return toggle
+
+func _make_touch_mode_button(parent: Control) -> Button:
+	var row := _make_row(parent)
+	row.add_child(_label("手机触控按键", 16, Color(0.95, 0.97, 1.0), true))
+	var btn := Button.new()
+	btn.name = "TouchModeButton"
+	btn.custom_minimum_size = Vector2(216, 32)
+	btn.size_flags_horizontal = Control.SIZE_SHRINK_END
+	btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	btn.add_theme_font_size_override("font_size", 14)
+	btn.add_theme_color_override("font_color", Color(1.0, 0.88, 0.50))
+	btn.add_theme_color_override("font_hover_color", Color(1.0, 0.92, 0.62))
+	btn.add_theme_color_override("font_pressed_color", Color(1.0, 0.92, 0.62))
+	_style_button(btn, Color(0.10, 0.14, 0.24), Color(0.16, 0.21, 0.33), Color(0.95, 0.78, 0.34, 0.65), Color(1.0, 0.84, 0.40))
+	btn.tooltip_text = "点击循环切换：自动 → 始终开启 → 始终关闭"
+	btn.mouse_entered.connect(func():
+		if not btn.disabled:
+			_play_ui("hover")
+	)
+	btn.pressed.connect(_on_touch_mode_pressed)
+	row.add_child(btn)
+	return btn
 
 func _make_slider(parent: Control, caption: String, id: String, maximum: float, callback: Callable) -> HSlider:
 	var row := _make_row(parent)
@@ -330,7 +375,7 @@ func _make_slider(parent: Control, caption: String, id: String, maximum: float, 
 	slider.min_value = MIN_VOLUME_DB
 	slider.max_value = maximum
 	slider.step = 0.5
-	slider.custom_minimum_size = Vector2(190, 30)
+	slider.custom_minimum_size = Vector2(190, 28)
 	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	slider.value_changed.connect(callback)
@@ -348,7 +393,7 @@ func _make_button(parent: Control, id: String, caption: String, callback: Callab
 	var btn := Button.new()
 	btn.name = id
 	btn.text = caption
-	btn.custom_minimum_size = Vector2(118, 40)
+	btn.custom_minimum_size = Vector2(118, 36)
 	btn.add_theme_font_size_override("font_size", 14)
 	if primary:
 		btn.add_theme_color_override("font_color", Color(0.10, 0.07, 0.02))
@@ -372,8 +417,8 @@ func _make_row(parent: Control) -> HBoxContainer:
 	var mg := MarginContainer.new()
 	mg.add_theme_constant_override("margin_left", 14)
 	mg.add_theme_constant_override("margin_right", 14)
-	mg.add_theme_constant_override("margin_top", 5)
-	mg.add_theme_constant_override("margin_bottom", 5)
+	mg.add_theme_constant_override("margin_top", 4)
+	mg.add_theme_constant_override("margin_bottom", 4)
 	card.add_child(mg)
 	var hb := HBoxContainer.new()
 	hb.add_theme_constant_override("separation", 12)

@@ -16,9 +16,12 @@ enum GameMode {
 	LAN_CLIENT,
 }
 
+signal touch_mode_changed(active: bool)
+
 enum MatchFormat { DUEL_1V1, FFA_4P, TEAM_2V2 }
 enum DomainBarrierMode { CLOSED, OPEN }
 enum ArenaScaleMode { STANDARD, GIANT }
+enum TouchControlMode { AUTO, ALWAYS_ON, ALWAYS_OFF }
 
 const STAGE_META := {
 	"star_temple": {"id": "star_temple", "name": "星海神殿", "tag": "经典升级", "accent": Color(0.42, 0.78, 1.0)},
@@ -32,6 +35,7 @@ var mode: GameMode = GameMode.VS_AI
 var match_format: MatchFormat = MatchFormat.DUEL_1V1
 var domain_barrier_mode: int = DomainBarrierMode.CLOSED
 var arena_scale_mode: int = ArenaScaleMode.STANDARD
+var touch_control_mode: TouchControlMode = TouchControlMode.AUTO
 var selected_stage_id: String = "star_temple"
 var slot_chars: Array[String] = ["whale", "chatgpt", "claude", "gemini"]
 # 全网统一按房主视角排序。单机玩家占 0 号位，peer_id 为 0 表示 AI。
@@ -180,6 +184,28 @@ const CHAR_ORDER := ["whale", "claude", "chatgpt", "gemini"]
 
 func set_best_of(bo: int) -> void:
 	match_rounds_to_win = 2 if bo == 3 else 1
+
+func set_touch_control_mode(mode: int) -> void:
+	touch_control_mode = clampi(mode, 0, 2) as TouchControlMode
+	touch_mode_changed.emit(is_touch_controls_active())
+
+func is_touch_controls_active() -> bool:
+	match touch_control_mode:
+		TouchControlMode.ALWAYS_ON:
+			return true
+		TouchControlMode.ALWAYS_OFF:
+			return false
+		_:
+			return OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios") or DisplayServer.is_touchscreen_available()
+
+func get_touch_mode_label() -> String:
+	match touch_control_mode:
+		TouchControlMode.ALWAYS_ON:
+			return "始终开启（含PC预览）"
+		TouchControlMode.ALWAYS_OFF:
+			return "始终关闭"
+		_:
+			return "自动（手机开启）"
 
 func get_active_arena_radius() -> float:
 	return ARENA_RADIUS_GIANT if arena_scale_mode == ArenaScaleMode.GIANT else ARENA_RADIUS

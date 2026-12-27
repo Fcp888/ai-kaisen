@@ -11,8 +11,14 @@ signal menu_pressed()
 signal settings_requested()
 signal training_toggle_changed(option_key: String, value: Variant)
 signal training_reset_pos_requested()
+signal touch_move_changed(vec: Vector2)
+signal touch_action_triggered(action: String)
+signal touch_camera_dragged(delta: Vector2)
 
 var _combat: Control
+var _safe_root: Control
+var touch_controls: MobileTouchControls = null
+var _touch_mode_enabled: bool = false
 var _event_feed: Control
 var _event_rows: Array[Label] = []
 var _event_times: Array[int] = []
@@ -64,6 +70,380 @@ const ALLY_COLOR := Color("#45d6ff")
 const ENEMY_COLOR := Color("#ff697b")
 const SLOT_COLORS := [Color("#66c9f3"), Color("#f78b78"), Color("#bb9af5"), Color("#6cd5ad")]
 const LOCK_COLOR := Color("#ffda78")
+
+## 格斗血条（对标《街霸 6》《火影究极风暴》《异人之下》）：继承 ProgressBar 以 100% 兼容
+## value / max_value / get_theme_stylebox("fill") 与外部脚本。原生 background / fill StyleBox 不参与绘制
+## （fill 仍保留 StyleBoxFlat 存主色，_bind_top_bar 改 fill.bg_color 后 _draw() 自动读取）。
+## _draw() 精确绘制：锐利斜切平行四边形血槽 + 深墨底槽双层金属描边（外黑内暗金，无外发光）+
+## 每 10% 极细刻度 + 三层延迟残影（0.10s 亮白冲击闪 → 0.28s 悬停 → 平滑追赶，琥珀金/亮橙白）+
+## 立体双层主血条（镜面高光带 + 深质感主色，<50% 暖金过渡，<28% 濒死猩红脉冲与呼吸红线）+
+## 青白护盾细框 + 黑描边实时血量数字 + 濒死满能量外端「反杀领域!」闪烁徽标 + 受击 UI 微震。
+class CombatHealthBar:
+	extends ProgressBar
+
+	const SKEW_PX := 12.0
+	const SKEW_RATIO := 0.43
+	const HIT_FLASH_TIME := 0.10
+	const HANG_TIME := 0.28
+	const SHAKE_TIME := 0.12
+	const SHAKE_AMP := 3.0
+	const LOW_RATIO := 0.50
+	const NEAR_DEATH_RATIO := 0.28
+
+	var is_right_side: bool = false
+	var ghost_value: float = -1.0
+	var hit_flash: float = 0.0
+	var shake_offset: Vector2 = Vector2.ZERO
+	var shield_active: bool = false
+	var critical_ult_ready: bool = false
+	var display_text: String = ""
+
+	var anim_time: float = 0.0
+	var _hang_left: float = 0.0
+	var _shake_left: float = 0.0
+	var _last_value: float = -1.0
+	var _last_max: float = -1.0
+
+	func _init_styles(fill_col: Color) -> void:
+		show_percentage = false
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		clip_contents = false
+		var bg := StyleBoxFlat.new()
+		bg.bg_color = Color(0.0, 0.0, 0.0, 0.0)
+		bg.draw_center = false
+		bg.set_corner_radius_all(0)
+		bg.set_border_width_all(0)
+		var fg := StyleBoxFlat.new()
+		# 主色存于 fill.bg_color：_bind_top_bar 改色后 _draw() 自动读取；draw_center=false 让原生条不绘制
+		fg.bg_color = fill_col
+		fg.draw_center = false
+		fg.set_corner_radius_all(0)
+		fg.set_border_width_all(0)
+		add_theme_stylebox_override("background", bg)
+		add_theme_stylebox_override("fill", fg)
+
+	func _ready() -> void:
+		set_process(true)
+
+	func reset_state() -> void:
+		ghost_value = -1.0
+		hit_flash = 0.0
+		shake_offset = Vector2.ZERO
+		_hang_left = 0.0
+		_shake_left = 0.0
+		_last_value = -1.0
+		_last_max = -1.0
+		shield_active = false
+		critical_ult_ready = false
+		queue_redraw()
+
+	func _process(delta: float) -> void:
+		anim_time += delta
+		var cur := value
+		var mx := maxf(max_value, 0.001)
+		if _last_max < 0.0:
+			_last_max = max_value
+		if max_value != _last_max:
+			_last_max = max_value
+			if ghost_value > mx:
+				ghost_value = mx
+		if _last_value < 0.0:
+			_last_value = cur
+			ghost_value = cur
+		if cur < _last_value - 0.001:
+			# 受击：0.10s 亮白冲击闪 + 0.28s 悬停保持，之后才平滑追赶
+			ghost_value = maxf(ghost_value, _last_value)
+			hit_flash = HIT_FLASH_TIME
+			_hang_left = HIT_FLASH_TIME + HANG_TIME
+			if AudioManager.camera_shake_enabled:
+				_shake_left = SHAKE_TIME
+		elif cur > _last_value + 0.001:
+			# 回血 / 新回合重置：残影立即跟上，无残影
+			ghost_value = cur
+			_hang_left = 0.0
+		_last_value = cur
+
+		if hit_flash > 0.0:
+			hit_flash = maxf(0.0, hit_flash - delta)
+		if _hang_left > 0.0:
+			_hang_left = maxf(0.0, _hang_left - delta)
+		elif ghost_value > cur + 0.01:
+			ghost_value = move_toward(ghost_value, cur, maxf(mx * 1.25, 30.0) * delta)
+		if ghost_value < cur:
+			ghost_value = cur
+
+		if _shake_left > 0.0:
+			_shake_left = maxf(0.0, _shake_left - delta)
+			var decay := _shake_left / SHAKE_TIME
+			shake_offset = Vector2(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0)) * SHAKE_AMP * decay
+		elif shake_offset != Vector2.ZERO:
+			shake_offset = Vector2.ZERO
+
+		if max_value > 0.01:
+			var txt := "%d / %d" % [roundi(maxf(cur, 0.0)), roundi(max_value)]
+			if txt != display_text:
+				display_text = txt
+		elif not display_text.is_empty():
+			display_text = ""
+
+		if visible:
+			queue_redraw()
+
+	## 斜切平行四边形几何：ratio 沿扣血方向（0=血条锚定端，1=内侧端），t 为纵向比例（0=顶，1=底）。
+	static func _quad_pt(x0: float, y0: float, w: float, h: float, skew: float, mirror: bool, r: float, t: float) -> Vector2:
+		var cw := maxf(w - skew, 0.0)
+		var y := y0 + h * t
+		if not mirror:
+			return Vector2(x0 + skew * (1.0 - t) + cw * r, y)
+		return Vector2(x0 + w - skew * t - cw * r, y)
+
+	static func _band_quad(x0: float, y0: float, w: float, h: float, skew: float, mirror: bool, t0: float, t1: float, ra: float, rb: float) -> PackedVector2Array:
+		var cw := maxf(w - skew, 0.0)
+		var yt := y0 + h * t0
+		var yb := y0 + h * t1
+		if not mirror:
+			var lt := x0 + skew * (1.0 - t0)
+			var lb := x0 + skew * (1.0 - t1)
+			return PackedVector2Array([
+				Vector2(lt + cw * ra, yt), Vector2(lt + cw * rb, yt),
+				Vector2(lb + cw * rb, yb), Vector2(lb + cw * ra, yb),
+			])
+		var rt := x0 + w - skew * t0
+		var rbx := x0 + w - skew * t1
+		return PackedVector2Array([
+			Vector2(rt - cw * ra, yt), Vector2(rt - cw * rb, yt),
+			Vector2(rbx - cw * rb, yb), Vector2(rbx - cw * ra, yb),
+		])
+
+	static func _quad(x0: float, y0: float, w: float, h: float, skew: float, mirror: bool, ra: float, rb: float) -> PackedVector2Array:
+		return _band_quad(x0, y0, w, h, skew, mirror, 0.0, 1.0, ra, rb)
+
+	static func _closed_poly(pts: PackedVector2Array) -> PackedVector2Array:
+		var out := PackedVector2Array(pts)
+		if pts.size() > 0:
+			out.append(pts[0])
+		return out
+
+	func _draw() -> void:
+		var w := size.x
+		var h := size.y
+		if w < 8.0 or h < 6.0:
+			return
+		var mx := maxf(max_value, 0.001)
+		var cur := clampf(value, 0.0, mx)
+		var ratio := clampf(cur / mx, 0.0, 1.0)
+		var ghost := clampf(maxf(ghost_value, cur) / mx, 0.0, 1.0)
+		var flash := clampf(hit_flash / HIT_FLASH_TIME, 0.0, 1.0)
+		var skew := minf(SKEW_PX, h * SKEW_RATIO)
+		var mirror := is_right_side
+
+		draw_set_transform(shake_offset)
+
+		# 1) 深墨底槽 + 双层金属描边（外黑内暗金，无糊眼外发光）
+		draw_colored_polygon(_quad(0.0, 0.0, w, h, skew, mirror, 0.0, 1.0), Color(0.012, 0.016, 0.028, 0.97))
+		draw_colored_polygon(_quad(1.4, 1.4, w - 2.8, h - 2.8, skew * (h - 2.8) / h, mirror, 0.0, 1.0), Color(0.62, 0.49, 0.22, 0.96))
+		var inset := 2.8
+		var tx := inset
+		var ty := inset
+		var tw := w - inset * 2.0
+		var th := h - inset * 2.0
+		if tw < 4.0 or th < 2.0:
+			draw_set_transform(Vector2.ZERO)
+			return
+		var tskew := skew * th / h
+		draw_colored_polygon(_quad(tx, ty, tw, th, tskew, mirror, 0.0, 1.0), Color(0.040, 0.050, 0.078, 0.98))
+
+		# 血槽内区（再内缩 1.2px 留出刻度呼吸空间）
+		var ix := tx + 1.2
+		var iy := ty + 1.2
+		var iw := tw - 2.4
+		var ih := th - 2.4
+		var iskew := tskew * ih / th
+
+		# 每 10% 一条极细刻度线（30% 斩杀线暖金稍亮，50% 半血线略亮）
+		for i in range(1, 10):
+			var tr := float(i) * 0.1
+			var t_top := _quad_pt(ix, iy, iw, ih, iskew, mirror, tr, 0.0)
+			var t_bot := _quad_pt(ix, iy, iw, ih, iskew, mirror, tr, 1.0)
+			var tcol := Color(1.0, 1.0, 1.0, 0.13)
+			if i == 3:
+				tcol = Color(1.0, 0.78, 0.34, 0.36)
+			elif i == 5:
+				tcol = Color(1.0, 1.0, 1.0, 0.21)
+			draw_line(t_top, t_bot, tcol, 1.0, true)
+
+		# 2) 三层延迟残影：受击瞬间亮白冲击闪 -> 悬停 -> 琥珀金残影平滑追赶
+		if ghost > ratio + 0.0008:
+			var g_low := Color(1.0, 0.62, 0.14, 0.97).lerp(Color(1.0, 0.98, 0.90, 1.0), flash)
+			var g_hi := Color(1.0, 0.86, 0.46, 0.96).lerp(Color(1.0, 1.0, 0.98, 1.0), flash)
+			draw_colored_polygon(_quad(ix, iy, iw, ih, iskew, mirror, ratio, ghost), g_low)
+			draw_colored_polygon(_band_quad(ix, iy, iw, ih, iskew, mirror, 0.0, 0.42, ratio, ghost), g_hi)
+			var gh_top_a := _quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 0.0)
+			var gh_top_b := _quad_pt(ix, iy, iw, ih, iskew, mirror, ghost, 0.0)
+			draw_line(gh_top_a, gh_top_b, Color(1.0, 0.96, 0.78, 0.60 + 0.38 * flash), 1.2, true)
+			# 残影前缘（ghost 边界）亮线
+			var g_edge_top := _quad_pt(ix, iy, iw, ih, iskew, mirror, ghost, 0.0)
+			var g_edge_bot := _quad_pt(ix, iy, iw, ih, iskew, mirror, ghost, 1.0)
+			draw_line(g_edge_top, g_edge_bot, Color(1.0, 0.90, 0.56, 0.95), 2.0, true)
+
+		# 3) 立体双层主血条：下半深质感主色 + 上半镜面高光带
+		var fill_sb := get_theme_stylebox("fill") as StyleBoxFlat
+		var base := fill_sb.bg_color if fill_sb != null else Color(0.22, 0.82, 1.0)
+		if ratio < LOW_RATIO:
+			var warm_t := clampf((LOW_RATIO - ratio) / LOW_RATIO, 0.0, 1.0)
+			base = base.lerp(Color(1.0, 0.78, 0.28, base.a), warm_t * 0.45)
+		var near_death := ratio < NEAR_DEATH_RATIO
+		var pulse := 0.5 + 0.5 * sin(anim_time * 9.0)
+		if near_death:
+			base = base.lerp(Color(1.0, 0.14, 0.18, 1.0), 0.35 + 0.45 * pulse)
+		if ratio > 0.0008:
+			var low_col := base.darkened(0.16)
+			low_col.a = 1.0
+			draw_colored_polygon(_quad(ix, iy, iw, ih, iskew, mirror, 0.0, ratio), low_col)
+			var hi_col := base.lightened(0.42)
+			hi_col.a = 0.88
+			draw_colored_polygon(_band_quad(ix, iy, iw, ih, iskew, mirror, 0.0, 0.42, 0.0, ratio), hi_col)
+			# 顶端 1px 镜面亮线 + 当前血量前缘锋利亮线
+			var t0 := _quad_pt(ix, iy, iw, ih, iskew, mirror, 0.0, 0.06)
+			var t1 := _quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 0.06)
+			draw_line(t0, t1, Color(1.0, 1.0, 1.0, 0.34), 1.0, true)
+			var edge_top := _quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 0.0)
+			var edge_bot := _quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 1.0)
+			draw_line(edge_top, edge_bot, Color(1.0, 1.0, 1.0, 0.78), 1.6, true)
+
+		# 4) 濒死警示：边框呼吸红线
+		if near_death:
+			var red_a := 0.42 + 0.55 * pulse
+			draw_polyline(_closed_poly(_quad(0.0, 0.0, w, h, skew, mirror, 0.0, 1.0)), Color(1.0, 0.16, 0.14, red_a), 2.0, true)
+			draw_polyline(_closed_poly(_quad(-1.6, -1.6, w + 3.2, h + 3.2, skew * (h + 3.2) / h, mirror, 0.0, 1.0)), Color(1.0, 0.24, 0.18, red_a * 0.55), 1.2, true)
+
+		# 5) 护盾：血槽外圈锐利青白细框
+		if shield_active:
+			var sp := 0.5 + 0.5 * sin(anim_time * 7.0)
+			draw_polyline(_closed_poly(_quad(-2.4, -2.4, w + 4.8, h + 4.8, skew * (h + 4.8) / h, mirror, 0.0, 1.0)), Color(0.70, 0.97, 1.0, 0.78 + 0.20 * sp), 1.8, true)
+			draw_polyline(_closed_poly(_quad(-1.0, -1.0, w + 2.0, h + 2.0, skew * (h + 2.0) / h, mirror, 0.0, 1.0)), Color(0.92, 1.0, 1.0, 0.42), 1.0, true)
+
+		# 6) 血槽内侧实时血量数字（黑描边清晰可读，靠内侧端）
+		if not display_text.is_empty():
+			var font := get_theme_default_font()
+			var fs := 13
+			var baseline := h * 0.5 + fs * 0.36
+			var text_w := maxf(w - skew - 32.0, 20.0)
+			var outline := Color(0.015, 0.02, 0.035, 0.95)
+			var tcol := Color(0.97, 0.99, 1.0, 0.96)
+			if near_death:
+				tcol = tcol.lerp(Color(1.0, 0.82, 0.78, 1.0), 0.5 + 0.5 * pulse)
+			if not mirror:
+				draw_string_outline(font, Vector2(w - 16.0 - text_w, baseline), display_text, HORIZONTAL_ALIGNMENT_RIGHT, text_w, fs, 4, outline)
+				draw_string(font, Vector2(w - 16.0 - text_w, baseline), display_text, HORIZONTAL_ALIGNMENT_RIGHT, text_w, fs, tcol)
+			else:
+				draw_string_outline(font, Vector2(16.0, baseline), display_text, HORIZONTAL_ALIGNMENT_LEFT, text_w, fs, 4, outline)
+				draw_string(font, Vector2(16.0, baseline), display_text, HORIZONTAL_ALIGNMENT_LEFT, text_w, fs, tcol)
+
+		# 7) 濒死且满能量：外端闪烁「反杀领域!」小徽标
+		if critical_ult_ready and near_death:
+			var blink := 0.62 + 0.38 * sin(anim_time * 11.0)
+			var bw := 76.0
+			var bh := 17.0
+			var bx := 12.0 if not mirror else w - 12.0 - bw
+			var by := h * 0.5 - bh * 0.5
+			var badge_poly := _quad(bx, by, bw, bh, 4.0, mirror, 0.0, 1.0)
+			draw_colored_polygon(badge_poly, Color(0.30, 0.035, 0.05, 0.94))
+			draw_polyline(_closed_poly(badge_poly), Color(1.0, 0.82, 0.34, blink), 1.4, true)
+			var font2 := get_theme_default_font()
+			var fs2 := 11
+			var base_y := by + bh * 0.5 + fs2 * 0.36
+			draw_string_outline(font2, Vector2(bx, base_y), "反杀领域!", HORIZONTAL_ALIGNMENT_CENTER, bw, fs2, 3, Color(0.02, 0.01, 0.02, 0.95))
+			draw_string(font2, Vector2(bx, base_y), "反杀领域!", HORIZONTAL_ALIGNMENT_CENTER, bw, fs2, Color(1.0, 0.94, 0.72, blink))
+
+		draw_set_transform(Vector2.ZERO)
+
+## 轻量斜切能量条（蓝条 / 大招能量条）：与 CombatHealthBar 同倾角平行四边形 + 深墨底槽双层细边 +
+## 上半镜面高光；大招能量满（>= 100）时叠加一道锐利金白斜向扫光与满能量金白呼吸细框。
+class SlantedMeterBar:
+	extends ProgressBar
+
+	const SKEW_RATIO := 0.43
+
+	var is_right_side: bool = false
+	var sweep_enabled: bool = false
+	var anim_time: float = 0.0
+
+	func _init_styles(fill_col: Color) -> void:
+		show_percentage = false
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		clip_contents = false
+		var bg := StyleBoxFlat.new()
+		bg.bg_color = Color(0.0, 0.0, 0.0, 0.0)
+		bg.draw_center = false
+		bg.set_corner_radius_all(0)
+		bg.set_border_width_all(0)
+		var fg := StyleBoxFlat.new()
+		fg.bg_color = fill_col
+		fg.draw_center = false
+		fg.set_corner_radius_all(0)
+		fg.set_border_width_all(0)
+		add_theme_stylebox_override("background", bg)
+		add_theme_stylebox_override("fill", fg)
+
+	func _ready() -> void:
+		set_process(true)
+
+	func _process(delta: float) -> void:
+		anim_time += delta
+		if visible:
+			queue_redraw()
+
+	func _draw() -> void:
+		var w := size.x
+		var h := size.y
+		if w < 6.0 or h < 4.0:
+			return
+		var mx := maxf(max_value, 0.001)
+		var ratio := clampf(clampf(value, 0.0, mx) / mx, 0.0, 1.0)
+		var skew := h * SKEW_RATIO
+		var mirror := is_right_side
+
+		# 深墨底槽 + 外黑内暗金双层细边
+		draw_colored_polygon(CombatHealthBar._quad(0.0, 0.0, w, h, skew, mirror, 0.0, 1.0), Color(0.012, 0.016, 0.028, 0.96))
+		draw_colored_polygon(CombatHealthBar._quad(1.0, 1.0, w - 2.0, h - 2.0, skew * (h - 2.0) / h, mirror, 0.0, 1.0), Color(0.56, 0.44, 0.20, 0.92))
+		var inset := 2.0
+		var ix := inset
+		var iy := inset
+		var iw := w - inset * 2.0
+		var ih := h - inset * 2.0
+		if iw < 2.0 or ih < 1.0:
+			return
+		var iskew := skew * ih / h
+		draw_colored_polygon(CombatHealthBar._quad(ix, iy, iw, ih, iskew, mirror, 0.0, 1.0), Color(0.035, 0.045, 0.072, 0.98))
+
+		if ratio > 0.0008:
+			var fill_sb := get_theme_stylebox("fill") as StyleBoxFlat
+			var base := fill_sb.bg_color if fill_sb != null else Color(0.4, 0.8, 1.0)
+			var low_col := base.darkened(0.18)
+			low_col.a = 1.0
+			draw_colored_polygon(CombatHealthBar._quad(ix, iy, iw, ih, iskew, mirror, 0.0, ratio), low_col)
+			var hi_col := base.lightened(0.38)
+			hi_col.a = 0.9
+			draw_colored_polygon(CombatHealthBar._band_quad(ix, iy, iw, ih, iskew, mirror, 0.0, 0.44, 0.0, ratio), hi_col)
+			var et := CombatHealthBar._quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 0.0)
+			var eb := CombatHealthBar._quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 1.0)
+			draw_line(et, eb, Color(1.0, 1.0, 1.0, 0.66), 1.2, true)
+
+			# 大招能量满（>= 100）：锐利金白斜向扫光
+			if sweep_enabled and value >= 100.0:
+				var cycle := fposmod(anim_time * 0.85, 1.0)
+				var band := 0.20
+				var pos := lerpf(-band, 1.0, cycle)
+				var a := clampf(pos, 0.0, ratio)
+				var b := clampf(pos + band, 0.0, ratio)
+				if b > a + 0.002:
+					draw_colored_polygon(CombatHealthBar._quad(ix, iy, iw, ih, iskew, mirror, a, b), Color(1.0, 0.96, 0.80, 0.72))
+					var st := CombatHealthBar._quad_pt(ix, iy, iw, ih, iskew, mirror, b, 0.0)
+					var sb := CombatHealthBar._quad_pt(ix, iy, iw, ih, iskew, mirror, b, 1.0)
+					draw_line(st, sb, Color(1.0, 1.0, 0.92, 0.90), 1.4, true)
+				var pulse := 0.55 + 0.45 * sin(anim_time * 6.0)
+				draw_polyline(CombatHealthBar._closed_poly(CombatHealthBar._quad(-0.8, -0.8, w + 1.6, h + 1.6, skew * (h + 1.6) / h, mirror, 0.0, 1.0)), Color(1.0, 0.93, 0.66, 0.35 + 0.45 * pulse), 1.2, true)
 
 class OverheadPlate:
 	extends Control
@@ -793,6 +1173,177 @@ func _ready() -> void:
 	add_child(keybind_panel)
 	KeybindManager.bindings_changed.connect(_refresh_keybind_labels)
 	_refresh_keybind_labels()
+	_apply_safe_area()
+	var vp := get_viewport()
+	if vp != null and not vp.size_changed.is_connected(_on_viewport_size_changed):
+		vp.size_changed.connect(_on_viewport_size_changed)
+	if GameState.has_signal("touch_mode_changed") and not GameState.is_connected("touch_mode_changed", _on_touch_mode_changed):
+		GameState.connect("touch_mode_changed", _on_touch_mode_changed)
+	# 初始触控模式与 GameState 同步（AUTO 手机自动开 / ALWAYS_ON 强制开 / ALWAYS_OFF 关闭）
+	var touch_init := false
+	if GameState.has_method("is_touch_controls_active"):
+		touch_init = bool(GameState.call("is_touch_controls_active"))
+	_apply_touch_mode(touch_init)
+	call_deferred("_sync_touch_skill_rects")
+
+# ====================== 手机横屏 SafeArea 安全区 ======================
+
+func _apply_safe_area() -> void:
+	if _combat == null or _safe_root == null:
+		return
+	var insets := _compute_safe_insets()
+	_safe_root.offset_left = insets.x
+	_safe_root.offset_top = insets.y
+	_safe_root.offset_right = -insets.z
+	_safe_root.offset_bottom = -insets.w
+	if _touch_mode_enabled and touch_controls != null:
+		call_deferred("_sync_touch_skill_rects")
+
+## 使用 DisplayServer.get_display_safe_area() 与 DisplayServer.window_get_size() 换算为逻辑像素内缩
+## （left/top/right/bottom）。PC 窗口（无刘海/挖孔/手势条）恒为全 0，零变化；手机横屏下自动安全避让。
+func _compute_safe_insets() -> Vector4:
+	if not (OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")):
+		return Vector4.ZERO
+	var win_size := DisplayServer.window_get_size()
+	if win_size.x <= 0 or win_size.y <= 0:
+		return Vector4.ZERO
+	var safe := DisplayServer.get_display_safe_area()
+	if safe.size.x <= 0 or safe.size.y <= 0:
+		return Vector4.ZERO
+	var screen_idx := DisplayServer.window_get_current_screen()
+	var screen_rect := Rect2i(Vector2i.ZERO, DisplayServer.screen_get_size(screen_idx))
+	if screen_rect.size.x <= 0 or screen_rect.size.y <= 0 or safe == screen_rect:
+		return Vector4.ZERO
+	var win_pos := DisplayServer.window_get_position()
+	var left_px := maxi(0, safe.position.x - win_pos.x)
+	var top_px := maxi(0, safe.position.y - win_pos.y)
+	var right_px := maxi(0, (win_pos.x + win_size.x) - (safe.position.x + safe.size.x))
+	var bottom_px := maxi(0, (win_pos.y + win_size.y) - (safe.position.y + safe.size.y))
+	# 物理像素 -> 逻辑像素（canvas_items 拉伸下与 viewport 可见区一致）
+	var logical := Vector2(win_size)
+	var vp := get_viewport()
+	if vp != null:
+		var vis := vp.get_visible_rect().size
+		if vis.x > 1.0 and vis.y > 1.0:
+			logical = vis
+	var sx := logical.x / float(win_size.x)
+	var sy := logical.y / float(win_size.y)
+	var l := clampf(float(left_px) * sx, 0.0, logical.x * 0.2)
+	var t := clampf(float(top_px) * sy, 0.0, logical.y * 0.2)
+	var r := clampf(float(right_px) * sx, 0.0, logical.x * 0.2)
+	var b := clampf(float(bottom_px) * sy, 0.0, logical.y * 0.2)
+	return Vector4(l, t, r, b)
+
+func _on_viewport_size_changed() -> void:
+	_apply_safe_area()
+	call_deferred("_sync_touch_skill_rects")
+
+# ====================== 手机多指触控层（MobileTouchControls） ======================
+
+## 触控模式预览开关（供设置面板 / PC 预览测试直接调用）；与 GameState.touch_mode_changed 等效
+func set_touch_controls_preview(enabled: bool) -> void:
+	_apply_touch_mode(enabled)
+
+func _on_touch_mode_changed(enabled: Variant = true) -> void:
+	_apply_touch_mode(bool(enabled))
+
+func _apply_touch_mode(enabled: bool) -> void:
+	_touch_mode_enabled = enabled
+	# 触控模式下隐藏 PC 底部两行键盘提示、键位设置按钮与键盘锁敌徽章，避免与虚拟摇杆/技能盘重叠
+	if _hint_bg != null:
+		_hint_bg.visible = not enabled
+	if keybind_btn != null:
+		keybind_btn.visible = not enabled
+	if lock_badge != null:
+		lock_badge.visible = not enabled
+	_layout_minimap_for_mode()
+	_refresh_minimap_visibility()
+	_refresh_touch_active()
+	if enabled and touch_controls != null:
+		call_deferred("_sync_touch_skill_rects")
+
+## 触控模式开启时把圆形战术小地图挪到左上血条下方安全区，避开左下虚拟摇杆
+func _layout_minimap_for_mode() -> void:
+	if _minimap == null:
+		return
+	if _touch_mode_enabled:
+		_minimap.set_anchors_preset(Control.PRESET_TOP_LEFT)
+		_minimap.offset_left = 30.0
+		_minimap.offset_right = 30.0 + MinimapRadar.DIAMETER
+		_minimap.offset_top = 128.0
+		_minimap.offset_bottom = 128.0 + MinimapRadar.DIAMETER
+	else:
+		_minimap.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+		_minimap.offset_left = 36.0
+		_minimap.offset_right = 36.0 + MinimapRadar.DIAMETER
+		_minimap.offset_top = -120.0 - MinimapRadar.DIAMETER
+		_minimap.offset_bottom = -120.0
+
+func _touch_blocked() -> bool:
+	return _cutin_dimmed or _cinematic or (result_panel != null and result_panel.visible) or help_card_visible()
+
+## 统一刷新触控层开关：过场暗场 / 特写 KO / 结算卡 / 帮助卡时强制 reset_touches 并隐藏，防止卡键
+func _refresh_touch_active() -> void:
+	if touch_controls == null:
+		return
+	var active := _touch_mode_enabled and not _touch_blocked()
+	if not active:
+		touch_controls.reset_touches()
+	touch_controls.set_controls_active(active)
+
+## 把右下 5 个 SkillDisc 的圆形热区同步给触控层（右手多指直接点按技能轮盘）
+func _sync_touch_skill_rects() -> void:
+	if touch_controls == null or not is_instance_valid(touch_controls) or not touch_controls.is_inside_tree():
+		return
+	var discs: Dictionary = {}
+	if melee_disc != null and is_instance_valid(melee_disc):
+		discs["attack"] = melee_disc
+	for slot in ["Q", "E", "R", "F"]:
+		if not skill_cards.has(slot):
+			continue
+		var d: SkillDisc = skill_cards[slot].get("disc") as SkillDisc
+		if d != null and is_instance_valid(d):
+			discs[str(SLOT_ACTIONS.get(slot, slot))] = d
+	var inv := touch_controls.get_global_transform_with_canvas().affine_inverse()
+	var rects: Dictionary = {}
+	for action_key in discs:
+		var disc: SkillDisc = discs[action_key]
+		var diameter := disc.diameter
+		var center_local: Vector2 = inv * disc.get_global_rect().get_center()
+		rects[str(action_key)] = Rect2(center_local - Vector2(diameter, diameter) * 0.5, Vector2(diameter, diameter))
+	touch_controls.set_skill_disc_rects(rects)
+
+func _on_touch_move_changed(vec: Vector2) -> void:
+	touch_move_changed.emit(vec)
+
+func _on_touch_action_triggered(action: String) -> void:
+	touch_action_triggered.emit(action)
+
+func _on_touch_camera_dragged(delta: Vector2) -> void:
+	touch_camera_dragged.emit(delta)
+
+func _make_combat_hp(fill_col: Color, right_side: bool) -> CombatHealthBar:
+	var bar := CombatHealthBar.new()
+	bar.is_right_side = right_side
+	bar.custom_minimum_size = Vector2(0, 28)
+	bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	bar.min_value = 0.0
+	bar.max_value = 100.0
+	bar.value = 100.0
+	bar._init_styles(fill_col)
+	return bar
+
+func _make_slanted_meter(fill_col: Color, right_side: bool, sweep_enabled: bool) -> SlantedMeterBar:
+	var bar := SlantedMeterBar.new()
+	bar.is_right_side = right_side
+	bar.sweep_enabled = sweep_enabled
+	bar.custom_minimum_size = Vector2(180, 13)
+	bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	bar.min_value = 0.0
+	bar.max_value = 100.0
+	bar.value = 100.0
+	bar._init_styles(fill_col)
+	return bar
 
 func _make_bar(bg_col: Color, fill_col: Color, size: Vector2) -> ProgressBar:
 	var bar := ProgressBar.new()
@@ -827,7 +1378,7 @@ func _make_ghost_bar(fill_col: Color) -> ProgressBar:
 ## 将主血条 + 残影条叠放为一个控件（残影在下层）
 func _stack_hp_bar(ghost: ProgressBar, main: ProgressBar) -> Control:
 	var wrap := Control.new()
-	wrap.custom_minimum_size = Vector2(0, 26)
+	wrap.custom_minimum_size = Vector2(0, 28)
 	wrap.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	ghost.set_anchors_preset(Control.PRESET_FULL_RECT)
 	main.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -895,6 +1446,7 @@ func set_cutin_dim(active: bool) -> void:
 	_cutin_dimmed = active
 	_event_feed.visible = not active
 	_refresh_minimap_visibility()
+	_refresh_touch_active()
 	if _cutin_fade:
 		_cutin_fade.kill()
 	_cutin_fade = create_tween().set_parallel().set_ignore_time_scale(true)
@@ -915,6 +1467,7 @@ func set_cinematic_ko(active: bool) -> void:
 	if _cinematic == active:
 		return
 	_cinematic = active
+	_refresh_touch_active()
 	if _ko_fade:
 		_ko_fade.kill()
 	_combat.show()
@@ -1069,6 +1622,14 @@ func _build_ui() -> void:
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(root)
 
+	# 手机横屏安全区根容器：所有战斗 HUD 内容挂在其下，由 _apply_safe_area() 动态内缩（PC 下全 0 零变化）
+	_safe_root = Control.new()
+	_safe_root.name = "SafeAreaRoot"
+	_safe_root.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_safe_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(_safe_root)
+	root = _safe_root
+
 	_plate_layer = Control.new()
 	_plate_layer.set_anchors_preset(Control.PRESET_FULL_RECT)
 	_plate_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1129,14 +1690,15 @@ func _build_ui() -> void:
 	p1_name_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	p1_name_row.add_child(p1_name_spacer)
 	left_box.add_child(p1_name_row)
+	# 兼容字段：旧残影条隐藏保留（真实残影由 CombatHealthBar 内部三层残影精确绘制）
 	p1_hp_ghost = _make_ghost_bar(Color(1.0, 0.82, 0.35, 0.85))
-	p1_hp = _make_bar(Color(0.08, 0.1, 0.16, 0.55), Color(0.22, 0.82, 1.0), Vector2(0, 26))
+	p1_hp_ghost.visible = false
+	p1_hp = _make_combat_hp(Color(0.22, 0.82, 1.0), false)
 	left_box.add_child(_stack_hp_bar(p1_hp_ghost, p1_hp))
 	var p1_sub := HBoxContainer.new()
-	p1_mp = _make_bar(Color(0.06, 0.08, 0.14, 0.8), Color(0.32, 0.56, 1.0), Vector2(200, 12))
-	p1_mp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	p1_ult = _make_bar(Color(0.10, 0.06, 0.14, 0.8), Color(1.0, 0.78, 0.18), Vector2(180, 12))
-	p1_ult.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	p1_sub.add_theme_constant_override("separation", 6)
+	p1_mp = _make_slanted_meter(Color(0.32, 0.56, 1.0), false, false)
+	p1_ult = _make_slanted_meter(Color(1.0, 0.78, 0.18), false, true)
 	p1_sub.add_child(p1_mp); p1_sub.add_child(p1_ult)
 	left_box.add_child(p1_sub)
 	top.add_child(left_box)
@@ -1199,12 +1761,10 @@ func _build_ui() -> void:
 	p2_name_row.add_child(help_btn)
 	right_box.add_child(p2_name_row)
 	p2_hp_ghost = _make_ghost_bar(Color(1.0, 0.60, 0.50, 0.85))
-	p2_hp_ghost.fill_mode = ProgressBar.FILL_END_TO_BEGIN
-	p2_hp = _make_bar(Color(0.08, 0.1, 0.16, 0.55), Color(1.0, 0.34, 0.38), Vector2(0, 26))
-	p2_hp.fill_mode = ProgressBar.FILL_END_TO_BEGIN
+	p2_hp_ghost.visible = false
+	p2_hp = _make_combat_hp(Color(1.0, 0.34, 0.38), true)
 	right_box.add_child(_stack_hp_bar(p2_hp_ghost, p2_hp))
-	p2_ult = _make_bar(Color(0.10, 0.06, 0.14, 0.8), Color(1.0, 0.65, 0.20), Vector2(0, 12))
-	p2_ult.fill_mode = ProgressBar.FILL_END_TO_BEGIN
+	p2_ult = _make_slanted_meter(Color(1.0, 0.65, 0.20), true, true)
 	right_box.add_child(p2_ult)
 	top.add_child(right_box)
 
@@ -1379,6 +1939,17 @@ func _build_ui() -> void:
 	melee_title_label = melee_disc.key_label
 	_build_training(root)
 	_build_cards(root)
+
+	# ── 手机多指触控层：加入 _combat（位于技能轮盘之上、result_panel 之下），默认隐藏 ──
+	touch_controls = MobileTouchControls.new()
+	touch_controls.name = "MobileTouchControls"
+	touch_controls.set_anchors_preset(Control.PRESET_FULL_RECT)
+	touch_controls.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_combat.add_child(touch_controls)
+	touch_controls.move_vector_changed.connect(_on_touch_move_changed)
+	touch_controls.action_triggered.connect(_on_touch_action_triggered)
+	touch_controls.camera_dragged.connect(_on_touch_camera_dragged)
+	touch_controls.set_controls_active(false)
 
 	# 胜负结算弹窗
 	result_panel = PanelContainer.new()
@@ -1695,6 +2266,7 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 	_on_combo_changed(0)
 	_help_card.hide()
 	_tip_card.hide()
+	_refresh_touch_active()
 	all_fighters = roster.duplicate()
 	timer_label.queue_redraw()
 	set_cinematic_ko(false)
@@ -1726,6 +2298,10 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 	p2 = all_fighters[1]
 	p1_ghost_val = -1.0; p2_ghost_val = -1.0
 	p1_ghost_delay = 0.0; p2_ghost_delay = 0.0
+	if p1_hp is CombatHealthBar:
+		(p1_hp as CombatHealthBar).reset_state()
+	if p2_hp is CombatHealthBar:
+		(p2_hp as CombatHealthBar).reset_state()
 	_bind_top_bar(p1, p1_name, p1_hp)
 	_bind_top_bar(p2, p2_name, p2_hp)
 	clear_domain_badges()
@@ -1939,6 +2515,24 @@ func _update_ghost_bar(fighter: FighterController, ghost: ProgressBar, ghost_val
 	ghost.visible = ghost_val > fighter.hp + 0.01
 	return Vector2(ghost_val, delay_acc)
 
+## 格斗血条状态同步：护盾青白细框 / 濒死满能量「反杀领域!」徽标，并同步兼容字段残影值（真实残影在血条内部绘制）
+func _sync_hp_visual_state(f: FighterController, hp_bar: ProgressBar, ghost_bar: ProgressBar, is_p1: bool) -> void:
+	var cb := hp_bar as CombatHealthBar
+	if cb == null:
+		return
+	cb.shield_active = f.shield_timer > 0.0
+	cb.critical_ult_ready = f.hp > 0.0 and f.hp < f.max_hp * 0.28 and f.ult >= 100.0
+	if is_p1:
+		p1_ghost_val = cb.ghost_value
+		p1_ghost_delay = 0.0
+	else:
+		p2_ghost_val = cb.ghost_value
+		p2_ghost_delay = 0.0
+	if ghost_bar != null and is_instance_valid(ghost_bar):
+		ghost_bar.max_value = f.max_hp
+		ghost_bar.value = maxf(cb.ghost_value, 0.0)
+		ghost_bar.visible = false
+
 func _process(delta: float) -> void:
 	if not _event_rows.is_empty():
 		_update_events()
@@ -1956,13 +2550,11 @@ func _process(delta: float) -> void:
 		p1_hp.max_value = p1.max_hp; p1_hp.value = p1.hp
 		p1_mp.max_value = p1.max_mp; p1_mp.value = p1.mp
 		p1_ult.max_value = p1.max_ult; p1_ult.value = p1.ult
-		var r1 := _update_ghost_bar(p1, p1_hp_ghost, p1_ghost_val, p1_ghost_delay, delta)
-		p1_ghost_val = r1.x; p1_ghost_delay = r1.y
+		_sync_hp_visual_state(p1, p1_hp, p1_hp_ghost, true)
 	if p2 and is_instance_valid(p2):
 		p2_hp.max_value = p2.max_hp; p2_hp.value = p2.hp
 		p2_ult.max_value = p2.max_ult; p2_ult.value = p2.ult
-		var r2 := _update_ghost_bar(p2, p2_hp_ghost, p2_ghost_val, p2_ghost_delay, delta)
-		p2_ghost_val = r2.x; p2_ghost_delay = r2.y
+		_sync_hp_visual_state(p2, p2_hp, p2_hp_ghost, false)
 
 	var me := _local_fighter
 	if not _plates.is_empty():
@@ -2235,6 +2827,7 @@ func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	result_panel.offset_bottom = half_height
 	result_panel.visible = true
 	_refresh_minimap_visibility()
+	_refresh_touch_active()
 	_result_tween = _pop_banner(result_title, _result_tween)
 
 func set_lock_mode(is_locked: bool) -> void:
@@ -2464,6 +3057,7 @@ func toggle_help_card() -> void:
 		_help_card.offset_right = 354.0
 		_help_card.offset_top = -205.0
 		_help_card.offset_bottom = 205.0
+	_refresh_touch_active()
 
 func _unhandled_input(event: InputEvent) -> void:
 	if not visible or KeybindManager.is_rebind_open or result_panel.visible:

@@ -126,6 +126,13 @@ func _ready() -> void:
 		hud.connect("return_lobby_requested", _return_to_menu)
 	elif hud.has_signal("menu_pressed"):
 		hud.connect("menu_pressed", _return_to_menu)
+	# 触控摇杆 / 动作 / 右半屏视角（has_signal 守卫，兼容 HUD 并行接入顺序）
+	if hud.has_signal("touch_move_changed"):
+		hud.connect("touch_move_changed", _on_touch_move_changed)
+	if hud.has_signal("touch_action_triggered"):
+		hud.connect("touch_action_triggered", _on_touch_action_triggered)
+	if hud.has_signal("touch_camera_dragged"):
+		hud.connect("touch_camera_dragged", _on_touch_camera_dragged)
 	# Route F1 through the arena so it respects the settings overlay in LAN.
 	hud.set_process_unhandled_input(false)
 	hud.settings_requested.connect(_toggle_in_match_settings)
@@ -285,6 +292,7 @@ func _toggle_in_match_settings() -> void:
 	settings_panel.set_in_match_mode(true, lan_live)
 	_mouse_before_settings = Input.mouse_mode
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	_clear_local_virtual_move()
 	if not lan_live:
 		get_tree().paused = true
 	settings_panel.open_panel()
@@ -293,6 +301,55 @@ func _on_settings_closed() -> void:
 	if not NetworkManager.is_lan_active():
 		get_tree().paused = false
 	Input.mouse_mode = _mouse_before_settings
+
+func _touch_settings_or_keybind_open() -> bool:
+	if KeybindManager.is_rebind_open:
+		return true
+	if settings_panel != null and is_instance_valid(settings_panel) and settings_panel.visible:
+		return true
+	if hud != null and is_instance_valid(hud):
+		var kb_panel: Variant = hud.get("keybind_panel")
+		if kb_panel is Control and (kb_panel as Control).visible:
+			return true
+	return false
+
+func _touch_move_blocked() -> bool:
+	if match_state != "fighting" or _touch_settings_or_keybind_open():
+		return true
+	if hud != null and is_instance_valid(hud):
+		if hud.has_method("help_card_visible") and bool(hud.call("help_card_visible")):
+			return true
+		var result_panel_v: Variant = hud.get("result_panel")
+		if result_panel_v is Control and (result_panel_v as Control).visible:
+			return true
+	return false
+
+func _clear_local_virtual_move() -> void:
+	var me := get_local_fighter()
+	if me != null and is_instance_valid(me) and me.has_method("set_virtual_move"):
+		me.set_virtual_move(Vector2.ZERO)
+
+func _on_touch_move_changed(vec: Vector2) -> void:
+	var me := get_local_fighter()
+	if me == null or not is_instance_valid(me) or not me.has_method("set_virtual_move"):
+		return
+	me.set_virtual_move(Vector2.ZERO if _touch_move_blocked() else vec)
+
+func _on_touch_action_triggered(action: String) -> void:
+	if action == "cycle_target":
+		cycle_local_target()
+		return
+	if match_state != "fighting":
+		return
+	var me := get_local_fighter()
+	if me != null and is_instance_valid(me) and me.has_method("trigger_virtual_action"):
+		me.trigger_virtual_action(action)
+
+func _on_touch_camera_dragged(delta: Vector2) -> void:
+	if _touch_settings_or_keybind_open():
+		return
+	cam_user_yaw -= delta.x * 0.0065
+	cam_user_pitch = clampf(cam_user_pitch - delta.y * 0.0045, -0.55, 0.25)
 
 func _on_glow_changed(enabled: bool) -> void:
 	var world_env := arena_builder.world_env
@@ -345,6 +402,8 @@ func _unhandled_input(event: InputEvent) -> void:
 		cycle_local_target()
 
 func _set_cutin_dim(playing: bool) -> void:
+	if playing:
+		_clear_local_virtual_move()
 	if playing == _last_cutin_dim:
 		return
 	_last_cutin_dim = playing
@@ -354,6 +413,8 @@ func _set_cutin_dim(playing: bool) -> void:
 func _process(delta: float) -> void:
 	_update_fov()
 	_set_cutin_dim(match_state == "fighting" and domain_cutin != null and domain_cutin.is_playing_cutin())
+	if _touch_move_blocked() or (domain_cutin != null and domain_cutin.is_playing_cutin()):
+		_clear_local_virtual_move()
 	if NetworkManager.is_hosting or NetworkManager.is_client_connected:
 		var now := Time.get_ticks_msec()
 		if now >= _next_lan_badge_ms:
@@ -921,6 +982,8 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 
 	if domain_cutin != null:
 		domain_cutin.try_play(cid)
+		if domain_cutin.has_method("is_playing_cutin") and domain_cutin.is_playing_cutin():
+			_clear_local_virtual_move()
 	# 按 DomainOverlay.activate 的参数个数兼容新旧签名（4 参旧版 / 6 参新版 radius_override + closed_barrier）。
 	var args: Array = [caster, center, float(d_info.get("duration", 6.0)), cid]
 	var activate_arg_count := 4
@@ -1468,6 +1531,7 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 			hud.push_event("%s 退场！" % loser_name, Color("#ff6b61"))
 		return
 	settings_panel.close_panel()
+	_clear_local_virtual_move()
 	if alive.is_empty():
 		match_state = "over"
 		_show_match_result("平局", "", "平")
@@ -1640,6 +1704,7 @@ static func _save_match(entry: Dictionary) -> void:
 		push_warning("战绩保存失败 %s" % error_string(err))
 
 func _show_match_result(title: String, sub: String, result: String = "") -> void:
+	_clear_local_virtual_move()
 	var me := get_local_fighter()
 	var stats := {"match_time": match_time}
 	if is_instance_valid(me):
@@ -1651,6 +1716,7 @@ func _show_match_result(title: String, sub: String, result: String = "") -> void
 	hud.show_result(title, sub, stats)
 
 func _on_peer_left(_id: int) -> void:
+	_clear_local_virtual_move()
 	_winner = null
 	_restore_normal_speed()
 	_duck_bgm(false)

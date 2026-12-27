@@ -98,6 +98,9 @@ var lock_on: bool = true
 const INPUT_BUFFER_WINDOW: float = 0.18
 var input_buffer: Array[Dictionary] = []
 var wish_dir: Vector3 = Vector3.ZERO
+# 360° 虚拟摇杆输入（x 左右、y 前后，长度 [0, 1]）；负 y 对应向前，与键盘 in_vec 约定一致。
+var virtual_move_vec: Vector2 = Vector2.ZERO
+var _virtual_jump_pending: bool = false
 
 # 实测运动学量：加速度驱动俯仰， yaw 角速度 + 速度驱动压弯。
 var prev_flat_vel: Vector3 = Vector3.ZERO
@@ -318,9 +321,11 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	start_dust_cooldown = 0.0
 	velocity = Vector3.ZERO
 	wish_dir = Vector3.ZERO
+	virtual_move_vec = Vector2.ZERO
 	aim_dir_override = Vector3.ZERO
 	jumps_left = 2
 	_parkour_jump_edge = false
+	_virtual_jump_pending = false
 	global_position = spawn_pos
 	var facing := face_pos - spawn_pos
 	if not Vector2(facing.x, facing.z).is_zero_approx():
@@ -465,7 +470,8 @@ func _physics_process(delta: float) -> void:
 		return
 
 	var was_on_floor: bool = is_on_floor()
-	_parkour_jump_edge = false
+	_parkour_jump_edge = _virtual_jump_pending and not KeybindManager.is_rebind_open
+	_virtual_jump_pending = false
 	if is_local_player and not is_ai and state_name != "victory":
 		_handle_player_input(dt)
 	_consume_input_buffer()
@@ -660,25 +666,53 @@ func _handle_player_input(_dt: float) -> void:
 	if _action_just_pressed("skill_f"):
 		_buffer_action("skill_f", Vector3.ZERO)
 
+func set_virtual_move(vec: Vector2) -> void:
+	virtual_move_vec = vec.limit_length(1.0)
+
+func trigger_virtual_action(action: String) -> void:
+	if not is_local_player or is_ai or is_dead or state_name == "victory" or KeybindManager.is_rebind_open:
+		return
+	match action:
+		"lock_toggle":
+			set_lock_on(not lock_on, true)
+		"jump":
+			_parkour_jump_edge = true
+			_virtual_jump_pending = true
+			if parkour == null or not parkour.is_busy():
+				_buffer_action("jump", Vector3.ZERO)
+		"dodge":
+			var dodge_hint: Vector3 = wish_dir
+			if dodge_hint.length_squared() < 0.01:
+				dodge_hint = Vector3(velocity.x, 0.0, velocity.z)
+			_buffer_action("dodge", dodge_hint)
+		"attack", "skill_q", "skill_e", "skill_r", "skill_f":
+			_buffer_action(action, Vector3.ZERO)
+
 func _read_wish_direction() -> Vector3:
-	var in_vec: Vector2 = Vector2.ZERO
+	if KeybindManager.is_rebind_open:
+		return Vector3.ZERO
+	var kb_vec: Vector2 = Vector2.ZERO
 	if _action_pressed("move_forward"):
-		in_vec.y -= 1.0
+		kb_vec.y -= 1.0
 	if _action_pressed("move_back"):
-		in_vec.y += 1.0
+		kb_vec.y += 1.0
 	if _action_pressed("move_left"):
-		in_vec.x -= 1.0
+		kb_vec.x -= 1.0
 	if _action_pressed("move_right"):
-		in_vec.x += 1.0
-	in_vec = in_vec.normalized()
-	if in_vec.length_squared() < 0.01:
+		kb_vec.x += 1.0
+	var in_vec: Vector2 = Vector2.ZERO
+	if kb_vec.length_squared() > 0.0:
+		in_vec = kb_vec.normalized()
+	elif virtual_move_vec.length() > 0.14:
+		in_vec = virtual_move_vec.limit_length(1.0)
+	if in_vec.length_squared() < 0.0001:
 		return Vector3.ZERO
 	if arena_ref != null and arena_ref.has_method("get_cam_basis"):
 		var cam_basis: Basis = arena_ref.get_cam_basis()
 		var fwd: Vector3 = Vector3(cam_basis.z.x, 0.0, cam_basis.z.z).normalized()
 		var right: Vector3 = Vector3(cam_basis.x.x, 0.0, cam_basis.x.z).normalized()
-		return (fwd * in_vec.y + right * in_vec.x).normalized()
-	return Vector3(in_vec.x, 0.0, in_vec.y).normalized()
+		return (fwd * in_vec.y + right * in_vec.x).limit_length(1.0)
+	return Vector3(in_vec.x, 0.0, in_vec.y).limit_length(1.0)
 
 func _buffer_action(action: String, dir_hint: Vector3) -> void:
 	for entry in input_buffer:

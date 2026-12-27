@@ -376,6 +376,34 @@ func _run() -> void:
 	if not await _capture("v0110_closed_barrier.png"):
 		return
 
+	# 17) v0.11.2 斜切金属延迟残影血条 + 手机端多指虚拟摇杆与扇形触控预览
+	var orig_touch_mode: int = int(GameState.get("touch_control_mode")) if GameState.get("touch_control_mode") != null else 0
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.GIANT
+	var mob := await _swap_to_arena("star_temple", GameState.MatchFormat.DUEL_1V1, "whale", "chatgpt")
+	if mob == null or _failed:
+		return
+	if GameState.has_method("set_touch_control_mode"):
+		GameState.call("set_touch_control_mode", 1)
+	if mob.hud.has_method("set_touch_controls_preview"):
+		mob.hud.call("set_touch_controls_preview", true)
+	# 模拟高燃战况：P1 低血满能量濒死反杀态 + 护盾，P2 刚吃一套重连出现高亮延迟残影条！
+	mob.p1.hp = mob.p1.max_hp * 0.24
+	mob.p1.ult = 100.0
+	mob.p1.shield_timer = 2.0
+	mob.p1.hp_changed.emit(mob.p1.hp, mob.p1.max_hp)
+	mob.p1.ult_changed.emit(mob.p1.ult, mob.p1.max_ult)
+	await get_tree().create_timer(0.18).timeout
+	mob.p2.hp = mob.p2.max_hp * 0.52
+	mob.p2.hp_changed.emit(mob.p2.hp, mob.p2.max_hp)
+	await get_tree().create_timer(0.12).timeout
+	if _failed:
+		return
+	if not await _capture("v0112_mobile_touch_hud.png"):
+		return
+	if GameState.has_method("set_touch_control_mode"):
+		GameState.call("set_touch_control_mode", orig_touch_mode)
+
 	await _free_cur_scene()
 	NetworkManager.close_connection()
 	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED

@@ -90,6 +90,8 @@ var showcase_clip_left: float = 0.0
 var showcase_active_clip: String = "Idle"
 
 # ---- UI 页面容器 ----
+var ui_root: Control = null
+var input_mode_buttons: Array[Button] = []
 var top_bar: Control = null
 var back_btn: Button = null
 var page_badge_label: Label = null
@@ -173,6 +175,10 @@ func _ready() -> void:
 	AudioManager.play_bgm("menu", 0.6)
 	_build_3d_stage()
 	_build_ui()
+	_apply_safe_area()
+	var vp := get_viewport()
+	if vp != null and not vp.size_changed.is_connected(_apply_safe_area):
+		vp.size_changed.connect(_apply_safe_area)
 	keybind_panel = KeybindPanel.new()
 	add_child(keybind_panel)
 	settings_panel = SettingsPanel.new()
@@ -182,6 +188,11 @@ func _ready() -> void:
 	_on_glow_changed(settings_panel.glow_enabled)
 	_refresh_bgm_button()
 	KeybindManager.bindings_changed.connect(_refresh_roster_skills)
+	if GameState.has_signal("touch_mode_changed"):
+		var touch_cb := Callable(self, "_on_touch_mode_changed")
+		if not GameState.is_connected("touch_mode_changed", touch_cb):
+			GameState.connect("touch_mode_changed", touch_cb)
+	_refresh_input_mode_capsules()
 	_refresh_preview(GameState.local_char_id, true)
 	_switch_page(Page.HOME, false)
 
@@ -538,6 +549,7 @@ func _build_ui() -> void:
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	canvas.add_child(root)
+	ui_root = root
 
 	_build_top_bar(root)
 	_build_stage_plaque(root)
@@ -546,6 +558,74 @@ func _build_ui() -> void:
 	_build_page_lan(root)
 	_build_guide(root)
 	_refresh_stage_fmt_btns()
+
+# PC 窗口安全区内缩恒为 0；移动端按屏幕安全区与窗口交集换算到画布逻辑坐标。
+func _apply_safe_area() -> void:
+	if ui_root == null:
+		return
+	var window_size := DisplayServer.window_get_size()
+	var safe_area := DisplayServer.get_display_safe_area()
+	var inset_left := 0.0
+	var inset_top := 0.0
+	var inset_right := 0.0
+	var inset_bottom := 0.0
+	var is_mobile_platform := OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")
+	if is_mobile_platform and window_size.x > 0 and window_size.y > 0 and safe_area.size.x > 0 and safe_area.size.y > 0:
+		var win_rect := Rect2i(DisplayServer.window_get_position(), window_size)
+		var visible_safe := safe_area.intersection(win_rect)
+		if visible_safe.size.x > 0 and visible_safe.size.y > 0:
+			var view_size := get_viewport().get_visible_rect().size
+			if view_size.x > 0.0 and view_size.y > 0.0:
+				var sx := view_size.x / float(window_size.x)
+				var sy := view_size.y / float(window_size.y)
+				inset_left = maxf(0.0, float(visible_safe.position.x - win_rect.position.x)) * sx
+				inset_top = maxf(0.0, float(visible_safe.position.y - win_rect.position.y)) * sy
+				inset_right = maxf(0.0, float(win_rect.end.x - visible_safe.end.x)) * sx
+				inset_bottom = maxf(0.0, float(win_rect.end.y - visible_safe.end.y)) * sy
+	ui_root.offset_left = inset_left
+	ui_root.offset_top = inset_top
+	ui_root.offset_right = -inset_right
+	ui_root.offset_bottom = -inset_bottom
+
+func _make_input_mode_capsule(node_name: String) -> Button:
+	var btn := Button.new()
+	btn.name = node_name
+	btn.custom_minimum_size = Vector2(0, 40)
+	btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	btn.add_theme_font_size_override("font_size", 11)
+	btn.add_theme_color_override("font_hover_color", Color(1.0, 0.90, 0.56))
+	btn.add_theme_color_override("font_pressed_color", Color(1.0, 0.90, 0.56))
+	btn.tooltip_text = "点击打开设置，切换「手机触控按键」"
+	btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_style_button(btn, Color(0.05, 0.10, 0.18, 0.90), Color(0.10, 0.20, 0.30, 0.96), Color(0.45, 0.80, 0.95, 0.50), Color(0.65, 0.90, 1.0, 0.95), 20)
+	btn.pressed.connect(_open_input_mode_settings)
+	input_mode_buttons.append(btn)
+	_refresh_input_mode_capsules()
+	return btn
+
+func _open_input_mode_settings() -> void:
+	AudioManager.play("ui_click", -1.5)
+	is_dragging_stage = false
+	_refresh_input_mode_capsules()
+	if settings_panel != null and settings_panel.has_method("open_panel"):
+		settings_panel.open_panel()
+
+func _on_touch_mode_changed(_active: bool = false) -> void:
+	_refresh_input_mode_capsules()
+
+func _is_touch_input_active() -> bool:
+	if GameState.has_method("is_touch_controls_active"):
+		return bool(GameState.call("is_touch_controls_active"))
+	var mode_value = GameState.get("touch_control_mode")
+	return mode_value != null and int(mode_value) == 1
+
+func _refresh_input_mode_capsules() -> void:
+	var touch_active := _is_touch_input_active()
+	for btn in input_mode_buttons:
+		if not is_instance_valid(btn):
+			continue
+		btn.text = "输入：手机触控模式" if touch_active else "输入：键鼠模式（设置可开触控）"
+		btn.add_theme_color_override("font_color", Color("#93f0c2") if touch_active else Color("#a9e4ff"))
 
 func _build_top_bar(root: Control) -> void:
 	top_bar = HBoxContainer.new()
@@ -556,7 +636,7 @@ func _build_top_bar(root: Control) -> void:
 
 	back_btn = Button.new()
 	back_btn.text = "← 返回主页"
-	back_btn.custom_minimum_size = Vector2(118, 38)
+	back_btn.custom_minimum_size = Vector2(118, 40)
 	back_btn.add_theme_font_size_override("font_size", 14)
 	back_btn.add_theme_color_override("font_color", Color(0.94, 0.90, 0.80))
 	_style_button(back_btn, Color(0.05, 0.07, 0.14, 0.82), Color(0.14, 0.12, 0.08, 0.92), Color(0.88, 0.72, 0.34, 0.55), Color(1.0, 0.84, 0.38, 0.95), 6)
@@ -596,7 +676,7 @@ func _build_top_bar(root: Control) -> void:
 	settings_btn = Button.new()
 	settings_btn.name = "SettingsButton"
 	settings_btn.text = "设置"
-	settings_btn.custom_minimum_size = Vector2(66, 34)
+	settings_btn.custom_minimum_size = Vector2(66, 40)
 	settings_btn.add_theme_font_size_override("font_size", 13)
 	settings_btn.add_theme_color_override("font_color", Color(1.0, 0.90, 0.56))
 	_style_button(settings_btn, Color(0.05, 0.07, 0.14, 0.82), Color(0.14, 0.12, 0.08, 0.92), Color(0.88, 0.72, 0.34, 0.55), Color(1.0, 0.84, 0.38, 0.95), 6)
@@ -617,6 +697,7 @@ func _build_top_bar(root: Control) -> void:
 	top_bar.add_child(guide_btn)
 	history_btn = _history_button(top_bar, "战绩", 66, _open_history)
 	history_btn.name = "HistoryButton"
+	history_btn.custom_minimum_size.y = 40
 
 func _history_button(parent: Control, caption: String, width: int, callback: Callable = Callable(), radius: int = 6) -> Button:
 	var btn := Button.new()
@@ -1003,6 +1084,7 @@ func _build_stage_plaque(root: Control) -> void:
 
 # -------------------- PAGE 0: 极简导航主页 --------------------
 func _build_page_home(root: Control) -> void:
+	var compact_home := get_viewport().get_visible_rect().size.y < 777
 	page_home = Control.new()
 	page_home.set_anchors_preset(Control.PRESET_LEFT_WIDE)
 	page_home.offset_left = 54; page_home.offset_top = 74; page_home.offset_right = 474; page_home.offset_bottom = -34
@@ -1011,7 +1093,7 @@ func _build_page_home(root: Control) -> void:
 
 	var vb := VBoxContainer.new()
 	vb.set_anchors_preset(Control.PRESET_FULL_RECT)
-	vb.add_theme_constant_override("separation", 14)
+	vb.add_theme_constant_override("separation", 12 if compact_home else 14)
 	page_home.add_child(vb)
 
 	# 标题区（留白玄墨，无厚重底框）
@@ -1035,7 +1117,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.11.0"
+	sub.text = "AI 咒术回战 · v0.11.2"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -1073,6 +1155,9 @@ func _build_page_home(root: Control) -> void:
 			keybind_panel.open_panel()
 	))
 
+	var home_tool_row := HBoxContainer.new()
+	home_tool_row.add_theme_constant_override("separation", 10)
+	vb.add_child(home_tool_row)
 	var quit_btn := Button.new()
 	quit_btn.text = "退出游戏"
 	quit_btn.custom_minimum_size = Vector2(126, 36)
@@ -1081,7 +1166,10 @@ func _build_page_home(root: Control) -> void:
 	quit_btn.add_theme_color_override("font_color", Color(0.80, 0.84, 0.92))
 	_style_button(quit_btn, Color(0.05, 0.06, 0.12, 0.55), Color(0.24, 0.08, 0.10, 0.85), Color(0.42, 0.48, 0.62, 0.40), Color(1.0, 0.42, 0.42, 0.85), 6)
 	quit_btn.pressed.connect(func(): get_tree().quit())
-	vb.add_child(quit_btn)
+	home_tool_row.add_child(quit_btn)
+	var home_input_capsule := _make_input_mode_capsule("HomeInputModeCapsule")
+	home_input_capsule.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	home_tool_row.add_child(home_input_capsule)
 
 	var sp := Control.new(); sp.size_flags_vertical = Control.SIZE_EXPAND_FILL; vb.add_child(sp)
 
@@ -1653,6 +1741,7 @@ func _build_page_roster(root: Control) -> void:
 			keybind_panel.open_panel()
 	)
 	act_row.add_child(kb_btn)
+	act_row.add_child(_make_input_mode_capsule("RosterInputModeCapsule"))
 	vb.add_child(act_row)
 
 	_refresh_enemy_cards()
@@ -1750,7 +1839,7 @@ func _build_page_lan(root: Control) -> void:
 		var format_btn: Button = lan_fmt_btns[GameState.match_format]
 		var domain_txt := "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
 		var scale_txt := "标准 1×" if _get_arena_scale_mode() == 0 else "超大 4.5×"
-		var invite := "AI拟人乱斗 v0.11.0 · 房间 %s · %s · %s · %s · IP: %s（打开游戏→局域网联机直连）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0]]
+		var invite := "AI拟人乱斗 v0.11.2 · 房间 %s · %s · %s · %s · IP: %s（打开游戏→局域网联机直连）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0]]
 		DisplayServer.clipboard_set(invite)
 		invite_btn.text = "已复制邀请 ✓" if DisplayServer.clipboard_get() == invite else "复制失败"
 		invite_timer.start(1.6)
@@ -1772,7 +1861,7 @@ func _build_page_lan(root: Control) -> void:
 	lan_room_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var b_host := Button.new()
 	b_host.text = "创建房间"
-	b_host.custom_minimum_size = Vector2(126, 36 if compact else 40)
+	b_host.custom_minimum_size = Vector2(126, 40)
 	_style_button(b_host, Color(0.08, 0.24, 0.18, 0.92), Color(0.12, 0.36, 0.26, 1.0), Color(0.38, 0.92, 0.66, 0.72), Color(0.68, 1.0, 0.84, 1.0), 8)
 	b_host.pressed.connect(func():
 		AudioManager.play("ui_click")
@@ -1792,7 +1881,7 @@ func _build_page_lan(root: Control) -> void:
 	discovery_row.add_child(s_lbl)
 	var refresh := Button.new()
 	refresh.text = "刷新房间"
-	refresh.custom_minimum_size = Vector2(82, 28)
+	refresh.custom_minimum_size = Vector2(88, 40)
 	refresh.add_theme_font_size_override("font_size", 13)
 	refresh.pressed.connect(func():
 		AudioManager.play("ui_click")

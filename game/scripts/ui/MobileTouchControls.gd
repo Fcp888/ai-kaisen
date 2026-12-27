@@ -1,0 +1,344 @@
+extends Control
+class_name MobileTouchControls
+## 手机端多指虚拟摇杆与动作触控层（对标《火影忍者手游》《异人之下手游》）
+## - 严格按 touch event.index 多指隔离：左手摇杆 + 右手普攻/技能/跳/闪/锁 + 右半屏拖动视角可同时触发
+## - 支持 PC 在「触控模式：始终开启」下使用鼠标直接拖拽摇杆、点击技能与拖动视角预览测试
+## - 零外部贴图依赖，纯抗锯齿矢量绘制，无糊眼外发光
+
+signal move_vector_changed(vec: Vector2)
+signal action_triggered(action: String)
+signal camera_dragged(delta: Vector2)
+
+const STICK_RADIUS: float = 64.0
+const STICK_HIT_RADIUS: float = 108.0
+const STICK_KNOB_RADIUS: float = 26.0
+const STICK_DEADZONE: float = 0.15
+const MOUSE_FINGER_ID: int = -99
+
+var controls_active: bool = false
+var _locked_visual: bool = true
+var _show_cycle_target: bool = false
+
+# 多指状态（按 finger_index 严格隔离）
+var _stick_finger: int = -1
+var _stick_vec: Vector2 = Vector2.ZERO
+var _cam_finger: int = -1
+var _cam_last_pos: Vector2 = Vector2.ZERO
+var _button_fingers: Dictionary = {}   # finger_index -> action_id
+var _action_pulses: Dictionary = {}    # action_id -> remaining flash [0..1]
+
+# 由 HUD 同步过来的右下角 5 个 SkillDisc 圆形热区（{action: {"center": Vector2, "radius": float}}）
+var _skill_hit_circles: Dictionary = {}
+# 副动作按钮布局（闪避 / 跳跃 / 锁敌 / 切目标）
+var _aux_buttons: Array[Dictionary] = []
+
+func _ready() -> void:
+	name = "MobileTouchControls"
+	set_anchors_preset(Control.PRESET_FULL_RECT)
+	mouse_filter = Control.MOUSE_FILTER_IGNORE
+	visible = false
+	resized.connect(_rebuild_aux_layout)
+	_rebuild_aux_layout()
+
+func set_controls_active(active: bool) -> void:
+	if controls_active == active and visible == active:
+		return
+	controls_active = active
+	visible = active
+	if not active:
+		reset_touches()
+	else:
+		_rebuild_aux_layout()
+		queue_redraw()
+
+func set_lock_state(locked: bool) -> void:
+	if _locked_visual != locked:
+		_locked_visual = locked
+		if visible:
+			queue_redraw()
+
+func set_target_switch_visible(show_btn: bool) -> void:
+	if _show_cycle_target != show_btn:
+		_show_cycle_target = show_btn
+		_rebuild_aux_layout()
+		if visible:
+			queue_redraw()
+
+## 由 HUD 传入右下扇形技能盘的局部圆心与半径（与本节点同父级尺寸一致）
+func set_skill_disc_rects(rects: Dictionary) -> void:
+	_skill_hit_circles.clear()
+	for action_key in rects:
+		var r: Variant = rects[action_key]
+		if r is Rect2:
+			var rect := r as Rect2
+			_skill_hit_circles[str(action_key)] = {
+				"center": rect.get_center(),
+				"radius": maxf(rect.size.x, rect.size.y) * 0.5 + 10.0,
+			}
+	_rebuild_aux_layout()
+	if visible:
+		queue_redraw()
+
+func reset_touches() -> void:
+	var had_stick := not _stick_vec.is_zero_approx() or _stick_finger != -1
+	_stick_finger = -1
+	_stick_vec = Vector2.ZERO
+	_cam_finger = -1
+	_button_fingers.clear()
+	_action_pulses.clear()
+	if had_stick:
+		move_vector_changed.emit(Vector2.ZERO)
+	queue_redraw()
+
+func get_stick_center() -> Vector2:
+	return Vector2(128.0, maxf(size.y - 126.0, 220.0))
+
+func get_stick_vector() -> Vector2:
+	return _stick_vec
+
+func _rebuild_aux_layout() -> void:
+	_aux_buttons.clear()
+	var w := size.x if size.x > 10.0 else 1280.0
+	var h := size.y if size.y > 10.0 else 720.0
+	# 贴合 HUD 右下角普攻/Q/E/R/F 扇形外缘排布，保证黄金呼吸间距、零贴边、拇指自然可达
+	_aux_buttons.append({
+		"action": "dodge",
+		"label": "闪",
+		"center": Vector2(w - 310.0, h - 68.0),
+		"radius": 30.0,
+		"accent": Color(0.32, 0.92, 0.88),
+	})
+	_aux_buttons.append({
+		"action": "jump",
+		"label": "跳",
+		"center": Vector2(w - 58.0, h - 300.0),
+		"radius": 30.0,
+		"accent": Color(0.56, 0.86, 1.0),
+	})
+	_aux_buttons.append({
+		"action": "lock_toggle",
+		"label": "锁",
+		"center": Vector2(w - 308.0, h - 146.0),
+		"radius": 25.0,
+		"accent": Color(1.0, 0.84, 0.36),
+	})
+	if _show_cycle_target:
+		_aux_buttons.append({
+			"action": "cycle_target",
+			"label": "切",
+			"center": Vector2(w - 280.0, h - 220.0),
+			"radius": 24.0,
+			"accent": Color(0.76, 0.64, 1.0),
+		})
+
+func _process(delta: float) -> void:
+	if not visible or _action_pulses.is_empty():
+		return
+	var dirty := false
+	for k in _action_pulses.keys():
+		var next_v: float = float(_action_pulses[k]) - delta * 3.8
+		if next_v <= 0.0:
+			_action_pulses.erase(k)
+		else:
+			_action_pulses[k] = next_v
+		dirty = true
+	if dirty:
+		queue_redraw()
+
+func _input(event: InputEvent) -> void:
+	if not controls_active or not is_visible_in_tree():
+		return
+	if event is InputEventScreenTouch:
+		var te := event as InputEventScreenTouch
+		var local_pos := _to_local_pos(te.position)
+		if te.pressed:
+			if _handle_pointer_down(te.index, local_pos):
+				get_viewport().set_input_as_handled()
+		else:
+			if _handle_pointer_up(te.index):
+				get_viewport().set_input_as_handled()
+	elif event is InputEventScreenDrag:
+		var de := event as InputEventScreenDrag
+		var local_pos := _to_local_pos(de.position)
+		if _handle_pointer_drag(de.index, local_pos, de.relative):
+			get_viewport().set_input_as_handled()
+	elif event is InputEventMouseButton:
+		# PC 在「始终开启」模式下允许直接用鼠标拖动摇杆与点击触控按钮预览测试
+		var mb := event as InputEventMouseButton
+		if mb.button_index != MOUSE_BUTTON_LEFT:
+			return
+		var local_pos := _to_local_pos(mb.position)
+		if mb.pressed:
+			if _handle_pointer_down(MOUSE_FINGER_ID, local_pos, true):
+				get_viewport().set_input_as_handled()
+		else:
+			if _handle_pointer_up(MOUSE_FINGER_ID):
+				get_viewport().set_input_as_handled()
+	elif event is InputEventMouseMotion:
+		if _stick_finger == MOUSE_FINGER_ID or _cam_finger == MOUSE_FINGER_ID:
+			var mm := event as InputEventMouseMotion
+			var local_pos := _to_local_pos(mm.position)
+			if _handle_pointer_drag(MOUSE_FINGER_ID, local_pos, mm.relative):
+				get_viewport().set_input_as_handled()
+
+func _to_local_pos(vp_pos: Vector2) -> Vector2:
+	return get_global_transform_with_canvas().affine_inverse() * vp_pos
+
+func _hit_test_action(pos: Vector2) -> String:
+	# 1) 优先命中 3+1 副按钮
+	for btn in _aux_buttons:
+		var c: Vector2 = btn["center"]
+		var r: float = float(btn["radius"]) + 8.0
+		if pos.distance_squared_to(c) <= r * r:
+			return str(btn["action"])
+	# 2) 命中右下 5 个 SkillDisc 圆形热区（按距离圆心最近者胜出，防止边缘重叠误触）
+	var best_act := ""
+	var best_dist_sq := INF
+	for act_key in _skill_hit_circles:
+		var info: Dictionary = _skill_hit_circles[act_key]
+		var c: Vector2 = info["center"]
+		var r: float = float(info["radius"])
+		var d2 := pos.distance_squared_to(c)
+		if d2 <= r * r and d2 < best_dist_sq:
+			best_dist_sq = d2
+			best_act = str(act_key)
+	return best_act
+
+func _handle_pointer_down(finger_id: int, pos: Vector2, is_mouse: bool = false) -> bool:
+	# 避开顶部 112px 血条与右上设置/帮助按钮区，绝不抢占顶部点击
+	if pos.y < 116.0:
+		return false
+	# 1) 左下虚拟摇杆热区
+	var stick_c := get_stick_center()
+	if _stick_finger == -1 and (pos.distance_to(stick_c) <= STICK_HIT_RADIUS or (pos.x < size.x * 0.34 and pos.y > size.y * 0.56)):
+		_stick_finger = finger_id
+		_update_stick_from_pos(pos)
+		return true
+	# 2) 右下动作与技能圆盘
+	var hit_action := _hit_test_action(pos)
+	if hit_action != "":
+		_button_fingers[finger_id] = hit_action
+		_action_pulses[hit_action] = 1.0
+		_trigger_haptic(hit_action)
+		action_triggered.emit(hit_action)
+		queue_redraw()
+		return true
+	# 3) 右半屏空白区域单指滑动微调镜头（鼠标预览时不抢普通战斗点击，仅真触摸或上半右侧滑）
+	if not is_mouse and _cam_finger == -1 and pos.x >= size.x * 0.44 and pos.y >= 116.0:
+		_cam_finger = finger_id
+		_cam_last_pos = pos
+		return true
+	return false
+
+func _handle_pointer_drag(finger_id: int, pos: Vector2, relative: Vector2) -> bool:
+	if finger_id == _stick_finger:
+		_update_stick_from_pos(pos)
+		return true
+	if finger_id == _cam_finger:
+		var delta := relative if relative.length_squared() > 0.0001 else (pos - _cam_last_pos)
+		_cam_last_pos = pos
+		if delta.length_squared() > 0.0001:
+			camera_dragged.emit(delta)
+		return true
+	if _button_fingers.has(finger_id):
+		return true
+	return false
+
+func _handle_pointer_up(finger_id: int) -> bool:
+	if finger_id == _stick_finger:
+		_stick_finger = -1
+		_stick_vec = Vector2.ZERO
+		move_vector_changed.emit(Vector2.ZERO)
+		queue_redraw()
+		return true
+	if finger_id == _cam_finger:
+		_cam_finger = -1
+		return true
+	if _button_fingers.has(finger_id):
+		_button_fingers.erase(finger_id)
+		queue_redraw()
+		return true
+	return false
+
+func _update_stick_from_pos(pos: Vector2) -> void:
+	var offset := pos - get_stick_center()
+	var dist := offset.length()
+	var norm := clampf(dist / STICK_RADIUS, 0.0, 1.0)
+	var next_vec := Vector2.ZERO
+	if norm > STICK_DEADZONE:
+		var scaled := (norm - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)
+		next_vec = offset.normalized() * clampf(scaled, 0.0, 1.0)
+	if not next_vec.is_equal_approx(_stick_vec):
+		_stick_vec = next_vec
+		move_vector_changed.emit(_stick_vec)
+	queue_redraw()
+
+func _trigger_haptic(action: String) -> void:
+	if OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios"):
+		var ms := 24 if action in ["skill_f", "skill_e"] else 12
+		Input.vibrate_handheld(ms)
+
+func _draw() -> void:
+	if not controls_active:
+		return
+	var font := get_theme_default_font()
+
+	# 1) 左下虚拟摇杆底盘 + 方向高亮弧 + 拇指球
+	var sc := get_stick_center()
+	var active_stick := _stick_finger != -1
+	draw_circle(sc, STICK_RADIUS + 4.0, Color(0.015, 0.024, 0.048, 0.72), true, -1.0, true)
+	draw_circle(sc, STICK_RADIUS, Color(0.045, 0.075, 0.145, 0.62), true, -1.0, true)
+	var rim_col := Color(0.45, 0.92, 1.0, 0.92) if active_stick else Color(0.88, 0.74, 0.38, 0.68)
+	draw_arc(sc, STICK_RADIUS, 0.0, TAU, 64, rim_col, 2.0, true)
+	draw_arc(sc, STICK_RADIUS * 0.48, 0.0, TAU, 48, Color(0.88, 0.74, 0.38, 0.24), 1.0, true)
+	# 四向细刻度
+	for i in range(4):
+		var a := float(i) * PI * 0.5
+		var dir := Vector2(cos(a), sin(a))
+		draw_line(sc + dir * (STICK_RADIUS - 10.0), sc + dir * (STICK_RADIUS - 2.0), Color(0.95, 0.86, 0.58, 0.42), 1.4, true)
+	# 推杆方向高亮弧
+	if _stick_vec.length() > 0.05:
+		var ang := _stick_vec.angle()
+		draw_arc(sc, STICK_RADIUS + 1.5, ang - 0.55, ang + 0.55, 24, Color(0.32, 0.95, 1.0, 0.95), 3.4, true)
+	var knob_pos := sc + _stick_vec * (STICK_RADIUS - STICK_KNOB_RADIUS * 0.55)
+	draw_circle(knob_pos, STICK_KNOB_RADIUS + 3.0, Color(0.01, 0.018, 0.036, 0.88), true, -1.0, true)
+	draw_circle(knob_pos, STICK_KNOB_RADIUS, Color(0.18, 0.44, 0.64, 0.88) if active_stick else Color(0.12, 0.19, 0.31, 0.84), true, -1.0, true)
+	draw_arc(knob_pos, STICK_KNOB_RADIUS, 0.0, TAU, 40, Color(0.96, 0.86, 0.52, 0.92), 2.0, true)
+	draw_circle(knob_pos, 6.0, Color(0.75, 0.98, 1.0, 0.90 if active_stick else 0.55), true, -1.0, true)
+
+	# 2) 右下技能盘按压反馈涟漪（叠加在 HUD SkillDisc 外缘，不遮字）
+	for act_key in _skill_hit_circles:
+		var info: Dictionary = _skill_hit_circles[act_key]
+		var c: Vector2 = info["center"]
+		var r: float = float(info["radius"]) - 6.0
+		var held := _button_fingers.values().has(act_key)
+		var pulse := float(_action_pulses.get(act_key, 0.0))
+		if held:
+			draw_arc(c, r + 3.5, 0.0, TAU, 48, Color(1.0, 0.92, 0.55, 0.92), 3.0, true)
+		if pulse > 0.01:
+			draw_arc(c, r + 4.0 + (1.0 - pulse) * 14.0, 0.0, TAU, 48, Color(0.45, 0.95, 1.0, 0.82 * pulse), 2.2, true)
+
+	# 3) 3+1 副动作圆形触控按钮（闪避 / 跳跃 / 锁敌 / 切目标）
+	for btn in _aux_buttons:
+		var act := str(btn["action"])
+		var c: Vector2 = btn["center"]
+		var r: float = float(btn["radius"])
+		var acc: Color = btn["accent"]
+		var held := _button_fingers.values().has(act)
+		var pulse := float(_action_pulses.get(act, 0.0))
+		var draw_r := r * (0.91 if held else 1.0)
+		var txt := str(btn["label"])
+		if act == "lock_toggle":
+			txt = "锁" if _locked_visual else "自"
+			acc = Color(1.0, 0.84, 0.36) if _locked_visual else Color(0.62, 0.72, 0.84)
+
+		draw_circle(c, draw_r + 2.5, Color(0.01, 0.016, 0.032, 0.86), true, -1.0, true)
+		var bg := acc.darkened(0.66) if held else Color(0.05, 0.08, 0.15, 0.82)
+		bg.a = 0.90 if held else 0.82
+		draw_circle(c, draw_r, bg, true, -1.0, true)
+		draw_arc(c, draw_r, 0.0, TAU, 40, acc, 2.2 if held else 1.8, true)
+		if pulse > 0.01:
+			draw_arc(c, draw_r + 3.0 + (1.0 - pulse) * 10.0, 0.0, TAU, 36, Color(acc.r, acc.g, acc.b, 0.78 * pulse), 2.0, true)
+		var fs := 17 if r >= 28.0 else 15
+		draw_string_outline(font, Vector2(c.x - draw_r, c.y + fs * 0.36), txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, 3, Color(0.01, 0.02, 0.05, 0.95))
+		draw_string(font, Vector2(c.x - draw_r, c.y + fs * 0.36), txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, acc.lightened(0.45))

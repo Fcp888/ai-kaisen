@@ -468,6 +468,10 @@ def check_stage_and_ai() -> int:
             (r'(?m)^func\s+set_round_score\s*\(', "set_round_score"),
             (r'(?m)^func\s+set_training_visible\s*\(', "set_training_visible"),
         ),
+        "ui/MobileTouchControls.gd": (
+            (r'(?m)^class_name\s+MobileTouchControls\b', "class_name MobileTouchControls"),
+            (r'(?m)^func\s+reset_touches\s*\(', "reset_touches"),
+        ),
         "ai/FighterAI.gd": (
             (r'\b(?:preload|load)\(\s*"res://scripts/ai/PlayerHabitTracker\.gd"\s*\)', "镜影统计引用"),
         ),
@@ -498,7 +502,7 @@ def check_stage_and_ai() -> int:
         else:
             print(f"         OK  {wav.name}")
 
-    for qa_name in ("scenes/UiSystemsQA.tscn", "scenes/DomainModesQA.tscn"):
+    for qa_name in ("scenes/UiSystemsQA.tscn", "scenes/DomainModesQA.tscn", "scenes/MobileAndHudQA.tscn"):
         scene = GAME_DIR / qa_name
         if not scene.exists():
             print(f"  [SKIP] {qa_name} 尚未加入工程")
