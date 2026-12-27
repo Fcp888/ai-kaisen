@@ -328,6 +328,8 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	jumps_left = 2
 	_parkour_jump_edge = false
 	_virtual_jump_pending = false
+	if parkour != null:
+		parkour.reset_for_new_round()
 	global_position = spawn_pos
 	var facing := face_pos - spawn_pos
 	if not Vector2(facing.x, facing.z).is_zero_approx():

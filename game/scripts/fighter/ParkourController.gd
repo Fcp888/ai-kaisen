@@ -55,6 +55,13 @@ func cancel_traversal() -> void:
 	if was_climbing:
 		climb_ended.emit()
 
+func reset_for_new_round() -> void:
+	cancel_traversal()
+	grab_cooldown = 0.0
+	stamina = MAX_STAMINA
+	wall_normal = Vector3.FORWARD
+	stamina_changed.emit(stamina, MAX_STAMINA)
+
 func is_busy() -> bool:
 	# 输入层在 step_traversal 前询问，避免同一次按键先消耗普通跳跃。
 	return is_climbing or is_mantling or _can_grace_jump(get_physics_process_delta_time())

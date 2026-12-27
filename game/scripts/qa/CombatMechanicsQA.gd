@@ -111,10 +111,21 @@ func _round_reset() -> void:
 		player.cooldowns[slot] = 5.0
 	player.total_damage_dealt = 123.5
 	player.max_combo_reached = 7
+	player.flash_timer = 0.12
+	if player.parkour != null:
+		player.parkour.is_climbing = true
+		player.parkour.is_mantling = true
+		player.parkour.stamina = 18.0
+		player.parkour.grab_cooldown = 0.5
+		player.parkour._wall_grace = 0.08
 	player.reset_for_new_round(spawn, dummy.global_position)
 	_check(player.hp == player.max_hp and player.mp == player.max_mp, "restore HP/MP")
 	_check(player.ult == 0.0 and player.silence_timer == 0.0, "clear ult and silence")
 	_check(player.state_name == "idle" and player.invuln_timer == 0.0 and player._shield_feedback_cd == 0.0, "clear dodge and shield feedback")
+	_check(player.parkour != null and not player.parkour.is_climbing and not player.parkour.is_mantling
+		and player.parkour.grab_cooldown == 0.0 and player.parkour._wall_grace == 0.0, "clear parkour traversal")
+	_check(player.parkour != null and is_equal_approx(player.parkour.stamina, ParkourController.MAX_STAMINA)
+		and player.flash_timer == 0.0, "restore parkour stamina and clear hit flash")
 	_check(player.global_position.is_equal_approx(spawn) and player.velocity.is_zero_approx(), "respawn")
 	_check(player.total_damage_dealt == 123.5 and player.max_combo_reached == 7, "preserve totals")
 	for slot in ["Q", "E", "R", "F"]:
