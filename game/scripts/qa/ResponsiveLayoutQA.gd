@@ -39,6 +39,13 @@ func _rect_inside_vp(rect: Rect2, vp_sz: Vector2, tol: float = 4.0) -> bool:
 		and rect.end.y <= vp_sz.y + tol
 	)
 
+func _modal_fits(overlay: ColorRect, vp: Vector2) -> bool:
+	if overlay == null or overlay.get_child_count() == 0:
+		return false
+	var card := overlay.get_child(0) as PanelContainer
+	return (card != null and card.is_visible_in_tree() and card.size.x > 0.0 and card.size.y > 0.0
+		and _rect_inside_vp(card.get_global_rect(), vp, -4.0))
+
 func _check_stage_drag(menu: MainMenu, start_x: float, should_rotate: bool) -> void:
 	# 同帧完成手势，避免自动旋转和松手惯性影响读数。
 	var initial_yaw := menu.turntable.rotation.y
@@ -89,6 +96,25 @@ func _run() -> void:
 			var ok_vis := panel != null and panel.visible
 			var ok_bounds := ok_vis and _rect_inside_vp(panel.get_global_rect(), vp, 8.0)
 			_expect(ok_bounds, "MainMenu[%s] @ %dx%d 面板在视口内 (rect=%s)" % [page_name, sz.x, sz.y, panel.get_global_rect() if panel else Rect2()])
+		if sz.y == 720:
+			menu.show_page("home")
+			menu._open_history()
+			await get_tree().process_frame
+			await get_tree().process_frame
+			var history_ok := _modal_fits(menu.history_overlay, vp)
+			if menu.history_overlay != null:
+				menu._close_history()
+			await get_tree().process_frame
+			_expect(history_ok and menu.history_overlay == null,
+				"HistoryOverlay @ %dx%d 卡片四边至少留 4px 且正常关闭" % [sz.x, sz.y])
+
+			menu._toggle_guide()
+			await get_tree().process_frame
+			await get_tree().process_frame
+			var guide_ok := _modal_fits(menu.guide_overlay, vp)
+			menu._toggle_guide()
+			_expect(guide_ok and not menu.guide_overlay.visible,
+				"GuideOverlay @ %dx%d 卡片四边至少留 4px 且正常关闭" % [sz.x, sz.y])
 	await _set_res(Vector2i(1600, 720))
 	menu.show_page("home")
 	_check_stage_drag(menu, 1120.0, true)
@@ -188,6 +214,18 @@ func _run() -> void:
 		"HUD 20:9 手机触控模式：左摇杆与圆形雷达同时可见且零重叠")
 	_expect(not arena.hud.settings_btn.text.contains("[Esc]"),
 		"HUD 20:9 手机触控模式：右上设置按钮无 [Esc] PC 键帽穿帮")
+
+	# 同帧读取已布局的 HUD，避免下一帧训练场状态覆盖模拟对顶。
+	arena.hud.update_domain_clash(true, "按量计费", "算力碾压", Color("#38B6FF"), Color("#2ED5A8"), 0.30, 3.4)
+	var clash := arena.hud.domain_clash_bar
+	var clash_r := clash.get_global_rect() if clash != null else Rect2()
+	_expect(clash != null and clash.is_visible_in_tree() and clash_r.has_area() and clash_r.size.y == 42.0
+		and _rect_inside_vp(clash_r, vp20, -1.0) and mm != null and mm.visible
+		and not clash_r.intersects(hp1_r) and not clash_r.intersects(hp2_r) and not clash_r.intersects(mm_r),
+		"DomainClashBar @ 1600x720 高 42px，屏内可见且与双血条、雷达零重叠 (rect=%s)" % clash_r)
+	var shares := clash.get_share_percentages() if clash != null else Vector2i.ZERO
+	_expect(shares == Vector2i(65, 35), "DomainClashBar balance=0.30 占比 65/35 (实际=%s)" % shares)
+	arena.hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
 
 	arena.queue_free()
 	await get_tree().process_frame

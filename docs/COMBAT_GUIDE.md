@@ -1,10 +1,10 @@
 # AI 拟人乱斗 · 玩家战斗手册
 
-**v0.13.0**
+**v0.13.5**
 
+- **v0.13.5** 统一 `GameState.APP_VERSION` 版本真源，战绩新增连胜与 `S+` 勋章统计、`HistoryOverlay` 720p 自适应及触控去 `Esc`；顶部血条新增封禁/过载/护盾实时倒计时徽章；极限闪避新增青金冲击环与 55ms 微顿帧，护盾减伤新增青光/音效反馈；领域徽章新增 `[封闭]/[开放]` 标签、实时倒计时与最后 1.25s 收束金边预警；双领域对顶条新增实时占比与领先箭头；全端布局巡检扩至 `34/34`（7 组自动化 QA 全部 0 错 0 泄漏）。
 - **v0.13.0** 第 7 档「镜影」AI 接入开局起手习惯动态反制（体术拉距 / Q·E 横移躲弹 / R 突进压制，零数值作弊）并补齐起手与领域血量反制提示；局域网大厅 4 槽位实时展示真人延迟（绿/金/红分级）与房客/房主等待引导；手机触控模式彻底消除 `[F3]` 站位与设置页脚 PC 快捷键穿帮，新增右半屏双击视角回正与观战实时血量百分比（`UiSystemsQA 115/115`、`MobileAndHudQA 44/44`、`ResponsiveLayoutQA 28/28`）。
 - **v0.12.5** 血条升级连段掉血数字（`-xxx`）、回血翠绿扫光与 30% 斩杀菱标；大厅支持手机原生单指旋转 3D 展示台并覆盖 `2340×1080` 全面屏巡检（`ResponsiveLayoutQA 28/28`）；新增手机触控按键 3 档缩放（85% / 100% / 115%）；晶柱/散热核心受击与破盾接入动态音高层次；训练场新增 60fps 实时帧差读数并隐藏触控模式 `[F2]` 键帽，局域网延迟自动绿/金/红三档色标（`MobileAndHudQA 40/40`）。
-- **v0.12.0** 封闭结界新增攀岩/翻越穿界拦截与胶囊避墙回退（`DomainModesQA 52/52`）；相机升级 `FastNoiseLite` 平滑震动与地形层防遮挡拉近；4 进程 ENet 压测覆盖双领域/超大场全链路同步及零脏 ping 清理；优化 Gemini 在超大开放场的 13–20m 技能衔接；加固 `AudioManager` / `NetworkManager` 退出资源清理。
 
 > 数据口径：本手册严格按 Godot 4.4.1 工程当前源码整理（`GameState.gd`、`FighterController.gd`、`Projectile.gd`、`ArenaMain.gd`、`DomainOverlay.gd`、`StageCatalog.gd`、`StageProps.gd`、`ParkourController.gd`、`KeybindManager.gd`、`NetworkManager.gd`、`MainMenu.gd`、`DomainCutin.gd`）。**当角色面板文案与代码判定不一致时，以代码实际判定为准**（正文已逐项标出）。
 >

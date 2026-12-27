@@ -680,6 +680,7 @@ class DomainClashBar:
 		left_label = Label.new()
 		left_label.set_anchors_preset(Control.PRESET_TOP_LEFT)
 		left_label.offset_left = 10.0; left_label.offset_right = 196.0
+		left_label.clip_text = true
 		left_label.offset_top = 1.0; left_label.offset_bottom = 20.0
 		left_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		left_label.add_theme_font_size_override("font_size", 13)
@@ -690,6 +691,7 @@ class DomainClashBar:
 		right_label = Label.new()
 		right_label.set_anchors_preset(Control.PRESET_TOP_RIGHT)
 		right_label.offset_left = -196.0; right_label.offset_right = -10.0
+		right_label.clip_text = true
 		right_label.offset_top = 1.0; right_label.offset_bottom = 20.0
 		right_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 		right_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -700,7 +702,7 @@ class DomainClashBar:
 
 		title_label = Label.new()
 		title_label.set_anchors_preset(Control.PRESET_CENTER_TOP)
-		title_label.offset_left = -150.0; title_label.offset_right = 150.0
+		title_label.offset_left = -116.0; title_label.offset_right = 116.0
 		title_label.offset_top = 0.0; title_label.offset_bottom = 20.0
 		title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		title_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -718,8 +720,14 @@ class DomainClashBar:
 		right_label.text = p2_txt
 		left_label.add_theme_color_override("font_color", left_color.lightened(0.32))
 		right_label.add_theme_color_override("font_color", right_color.lightened(0.32))
-		title_label.text = "「阵法对顶 · %.1fs」" % maxf(time_left, 0.0)
+		var shares := get_share_percentages()
+		title_label.text = "%d%%  ·  %.1fs  ·  %d%%" % [shares.x, maxf(time_left, 0.0), shares.y]
 		queue_redraw()
+
+	func get_share_percentages() -> Vector2i:
+		var p1_pct := clampi(roundi((0.5 + balance_value * 0.5) * 100.0), 0, 100)
+		var p2_pct := 100 - p1_pct
+		return Vector2i(p1_pct, p2_pct)
 
 	func _draw() -> void:
 		var w: float = size.x
@@ -747,7 +755,16 @@ class DomainClashBar:
 		# 50% 中线刻度（暗金细线）与锋利的白色对撞刻线指针
 		var mid_x: float = track.position.x + track.size.x * 0.5
 		draw_line(Vector2(mid_x, track.position.y), Vector2(mid_x, track.end.y), Color(1.0, 0.88, 0.55, 0.35), 1.0, false)
-		var px: float = track.position.x + p1_w
+		var px := roundf(track.position.x + p1_w)
+		# 金箭头落在领先方色条内，指向推进方向；显示平分时只保留白线。
+		var shares := get_share_percentages()
+		if shares.x != shares.y:
+			var direction := 1.0 if shares.x > shares.y else -1.0
+			var tip := Vector2(px - direction * 4.0, track.get_center().y)
+			var wing_x := tip.x - direction * 6.0
+			var arrow := PackedVector2Array([Vector2(wing_x, tip.y - 5.0), tip, Vector2(wing_x, tip.y + 5.0)])
+			draw_polyline(arrow, Color("#17121a"), 5.0, false)
+			draw_polyline(arrow, Color("#ffe083"), 3.0, false)
 		draw_line(Vector2(px, track.position.y - 3.0), Vector2(px, track.end.y + 1.0), Color(0.0, 0.0, 0.0, 0.95), 5.0, false)
 		draw_line(Vector2(px, track.position.y - 3.0), Vector2(px, track.end.y + 1.0), Color(1.0, 1.0, 1.0, 1.0), 2.0, false)
 
