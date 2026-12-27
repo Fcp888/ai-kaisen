@@ -50,6 +50,7 @@ var silence_timer: float = 0.0
 var overload_timer: float = 0.0
 var status_popup_cooldown := 0.0
 var shield_timer: float = 0.0
+var _shield_feedback_cd: float = 0.0
 var deep_think_timer: float = 0.0
 var dodge_dir: Vector3 = Vector3.ZERO
 var dodge_clip: String = "Dodge"
@@ -298,6 +299,7 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	overload_timer = 0.0
 	status_popup_cooldown = 0.0
 	shield_timer = 0.0
+	_shield_feedback_cd = 0.0
 	deep_think_timer = 0.0
 	domain_buff_id = ""
 	domain_debuff_id = ""
@@ -576,6 +578,7 @@ func _tick_timers(dt: float) -> void:
 	status_popup_cooldown = maxf(0.0, status_popup_cooldown - dt)
 	overload_timer = maxf(0.0, overload_timer - dt)
 	shield_timer = maxf(0.0, shield_timer - dt)
+	_shield_feedback_cd = maxf(0.0, _shield_feedback_cd - dt)
 	deep_think_timer = maxf(0.0, deep_think_timer - dt)
 	brake_timer = maxf(0.0, brake_timer - dt)
 	takeoff_timer = maxf(0.0, takeoff_timer - dt)
@@ -1755,10 +1758,11 @@ func collect_pickup(kind: String, amount: float) -> void:
 			if is_instance_valid(arena_ref) and arena_ref.has_method("spawn_status_text"):
 				arena_ref.spawn_status_text(global_position, "+%d 法力!" % int(amount), Color(0.28, 0.82, 1.0))
 
-func show_combat_status(message: String, tint: Color) -> void:
+func show_combat_status(message: String, tint: Color, use_shared_cooldown: bool = true) -> void:
 	if status_popup_cooldown > 0.0 or not is_instance_valid(arena_ref) or not arena_ref.has_method("spawn_status_text"):
 		return
-	status_popup_cooldown = 0.75
+	if use_shared_cooldown:
+		status_popup_cooldown = 0.75
 	arena_ref.spawn_status_text(global_position, message, tint)
 
 # 闪避无敌比动作略长，领域无敌不触发奖励。
@@ -1786,6 +1790,11 @@ func _on_perfect_dodge(_attacker: Node) -> void:
 			arena_ref.spawn_status_text(global_position, "极限闪避!", gold)
 		elif arena_ref.has_method("spawn_status_popup"):
 			arena_ref.spawn_status_popup(global_position, "极限闪避!", gold)
+		if arena_ref is Node3D:
+			StageProps.spawn_ring(arena_ref, global_position + Vector3(0, 0.14, 0),
+				Color(0.24, 0.92, 1.0, 0.85), 0.45, 2.55, 0.24, Vector3.ZERO, 0.08, Color(1.0, 0.84, 0.36, 0.72))
+		if arena_ref.has_method("on_fighter_perfect_dodge"):
+			arena_ref.on_fighter_perfect_dodge(self)
 	AudioManager.play_perfect_dodge()
 	_vibrate_mobile(20)
 
@@ -1850,8 +1859,19 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 	# 弹体只传递施法者和原始伤害，使用领域落星的同一常量区分普通星弹。
 	elif attacker is FighterController and attacker.char_id == "gemini" and is_equal_approx(amount, ArenaMain.GEMINI_DOMAIN_STAR_DAMAGE):
 		show_combat_status("星阵落击!", Color("#c28aff"))
-	# 重击闪光窗口更短促、亮度更集中，避免长时间挂闪显得肉
-	_flash_body(0.09 if heavy else 0.13, Color(1.0, 0.88, 0.70) if heavy else Color(1.0, 0.85, 0.74), 1.9 if heavy else 0.85)
+	if shield_timer > 0.0 and final_dmg > 0.0:
+		_flash_body(0.11, Color(0.56, 0.95, 1.0), 1.55)
+		if is_instance_valid(arena_ref) and arena_ref is Node3D:
+			StageProps.spawn_ring(arena_ref, global_position + Vector3(0, 1.05, 0),
+				Color(0.56, 0.95, 1.0, 0.9), 0.42, 1.18, 0.16)
+		AudioManager.play("shield", -3.5, 0.08)
+		if _shield_feedback_cd <= 0.0:
+			_shield_feedback_cd = 0.45
+			if silence_dur <= 0.0:
+				# 护盾提示不占用后续封禁等状态的冷却。
+				show_combat_status("护盾减伤", Color("#78F2FF"), false)
+	else:
+		_flash_body(0.09 if heavy else 0.13, Color(1.0, 0.88, 0.70) if heavy else Color(1.0, 0.85, 0.74), 1.9 if heavy else 0.85)
 	_spawn_directional_hit_sparks(impulse, heavy)
 	if heavy:
 		_vibrate_mobile(18)

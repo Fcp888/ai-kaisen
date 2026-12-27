@@ -45,8 +45,12 @@ func _run() -> void:
 	_check(arena.arena_builder != null and arena.arena_builder.current_stage_id == "star_temple", "stage")
 	_check(player != null and dummy != null, "spawn both fighters")
 	if player != null and dummy != null:
+		arena.hitstop_timer = 0.0
 		_perfect_dodge(20.0, 15.0)
+		_check(player.is_local_player and arena.hitstop_timer >= 0.05 and player.mp == 38.0 and player.ult == 25.0,
+			"offline perfect dodge callback and exact rewards")
 		_perfect_dodge(player.max_mp - 3.0, player.max_ult - 2.0)
+		_shield_deflect()
 		_round_reset()
 		await _training()
 		_dummy_modes(arena.p2_ai)
@@ -88,6 +92,13 @@ func _perfect_dodge(mp: float, ult: float) -> void:
 	player.take_hit(30.0, Vector3.LEFT, false, dummy)
 	_check(player.hp == hp and Vector2(player.mp, player.ult) == reward, "no double reward")
 
+func _shield_deflect() -> void:
+	player.reset_for_new_round(player.global_position, dummy.global_position)
+	player.shield_timer = 1.0
+	var hp := player.hp
+	player.take_hit(40.0, Vector3.LEFT, false, dummy)
+	_check(player.hp == hp - 10.0 and player._shield_feedback_cd > 0.0, "shield quarter damage and feedback")
+
 func _round_reset() -> void:
 	var spawn := player.global_position
 	player.global_position += Vector3(2, 1, 0)
@@ -102,7 +113,7 @@ func _round_reset() -> void:
 	player.reset_for_new_round(spawn, dummy.global_position)
 	_check(player.hp == player.max_hp and player.mp == player.max_mp, "restore HP/MP")
 	_check(player.ult == 0.0 and player.silence_timer == 0.0, "clear ult and silence")
-	_check(player.state_name == "idle" and player.invuln_timer == 0.0, "clear dodge")
+	_check(player.state_name == "idle" and player.invuln_timer == 0.0 and player._shield_feedback_cd == 0.0, "clear dodge and shield feedback")
 	_check(player.global_position.is_equal_approx(spawn) and player.velocity.is_zero_approx(), "respawn")
 	_check(player.total_damage_dealt == 123.5 and player.max_combo_reached == 7, "preserve totals")
 	for slot in ["Q", "E", "R", "F"]:

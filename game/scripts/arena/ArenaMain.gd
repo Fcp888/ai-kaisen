@@ -1880,6 +1880,13 @@ func add_screen_shake(v: float) -> void:
 		return
 	shake_amount = minf(1.0, maxf(shake_amount, v))
 
+func on_fighter_perfect_dodge(f: FighterController) -> void:
+	var human_duel := GameState.match_format == GameState.MatchFormat.DUEL_1V1 and not f.is_ai
+	if not NetworkManager.is_lan_active() and (f.is_local_player or human_duel):
+		trigger_hitstop(0.055)
+	if is_instance_valid(hud):
+		hud.push_event("⚡ %s 触发极限闪避！" % GameState.get_char(f.char_id)["short"], Color("#78F2FF"))
+
 func trigger_hitstop(dur: float) -> void:
 	hitstop_timer = maxf(hitstop_timer, dur)
 
