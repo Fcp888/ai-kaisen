@@ -16,6 +16,8 @@ var settings_panel: SettingsPanel
 var _mouse_before_settings := Input.MOUSE_MODE_VISIBLE
 
 var shake_amount: float = 0.0
+var _shake_noise := FastNoiseLite.new()
+var _shake_time := 0.0
 var hitstop_timer: float = 0.0
 const FOV_RELEASE_MS := 180
 var _fov_punch := 0.0
@@ -113,6 +115,9 @@ func _ready() -> void:
 	for f in fighters:
 		fighter_rids.append(f.get_rid())
 	_camera_ray.exclude = fighter_rids
+	_camera_ray.collision_mask = 1
+	_shake_noise.frequency = 1.0
+	_shake_noise.fractal_type = FastNoiseLite.FRACTAL_NONE
 	_create_lock_reticle()
 
 	hud = HUD.new()
@@ -1068,8 +1073,15 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 	cam_current_look = cam_current_look.lerp(desired_look, 1.0 if initial else 1.0 - exp(-look_rate * delta))
 
 	var shake_off := Vector3.ZERO
-	if shake_amount > 0.001:
-		shake_off = Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1)) * shake_amount
+	if not AudioManager.camera_shake_enabled:
+		shake_amount = 0.0
+	elif shake_amount > 0.0:
+		_shake_time += delta * 15.0
+		shake_off = Vector3(
+			_shake_noise.get_noise_2d(_shake_time, 0.0),
+			_shake_noise.get_noise_2d(_shake_time, 37.0),
+			_shake_noise.get_noise_2d(_shake_time, 73.0)
+		) * shake_amount * shake_amount
 		shake_amount = maxf(0.0, shake_amount - delta * 2.2)
 
 	# 转向时插值路径也可能穿过柱子，最终机位（含震屏）再做一次硬限位。
@@ -1286,6 +1298,18 @@ func _clear_domain_trap_state() -> void:
 			(obj as FighterController).overload_timer = 0.0
 	_domain_overload_ids.clear()
 
+func _domain_clear_position(f: FighterController, rim: Vector3, outward: Vector3, radius: float) -> Vector3:
+	# 用角色实际碰撞体检查落点。略抬探测起点，避免把贴地接触当作嵌墙。
+	var probe := f.global_transform
+	for i in range(ceili(radius / 0.35)):
+		var candidate := rim - outward * (i * 0.35)
+		probe.origin = candidate + Vector3.UP * 0.01
+		if not f.test_move(probe, Vector3.DOWN * 0.01, null, 0.001, true):
+			return candidate
+		if not f.test_move(probe, Vector3.ZERO, null, 0.001, true):
+			return probe.origin
+	return rim
+
 func _enforce_closed_domain_barrier() -> void:
 	if domain_overlay == null or not is_instance_valid(domain_overlay) or not domain_overlay.is_active or domain_overlay.clash_active:
 		_clear_domain_trap_state()
@@ -1318,16 +1342,27 @@ func _enforce_closed_domain_barrier() -> void:
 		var radial_v: float = f.velocity.x * outward.x + f.velocity.z * outward.z
 		# 超过壁面立即钳制；若已被压回壁内边缘但仍持续向外推挤（dash/闪避速度），也给予壁面阻尼与节流波纹。
 		var pressing_wall: bool = dist >= wall_r - 0.25 and radial_v > 2.0
-		if dist <= wall_r and not pressing_wall:
+		var parkour: ParkourController = f.parkour
+		var traversing := is_instance_valid(parkour) and (parkour.is_climbing or parkour.is_mantling)
+		var crossing := false
+		if traversing:
+			# 翻越直接插值坐标且速度为零，必须在首次插值前检查落点。
+			var next_pos: Vector3 = parkour.mantle_target if parkour.is_mantling else f.global_position + f.velocity * get_physics_process_delta_time()
+			crossing = Vector2(next_pos.x - center.x, next_pos.z - center.z).length_squared() > wall_r * wall_r
+		if dist <= wall_r and not pressing_wall and not crossing:
 			continue
+		if traversing:
+			parkour.cancel_traversal()
+			f.velocity.y = minf(f.velocity.y, 0.0)
 
 		# 水平钳制回 d_r - 0.8，消除向外径向速度并附加轻微向内弹性回推（纵向速度保留）。
 		if dist > wall_r:
 			var clamped: Vector3 = center + outward * wall_r
-			f.global_position = Vector3(clamped.x, f.global_position.y, clamped.z)
+			clamped.y = f.global_position.y
+			f.global_position = _domain_clear_position(f, clamped, outward, wall_r)
 		if radial_v > 0.0:
 			f.velocity -= outward * radial_v
-		f.velocity -= outward * maxf(1.2, minf(radial_v * 0.25, DOMAIN_WALL_REBOUND_SPEED))
+		f.velocity -= outward * maxf(4.0 if traversing else 1.2, minf(radial_v * 0.25, DOMAIN_WALL_REBOUND_SPEED))
 
 		# 每 0.35s（21 物理帧）节流触发一次结界波纹与「结界封锁!」飘字。
 		var last_fx: int = int(_domain_wall_last_fx_frame.get(id, -100000))
@@ -1834,7 +1869,7 @@ func spawn_damage_text(pos: Vector3, amount: int, heavy: bool, is_ban: bool) -> 
 func add_screen_shake(v: float) -> void:
 	if AudioManager.get("camera_shake_enabled") == false:
 		return
-	shake_amount = maxf(shake_amount, v)
+	shake_amount = minf(1.0, maxf(shake_amount, v))
 
 func trigger_hitstop(dur: float) -> void:
 	hitstop_timer = maxf(hitstop_timer, dur)

@@ -240,8 +240,45 @@ func _run_closed_case() -> void:
 	print("[DomainModesQA] CLOSED 结界钳制：敌方 r %.2fm -> %.2fm" % [before_r, after_r])
 	_check(after_r <= GameState.DOMAIN_RADIUS_CLOSED + 0.05, "CLOSED：敌方被结界壁物理钳制回 r=%.2fm（<= 17.5m）" % after_r)
 	_check(not enemy.is_dead, "CLOSED：探测期间敌方存活")
+	await _check_closed_traversal(probe_dir)
 	overlay.cancel_all()
 	await get_tree().process_frame
+
+func _check_closed_traversal(outward: Vector3) -> void:
+	const WALL_R := 16.7
+	var enemy := arena.p2
+	var parkour := enemy.parkour
+	var rim := arena.get_active_domain_center() + outward * WALL_R + Vector3.UP * 4.0
+	# 在壁面放置真实碰撞体，验证越界回拉时会跳过被占用的落点。
+	var obstacle := StaticBody3D.new()
+	var collider := CollisionShape3D.new()
+	collider.shape = BoxShape3D.new()
+	obstacle.add_child(collider)
+	arena.add_child(obstacle)
+	obstacle.global_position = rim + Vector3.UP
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	for mantle in [true, false]:
+		var label := "CLOSED mantle" if mantle else "CLOSED climb"
+		# 从压墙判定范围外起步，单独验证落点和下一物理帧的预测。
+		enemy.global_position = rim - outward * 1.5
+		enemy.velocity = Vector3.ZERO if mantle else outward * (1.6 / arena.get_physics_process_delta_time())
+		parkour.grab_cooldown = 0.0
+		parkour.is_mantling = mantle
+		parkour.is_climbing = not mantle
+		parkour.mantle_target = rim + outward * 2.0 if mantle else Vector3.ZERO
+		arena._enforce_closed_domain_barrier()
+		_check(not parkour.is_mantling and not parkour.is_climbing, label + " traversal cancelled")
+		_check(parkour.grab_cooldown > 0.0, label + " regrab blocked")
+		_check(_flat_radius(enemy.global_position - arena.get_active_domain_center()) <= WALL_R, label + " inside 16.7m")
+		_check(enemy.velocity.dot(outward) < 0.0, label + " inward rebound")
+
+	enemy.global_position = rim + outward * 1.5
+	arena._enforce_closed_domain_barrier()
+	var radius := _flat_radius(enemy.global_position - arena.get_active_domain_center())
+	_check(radius < WALL_R - 0.1, "CLOSED blocked rim -> r=%.2fm" % radius)
+	_check(not enemy.test_move(enemy.global_transform, Vector3.ZERO, null, 0.001, true), "CLOSED collision-free landing")
+	obstacle.queue_free()
 
 func _run_open_giant_case() -> void:
 	print("[DomainModesQA] ===== 3b. 实战开放领域自由进出（GIANT + OPEN） =====")

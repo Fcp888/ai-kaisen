@@ -80,11 +80,12 @@ func set_ko_slowmo(active: bool) -> void:
 func _set_ko_mix(value: float) -> void:
 	_ko_mix = value
 	var music_pitch := lerpf(1.0, 0.72, value)
-	if bgm_player != null:
+	if is_instance_valid(bgm_player):
 		bgm_player.pitch_scale = music_pitch
+	if is_instance_valid(_outgoing):
 		_outgoing.pitch_scale = music_pitch
 	for player in _players:
-		if _base_pitch.has(player):
+		if is_instance_valid(player) and _base_pitch.has(player):
 			player.pitch_scale = _base_pitch[player] * lerpf(1.0, 0.90, value)
 
 func play_skill_ready(is_domain: bool = false) -> void:
@@ -110,9 +111,9 @@ func play_projectile_clash() -> void:
 	_clash_echo.tween_callback(_play_sound.bind("shield", -5.0, 0.0, 1.26)).set_delay(0.038)
 
 func _cancel_clash_echo() -> void:
-	if _clash_echo != null:
+	if is_instance_valid(_clash_echo) and _clash_echo.is_valid():
 		_clash_echo.kill()
-		_clash_echo = null
+	_clash_echo = null
 
 func play_ui(kind: String) -> void:
 	var pitch := 1.0
@@ -294,23 +295,22 @@ func set_bgm_duck(active: bool) -> void:
 
 func stop_all_audio() -> void:
 	_cancel_clash_echo()
-	if _pitch_tween != null:
-		_pitch_tween.kill()
-		_pitch_tween = null
+	for tween in [_pitch_tween, _fade, _duck]:
+		if is_instance_valid(tween) and tween.is_valid():
+			tween.kill()
+	_pitch_tween = null
+	_fade = null
+	_duck = null
 	_ko_active = false
 	_set_ko_mix(0.0)
 	_base_pitch.clear()
-	if _fade != null:
-		_fade.kill()
-		_fade = null
-	if _duck != null:
-		_duck.kill()
-		_duck = null
 	for player in _players:
+		if not is_instance_valid(player):
+			continue
 		player.stop()
 		player.stream = null
 	for player in [bgm_player, _outgoing]:
-		if player != null:
+		if is_instance_valid(player):
 			player.stop()
 			player.stream = null
 	current_bgm = ""
@@ -324,8 +324,13 @@ func _exit_tree() -> void:
 	# 混音线程异步释放播放实例。只在仍有音频引用时等待，避免退出无限阻塞。
 	var pending: Array[WeakRef] = []
 	for stream in _tracks.values() + _streams.values():
-		pending.append(weakref(stream))
+		if is_instance_valid(stream):
+			pending.append(weakref(stream))
 	stop_all_audio()
+	_players.clear()
+	bgm_player = null
+	_outgoing = null
+	_last_sfx_ms.clear()
 	var deadline := Time.get_ticks_msec() + 60
 	for ref in pending:
 		while ref.get_ref() != null and Time.get_ticks_msec() < deadline:

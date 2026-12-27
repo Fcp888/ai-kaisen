@@ -1337,13 +1337,17 @@ func _think_chatgpt() -> void:
 ## Gemini v0.3：Q 紫星五连射 + E 超新星群中距爆发 + R 四角星雨封走位
 func _think_gemini() -> void:
 	var rate: float = SKILL_RATE[difficulty]
-	# 1) E 超新星群（4m~18m）：对手被控/站桩时高意愿齐射，平时中距压制
-	if _can_cast("E") and _dist_flat > float(E_RANGE_MIN[STYLE_GEMINI]) and _dist_flat < float(E_RANGE_MAX[STYLE_GEMINI]):
+	# 超大开放场：用追踪弹覆盖重新接敌的 13~20m，给高位展开的 E 留出收束距离。
+	var giant_open := _arena_radius() > 40.0 and not GameState.is_closed_domain()
+	var e_min := 7.0 if giant_open else float(E_RANGE_MIN[STYLE_GEMINI])
+	var e_max := 20.0 if giant_open else float(E_RANGE_MAX[STYLE_GEMINI])
+	if _can_cast("E") and _dist_flat > e_min and _dist_flat < e_max:
 		var p: float = (0.88 if _opponent_locked() else 0.5) * rate
 		if randf() < p and _cast("E", _aim_at_opponent(float(E_SPEED[STYLE_GEMINI]))):
 			return
 	# 2) 紫星连射：越近扇形越集中，命中越多
-	if _can_cast("Q") and _dist_flat > 1.4 and _dist_flat < 13.0 and randf() < 0.82 * rate:
+	var q_max := 18.5 if giant_open else 13.0
+	if _can_cast("Q") and _dist_flat > 1.4 and _dist_flat < q_max and randf() < 0.82 * rate:
 		_cast("Q", _aim_at_opponent(31.0))
 		return
 	# 3) 四角星雨：对手被控 / 站桩 / 远距离时封走位

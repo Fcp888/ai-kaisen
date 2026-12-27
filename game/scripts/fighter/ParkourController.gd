@@ -40,6 +40,21 @@ func setup(target_body: CharacterBody3D) -> void:
 	_wall_grace = 0.0
 	_wall_jump_anim_timer = 0.0
 
+func cancel_traversal() -> void:
+	var was_climbing := is_climbing
+	is_climbing = false
+	is_mantling = false
+	mantle_elapsed = 0.0
+	mantle_start = Vector3.ZERO
+	mantle_target = Vector3.ZERO
+	_wall_grace = 0.0
+	_wall_contact = Vector3.ZERO
+	_wall_jump_anim_timer = 0.0
+	_step_sfx_timer = 0.0
+	grab_cooldown = maxf(grab_cooldown, 0.24)
+	if was_climbing:
+		climb_ended.emit()
+
 func is_busy() -> bool:
 	# 输入层在 step_traversal 前询问，避免同一次按键先消耗普通跳跃。
 	return is_climbing or is_mantling or _can_grace_jump(get_physics_process_delta_time())

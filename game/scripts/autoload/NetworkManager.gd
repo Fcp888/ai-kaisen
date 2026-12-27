@@ -24,6 +24,8 @@ var _udp_send: PacketPeerUDP = null
 var _broadcast_timer: float = 0.0
 var _ping_timer: float = 0.0
 var _match_started: bool = false
+var _room_barrier: int = -1
+var _room_scale: int = -1
 var _first_remote_char: String = ""
 var lobby_peers: Dictionary = {}  # peer_id -> {char, slot}，空字符串表示等待首次选角
 var peer_pings: Dictionary = {}  # peer_id -> 往返毫秒数
@@ -76,12 +78,37 @@ func refresh_discovery() -> void:
 	rooms_updated.emit(discovered_rooms.values())
 
 func _exit_tree() -> void:
-	if _udp_listen != null:
+	set_process(false)
+	var api := multiplayer
+	if is_instance_valid(api):
+		_disconnect_if_connected(api.peer_connected, _on_peer_connected)
+		_disconnect_if_connected(api.peer_disconnected, _on_peer_disconnected)
+		_disconnect_if_connected(api.connected_to_server, _on_connected_to_server)
+		_disconnect_if_connected(api.connection_failed, _on_connection_failed)
+		_disconnect_if_connected(api.server_disconnected, _on_server_disconnected)
+	_close_peer(api)
+	if is_instance_valid(_udp_listen):
 		_udp_listen.close()
-	if _udp_send != null:
+	_udp_listen = null
+	if is_instance_valid(_udp_send):
 		_udp_send.close()
-	if peer != null:
-		peer.close()
+	_udp_send = null
+	_netmasks.clear()
+	discovered_rooms.clear()
+	lobby_peers.clear()
+	peer_pings.clear()
+
+func _disconnect_if_connected(event: Signal, callback: Callable) -> void:
+	if event.is_connected(callback):
+		event.disconnect(callback)
+
+func _close_peer(api: MultiplayerAPI) -> void:
+	var closing := peer
+	peer = null
+	if is_instance_valid(api):
+		api.multiplayer_peer = null
+	if is_instance_valid(closing):
+		closing.close()
 
 # Godot 4.4 只列出地址。Windows 开房时读取一次相邻的 IPv4 / 掩码行，不依赖系统语言。
 func _read_netmasks() -> Dictionary:
@@ -133,6 +160,8 @@ func start_host(rname: String = "") -> Error:
 	is_hosting = true
 	is_client_connected = false
 	GameState.mode = GameState.GameMode.LAN_HOST
+	_room_barrier = GameState.domain_barrier_mode
+	_room_scale = GameState.arena_scale_mode
 	lobby_peers[1] = {"char": GameState.local_char_id, "slot": 0}
 	if _udp_send == null:
 		_udp_send = PacketPeerUDP.new()
@@ -208,16 +237,12 @@ func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 		return ERR_INVALID_PARAMETER
 	last_join_ip = ip
 	_last_join_port = port
-	# 客户端从房间广播里先写入房主的双领域/超大场配置，连入后再由 RPC 权威同步覆盖。
-	if discovered_rooms.has(ip):
-		var room: Dictionary = discovered_rooms[ip]
-		GameState.domain_barrier_mode = _normalize_barrier_mode(room.get("barrier_mode", GameState.DomainBarrierMode.CLOSED))
-		GameState.arena_scale_mode = _normalize_arena_scale_mode(room.get("arena_scale_mode", GameState.ArenaScaleMode.STANDARD))
+	# 广播仅用于预览。按 IP 缓存的房间可能已过期或端口不同，等房主 RPC 确认配置。
 	close_connection()
 	peer = ENetMultiplayerPeer.new()
 	var err := peer.create_client(ip, port)
 	if err != OK:
-		last_error_msg = "无法连接 %s，请检查网络和房主 IP。" % ip
+		last_error_msg = "无法连接 %s:%d（%s），请检查网络和房主地址。" % [ip, port, error_string(err)]
 		peer = null
 		return err
 	multiplayer.multiplayer_peer = peer
@@ -228,16 +253,15 @@ func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 func close_connection() -> void:
 	_discovery_until_ms = 0
 	var had_lobby: bool = not lobby_peers.is_empty()
-	if peer != null:
-		peer.close()
-		peer = null
-	multiplayer.multiplayer_peer = null
+	_close_peer(multiplayer)
 	is_hosting = false
 	is_client_connected = false
 	remote_peer_id = 0
 	current_ping_ms = 0
 	_first_remote_char = ""
 	_match_started = false
+	_room_barrier = -1
+	_room_scale = -1
 	_ping_timer = 0.0
 	_broadcast_timer = 0.0
 	peer_pings.clear()
@@ -260,19 +284,37 @@ func get_ping_tier() -> Dictionary:
 	return {"ms": ms, "bars": 1, "label": "延迟", "color": Color("#EF4444")}
 
 func get_status_badge_text() -> String:
+	var players := "%d/%d 人" % [lobby_peers.size(), GameState.get_expected_fighter_count()]
 	if is_hosting:
-		return "房主 · %d/%d 人" % [lobby_peers.size(), GameState.get_expected_fighter_count()]
+		return "房主 · " + players
 	if is_client_connected:
+		var status := "已连接"
+		if not lobby_peers.is_empty() and GameState.get_expected_fighter_count() == 4:
+			status += " · " + players
 		var bars: int = get_ping_tier().bars
-		return "已连接 · %dms" % current_ping_ms + (" " + "▂▄▆█".left(bars) if bars > 0 else "")
-	if Time.get_ticks_msec() < _discovery_until_ms or (peer != null and peer.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTING):
+		return status + (" · %dms " % current_ping_ms + "▂▄▆█".left(bars) if bars > 0 else "")
+	if peer != null and peer.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTING:
+		return "正在连接房主"
+	if Time.get_ticks_msec() < _discovery_until_ms:
 		return "正在搜寻房间"
 	return "未联机"
 
 func is_lan_active() -> bool:
 	return (GameState.mode == GameState.GameMode.LAN_HOST or GameState.mode == GameState.GameMode.LAN_CLIENT) and multiplayer.multiplayer_peer != null
 
+func _sync_room_modes() -> void:
+	# 菜单按钮直接写 GameState。大厅里仅房主能改配置，满员停播时也要同步。
+	if _match_started or _room_barrier < 0:
+		return
+	if _room_barrier == GameState.domain_barrier_mode and _room_scale == GameState.arena_scale_mode:
+		return
+	if is_hosting:
+		set_room_modes(GameState.domain_barrier_mode, GameState.arena_scale_mode)
+	elif is_client_connected:
+		_apply_match_config(GameState.selected_stage_id, GameState.match_format, _room_barrier, _room_scale)
+
 func _process(delta: float) -> void:
+	_sync_room_modes()
 	# 主机每 1.0s 广播一次房间信息（仅在等待中或房间阶段）
 	if is_hosting and not peer.refuse_new_connections and _udp_send != null:
 		_broadcast_timer += delta
@@ -356,18 +398,17 @@ func _on_peer_connected(id: int) -> void:
 
 func _on_peer_disconnected(id: int) -> void:
 	peer_pings.erase(id)
-	if is_hosting:
-		if not lobby_peers.has(id):
-			return
-		var vacated: int = lobby_peers[id]["slot"]
-		lobby_peers.erase(id)
+	# 客户端从房主快照确认离房，避免 ENet 通知早于快照、误报被拒绝的连接。
+	if not is_hosting or not lobby_peers.has(id):
+		return
+	var vacated: int = lobby_peers[id]["slot"]
+	lobby_peers.erase(id)
+	# 开赛后槽位决定角色和队伍，不能把其他玩家移到离线者的位置。
+	if not _match_started:
 		for entry: Dictionary in lobby_peers.values():
 			if entry["slot"] > vacated:
 				entry["slot"] -= 1
-		_publish_lobby()
-	elif id == 1:
-		# server_disconnected 统一清理并通知。
-		return
+	_publish_lobby()
 	peer_disconnected_game.emit(id)
 
 func _on_connected_to_server() -> void:
@@ -379,13 +420,13 @@ func _on_connected_to_server() -> void:
 	peer_connected_game.emit(1)
 
 func _on_connection_failed() -> void:
+	last_error_msg = "连接房主 %s:%d 超时或被拒绝。请确认房间未满、双方在同一 WiFi / 热点，且防火墙已放行该 UDP 端口。" % [last_join_ip, _last_join_port]
 	close_connection()
-	last_error_msg = "请确认双方连同一 WiFi / 热点、房主已点【创建房间】，且防火墙已放行端口 %d。" % GameState.DEFAULT_PORT
 	connection_failed_game.emit()
 
 func _on_server_disconnected() -> void:
+	last_error_msg = "与房主 %s:%d 的连接已断开。房间可能已关闭或网络中断，请确认后重新加入。" % [last_join_ip, _last_join_port]
 	close_connection()
-	last_error_msg = "房主已断开连接（房间已关闭或网络波动）。"
 	peer_disconnected_game.emit(1)
 
 func send_char_choice(char_id: String) -> void:
@@ -446,6 +487,8 @@ func _apply_match_config(stage_id: String, fmt: int, barrier_mode: int = -1, sca
 		GameState.domain_barrier_mode = _normalize_barrier_mode(barrier_mode)
 	if scale_mode >= 0:
 		GameState.arena_scale_mode = _normalize_arena_scale_mode(scale_mode)
+	_room_barrier = GameState.domain_barrier_mode
+	_room_scale = GameState.arena_scale_mode
 	match_config_changed.emit(stage_id, fmt)
 
 @rpc("authority", "reliable")
@@ -462,11 +505,18 @@ func _publish_lobby() -> void:
 
 @rpc("authority", "reliable")
 func _rpc_sync_lobby(peers: Dictionary) -> void:
+	var previous := lobby_peers
 	lobby_peers = peers
 	_refresh_lobby()
+	for id: int in previous:
+		if not peers.has(id):
+			peer_disconnected_game.emit(id)
 
 func _refresh_lobby() -> void:
 	var local_id: int = multiplayer.get_unique_id()
+	for id: int in peer_pings.keys():
+		if not lobby_peers.has(id):
+			peer_pings.erase(id)
 	var first_remote: int = 0
 	for id: int in lobby_peers:
 		if id == local_id:
@@ -478,10 +528,10 @@ func _refresh_lobby() -> void:
 		remote_peer_id = first_remote
 		current_ping_ms = int(peer_pings.get(remote_peer_id, 0))
 	is_client_connected = remote_peer_id != 0
+	# 掉线也要清掉 GameState 的旧归属。只有大厅阶段保留尚未回传的本地选角。
+	var local_choice: String = GameState.local_char_id
+	GameState.sync_lan_peers(lobby_peers, local_id)
 	if not _match_started:
-		# 大厅快照可能早于本机最近一次选角；开赛时再以房主的快照为准。
-		var local_choice: String = GameState.local_char_id
-		GameState.sync_lan_peers(lobby_peers, local_id)
 		GameState.local_char_id = local_choice
 		if remote_peer_id != 0:
 			var choice: String = lobby_peers[remote_peer_id]["char"]
@@ -498,6 +548,7 @@ func _emit_lobby() -> void:
 func host_start_match() -> void:
 	if not is_hosting:
 		return
+	_sync_room_modes()  # 同一帧改设置并开赛时，先发大厅配置。
 	var count: int = GameState.get_expected_fighter_count()
 	if lobby_peers.size() > count or (count == 2 and remote_peer_id == 0):
 		return
@@ -528,7 +579,6 @@ func _rpc_start_match_v2(slots: Array, stage_id: String, fmt: int, barrier_mode:
 			GameState.slot_chars[slot] = fighter["char_id"]
 		else:
 			lobby_peers[id] = {"char": fighter["char_id"], "slot": slot}
-	GameState.sync_lan_peers(lobby_peers, multiplayer.get_unique_id())
 	var next_barrier := _normalize_barrier_mode(barrier_mode)
 	var next_scale := _normalize_arena_scale_mode(scale_mode)
 	if stage_id != GameState.selected_stage_id or fmt != GameState.match_format or next_barrier != GameState.domain_barrier_mode or next_scale != GameState.arena_scale_mode:
@@ -538,6 +588,7 @@ func _rpc_start_match_v2(slots: Array, stage_id: String, fmt: int, barrier_mode:
 
 @rpc("authority", "call_local", "reliable")
 func _rpc_start_match(p1_char: String, p2_char: String, barrier_mode: int = 0, scale_mode: int = 0) -> void:
+	_match_started = true
 	GameState.domain_barrier_mode = _normalize_barrier_mode(barrier_mode)
 	GameState.arena_scale_mode = _normalize_arena_scale_mode(scale_mode)
 	if is_hosting:
@@ -557,7 +608,7 @@ func _rpc_ping(ts: int) -> void:
 @rpc("any_peer", "unreliable")
 func _rpc_pong(ts: int) -> void:
 	var sender: int = multiplayer.get_remote_sender_id()
-	if not lobby_peers.has(sender):
+	if not lobby_peers.has(sender) or not multiplayer.get_peers().has(sender):
 		return
 	peer_pings[sender] = maxi(0, Time.get_ticks_msec() - ts)
 	if sender == remote_peer_id:
