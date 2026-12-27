@@ -32,6 +32,16 @@ func _ready() -> void:
 		get_viewport().size_changed.connect(_apply_safe_area)
 	KeybindManager.bindings_changed.connect(_rebuild_rows)
 
+func _exit_tree() -> void:
+	listening_action = ""
+	listening_idx = -1
+	listen_armed = false
+	if is_instance_valid(KeybindManager) and KeybindManager.bindings_changed.is_connected(_rebuild_rows):
+		KeybindManager.bindings_changed.disconnect(_rebuild_rows)
+	var viewport := get_viewport()
+	if is_instance_valid(viewport) and viewport.size_changed.is_connected(_apply_safe_area):
+		viewport.size_changed.disconnect(_apply_safe_area)
+
 func _build_ui() -> void:
 	backdrop = ColorRect.new()
 	backdrop.set_anchors_preset(Control.PRESET_FULL_RECT)

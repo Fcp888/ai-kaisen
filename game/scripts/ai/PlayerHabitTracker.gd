@@ -67,8 +67,19 @@ static func spacing_bias(data: Dictionary) -> float:
 		return 0.0
 	return signf(close - far) * lead / (close + mid + far + 2.0)
 
-static func get_counter_tip() -> String:
-	var data := load_profile()
+static func get_opening_tendency(data: Dictionary) -> String:
+	const LABELS := {"melee": "体术突脸", "Q": "技能1试探", "E": "招牌技能", "R": "技能3控场"}
+	var hist: Dictionary = data.get("opening_skill_hist", {})
+	var counts: Array[int] = []
+	for slot in LABELS:
+		counts.append(_count(hist.get(slot)))
+	var peak: int = counts.max()
+	# 单项至少两次时，总样本数也必然达标。
+	if peak < 2 or counts.count(peak) != 1:
+		return ""
+	return LABELS.values()[counts.find(peak)]
+
+static func get_counter_tip(data: Dictionary = load_profile()) -> String:
 	if data.matches_learned < 1:
 		return "样本不足：再打 1–2 局即可生成针对策略"
 	var dodges := [data.dodge_left_count, data.dodge_right_count, data.dodge_back_count]
@@ -84,6 +95,15 @@ static func get_counter_tip() -> String:
 		return "倾向：偏爱中距试探 · 镜影将游走等你出手"
 	if peak > 0 and dodges.count(peak) == 1:
 		return "倾向：闪避偏%s · 镜影将预判落点" % ["左", "右", "后"][dodges.find(peak)]
+	var opening := get_opening_tendency(data)
+	if not opening.is_empty():
+		return "倾向：爱用%s抢先手 · 镜影将提前架招反打" % opening
+	if data.domain_count >= 2:
+		var avg_hp := float(data.domain_hp_sum) / float(data.domain_count)
+		if avg_hp <= 42.0:
+			return "倾向：残血反杀开领域 · 镜影将留大招对顶"
+		if avg_hp >= 65.0:
+			return "倾向：偏爱抢先开领域 · 镜影将蓄能抢后手"
 	return "暂无明显倾向 · 镜影将见招拆招"
 
 static func get_summary_text() -> String:

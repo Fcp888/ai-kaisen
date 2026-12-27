@@ -60,6 +60,8 @@ func _run() -> void:
 	_audio()
 	_settings(arena)
 	_keys(arena.hud.keybind_panel)
+	_keybind_exit()
+	_mirror_tips()
 	_props()
 	await _match_features(arena.hud)
 	await _hud(arena.hud)
@@ -208,6 +210,30 @@ func _keys(panel: KeybindPanel) -> void:
 		check(file != null and FileAccess.get_file_as_bytes(path) == original, "restore keybindings")
 	else:
 		check(DirAccess.remove_absolute(ProjectSettings.globalize_path(path)) == OK, "remove QA bindings")
+
+func _keybind_exit() -> void:
+	var kp := KeybindPanel.new()
+	add_child(kp)
+	var connected := KeybindManager.bindings_changed.is_connected(kp._rebuild_rows)
+	kp.listening_action = "skill_q"
+	kp.listening_idx = 0
+	kp.listen_armed = true
+	remove_child(kp)
+	check(connected and not KeybindManager.bindings_changed.is_connected(kp._rebuild_rows)
+		and not get_viewport().size_changed.is_connected(kp._apply_safe_area)
+		and kp.listening_action.is_empty() and kp.listening_idx == -1 and not kp.listen_armed,
+		"detached keybind panel stops listening and disconnects signals")
+	kp.free()
+
+func _mirror_tips() -> void:
+	var data := PlayerHabitTracker.EMPTY.duplicate(true)
+	data.matches_learned = 4
+	data.opening_skill_hist.Q = 2
+	data.domain_count = 2
+	data.domain_hp_sum = 84.0
+	check(PlayerHabitTracker.get_counter_tip(data).contains("技能1试探抢先手"), "Q opening takes priority over domain")
+	data.opening_skill_hist.E = 2
+	check(PlayerHabitTracker.get_counter_tip(data).contains("残血反杀开领域"), "tied openings at 42% domain HP")
 
 func _props() -> void:
 	for kind in ["crystal_pillar", "cooling_core"]:
