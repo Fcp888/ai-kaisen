@@ -63,9 +63,32 @@ func _run_all() -> void:
 	var before_pickups := get_tree().get_nodes_in_group("pickup").size()
 	var broke: bool = pillar.take_prop_damage(999.0, ppos)
 	await get_tree().physics_frame
-	var after_pickups := get_tree().get_nodes_in_group("pickup").size()
-	var dest_ok := broke and _broken_emitted and (after_pickups > before_pickups)
-	print("[DESTRUCTIBLE_TEST] broke=%s signal=%s pickups=%d->%d PASS=%s" % [broke, _broken_emitted, before_pickups, after_pickups, dest_ok])
+	var pickups_now := get_tree().get_nodes_in_group("pickup")
+	var after_pickups := pickups_now.size()
+	var mask_ok := false
+	var auto_collected := false
+	var gem_freed := false
+	if after_pickups > before_pickups:
+		var gem := pickups_now[after_pickups - 1] as Area3D
+		mask_ok = gem != null and (gem.collision_mask & 2) != 0 and (pads2[0].collision_mask & 2) != 0
+		if mask_ok:
+			var flag := [false]
+			gem.collected.connect(func(_b, _k, _a): flag[0] = true)
+			var eater := CharacterBody3D.new()
+			eater.collision_layer = 2
+			var ecs := CollisionShape3D.new()
+			var ecap := CapsuleShape3D.new(); ecap.radius = 0.4; ecap.height = 1.6
+			ecs.shape = ecap; ecs.position.y = 0.8
+			eater.add_child(ecs)
+			add_child(eater)
+			eater.global_position = gem.global_position - Vector3(0, 0.5, 0)
+			for _i in range(4):
+				await get_tree().physics_frame
+			auto_collected = flag[0]
+			gem_freed = not is_instance_valid(gem)
+			eater.queue_free()
+	var dest_ok := broke and _broken_emitted and (after_pickups > before_pickups) and mask_ok and auto_collected and gem_freed
+	print("[DESTRUCTIBLE_TEST] broke=%s signal=%s pickups=%d->%d mask_ok=%s auto_collect=%s freed=%s PASS=%s" % [broke, _broken_emitted, before_pickups, after_pickups, mask_ok, auto_collected, gem_freed, dest_ok])
 	ok = ok and dest_ok
 
 	# 3) 验证弹跳风柱起飞

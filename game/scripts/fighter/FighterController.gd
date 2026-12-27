@@ -1689,14 +1689,20 @@ func collect_pickup(kind: String, amount: float) -> void:
 			hp = minf(max_hp, hp + amount)
 			hp_changed.emit(hp, max_hp)
 			state_badge_changed.emit("生命 +%d" % int(amount), Color(0.28, 0.96, 0.56))
+			if is_instance_valid(arena_ref) and arena_ref.has_method("spawn_status_text"):
+				arena_ref.spawn_status_text(global_position, "+%d 生命!" % int(amount), Color(0.28, 0.96, 0.56))
 		"ult":
 			ult = minf(max_ult, ult + amount)
 			ult_changed.emit(ult, max_ult)
 			state_badge_changed.emit("能量 +%d%%" % int(amount), Color(1.0, 0.84, 0.28))
+			if is_instance_valid(arena_ref) and arena_ref.has_method("spawn_status_text"):
+				arena_ref.spawn_status_text(global_position, "+%d%% 能量!" % int(amount), Color(1.0, 0.84, 0.28))
 		_:
 			mp = minf(max_mp, mp + amount)
 			mp_changed.emit(mp, max_mp)
 			state_badge_changed.emit("法力 +%d" % int(amount), Color(0.28, 0.82, 1.0))
+			if is_instance_valid(arena_ref) and arena_ref.has_method("spawn_status_text"):
+				arena_ref.spawn_status_text(global_position, "+%d 法力!" % int(amount), Color(0.28, 0.82, 1.0))
 
 func show_combat_status(message: String, tint: Color) -> void:
 	if status_popup_cooldown > 0.0 or not is_instance_valid(arena_ref) or not arena_ref.has_method("spawn_status_text"):

@@ -108,7 +108,7 @@ class UpdraftPad extends Area3D:
 		add_to_group("updraft_pad")
 		monitoring = true
 		monitorable = true
-		collision_mask = 1
+		collision_mask = 3
 
 		var cs := CollisionShape3D.new()
 		var cyl := CylinderShape3D.new()
@@ -203,6 +203,12 @@ class UpdraftPad extends Area3D:
 			if float(_cooldowns[k]) <= 0.0:
 				_cooldowns.erase(k)
 
+	func _physics_process(_delta: float) -> void:
+		if is_queued_for_deletion():
+			return
+		for body in get_overlapping_bodies():
+			try_launch(body)
+
 	func _on_body_entered(body: Node3D) -> void:
 		try_launch(body)
 
@@ -250,6 +256,9 @@ class EnergyPickup extends Area3D:
 		if root and root.get_parent() and "_domain_blend" in root.get_parent():
 			_arena = root.get_parent()
 		add_to_group("pickup")
+		monitoring = true
+		monitorable = true
+		collision_mask = 3
 		var col := Color(0.28, 0.90, 1.0)
 		match kind:
 			"hp":
@@ -319,6 +328,13 @@ class EnergyPickup extends Area3D:
 	func _update_shaft() -> void:
 		_shaft.albedo_color.a = (0.18 + 0.045 * sin(_age * 6.4)) * _dim_factor
 		_shaft.emission_energy_multiplier = 0.8 * _dim_factor
+
+	func _physics_process(_delta: float) -> void:
+		if is_queued_for_deletion():
+			return
+		for body in get_overlapping_bodies():
+			if try_collect(body):
+				return
 
 	func _on_body_entered(body: Node3D) -> void:
 		try_collect(body)
