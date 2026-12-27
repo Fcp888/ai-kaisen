@@ -42,6 +42,7 @@ var blade_trail_mats: Array[StandardMaterial3D] = []  # 新月刃渐变拖尾片
 static var _whale_scene: PackedScene = null
 static var _fengjin_scene: PackedScene = null
 static var _star_scene: PackedScene = null
+static var _last_clash_popup_ms: int = -10000
 
 static func preload_props() -> void:
 	if _whale_scene == null and ResourceLoader.exists("res://assets/props/giant_whale.glb"):
@@ -646,6 +647,15 @@ func _resolve_clashes() -> void:
 			arena_ref.spawn_fx_burst(contact, second.lightened(0.25), 6, 0.24, 0.16)
 		if is_instance_valid(AudioManager):
 			AudioManager.play_projectile_clash()
+		var now_ms := Time.get_ticks_msec()
+		if now_ms - _last_clash_popup_ms >= 360 and is_instance_valid(arena_ref) and arena_ref.has_method("spawn_status_text"):
+			_last_clash_popup_ms = now_ms
+			if _heavy_bolt or other._heavy_bolt:
+				arena_ref.spawn_status_text(contact, "破弹!", Color("#FFD466"))
+				if AudioManager.camera_shake_enabled and arena_ref.get("shake_amount") != null:
+					arena_ref.shake_amount = maxf(float(arena_ref.shake_amount), 0.14)
+			else:
+				arena_ref.spawn_status_text(contact, "弹道对拼!", Color("#9AEBFF"))
 		if not other._heavy_bolt:
 			other.queue_free()
 		if not _heavy_bolt:

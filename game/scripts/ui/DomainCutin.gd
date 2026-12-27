@@ -83,7 +83,6 @@ func _ready() -> void:
 	add_child(_player)
 
 	_skip_label = Label.new()
-	_skip_label.text = "按任意键 / 点击跳过动画"
 	_skip_label.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
 	_skip_label.offset_left = -260
 	_skip_label.offset_right = -24
@@ -228,6 +227,14 @@ func _ready() -> void:
 	if vp != null and not vp.size_changed.is_connected(_on_viewport_size_changed):
 		vp.size_changed.connect(_on_viewport_size_changed)
 	call_deferred("_layout_banner")
+
+func _exit_tree() -> void:
+	if _banner_tween != null and _banner_tween.is_valid():
+		_banner_tween.kill()
+	_banner_tween = null
+	var vp := get_viewport()
+	if vp != null and vp.size_changed.is_connected(_on_viewport_size_changed):
+		vp.size_changed.disconnect(_on_viewport_size_changed)
 
 # ====================== 全面屏布局 / SafeArea ======================
 
@@ -429,6 +436,7 @@ func try_play(char_id: String) -> bool:
 	_layout_banner()
 	_backdrop.visible = true
 	_player.visible = true
+	_skip_label.text = "轻触屏幕跳过动画" if GameState.is_touch_controls_active() else "按任意键 / 点击跳过动画"
 	_skip_label.visible = true
 	_player.stream = stream
 	_active = true
@@ -582,6 +590,9 @@ func _input(event: InputEvent) -> void:
 		stop_cutin()
 		get_viewport().set_input_as_handled()
 	elif event is InputEventMouseButton and event.pressed:
+		stop_cutin()
+		get_viewport().set_input_as_handled()
+	elif event is InputEventScreenTouch and event.pressed:
 		stop_cutin()
 		get_viewport().set_input_as_handled()
 

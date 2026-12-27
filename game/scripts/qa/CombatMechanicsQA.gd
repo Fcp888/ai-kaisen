@@ -55,9 +55,10 @@ func _run() -> void:
 		await _training()
 		_dummy_modes(arena.p2_ai)
 		_clash("orb", "orb", true, true)
-		_clash("giant_whale", "orb", false, true)
+		_heavy_clash_feedback()
 		_clash("giant_whale", "giant_whale", false, false)
 		_clash("orb", "orb", false, false, true)
+	_cutin_touch_and_teardown()
 	arena.queue_free()
 	await get_tree().process_frame
 	AudioManager.stop_all_audio()
@@ -164,6 +165,42 @@ func _dummy_modes(ai: FighterAI) -> void:
 	_check(Vector2(dummy.velocity.x, dummy.velocity.z).length() > 0.0, "sparring movement")
 	ai.reset_timers()
 	_check(not ai._round_running and ai.scan_timer == 0.0, "reset AI timers")
+
+func _cutin_touch_and_teardown() -> void:
+	var dc := DomainCutin.new()
+	add_child(dc)
+	dc.visible = true
+	dc._active = true
+	dc._active_char = "whale"
+	dc._elapsed = 0.25
+	var touch := InputEventScreenTouch.new()
+	touch.pressed = true
+	dc._input(touch)
+	var skipped := not dc.is_playing_cutin() and not dc.visible and dc._active_char.is_empty()
+	dc._play_banner_cutin("whale")
+	var tween := dc._banner_tween
+	var started := tween != null and tween.is_running()
+	remove_child(dc)
+	_check(skipped and started and not tween.is_running() and dc._banner_tween == null
+		and not get_viewport().size_changed.is_connected(dc._on_viewport_size_changed),
+		"touch skips cutin and tree exit releases banner tween and resize listener")
+	tween = null
+	dc.free()
+
+func _heavy_clash_feedback() -> void:
+	var previous_popup := Projectile._last_clash_popup_ms
+	var previous_shake := arena.shake_amount
+	var shake_enabled := AudioManager.camera_shake_enabled
+	Projectile._last_clash_popup_ms = -10000
+	AudioManager.camera_shake_enabled = true
+	arena.shake_amount = 0.0
+	var start_ms := Time.get_ticks_msec()
+	_clash("giant_whale", "orb", false, true)
+	_check(Projectile._last_clash_popup_ms >= start_ms and arena.shake_amount >= 0.14,
+		"heavy clash records popup time and shakes camera")
+	Projectile._last_clash_popup_ms = previous_popup
+	arena.shake_amount = previous_shake
+	AudioManager.camera_shake_enabled = shake_enabled
 
 func _bolt(kind: String, fighter: FighterController) -> Projectile:
 	var bolt := Projectile.new()
