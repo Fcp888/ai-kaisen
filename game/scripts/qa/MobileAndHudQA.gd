@@ -1,5 +1,5 @@
 extends Node
-## v0.11.2 手机端多指触控、SafeArea、设置持久化与斜切三层延迟残影血条无头回归测试
+## v0.11.3–v0.11.5 手机端多指触控、透明度/浮动摇杆、去 PC 键帽、邀请口令、晶柱微血条与结算评级勋章回归测试
 
 var checks: int = 0
 var failures: int = 0
@@ -21,6 +21,8 @@ func _run() -> void:
 
 	# 1. GameState 触控模式枚举与信号
 	var orig_mode: int = int(GameState.touch_control_mode)
+	var orig_opacity: int = int(GameState.touch_opacity_level)
+	var orig_floating: bool = bool(GameState.touch_floating_stick)
 	var mode_events: Array = []
 	var cb := func(active: bool): mode_events.append(active)
 	if GameState.has_signal("touch_mode_changed"):
@@ -101,8 +103,79 @@ func _run() -> void:
 
 	mtc.reset_touches()
 	_expect(mtc.get_stick_vector() == Vector2.ZERO, "MobileTouchControls.reset_touches 清空全部活跃手指并归零摇杆")
+
+	# 3.1 触控透明度 3 档与浮动摇杆落盘/归零/回位（v0.11.3）
+	var expected_alphas: Array[float] = [1.0, 0.8, 0.58]
+	var expected_labels: Array[String] = ["透明 100%", "透明 80%", "透明 58%"]
+	var opacity_sync_ok := true
+	for lv in range(3):
+		GameState.set_touch_prefs(lv, false)
+		opacity_sync_ok = opacity_sync_ok and int(GameState.touch_opacity_level) == lv and is_equal_approx(mtc.modulate.a, expected_alphas[lv]) and is_equal_approx(mtc.modulate.a, float(GameState.get_touch_opacity_alpha())) and GameState.get_touch_opacity_label() == expected_labels[lv]
+	_expect(opacity_sync_ok, "触控透明度 3 档（100%/80%/58%）同步 MobileTouchControls.modulate.a 与档位标签")
+
+	GameState.set_touch_prefs(2, true)
+	await get_tree().process_frame
+	var mw: float = mtc.size.x
+	var mh: float = mtc.size.y
+	var land_local := Vector2(mw * 0.30, mh * 0.66)
+	var home_center: Vector2 = mtc.get_stick_center()
+	var canvas_xf: Transform2D = mtc.get_global_transform_with_canvas()
+	var f_land := InputEventScreenTouch.new()
+	f_land.index = 7
+	f_land.pressed = true
+	f_land.position = canvas_xf * land_local
+	mtc._input(f_land)
+	var active_center: Vector2 = mtc._get_active_stick_center()
+	_expect(is_equal_approx(mtc.modulate.a, 0.58) and bool(GameState.touch_floating_stick) and bool(mtc._floating_stick_enabled) and mtc._stick_finger == 7 and active_center.distance_to(land_local) < 0.5 and active_center.distance_to(home_center) > MobileTouchControls.STICK_HIT_RADIUS, "set_touch_prefs(2, true) 同步 alpha=0.58，浮动摇杆在左下半屏非固定区任意点落盘")
+
+	var drag_local := land_local + Vector2(56.0, -20.0)
+	var f_drag := InputEventScreenDrag.new()
+	f_drag.index = 7
+	f_drag.position = canvas_xf * drag_local
+	f_drag.relative = Vector2(56.0, -20.0)
+	mtc._input(f_drag)
+	var drag_vec: Vector2 = mtc.get_stick_vector()
+	var drag_ok: bool = drag_vec.length() > 0.5 and drag_vec.x > 0.4
+	var f_up := InputEventScreenTouch.new()
+	f_up.index = 7
+	f_up.pressed = false
+	f_up.position = canvas_xf * drag_local
+	mtc._input(f_up)
+	var zero_up: bool = mtc.get_stick_vector() == Vector2.ZERO and mtc._stick_finger == -1 and moves.size() > 0 and moves[moves.size() - 1] == Vector2.ZERO
+	for _i in range(30):
+		mtc._process(0.05)
+	var returned_home: bool = mtc._get_active_stick_center().distance_to(mtc.get_stick_center()) < 0.05
+	GameState.set_touch_prefs(orig_opacity, orig_floating)
+	var prefs_restored: bool = int(GameState.touch_opacity_level) == orig_opacity and bool(GameState.touch_floating_stick) == orig_floating and bool(mtc._floating_stick_enabled) == orig_floating and is_equal_approx(mtc.modulate.a, float(GameState.get_touch_opacity_alpha()))
+	_expect(drag_ok and zero_up and returned_home and prefs_restored, "浮动摇杆拖动输出有效方向、抬手立即归零并回位固定底盘，测后偏好复位")
 	mtc.queue_free()
 	await get_tree().process_frame
+
+	# 3.5 局域网邀请口令解析（v0.11.4）
+	var default_port: int = int(NetworkManager.DEFAULT_PORT)
+	var p_bare: Dictionary = NetworkManager.parse_invite_endpoint("  192.168.1.25  ")
+	var p_port: Dictionary = NetworkManager.parse_invite_endpoint("192.168.1.25:28080")
+	var p_fullwidth_port: Dictionary = NetworkManager.parse_invite_endpoint("房主地址 192.168.1.25：28081 请直连")
+	var direct_parse_ok: bool = bool(p_bare.get("ok", false)) and str(p_bare.get("ip", "")) == "192.168.1.25" and int(p_bare.get("port", -1)) == default_port and bool(p_port.get("ok", false)) and str(p_port.get("ip", "")) == "192.168.1.25" and int(p_port.get("port", -1)) == 28080 and bool(p_fullwidth_port.get("ok", false)) and str(p_fullwidth_port.get("ip", "")) == "192.168.1.25" and int(p_fullwidth_port.get("port", -1)) == 28081
+	_expect(direct_parse_ok, "邀请口令解析：裸 IP 默认端口、半角/全角冒号带端口 IP 均正确识别")
+
+	var invite_text := "AI拟人乱斗 v0.11.5 · 房间 星海神殿 · 1v1 单挑 · 封闭结界 · 标准 1× · IP: 10.20.30.40:28090（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）"
+	var p_invite: Dictionary = NetworkManager.parse_invite_endpoint(invite_text)
+	var p_invite_default: Dictionary = NetworkManager.parse_invite_endpoint("【AI拟人乱斗】房主：阿鹏｜IP：172.16.8.9（未写端口走默认端口）")
+	_expect(bool(p_invite.get("ok", false)) and str(p_invite.get("ip", "")) == "10.20.30.40" and int(p_invite.get("port", -1)) == 28090 and bool(p_invite_default.get("ok", false)) and str(p_invite_default.get("ip", "")) == "172.16.8.9" and int(p_invite_default.get("port", -1)) == default_port, "邀请口令解析：整段中文房间说明自动提取 IP 与显式/默认端口")
+
+	var invalid_inputs: Array[String] = [
+		"", "   ", "请把房间口令粘贴到这里", "房主版本 v0.11.5，端口 27890",
+		"999.999.999.999:27890", "192.168.1.25:0", "192.168.1.25:65536",
+		"192.168.1.25:12345678901234567890", "1.2.3.4.5", "IP: abc.def.ghi.jkl:27890",
+	]
+	var invalid_reject_ok := true
+	for bad_text in invalid_inputs:
+		var parsed: Dictionary = NetworkManager.parse_invite_endpoint(bad_text)
+		if bool(parsed.get("ok", true)) or str(parsed.get("ip", "")) != "":
+			invalid_reject_ok = false
+			break
+	_expect(invalid_reject_ok, "邀请口令解析：空串、纯文本、版本号、非法 IP、越界/溢出端口与粘连数字全部拒绝")
 
 	# 4. 真实 Arena 场景联调：血条斜切残影 + 触控模式 HUD 自适应 + 虚拟摇杆真实驱人移动与出招
 	GameState.mode = GameState.GameMode.TRAINING
@@ -128,6 +201,50 @@ func _run() -> void:
 	_expect(arena.hud.get("touch_controls") != null and arena.hud.touch_controls.visible, "ALWAYS_ON 下 HUD 自动显示 MobileTouchControls")
 	if arena.hud.get("_hint_bg") != null:
 		_expect(not arena.hud._hint_bg.visible, "触控模式激活时自动隐藏 PC 底部键盘提示条")
+
+	# 4.1 真手游去 PC 键帽穿帮与退出还原（v0.11.5）
+	GameState.set_touch_control_mode(GameState.TouchControlMode.ALWAYS_OFF)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var hud_ref = arena.hud
+	var pc_settings_text: String = str(hud_ref.settings_btn.text) if hud_ref.settings_btn != null else ""
+	var disc_list: Array = []
+	if hud_ref.melee_disc != null:
+		disc_list.append(hud_ref.melee_disc)
+	for slot in ["Q", "E", "R", "F"]:
+		if hud_ref.skill_cards.has(slot) and hud_ref.skill_cards[slot].get("disc") != null:
+			disc_list.append(hud_ref.skill_cards[slot]["disc"])
+	var pc_disc_texts: Array[String] = []
+	for d in disc_list:
+		pc_disc_texts.append(str(d.key_text))
+
+	GameState.set_touch_control_mode(GameState.TouchControlMode.ALWAYS_ON)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var mobile_disc_ok: bool = disc_list.size() == 5
+	if mobile_disc_ok:
+		for idx in range(disc_list.size()):
+			var d = disc_list[idx]
+			var kt: String = str(d.key_text)
+			var lt: String = str(d.key_label.text) if d.key_label != null else ""
+			if kt.is_empty() or kt == pc_disc_texts[idx] or lt == pc_disc_texts[idx] or kt.contains("[") or kt.contains("]") or lt.contains("[") or lt.contains("]"):
+				mobile_disc_ok = false
+				break
+	_expect(hud_ref.settings_btn != null and not str(hud_ref.settings_btn.text).contains("[Esc]") and mobile_disc_ok, "真手游去 PC 键帽：触控开启后 settings_btn 无 [Esc]，右下 5 枚 SkillDisc 切为手游微标")
+
+	GameState.set_touch_control_mode(GameState.TouchControlMode.ALWAYS_OFF)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var restore_pc_ok: bool = hud_ref.settings_btn != null and str(hud_ref.settings_btn.text) == pc_settings_text and pc_settings_text.contains("[Esc]") and disc_list.size() == 5
+	if restore_pc_ok:
+		for idx in range(disc_list.size()):
+			var d = disc_list[idx]
+			if str(d.key_text) != pc_disc_texts[idx] or d.key_label == null or str(d.key_label.text) != pc_disc_texts[idx]:
+				restore_pc_ok = false
+				break
+	_expect(restore_pc_ok, "真手游去 PC 键帽：关闭触控后 settings_btn [Esc] 与全部 PC 键帽完整还原")
+	GameState.set_touch_control_mode(GameState.TouchControlMode.ALWAYS_ON)
+	await get_tree().process_frame
 
 	# 验证掉血触发延迟残影
 	var hp_before := arena.p2.hp
@@ -157,10 +274,97 @@ func _run() -> void:
 		await get_tree().physics_frame
 	_expect(arena.p1.state_name == "attack" or arena.p1.attack_step >= 1, "触控普攻脉冲真实触发角色普攻状态")
 
-	# 恢复原始模式
+	# 4.2 可破坏晶柱 3D 受击微血条与掉落晶石（v0.11.3，使用真实 Arena 晶柱）
+	var dests: Array = []
+	if arena.arena_builder != null:
+		dests = arena.arena_builder.get_destructibles()
+	var prop = null
+	var best_clearance: float = -1.0
+	for candidate in dests:
+		if candidate == null or not is_instance_valid(candidate) or candidate.is_broken:
+			continue
+		var clearance: float = minf(candidate.global_position.distance_to(arena.p1.global_position), candidate.global_position.distance_to(arena.p2.global_position))
+		if clearance > best_clearance:
+			best_clearance = clearance
+			prop = candidate
+
+	var bar_initially_hidden: bool = false
+	var hp_prop_before: float = 0.0
+	var hit_damage: float = 10.0
+	if prop != null and is_instance_valid(prop):
+		var initial_bar: Node3D = prop.get_node_or_null("PropHealthBar") as Node3D
+		bar_initially_hidden = initial_bar == null or not initial_bar.visible
+		hp_prop_before = float(prop.hp)
+		hit_damage = maxf(1.0, float(prop.max_hp) * 0.35)
+	var nonlethal_ret: bool = false
+	if prop != null and is_instance_valid(prop):
+		nonlethal_ret = bool(prop.take_prop_damage(hit_damage, prop.global_position + Vector3.UP))
+	await get_tree().physics_frame
+	await get_tree().process_frame
+	var bar_after_hit: Node3D = null
+	if prop != null and is_instance_valid(prop):
+		bar_after_hit = prop.get_node_or_null("PropHealthBar") as Node3D
+	var bar_ratio_ok: bool = false
+	if prop != null and is_instance_valid(prop) and is_instance_valid(bar_after_hit) and is_instance_valid(prop._bar_fill):
+		var expected_ratio: float = clampf(float(prop.hp) / maxf(float(prop.max_hp), 0.001), 0.0, 1.0)
+		bar_ratio_ok = absf(prop._bar_fill.scale.x - expected_ratio) < 0.03 and expected_ratio < 0.99
+	var hit_bar_ok: bool = prop != null and is_instance_valid(prop) and bar_initially_hidden and not nonlethal_ret and not prop.is_broken and float(prop.hp) < hp_prop_before and float(prop.hp) > 0.0 and is_instance_valid(bar_after_hit) and bar_after_hit.visible and bar_ratio_ok
+	_expect(hit_bar_ok, "真实 Arena 晶柱满血隐藏微血条，未击碎受击后扣血并激活 3D 微血条与血量映射")
+
+	var broke_ret: bool = false
+	var drop_pickup = null
+	if prop != null and is_instance_valid(prop):
+		broke_ret = bool(prop.take_prop_damage(float(prop.max_hp) * 2.0 + 10.0, prop.global_position + Vector3.UP))
+		drop_pickup = prop._drop
+	await get_tree().physics_frame
+	await get_tree().process_frame
+	var bar_gone_after_break: bool = false
+	if prop != null and is_instance_valid(prop):
+		bar_gone_after_break = not is_instance_valid(prop._bar_root) and prop.get_node_or_null("PropHealthBar") == null
+	var drop_ok: bool = drop_pickup != null and is_instance_valid(drop_pickup) and drop_pickup is StageProps.EnergyPickup and not drop_pickup.is_queued_for_deletion() and drop_pickup.is_inside_tree() and int(drop_pickup.collision_mask) == 3 and bool(drop_pickup.monitoring) and drop_pickup.is_in_group("pickup") and arena.is_ancestor_of(drop_pickup)
+	_expect(prop != null and is_instance_valid(prop) and broke_ret and prop.is_broken and bar_gone_after_break and drop_ok, "击碎晶柱后 3D 微血条销毁消失，并在 Arena 内掉落 collision_mask=3 的可拾取晶石")
+
+	# 4.3 结算评级勋章（v0.11.5）：高战绩胜利 S+ 与低战绩败北 B 落章，结算卡与触控抑制联动
+	arena.p1.hp = arena.p1.max_hp
+	arena.hud.show_result("VICTORY!", "小鲸鲸 · DeepSeek 获胜！", {
+		"winner_char_id": "whale",
+		"match_time": 68.4,
+		"max_combo": 12,
+		"damage_dealt": 1280,
+		"domain_count": 2,
+	})
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var stamp_high = arena.hud._result_rank_stamp
+	var rank_high_ok: bool = stamp_high != null and is_instance_valid(stamp_high) and stamp_high.visible and stamp_high.is_visible_in_tree() and str(stamp_high.rank_key) == "S+"
+	var result_card_ok: bool = arena.hud.result_panel != null and arena.hud.result_panel.visible and arena.hud.result_panel.is_visible_in_tree() and str(arena.hud.result_title.text) == "VICTORY!" and arena.hud._result_stats.visible and arena.hud._stat_values.size() == 4 and str(arena.hud._stat_values[0].text) == "01:08" and str(arena.hud._stat_values[1].text) == "12" and str(arena.hud._stat_values[2].text) == "1280" and str(arena.hud._stat_values[3].text) == "2" and not arena.hud.touch_controls.controls_active and arena.hud.touch_controls.get_stick_vector() == Vector2.ZERO
+	_expect(result_card_ok, "show_result 后结算卡可见、四项统计正确、触控层抑制归零且无脚本报错")
+
+	arena.hud.show_result("K.O. — 败北", "对手获胜，下次再战", {
+		"winner_char_id": "chatgpt",
+		"match_time": 95.0,
+		"max_combo": 1,
+		"damage_dealt": 120,
+		"domain_count": 0,
+	})
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var stamp_low = arena.hud._result_rank_stamp
+	var rank_low_ok: bool = stamp_low != null and is_instance_valid(stamp_low) and stamp_low.is_visible_in_tree() and str(stamp_low.rank_key) == "B" and str(stamp_low.epithet) != ""
+	_expect(rank_high_ok and rank_low_ok and arena.hud.result_panel.visible and str(arena.hud.result_title.text) == "K.O. — 败北", "结算评级勋章按战绩切换：高战绩胜利为 S+，低战绩败北压级为 B 且勋章持续可见")
+
+	# 恢复原始模式与触控偏好，并二次兜底还原 user://settings.cfg
 	arena.queue_free()
 	await get_tree().process_frame
+	GameState.set_touch_prefs(orig_opacity, orig_floating)
 	GameState.set_touch_control_mode(orig_mode)
+	if had_cfg:
+		var wf_final := FileAccess.open(SettingsPanel.SAVE_PATH, FileAccess.WRITE)
+		if wf_final != null:
+			wf_final.store_buffer(cfg_backup)
+			wf_final.close()
+	elif FileAccess.file_exists(SettingsPanel.SAVE_PATH):
+		DirAccess.remove_absolute(cfg_abs)
 
 	print("MOBILE_HUD_QA=%s (checks=%d failures=%d)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
 	get_tree().quit(0 if failures == 0 else 1)

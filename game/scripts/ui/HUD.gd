@@ -36,6 +36,9 @@ var _spot_button: Button
 var _spot_index := 0
 var _meter: TrainingMeter
 var _lab: PanelContainer
+var _lab_body: VBoxContainer = null
+var _lab_toggle_btn: Button = null
+var _lab_collapsed: bool = false
 var _lab_values: Array[Label] = []
 var _training_peak_dps: float = 0.0
 var _dps_heading: Label
@@ -48,8 +51,19 @@ const VICTORY_QUOTES := {
 	"gemini": ["听见脚步，我就知道你要跳。", "画面没看清，声音够了。", "换个角度，破绽就明显了。"],
 }
 const PING_COLOR := Color(0.65, 0.92, 1.0)
+const SETTINGS_TEXT_PC := "⚙ 设置 [Esc]"
+const SETTINGS_TEXT_TOUCH := "⚙ 设置"
+const HELP_TEXT_PC := "? [F1]"
+const HELP_TEXT_TOUCH := "? 技能"
+const RESULT_RANK_STYLES := {
+	"S+": {"color": Color("#FFD15C"), "epithet": "绝世压制"},
+	"S": {"color": Color("#F2A93B"), "epithet": "酣畅制胜"},
+	"A": {"color": Color("#4FE6F2"), "epithet": "稳健交锋"},
+	"B": {"color": Color("#A7C4E4"), "epithet": "再接再厉"},
+}
 
 var settings_btn: Button
+var _help_btn: Button = null
 var _help_card: PanelContainer
 var _tip_card: PanelContainer
 var _tip_title: Label
@@ -1027,6 +1041,119 @@ class SkillDisc:
 			chosen_pill = pill_gold_style
 		draw_style_box(chosen_pill, pr)
 
+## 战后评级大印章（S+ / S / A / B）：锐利切角暗金边框勋章 + 评级色大字 + 评语，
+## 随结算卡弹出执行 1.55× → 1.0× 落章弹入动效（纯色硬边，无外发光）。
+class RankStamp:
+	extends Control
+
+	var rank_key: String = "A"
+	var epithet: String = ""
+	var accent: Color = Color(0.31, 0.90, 0.95)
+	var _row: HBoxContainer = null
+	var _pre: Label = null
+	var _rank: Label = null
+	var _epithet: Label = null
+
+	func _init() -> void:
+		name = "ResultRankStamp"
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		custom_minimum_size = Vector2(372, 46)
+		size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+		_row = HBoxContainer.new()
+		_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_row.alignment = BoxContainer.ALIGNMENT_CENTER
+		_row.add_theme_constant_override("separation", 8)
+		add_child(_row)
+		_pre = _make_label("评价", 15, Color(0.88, 0.80, 0.62), 3)
+		_row.add_child(_pre)
+		_rank = _make_label("A", 31, accent, 5)
+		_row.add_child(_rank)
+		_epithet = _make_label("· 稳健交锋", 16, Color(0.95, 0.92, 0.84), 3)
+		_row.add_child(_epithet)
+		resized.connect(_layout_row)
+		_layout_row()
+
+	## 手动将文字行按真实最小高度居中到勋章几何中心（避免大行高字体把评级字顶出勋章外框）
+	func _layout_row() -> void:
+		if _row == null:
+			return
+		var row_w := maxf(size.x - 68.0, 0.0)
+		var row_h := _row.get_combined_minimum_size().y
+		_row.size = Vector2(row_w, row_h)
+		_row.position = Vector2(34.0, (size.y - row_h) * 0.5)
+
+	func _make_label(txt: String, fs: int, col: Color, outline: int) -> Label:
+		var lb := Label.new()
+		lb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		lb.text = txt
+		lb.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		lb.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		# 本作默认中文字体行高约为字号 3 倍：纵向改为按最小高度收缩居中，避免大号评级字被行高顶出勋章
+		lb.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		lb.add_theme_font_size_override("font_size", fs)
+		lb.add_theme_color_override("font_color", col)
+		lb.add_theme_color_override("font_outline_color", Color(0.02, 0.015, 0.01, 0.92))
+		lb.add_theme_constant_override("outline_size", outline)
+		return lb
+
+	func set_rank(key: String, ep: String, col: Color) -> void:
+		rank_key = key
+		epithet = ep
+		accent = col
+		if _rank != null:
+			_rank.text = key
+			_rank.add_theme_color_override("font_color", col)
+		if _epithet != null:
+			_epithet.text = "· %s" % ep
+			_epithet.add_theme_color_override("font_color", col.lerp(Color(1.0, 0.97, 0.90), 0.55))
+		queue_redraw()
+
+	func full_text() -> String:
+		return "评价 %s · %s" % [rank_key, epithet]
+
+	func _chamfer(inset: float, cut: float) -> PackedVector2Array:
+		var x0 := inset
+		var y0 := inset
+		var x1 := maxf(size.x - inset, x0)
+		var y1 := maxf(size.y - inset, y0)
+		var c := minf(cut, minf(x1 - x0, y1 - y0) * 0.5)
+		return PackedVector2Array([
+			Vector2(x0 + c, y0), Vector2(x1 - c, y0), Vector2(x1, y0 + c),
+			Vector2(x1, y1 - c), Vector2(x1 - c, y1), Vector2(x0 + c, y1),
+			Vector2(x0, y1 - c), Vector2(x0, y0 + c),
+		])
+
+	func _closed(pts: PackedVector2Array) -> PackedVector2Array:
+		var out := PackedVector2Array(pts)
+		if pts.size() > 0:
+			out.append(pts[0])
+		return out
+
+	func _draw() -> void:
+		if size.x < 16.0 or size.y < 10.0:
+			return
+		var outer := _chamfer(1.2, 11.0)
+		var inner := _chamfer(4.6, 8.5)
+		# 1) 暗墨底 + 评级色低透明度内衬（纯色硬边，无光晕）
+		draw_colored_polygon(outer, Color(0.050, 0.042, 0.030, 0.96))
+		draw_colored_polygon(inner, Color(accent.r, accent.g, accent.b, 0.11))
+		# 2) 锐利暗金粗边框 + 评级色内发丝线
+		draw_polyline(_closed(outer), Color(0.84, 0.68, 0.34, 0.98), 2.2, true)
+		draw_polyline(_closed(inner), Color(accent.r, accent.g, accent.b, 0.66), 1.0, true)
+		# 3) 左右锐利菱形饰钉 + 内侧暗金分隔短线
+		var cy := size.y * 0.5
+		for sx_v in [15.0, size.x - 15.0]:
+			var sx := float(sx_v)
+			var d := 4.2
+			var diamond := PackedVector2Array([
+				Vector2(sx, cy - d), Vector2(sx + d * 0.72, cy),
+				Vector2(sx, cy + d), Vector2(sx - d * 0.72, cy),
+			])
+			draw_colored_polygon(diamond, accent)
+			draw_polyline(_closed(diamond), Color(0.06, 0.045, 0.02, 0.90), 1.0, true)
+		draw_line(Vector2(27.0, 5.0), Vector2(27.0, size.y - 5.0), Color(0.84, 0.68, 0.34, 0.36), 1.0, true)
+		draw_line(Vector2(size.x - 27.0, 5.0), Vector2(size.x - 27.0, size.y - 5.0), Color(0.84, 0.68, 0.34, 0.36), 1.0, true)
+
 ## 圆形战术雷达小地图：124×124 暗蓝半透明毛玻璃圆盘 + 细金边（MOUSE_FILTER_IGNORE）。
 ## 仅超大场（arena_r > 40m）或 4P / 2v2 多人模式自动显示，提供场地边界、领域占比、晶石与敌我方位的一眼态势。
 class MinimapRadar:
@@ -1227,6 +1354,8 @@ var result_title: Label
 var result_sub: Label
 var _result_quote: Label
 var _result_mvp: Label
+var _result_rank_stamp: RankStamp = null
+var _result_rank_tween: Tween = null
 var _result_stats: HBoxContainer
 var _stat_values: Array[Label] = []
 var _rematch: Button
@@ -1365,11 +1494,36 @@ func _apply_touch_mode(enabled: bool) -> void:
 		keybind_btn.visible = not enabled
 	if lock_badge != null:
 		lock_badge.visible = not enabled
+	_apply_touch_top_buttons(enabled)
 	_layout_minimap_for_mode()
 	_refresh_minimap_visibility()
 	_refresh_touch_active()
 	if enabled and touch_controls != null:
 		call_deferred("_sync_touch_skill_rects")
+	# 右上按钮文案 + 右下技能盘微标在 PC 键名 / 手游微标间即时切换
+	_refresh_keybind_labels()
+
+## 真手游模式零 PC 键帽穿帮：右上角按钮去掉键盘快捷键后缀并略微加宽/加高最小点击区；退出触控立即还原 PC 文案
+func _apply_touch_top_buttons(enabled: bool) -> void:
+	if settings_btn != null:
+		settings_btn.text = SETTINGS_TEXT_TOUCH if enabled else SETTINGS_TEXT_PC
+		settings_btn.custom_minimum_size = Vector2(92, 42) if enabled else Vector2.ZERO
+		settings_btn.add_theme_font_size_override("font_size", 16 if enabled else 14)
+	if _help_btn != null:
+		_help_btn.text = HELP_TEXT_TOUCH if enabled else HELP_TEXT_PC
+		_help_btn.custom_minimum_size = Vector2(78, 42) if enabled else Vector2.ZERO
+		_help_btn.add_theme_font_size_override("font_size", 16 if enabled else 14)
+
+## 触控模式技能盘战斗微标：普攻=连击；Q/E/R=蓝耗（如 16蓝）；F=满能可展开 / 充能中 100能
+func _touch_disc_text(slot: String, cost: float, disc: SkillDisc = null) -> String:
+	if slot == "attack":
+		return "连击"
+	if slot == "F":
+		if disc != null and disc.ult_full and disc.cd_value <= 0.01:
+			return "可展开"
+		return "100能"
+	var c := int(round(cost))
+	return ("%d蓝" % c) if c > 0 else "技能"
 
 ## 触控模式开启时把圆形战术小地图挪到左上血条下方安全区，避开左下虚拟摇杆
 func _layout_minimap_for_mode() -> void:
@@ -1648,8 +1802,28 @@ func _build_training(root: Control) -> void:
 	root.add_child(_lab)
 	var rows := VBoxContainer.new()
 	_lab.add_child(rows)
+	# 顶部小条：训练场标题 + 收起/展开按钮（收起时仅保留此条，方便手机/小屏无遮挡练连招；默认展开）
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 8)
+	rows.add_child(header)
+	var header_title := Label.new()
+	header_title.text = "训练场"
+	header_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	header_title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	header_title.add_theme_font_size_override("font_size", 12)
+	header_title.add_theme_color_override("font_color", Color("#ffe2a3"))
+	header.add_child(header_title)
+	_lab_toggle_btn = _action_button("收起")
+	_lab_toggle_btn.name = "TrainingCollapseButton"
+	_lab_toggle_btn.add_theme_font_size_override("font_size", 12)
+	_lab_toggle_btn.custom_minimum_size = Vector2(88, 26)
+	_lab_toggle_btn.size_flags_horizontal = Control.SIZE_SHRINK_END
+	_lab_toggle_btn.pressed.connect(_toggle_training_panel_collapsed)
+	header.add_child(_lab_toggle_btn)
+	_lab_body = VBoxContainer.new()
+	rows.add_child(_lab_body)
 	var stats := HBoxContainer.new()
-	rows.add_child(stats)
+	_lab_body.add_child(stats)
 	for caption in ["DPS", "当前连伤", "最高连伤"]:
 		var column := VBoxContainer.new()
 		column.custom_minimum_size.x = 62
@@ -1680,7 +1854,7 @@ func _build_training(root: Control) -> void:
 		button.toggled.connect(func(on: bool): training_toggle_changed.emit(key, on))
 		switches.add_child(button)
 	var actions := HBoxContainer.new()
-	rows.add_child(actions)
+	_lab_body.add_child(actions)
 	var dummy := _action_button("木桩: " + DUMMY_NAMES[0])
 	dummy.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	dummy.pressed.connect(func():
@@ -1698,20 +1872,40 @@ func _build_training(root: Control) -> void:
 	actions.add_child(_spot_button)
 	set_training_spot(0)
 	_meter = TrainingMeter.new()
-	rows.add_child(_meter)
+	_lab_body.add_child(_meter)
 	var legend := Label.new()
 	legend.text = "上 P1 / 下 P2    绿=起手  红=判定  蓝=后摇  青=闪避  橙=硬直"
 	legend.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	legend.add_theme_font_size_override("font_size", 12)
 	legend.add_theme_color_override("font_color", Color("#cbd5e1"))
-	rows.add_child(legend)
+	_lab_body.add_child(legend)
 	update_training_stats(0, 0, 0)
 	set_training_visible(false)
 
+## 训练场面板折叠/展开：收起时仅保留顶部小条，展开时恢复完整统计/开关/波形
+func _toggle_training_panel_collapsed() -> void:
+	_set_training_panel_collapsed(not _lab_collapsed)
+
+func _set_training_panel_collapsed(collapsed: bool) -> void:
+	_lab_collapsed = collapsed
+	if _lab_body != null:
+		_lab_body.visible = not collapsed
+	if _lab_toggle_btn != null:
+		_lab_toggle_btn.text = "展开训练面板" if collapsed else "收起"
+	if _lab != null:
+		_lab.reset_size()
+		call_deferred("_fit_lab_size")
+
+func _fit_lab_size() -> void:
+	if _lab != null and is_instance_valid(_lab):
+		_lab.reset_size()
+
 func set_training_visible(active: bool) -> void:
 	_lab.visible = active
-	if active and is_instance_valid(_stage_intro):
-		_stage_intro.hide()
+	if active:
+		_set_training_panel_collapsed(false)
+		if is_instance_valid(_stage_intro):
+			_stage_intro.hide()
 	combo_label.offset_top = -48 if active else -120
 	_layout_combo_dmg_label()
 
@@ -1863,12 +2057,12 @@ func _build_ui() -> void:
 	p2_btn_gap.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	p2_name_row.add_child(p2_btn_gap)
 	# 同一行由容器分配宽度，领域徽章出现时仍保留按钮位置。
-	settings_btn = _action_button("⚙ 设置 [Esc]")
+	settings_btn = _action_button(SETTINGS_TEXT_PC)
 	settings_btn.pressed.connect(_request_settings)
 	p2_name_row.add_child(settings_btn)
-	var help_btn := _action_button("? [F1]")
-	help_btn.pressed.connect(toggle_help_card)
-	p2_name_row.add_child(help_btn)
+	_help_btn = _action_button(HELP_TEXT_PC)
+	_help_btn.pressed.connect(toggle_help_card)
+	p2_name_row.add_child(_help_btn)
 	right_box.add_child(p2_name_row)
 	p2_hp_ghost = _make_ghost_bar(Color(1.0, 0.60, 0.50, 0.85))
 	p2_hp_ghost.visible = false
@@ -2157,6 +2351,9 @@ func _build_ui() -> void:
 	badge.content_margin_right = 16
 	_result_mvp.add_theme_stylebox_override("normal", badge)
 	_result_mvp.hide()
+	_result_rank_stamp = RankStamp.new()
+	_result_rank_stamp.hide()
+	_result_rank_stamp.resized.connect(func(): _result_rank_stamp.pivot_offset = _result_rank_stamp.size * 0.5)
 	var btn_row := HBoxContainer.new()
 	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
 	btn_row.add_theme_constant_override("separation", 20)
@@ -2200,6 +2397,7 @@ func _build_ui() -> void:
 	rv.add_child(result_sub)
 	rv.add_child(_result_quote)
 	rv.add_child(_result_mvp)
+	rv.add_child(_result_rank_stamp)
 	rv.add_child(_result_stats)
 	rv.add_child(btn_row)
 	result_panel.add_child(rv)
@@ -2750,7 +2948,8 @@ func _fit_hint_bg() -> void:
 	_hint_bg.offset_right = 24.0 + w
 
 func _refresh_keybind_labels() -> void:
-	var atk_key_txt := "[%s]" % _format_disc_keys("attack", 2)
+	# 触控模式下技能盘底部胶囊改用手游战斗微标（普攻=连击），退出触控立即还原 KeybindManager 键名
+	var atk_key_txt := "连击" if _touch_mode_enabled else "[%s]" % _format_disc_keys("attack", 2)
 	if melee_title_label:
 		melee_title_label.text = atk_key_txt
 	if melee_disc != null:
@@ -2769,21 +2968,24 @@ func _refresh_keybind_labels() -> void:
 			continue
 		var card: Dictionary = skill_cards[slot]
 		var action: String = str(SLOT_ACTIONS.get(slot, ""))
-		var key_txt := _format_disc_keys(action, 1)
 		var disc: SkillDisc = card.get("disc") as SkillDisc
+
+		var full_name := str(fallback_names.get(slot, slot))
+		var cd_max := 8.0
+		var sd: Dictionary = {}
+		if not char_info.is_empty():
+			var skills: Dictionary = char_info.get("skills", {})
+			sd = skills.get(slot, {})
+			full_name = str(sd.get("name", full_name))
+			cd_max = float(sd.get("cd", 8.0))
+		var key_txt := _format_disc_keys(action, 1)
+		if _touch_mode_enabled:
+			key_txt = _touch_disc_text(slot, float(sd.get("cost", 0.0)), disc)
 		if disc != null:
 			disc.key_text = key_txt
 		var key_lb: Label = card.get("key_label") as Label
 		if key_lb != null:
 			key_lb.text = key_txt
-
-		var full_name := str(fallback_names.get(slot, slot))
-		var cd_max := 8.0
-		if not char_info.is_empty():
-			var skills: Dictionary = char_info.get("skills", {})
-			var sd: Dictionary = skills.get(slot, {})
-			full_name = str(sd.get("name", full_name))
-			cd_max = float(sd.get("cd", 8.0))
 		card["full_name"] = full_name
 		if disc != null:
 			disc.skill_name = "领域" if slot == "F" else _format_skill_name(full_name)
@@ -2949,6 +3151,8 @@ func _process(delta: float) -> void:
 			melee_disc.melee_active = in_atk or me.attack_combo_window > 0.0
 			melee_disc.melee_step = me.attack_step
 			melee_disc.anim_time = ui_time
+			if _touch_mode_enabled and melee_disc.key_text != "连击":
+				melee_disc.key_text = "连击"
 			melee_disc.tick_visuals()
 
 		var silence: bool = me.silence_timer > 0.0
@@ -2974,6 +3178,11 @@ func _process(delta: float) -> void:
 				disc.ult_ratio = clampf(me.ult / maxf(me.max_ult, 1.0), 0.0, 1.0)
 				disc.ult_full = (me.ult >= ult_req)
 				disc.critical_ult = me.hp > 0.0 and me.hp < me.max_hp * 0.28 and me.ult >= 100.0
+			if _touch_mode_enabled:
+				# 触控微标随战况实时刷新：Q/E/R 蓝耗，F 满能「可展开」/ 充能中「100能」
+				var touch_txt := _touch_disc_text(slot, cost, disc)
+				if disc.key_text != touch_txt:
+					disc.key_text = touch_txt
 			disc.anim_time = ui_time
 			disc.tick_visuals()
 	else:
@@ -3184,13 +3393,88 @@ func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	_result_quote.text = "" if quotes.is_empty() else "“%s”" % quotes.pick_random()
 	_result_quote.visible = not quotes.is_empty()
 	_update_result_mvp(stats)
-	var half_height := 178 if _result_mvp.visible else 155
+	# 综合战绩评级：胜负 × 剩余血量 × 最大连击 × 累计伤害 × 领域展开次数
+	var rank_combo := int(stats.get("max_combo", _peak_combo))
+	var rank_damage := _parse_stat_number(_stat_values[2].text)
+	var rank_domains := int(stats.get("domain_count", stats.get("domain_casts", _domain_count)))
+	_apply_result_rank(_compute_result_rank(title, sub, rank_combo, rank_damage, rank_domains))
+	var half_height := 155 + 54
+	if _result_mvp.visible:
+		half_height += 23
 	result_panel.offset_top = -half_height
 	result_panel.offset_bottom = half_height
 	result_panel.visible = true
 	_refresh_minimap_visibility()
 	_refresh_touch_active()
 	_result_tween = _pop_banner(result_title, _result_tween)
+	# 落章弹入：1.55× → 1.0×（等面板完成本帧布局后取到中心轴点再启动）
+	_result_rank_stamp.pivot_offset = _result_rank_stamp.size * 0.5
+	_result_rank_stamp.scale = Vector2.ONE * 1.55
+	_result_rank_stamp.modulate = Color.WHITE
+	call_deferred("_animate_rank_stamp")
+
+func _parse_stat_number(raw: String) -> float:
+	var cleaned := raw.strip_edges().replace("≈", "").replace(",", "").replace("%", "").replace("—", "").replace("-", "")
+	if cleaned.is_empty():
+		return 0.0
+	return maxf(cleaned.to_float(), 0.0)
+
+## 综合战绩评级：胜利基础 46 / 平局 30 / 失败 22；剩余血量最高 24、最大连击最高 15（12 连）、
+## 累计伤害最高 10（800 伤害）、领域展开最高 5（2 次）。S+ ≥ 88，S ≥ 74，A ≥ 58，其余 B；失败/平局最高 A。
+func _compute_result_rank(title: String, sub: String, combo: int, damage: float, domains: int) -> String:
+	var s := sub.strip_edges().to_lower()
+	var t := title.strip_edges().to_lower()
+	var is_draw := s.contains("平") or s.contains("draw") or t.contains("平") or t.contains("draw")
+	var is_loss := (not is_draw) and (
+		s.contains("败") or s.contains("负") or s.contains("输")
+		or s.contains("lose") or s.contains("loss") or s.contains("defeat") or s.contains("fail")
+		or t.contains("败") or t.contains("负") or t.contains("lose") or t.contains("defeat")
+	)
+	var has_hp := false
+	var hp_ratio := 0.0
+	if is_instance_valid(_local_fighter) and _local_fighter.max_hp > 0.0:
+		has_hp = true
+		hp_ratio = clampf(_local_fighter.hp / _local_fighter.max_hp, 0.0, 1.0)
+	var score := 22.0
+	if not is_loss and not is_draw:
+		score = 46.0
+	elif is_draw:
+		score = 30.0
+	score += (hp_ratio * 24.0) if has_hp else 16.0
+	score += clampf(float(maxi(combo, 0)) / 12.0, 0.0, 1.0) * 15.0
+	score += clampf(maxf(damage, 0.0) / 800.0, 0.0, 1.0) * 10.0
+	score += clampf(float(maxi(domains, 0)) / 2.0, 0.0, 1.0) * 5.0
+	var rank := "B"
+	if score >= 88.0:
+		rank = "S+"
+	elif score >= 74.0:
+		rank = "S"
+	elif score >= 58.0:
+		rank = "A"
+	if (is_loss or is_draw) and (rank == "S+" or rank == "S"):
+		rank = "A" if score >= 58.0 else "B"
+	return rank
+
+func _apply_result_rank(rank_key: String) -> void:
+	if _result_rank_stamp == null:
+		return
+	var style: Dictionary = RESULT_RANK_STYLES.get(rank_key, RESULT_RANK_STYLES["B"])
+	var col: Color = style["color"]
+	_result_rank_stamp.set_rank(rank_key, str(style["epithet"]), col)
+	_result_rank_stamp.show()
+
+func _animate_rank_stamp() -> void:
+	if _result_rank_stamp == null or not is_instance_valid(_result_rank_stamp):
+		return
+	if result_panel == null or not result_panel.visible:
+		return
+	if _result_rank_tween != null and _result_rank_tween.is_valid():
+		_result_rank_tween.kill()
+	_result_rank_stamp.pivot_offset = _result_rank_stamp.size * 0.5
+	_result_rank_stamp.scale = Vector2.ONE * 1.55
+	_result_rank_stamp.modulate = Color.WHITE
+	_result_rank_tween = create_tween().set_ignore_time_scale(true)
+	_result_rank_tween.tween_property(_result_rank_stamp, "scale", Vector2.ONE, 0.26).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 
 func set_lock_mode(is_locked: bool) -> void:
 	_is_locked_ui = is_locked

@@ -49,6 +49,8 @@ const SHOWCASE_COLORS := {
 }
 var rim: DirectionalLight3D
 var ring_mat: StandardMaterial3D
+var _gold_ring_mesh: MeshInstance3D
+var _rune_ring_mesh: MeshInstance3D
 var accent_tween: Tween
 var camera: Camera3D = null
 var turntable: Node3D = null
@@ -343,6 +345,7 @@ void sky() {
 	ring_mat.albedo_color = Color(0.95, 0.78, 0.34); ring_mat.metallic = 0.92; ring_mat.roughness = 0.25
 	ring_mat.emission_enabled = true; ring_mat.emission_energy_multiplier = 0.52
 	gold_ring.mesh = gtm; gold_ring.position.y = -0.01; gold_ring.material_override = ring_mat
+	_gold_ring_mesh = gold_ring
 	turntable.add_child(gold_ring)
 
 	var rune_ring := MeshInstance3D.new()
@@ -352,6 +355,7 @@ void sky() {
 	rune_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	rune_mat.albedo_color = Color(0.42, 0.84, 1.0)
 	rune_ring.mesh = rtm; rune_ring.position.y = -0.06; rune_ring.material_override = rune_mat
+	_rune_ring_mesh = rune_ring
 	turntable.add_child(rune_ring)
 
 	var dust := GPUParticles3D.new()
@@ -382,6 +386,14 @@ func _tint_showcase(tint: Color) -> void:
 	accent_tween.tween_property(ring_mat, "emission", tint, 0.36)
 	accent_tween.tween_property(rune_mat, "albedo_color", tint.darkened(0.18), 0.36)
 	accent_tween.tween_property(ped_mat, "emission", tint, 0.36)
+	ring_mat.emission_energy_multiplier = 1.25
+	accent_tween.tween_property(ring_mat, "emission_energy_multiplier", 0.52, 0.36)
+	if is_instance_valid(_rune_ring_mesh):
+		_rune_ring_mesh.scale = Vector3(1.09, 1.0, 1.09)
+		accent_tween.tween_property(_rune_ring_mesh, "scale", Vector3.ONE, 0.32).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	if is_instance_valid(_gold_ring_mesh):
+		_gold_ring_mesh.scale = Vector3(1.045, 1.0, 1.045)
+		accent_tween.tween_property(_gold_ring_mesh, "scale", Vector3.ONE, 0.28).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 
 func _refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
 	if preview_node != null:
@@ -598,6 +610,11 @@ func _make_input_mode_capsule(node_name: String) -> Button:
 	btn.tooltip_text = "点击打开设置，切换「手机触控按键」"
 	btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	_style_button(btn, Color(0.05, 0.10, 0.18, 0.90), Color(0.10, 0.20, 0.30, 0.96), Color(0.45, 0.80, 0.95, 0.50), Color(0.65, 0.90, 1.0, 0.95), 20)
+	for st_name in ["normal", "hover", "pressed", "focus"]:
+		var sb := btn.get_theme_stylebox(st_name) as StyleBoxFlat
+		if sb != null:
+			sb.content_margin_left = 14
+			sb.content_margin_right = 14
 	btn.pressed.connect(_open_input_mode_settings)
 	input_mode_buttons.append(btn)
 	_refresh_input_mode_capsules()
@@ -1117,7 +1134,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.11.4"
+	sub.text = "AI 咒术回战 · v0.11.5"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -1839,7 +1856,7 @@ func _build_page_lan(root: Control) -> void:
 		var format_btn: Button = lan_fmt_btns[GameState.match_format]
 		var domain_txt := "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
 		var scale_txt := "标准 1×" if _get_arena_scale_mode() == 0 else "超大 4.5×"
-		var invite := "AI拟人乱斗 v0.11.4 · 房间 %s · %s · %s · %s · IP: %s:%d（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0], GameState.DEFAULT_PORT]
+		var invite := "AI拟人乱斗 v0.11.5 · 房间 %s · %s · %s · %s · IP: %s:%d（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0], GameState.DEFAULT_PORT]
 		DisplayServer.clipboard_set(invite)
 		invite_btn.text = "已复制邀请 ✓" if DisplayServer.clipboard_get() == invite else "复制失败"
 		invite_timer.start(1.6)
