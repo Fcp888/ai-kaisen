@@ -622,4 +622,4 @@ func _rpc_pong(ts: int) -> void:
 	peer_pings[sender] = maxi(0, Time.get_ticks_msec() - ts)
 	if sender == remote_peer_id:
 		current_ping_ms = peer_pings[sender]
-		ping_updated.emit(current_ping_ms)
+	ping_updated.emit(current_ping_ms)

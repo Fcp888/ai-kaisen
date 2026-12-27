@@ -172,6 +172,7 @@ func _ready() -> void:
 	AudioManager.play("buff", -2.0)
 
 	NetworkManager.peer_disconnected_game.connect(_on_peer_left)
+	NetworkManager.start_match_signal.connect(_on_lan_rematch_started)
 	_setup_entry_fade()
 
 func _setup_entry_fade() -> void:
@@ -430,11 +431,15 @@ func _toggle_in_match_settings() -> void:
 	_mouse_before_settings = Input.mouse_mode
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	_clear_local_virtual_move()
+	if hud != null and hud.has_method("set_modal_blocked"):
+		hud.set_modal_blocked(true)
 	if not lan_live:
 		get_tree().paused = true
 	settings_panel.open_panel()
 
 func _on_settings_closed() -> void:
+	if hud != null and hud.has_method("set_modal_blocked"):
+		hud.set_modal_blocked(false)
 	if not NetworkManager.is_lan_active():
 		get_tree().paused = false
 	Input.mouse_mode = _mouse_before_settings
@@ -1474,6 +1479,7 @@ func _update_domain_gameplay(delta: float) -> void:
 		var p_col: Color = dinfo.get("primary", Color.CYAN)
 
 		# 遍历所有非友方存活角色（兼容 1v1 与 4P/2v2 多敌），只有站在领域半径 d_r 内才挂 debuff。
+		var in_domain_enemies: Array[FighterController] = []
 		for cand in get_fighters():
 			var foe := cand as FighterController
 			if foe == null or not is_instance_valid(foe) or foe.is_dead or not _is_enemy_of(owner_f, foe):
@@ -1481,6 +1487,7 @@ func _update_domain_gameplay(delta: float) -> void:
 			var in_domain := is_enemy_affected_by_domain(owner_f, foe)
 			if in_domain:
 				foe.domain_debuff_id = cid
+				in_domain_enemies.append(foe)
 			if hud and hud.has_method("set_domain_badge"):
 				var badge_txt: String = str(dinfo.get("effect_tag", "")) if in_domain else "已脱离%s范围" % mode_tag
 				var badge_col: Color = dinfo.get("secondary", Color.WHITE) if in_domain else Color(0.62, 0.68, 0.76)
@@ -1488,24 +1495,26 @@ func _update_domain_gameplay(delta: float) -> void:
 		if hud and hud.has_method("set_domain_badge"):
 			hud.set_domain_badge(owner_f.fighter_slot, "【%s·%s】阵主" % [str(dinfo.get("name", "")), mode_tag], p_col, time_left, barrier_tag)
 
-		# 兼容主锁定目标指针：若 owner.opponent 不是当前圈内敌人但恰好也是敌方，上面循环已覆盖。
-		var primary_enemy: FighterController = owner_f.opponent
-		var primary_in: bool = is_enemy_affected_by_domain(owner_f, primary_enemy)
-		# Gemini 阵法：仅当目标在领域内时，周期从星图节点降下紫星精准打击（出圈即不落星，计时暂停累积）。
+		# Gemini 阵法：对圈内全部存活敌方降下紫星（主锁定目标 2 颗、其余圈内敌方各 1 颗，1v1 保持 2 颗不变）。
 		if cid == "gemini":
-			if primary_in:
+			if not in_domain_enemies.is_empty():
 				gemini_node_timer += delta
 				if gemini_node_timer >= 0.85:
 					gemini_node_timer = 0.0
+					var primary_enemy: FighterController = owner_f.opponent if in_domain_enemies.has(owner_f.opponent) else in_domain_enemies[0]
 					spawn_star_rain(owner_f, primary_enemy.global_position, 2, GEMINI_DOMAIN_STAR_DAMAGE)
-		# Claude 阵法：仅当目标在领域内时，周期合规脉冲击退 + 短暂封技 0.45s。
+					for extra_foe in in_domain_enemies:
+						if extra_foe != primary_enemy:
+							spawn_star_rain(owner_f, extra_foe.global_position, 1, GEMINI_DOMAIN_STAR_DAMAGE)
+		# Claude 阵法：周期合规脉冲击退 + 短暂封技 0.45s，覆盖圈内全部存活敌方。
 		elif cid == "claude":
-			if primary_in:
+			if not in_domain_enemies.is_empty():
 				claude_pulse_timer += delta
 				if claude_pulse_timer >= 1.8:
 					claude_pulse_timer = 0.0
-					primary_enemy.take_hit(23.0, Vector3(0, 1.0, 0), false, owner_f, 0.45)
-					spawn_shockwave(primary_enemy.global_position + Vector3(0, 0.15, 0), Color(0.92, 0.18, 0.24), 4.2)
+					for foe in in_domain_enemies:
+						foe.take_hit(23.0, Vector3(0, 1.0, 0), false, owner_f, 0.45)
+						spawn_shockwave(foe.global_position + Vector3(0, 0.15, 0), Color(0.92, 0.18, 0.24), 4.2)
 
 func apply_domain_tick(caster: Node, char_id: String = "") -> void:
 	if caster == null or not is_instance_valid(caster):
@@ -2096,7 +2105,7 @@ func _reset_field() -> void:
 		f.is_dead = false
 	for f in fighters:
 		f.opponent = _pick_initial_enemy(f)
-		f.reset_for_new_round(f.global_position, f.opponent.global_position)
+		f.reset_for_new_round(f.global_position, f.opponent.global_position if f.opponent != null else Vector3.ZERO)
 	for ai in ai_controllers:
 		ai.reset_timers()
 	_winner = null
@@ -2231,9 +2240,20 @@ func _on_peer_left(_id: int) -> void:
 	_show_match_result("对手已断开连接", "点击返回大厅重新建房或单人开打")
 	match_state = "over"
 
+func _on_lan_rematch_started(_p1_char: String, _p2_char: String) -> void:
+	if not NetworkManager.is_lan_active() or NetworkManager.is_hosting:
+		return
+	_clear_spectate()
+	get_tree().paused = false
+	_restore_normal_speed()
+	get_tree().reload_current_scene()
+
 func _exit_tree() -> void:
-	if is_instance_valid(NetworkManager) and NetworkManager.peer_disconnected_game.is_connected(_on_peer_left):
-		NetworkManager.peer_disconnected_game.disconnect(_on_peer_left)
+	if is_instance_valid(NetworkManager):
+		if NetworkManager.peer_disconnected_game.is_connected(_on_peer_left):
+			NetworkManager.peer_disconnected_game.disconnect(_on_peer_left)
+		if NetworkManager.start_match_signal.is_connected(_on_lan_rematch_started):
+			NetworkManager.start_match_signal.disconnect(_on_lan_rematch_started)
 	if _entry_fade != null and _entry_fade.is_valid():
 		_entry_fade.kill()
 	_entry_fade = null

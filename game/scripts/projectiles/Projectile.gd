@@ -672,8 +672,8 @@ func _process(delta: float) -> void:
 		queue_free()
 		return
 
-	# 可选软追踪
-	if homing_target != null and is_instance_valid(homing_target) and homing_strength > 0.0:
+	# 可选软追踪（目标倒地后停止拐弯鞭尸）
+	if homing_target != null and is_instance_valid(homing_target) and not bool(homing_target.get("is_dead")) and homing_strength > 0.0:
 		var target_pos: Vector3 = homing_target.global_position + Vector3(0, 1.0, 0)
 		var to_t := (target_pos - global_position).normalized()
 		direction = direction.lerp(to_t, minf(1.0, homing_strength * delta)).normalized()

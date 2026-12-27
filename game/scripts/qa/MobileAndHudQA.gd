@@ -405,6 +405,22 @@ func _run() -> void:
 	arena.hud.touch_action_triggered.emit("lock_toggle")
 	_expect(arena.p1.lock_on != lock_before, "触控锁敌按钮切换角色锁敌状态")
 
+	# 弹窗打开（设置面板 / 键位面板）时自动重置并隐藏触控层，关闭后立即恢复
+	arena.hud.set_modal_blocked(true)
+	await get_tree().process_frame
+	var blocked_settings := not arena.hud.touch_controls.controls_active and not arena.hud.touch_controls.visible
+	arena.hud.set_modal_blocked(false)
+	await get_tree().process_frame
+	_expect(blocked_settings and arena.hud.touch_controls.controls_active and arena.hud.touch_controls.visible,
+		"设置弹窗打开时隐藏并重置触控层，关闭后恢复激活")
+	arena.hud.keybind_panel.open_panel()
+	await get_tree().process_frame
+	var blocked_kb := not arena.hud.touch_controls.controls_active and not arena.hud.touch_controls.visible
+	arena.hud.keybind_panel.close_panel()
+	await get_tree().process_frame
+	_expect(blocked_kb and arena.hud.touch_controls.controls_active and arena.hud.touch_controls.visible,
+		"键位弹窗打开时隐藏触控层防拦截，关闭后恢复激活")
+
 	arena.hud.touch_action_triggered.emit("attack")
 	for _i in range(4):
 		await get_tree().physics_frame

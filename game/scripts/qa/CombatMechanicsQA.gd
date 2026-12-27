@@ -137,6 +137,24 @@ func _counter_domain_under_tick() -> void:
 		"cannot waste ult/CD casting domain while clash is already active")
 	arena.domain_overlay.cancel_all()
 	arena.domain_cutin.stop_cutin()
+	# 开局 intro 期间屏蔽虚拟动作与移动输入，避免第 1 局偷跑
+	arena.match_state = "intro"
+	player.input_buffer.clear()
+	player.trigger_virtual_action("attack")
+	_check(player.input_buffer.is_empty(), "intro state blocks virtual action buffering")
+	arena.match_state = "fighting"
+	# 目标阵亡时 _resolve_living_enemy 返回 null 不鞭尸
+	dummy.is_dead = true
+	_check(player._resolve_living_enemy() == null, "dead opponent is skipped by skill target resolver")
+	dummy.is_dead = false
+	# 攀爬/翻越期间受击立即中断攀岩状态，避免受击定格半空或硬直后瞬移回台沿
+	if player.parkour != null:
+		player.parkour.is_mantling = true
+		player.parkour.is_climbing = true
+		player.invuln_timer = 0.0
+		player.shield_timer = 0.0
+		player.take_hit(15.0, Vector3.LEFT * 4.0, false, dummy)
+		_check(not player.parkour.is_mantling and not player.parkour.is_climbing, "hit cancels active parkour climb/mantle")
 
 func _round_reset() -> void:
 	var spawn := player.global_position

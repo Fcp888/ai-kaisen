@@ -26,6 +26,7 @@ var _stage_intro: Label
 var _ko_fade: Tween
 var _cutin_fade: Tween
 var _cutin_dimmed := false
+var _modal_blocked := false
 var _pip_alpha := 1.0
 var _cinematic := false
 var _wins := Vector2i.ZERO
@@ -1507,6 +1508,7 @@ func _ready() -> void:
 	_build_ui()
 	keybind_panel = KeybindPanel.new()
 	add_child(keybind_panel)
+	keybind_panel.visibility_changed.connect(_refresh_touch_active)
 	KeybindManager.bindings_changed.connect(_refresh_keybind_labels)
 	_refresh_keybind_labels()
 	_apply_safe_area()
@@ -1662,8 +1664,14 @@ func _layout_minimap_for_mode() -> void:
 		_minimap.offset_top = -120.0 - MinimapRadar.DIAMETER
 		_minimap.offset_bottom = -120.0
 
+func set_modal_blocked(blocked: bool) -> void:
+	if _modal_blocked == blocked:
+		return
+	_modal_blocked = blocked
+	_refresh_touch_active()
+
 func _touch_blocked() -> bool:
-	return _cutin_dimmed or _cinematic or (result_panel != null and result_panel.visible) or help_card_visible()
+	return _cutin_dimmed or _cinematic or _modal_blocked or (result_panel != null and result_panel.visible) or help_card_visible() or (keybind_panel != null and keybind_panel.visible)
 
 ## 统一刷新触控层开关：过场暗场 / 特写 KO / 结算卡 / 帮助卡时强制 reset_touches 并隐藏，防止卡键
 func _refresh_touch_active() -> void:
@@ -3611,6 +3619,8 @@ func _exit_tree() -> void:
 		KeybindManager.bindings_changed.disconnect(_refresh_keybind_labels)
 	if is_instance_valid(GameState) and GameState.touch_mode_changed.is_connected(_on_touch_mode_changed):
 		GameState.touch_mode_changed.disconnect(_on_touch_mode_changed)
+	if is_instance_valid(keybind_panel) and keybind_panel.visibility_changed.is_connected(_refresh_touch_active):
+		keybind_panel.visibility_changed.disconnect(_refresh_touch_active)
 	var vp := get_viewport()
 	if is_instance_valid(vp) and vp.size_changed.is_connected(_on_viewport_size_changed):
 		vp.size_changed.disconnect(_on_viewport_size_changed)

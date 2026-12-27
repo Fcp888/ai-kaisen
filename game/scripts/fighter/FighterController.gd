@@ -645,7 +645,7 @@ func _action_just_pressed(action: String) -> bool:
 	return InputMap.has_action(action) and Input.is_action_just_pressed(action)
 
 func _handle_player_input(_dt: float) -> void:
-	if KeybindManager.is_rebind_open:
+	if KeybindManager.is_rebind_open or (arena_ref != null and arena_ref.has_method("is_match_running") and not arena_ref.is_match_running()):
 		wish_dir = Vector3.ZERO
 		return
 	if _action_just_pressed("lock_toggle"):
@@ -676,6 +676,8 @@ func set_virtual_move(vec: Vector2) -> void:
 
 func trigger_virtual_action(action: String) -> void:
 	if not is_local_player or is_ai or is_dead or state_name == "victory" or KeybindManager.is_rebind_open:
+		return
+	if arena_ref != null and arena_ref.has_method("is_match_running") and not arena_ref.is_match_running():
 		return
 	match action:
 		"lock_toggle":
@@ -1583,6 +1585,25 @@ func _activate_domain() -> void:
 	if arena_ref != null and arena_ref.has_method("activate_domain"):
 		arena_ref.activate_domain(self, global_position)
 
+func _resolve_living_enemy() -> FighterController:
+	if opponent != null and is_instance_valid(opponent) and not opponent.is_dead:
+		return opponent
+	if arena_ref != null and arena_ref.has_method("get_fighters"):
+		var best: FighterController = null
+		var best_d := INF
+		for cand in arena_ref.get_fighters():
+			var foe := cand as FighterController
+			if foe == null or foe == self or not is_instance_valid(foe) or foe.is_dead:
+				continue
+			if GameState.are_allies(team_id, foe.team_id, GameState.match_format):
+				continue
+			var d := global_position.distance_squared_to(foe.global_position)
+			if d < best_d:
+				best_d = d
+				best = foe
+		return best
+	return null
+
 func _execute_skill(slot: String, aim: Vector3) -> void:
 	_training_release_frame = Engine.get_physics_frames()
 	var dmg_mul: float = 1.20 if domain_buff_id == "whale" else 1.0
@@ -1611,14 +1632,15 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 						arena_ref.hud.set_screen_fx("ult_flash", 0.30)
 			elif slot == "R":
 				AudioManager.play("impact_whale", -2.0)
-				if opponent != null and is_instance_valid(opponent):
-					var center: Vector3 = opponent.global_position
+				var target_w := _resolve_living_enemy()
+				if target_w != null:
+					var center: Vector3 = target_w.global_position
 					if arena_ref != null:
 						arena_ref.spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.18, 0.72, 1.0), 7.5)
 						arena_ref.spawn_fx_burst(center + Vector3(0, 0.9, 0), Color(0.32, 0.88, 1.0), 22, 0.52, 0.65)
-					if not opponent._blocks_hit(self):
-						var pull: Vector3 = (global_position - opponent.global_position).normalized() * 9.0 + Vector3(0, 4.5, 0)
-						opponent.take_hit(92.0 * dmg_mul, pull, true, self, 0.0)
+					if not target_w._blocks_hit(self):
+						var pull: Vector3 = (global_position - target_w.global_position).normalized() * 9.0 + Vector3(0, 4.5, 0)
+						target_w.take_hit(92.0 * dmg_mul, pull, true, self, 0.0)
 			elif slot == "F":
 				_activate_domain()
 
@@ -1644,8 +1666,17 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.5, 0), Color(1.0, 0.15, 0.20), 8.5)
 					arena_ref.spawn_fx_burst(spawn_pos, Color(1.0, 0.22, 0.22), 20, 0.45, 0.5)
-				if opponent != null and is_instance_valid(opponent) and global_position.distance_to(opponent.global_position) < 9.5 and not opponent._blocks_hit(self):
-					opponent.take_hit(108.0 * dmg_mul, (opponent.global_position - global_position).normalized() * 18.0 + Vector3(0, 5.0, 0), true, self, 1.0)
+				var r_targets: Array = arena_ref.get_fighters() if (arena_ref != null and arena_ref.has_method("get_fighters")) else ([opponent] if opponent != null else [])
+				for cand in r_targets:
+					var foe := cand as FighterController
+					if foe == null or foe == self or not is_instance_valid(foe) or foe.is_dead:
+						continue
+					if GameState.are_allies(team_id, foe.team_id, GameState.match_format):
+						continue
+					if global_position.distance_to(foe.global_position) < 9.5 and not foe._blocks_hit(self):
+						var away := foe.global_position - global_position
+						var push_dir := away.normalized() if away.length_squared() > 0.01 else -global_transform.basis.z
+						foe.take_hit(108.0 * dmg_mul, push_dir * 18.0 + Vector3(0, 5.0, 0), true, self, 1.0)
 			elif slot == "F":
 				_activate_domain()
 
@@ -1692,8 +1723,9 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 						arena_ref.hud.set_screen_fx("ult_flash", 0.30)
 			elif slot == "R":
 				AudioManager.play("skill_supernova", 0.5)
-				if arena_ref != null and opponent != null and is_instance_valid(opponent):
-					arena_ref.spawn_star_rain(self, opponent.global_position, 11, 36.0 * dmg_mul)
+				var target_g := _resolve_living_enemy()
+				if arena_ref != null and target_g != null:
+					arena_ref.spawn_star_rain(self, target_g.global_position, 11, 36.0 * dmg_mul)
 			elif slot == "F":
 				_activate_domain()
 
@@ -1894,6 +1926,8 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 	hp_changed.emit(hp, max_hp)
 
 	if shield_timer <= 0.0:
+		if parkour != null and (parkour.is_climbing or parkour.is_mantling):
+			parkour.cancel_traversal()
 		velocity = impulse
 		hit_direction = Vector3(impulse.x, 0.0, impulse.z).normalized()
 		hitstun_timer = 0.42 if heavy else 0.18
@@ -1939,6 +1973,8 @@ func _finish_ko() -> void:
 	if is_dead:
 		return
 	is_dead = true
+	if parkour != null and (parkour.is_climbing or parkour.is_mantling):
+		parkour.cancel_traversal()
 	hitstun_timer = 0.0
 	state_name = "ko"
 	input_buffer.clear()
@@ -1985,12 +2021,12 @@ func _clamp_to_arena() -> void:
 		velocity.y = 0.0
 
 func _broadcast_net_state(dt: float) -> void:
-	if not NetworkManager.is_lan_active() or not is_local_player or NetworkManager.remote_peer_id == 0:
+	if not NetworkManager.is_lan_active() or not is_local_player or multiplayer.get_peers().is_empty():
 		return
 	net_sync_timer += dt
 	if net_sync_timer >= 0.033:
 		net_sync_timer = 0.0
-		rpc_id(NetworkManager.remote_peer_id, "_rpc_sync_state", global_position, rotation.y, anim_cur, hp, mp, ult)
+		rpc("_rpc_sync_state", global_position, rotation.y, anim_cur, hp, mp, ult)
 
 @rpc("any_peer", "unreliable_ordered")
 func _rpc_sync_state(pos: Vector3, yaw: float, anim: String, rhp: float, rmp: float, rult: float) -> void:
