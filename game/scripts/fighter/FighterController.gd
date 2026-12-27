@@ -52,6 +52,9 @@ var status_popup_cooldown := 0.0
 var shield_timer: float = 0.0
 var _shield_feedback_cd: float = 0.0
 var deep_think_timer: float = 0.0
+const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+var _body_collider: CollisionShape3D
+var _surge_pending := false
 var dodge_dir: Vector3 = Vector3.ZERO
 var dodge_clip: String = "Dodge"
 var attack_step: int = 0
@@ -168,6 +171,7 @@ func _ready() -> void:
 	col.shape = cap
 	col.position.y = 0.86
 	add_child(col)
+	_body_collider = col
 	prev_yaw = rotation.y
 	net_target_pos = global_position
 	net_target_yaw = rotation.y
@@ -295,6 +299,7 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 		ghost.hide()
 	dodge_elapsed = 0.0
 	dodge_dir = Vector3.ZERO
+	_surge_pending = false
 	ghost_timer = 0.0
 	ghost_count = 0
 	hitstun_timer = 0.0
@@ -524,6 +529,11 @@ func _physics_process(delta: float) -> void:
 	var impact_vy: float = velocity.y
 	if not (parkour != null and parkour.is_mantling):
 		move_and_slide()
+	if _surge_pending:
+		if state_name == "dodge":
+			_check_surge_contact()
+		else:
+			_surge_pending = false
 	if not was_on_floor and is_on_floor() and impact_vy < -1.5:
 		_on_landed(-impact_vy)
 	if is_on_floor():
@@ -1489,6 +1499,9 @@ func try_attack() -> bool:
 		take_domain_drain(6.0, 3.0)
 	return true
 
+func _play_sfx(sound: String, pitch: float, volume_db: float) -> void:
+	AudioManager._play_sound(sound, volume_db, 0.0, pitch)
+
 func _resolve_melee_hit() -> void:
 	_training_release_frame = Engine.get_physics_frames()
 	var reach: float = 3.45 if attack_step == 4 else 2.85
@@ -1502,6 +1515,8 @@ func _resolve_melee_hit() -> void:
 		arena_ref.arena_builder.query_hit_destructibles(global_position + fwd * 1.55 + Vector3(0, 1.0, 0), 1.85, dmg)
 	var targets: Array = arena_ref.get_fighters() if (arena_ref != null and arena_ref.has_method("get_fighters")) else ([opponent] if opponent != null else [])
 	var hit_any := false
+	var p := Feel.get_melee_profile(attack_step)
+	var palette := Feel.get_accent_pair(char_id)
 	for cand in targets:
 		var foe := cand as FighterController
 		if foe == null or foe == self or not is_instance_valid(foe) or foe.is_dead:
@@ -1511,10 +1526,15 @@ func _resolve_melee_hit() -> void:
 		var dist: float = global_position.distance_to(foe.global_position)
 		if dist <= reach and not foe._blocks_hit(self):
 			var kb: Vector3 = fwd * (4.5 if attack_step < 3 else (7.5 if attack_step == 3 else 13.5)) + Vector3(0, 1.0 if attack_step < 4 else 5.2, 0)
-			foe.take_hit(dmg, kb, attack_step >= 3, self, 0.0)
-			hit_any = true
+			foe.take_hit(dmg, kb, attack_step >= 3, self, 0.0, p)
 			if arena_ref != null:
-				arena_ref.spawn_fx_burst(foe.global_position + Vector3(0, 1.05, 0), _character_accent(), 12 if attack_step == 4 else 7, 0.34, 0.35)
+				var hit_dir := Feel.safe_hit_dir(global_position, foe.global_position, fwd)
+				arena_ref.spawn_combat_burst(foe.global_position + Vector3.UP * 1.05, hit_dir,
+					palette.primary, palette.core, p.ring_scale, p.ring_count, p.spark_count, attack_step == 4)
+				if not hit_any:
+					arena_ref.trigger_camera_punch(hit_dir, p.shake, p.fov_kick)
+					arena_ref.trigger_hitstop(p.hitstop)
+			hit_any = true
 	if hit_any:
 		ult = minf(max_ult, ult + (7.5 if attack_step < 4 else 14.0))
 		mp = minf(max_mp, mp + 6.0)
@@ -1522,16 +1542,34 @@ func _resolve_melee_hit() -> void:
 		max_combo_reached = maxi(max_combo_reached, combo_count)
 		combo_decay = 3.2
 		combo_changed.emit(combo_count)
-		if AudioManager.has_method("play_hit_combo"):
-			AudioManager.play_hit_combo(attack_step >= 3, combo_count)
-		else:
-			AudioManager.play("hit_heavy" if attack_step >= 3 else "hit_light", 1.0)
+		_play_sfx("hit_heavy" if attack_step >= 3 else "hit_light", p.sfx_pitch, p.sfx_db)
 		# 本地玩家差异化震动：轻击 10ms，重击/第4段终结 24ms
 		_vibrate_mobile(24 if attack_step >= 3 else 10)
-		if arena_ref != null:
-			arena_ref.add_screen_shake(0.35 if attack_step == 4 else 0.14)
-			if attack_step >= 3:
-				arena_ref.trigger_hitstop(0.055 if attack_step == 4 else 0.03)
+
+# 龙翼仅检测原胶囊与敌方的重叠，不触发伤害或完美闪避判定。
+func _check_surge_contact() -> void:
+	if not is_instance_valid(arena_ref):
+		return
+	var query := PhysicsShapeQueryParameters3D.new()
+	query.shape = _body_collider.shape
+	query.transform = _body_collider.global_transform
+	query.collision_mask = 2
+	query.exclude = [get_rid()]
+	for contact in get_world_3d().direct_space_state.intersect_shape(query):
+		var foe := contact.collider as FighterController
+		if foe == null or foe.is_dead or foe.invuln_timer > 0.0:
+			continue
+		if GameState.are_allies(team_id, foe.team_id, GameState.match_format):
+			continue
+		_surge_pending = false
+		var p := Feel.get_skill_profile("chatgpt", "E")
+		var hit_pos := foe.global_position + Vector3.UP
+		var hit_dir := Feel.safe_hit_dir(Vector3.ZERO, dodge_dir, -global_basis.z)
+		# ArenaMain 在爆发内部按同一配置调用 trigger_camera_punch。
+		arena_ref.spawn_dragon_surge_hit(hit_pos, hit_dir)
+		if GameState.mode != GameState.GameMode.TRAINING:
+			arena_ref.trigger_hitstop(p.hit_hitstop)
+		return
 
 func try_skill(slot: String) -> bool:
 	slot = slot.to_upper()
@@ -1639,9 +1677,6 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				_spawn_proj("giant_whale", w_pos, aim, 23.0, 114.0 * dmg_mul, 2.15, 2.4, 14.0, 5.5, 0.0, true, Color(0.25, 0.86, 1.0), 2.2)
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(0.22, 0.85, 1.0), 8.0)
-					arena_ref.add_screen_shake(0.45)
-					if is_local_player and arena_ref.has_method("trigger_fov_punch"):
-						arena_ref.trigger_fov_punch(3.5)
 					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
 						arena_ref.hud.set_screen_fx("ult_flash", 0.30)
 			elif slot == "R":
@@ -1670,9 +1705,6 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				_spawn_proj("fengjin", fj_pos, aim, 24.5, 118.0 * dmg_mul, 2.15, 2.4, 14.5, 4.5, 1.28, true, Color(1.0, 0.12, 0.16), 2.0)
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(1.0, 0.10, 0.16), 8.2)
-					arena_ref.add_screen_shake(0.50)
-					if is_local_player and arena_ref.has_method("trigger_fov_punch"):
-						arena_ref.trigger_fov_punch(3.5)
 					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
 						arena_ref.hud.set_screen_fx("ult_flash", 0.30)
 			elif slot == "R":
@@ -1713,7 +1745,8 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				dodge_dir = _flat_dodge_direction(aim)
 				_spawn_dodge_ghost()
 				if arena_ref != null:
-					arena_ref.spawn_fx_burst(global_position + Vector3(0, 1.0, 0), Color(0.85, 0.95, 1.0), 18, 0.42, 0.5)
+					_surge_pending = true
+					arena_ref.spawn_skill_cast_burst(self, char_id, "E")
 			elif slot == "R":
 				AudioManager.play("shield", 1.5)
 				_spawn_orbit_orbs()
@@ -1731,8 +1764,6 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(0.78, 0.42, 1.0), 7.5)
 					arena_ref.spawn_gemini_supernova(self, aim, 7, 21.0 * dmg_mul)
-					if is_local_player and arena_ref.has_method("trigger_fov_punch"):
-						arena_ref.trigger_fov_punch(3.5)
 					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
 						arena_ref.hud.set_screen_fx("ult_flash", 0.30)
 			elif slot == "R":
@@ -1895,7 +1926,7 @@ func _spawn_directional_hit_sparks(impulse: Vector3, heavy: bool) -> void:
 			if fx_list[i] is Dictionary:
 				fx_list[i]["vel"] = spray_dir * randf_range(9.0, 15.0 if heavy else 11.0) + side * randf_range(-2.4, 2.4) + Vector3.UP * randf_range(0.6, 3.2)
 
-func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, silence_dur: float = 0.0) -> void:
+func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, silence_dur: float = 0.0, melee: Dictionary = {}) -> void:
 	if is_dead:
 		return
 	if attacker != null and attacker != self and attacker is FighterController:
@@ -1933,10 +1964,13 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 				# 护盾提示不占用后续封禁等状态的冷却。
 				show_combat_status("护盾减伤", Color("#78F2FF"), false)
 	else:
-		_flash_body(0.09 if heavy else 0.13, Color(1.0, 0.88, 0.70) if heavy else Color(1.0, 0.85, 0.74), 1.9 if heavy else 0.85)
+		var strength := float(melee.get("flash_strength", 0.85 if heavy else 0.48))
+		var duration := float(melee.get("flash_duration", 0.11 if heavy else 0.075))
+		_flash_body(duration, Color.WHITE, 0.6 + strength * 4.0)
 	if not impulse.is_finite():
 		impulse = Vector3.ZERO
-	_spawn_directional_hit_sparks(impulse, heavy)
+	if melee.is_empty():
+		_spawn_directional_hit_sparks(impulse, heavy)
 	if heavy:
 		_vibrate_mobile(18)
 	if arena_ref != null and arena_ref.has_method("spawn_damage_text"):
@@ -1955,8 +1989,10 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 		cast_slot = ""
 		cast_fired = true
 		brake_timer = 0.0
-		spring_pitch_vel += 2.4 if heavy else 1.2
-		spring_roll_vel += 1.6 if heavy else 0.8
+		var recoil := float(melee.get("knockback_feedback", 1.5 if heavy else 1.0))
+		var local_hit := global_basis.inverse() * hit_direction
+		spring_pitch_vel += (1.2 + local_hit.z * 0.65) * recoil
+		spring_roll_vel -= local_hit.x * 1.3 * recoil
 		# 受击压扁：命中帧立即给出压缩量与压缩初速，随后由高阻尼弹簧快速回弹
 		spring_stretch = minf(spring_stretch, -0.15 if heavy else -0.09)
 		spring_stretch_vel = -4.2 if heavy else -2.4

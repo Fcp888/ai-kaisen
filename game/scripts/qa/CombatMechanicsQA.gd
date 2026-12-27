@@ -1,5 +1,6 @@
 extends Node
 
+const CombatFeelConfig = preload("res://scripts/combat/CombatFeelConfig.gd")
 const STEP := 1.0 / 60.0
 var checks := 0
 var failures := 0
@@ -22,6 +23,7 @@ func _check(ok: bool, label: String) -> void:
 		printerr("[CombatMechanicsQA] FAIL ", label)
 
 func _run() -> void:
+	_combat_feel()
 	_scores()
 	NetworkManager.close_connection()
 	GameState.mode = GameState.GameMode.TRAINING
@@ -67,6 +69,66 @@ func _run() -> void:
 	await get_tree().create_timer(0.5, true, false, true).timeout
 	print("COMBAT_MECHANICS_QA=%s (checks=%d failures=%d)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
 	get_tree().quit(0 if failures == 0 else 1)
+
+func _combat_feel() -> void:
+	var first := CombatFeelConfig.get_melee_profile(1)
+	var last := CombatFeelConfig.get_melee_profile(4)
+	var previous := first
+	for step in range(2, 5):
+		var current := CombatFeelConfig.get_melee_profile(step)
+		for field in ["hitstop", "shake", "spark_count", "ring_count"]:
+			_check(previous.has(field) and current.has(field) and current[field] >= previous[field],
+				"melee step %d nondecreasing %s" % [step, field])
+		previous = current
+	for field in ["hitstop", "shake", "spark_count", "ring_count"]:
+		_check(last.get(field, 0) > first.get(field, 0), "melee finisher increases " + field)
+	_check(CombatFeelConfig.get_melee_profile(0) == first, "melee clamp low")
+	_check(CombatFeelConfig.get_melee_profile(99) == last, "melee clamp high")
+	_check_copy(last, CombatFeelConfig.get_melee_profile(4),
+		CombatFeelConfig.MELEE_PROFILES[4], "hitstop", "melee")
+
+	for cid in ["whale", "claude", "chatgpt", "gemini"]:
+		var skill := CombatFeelConfig.get_skill_profile(cid, "E")
+		_check(skill == CombatFeelConfig.get_skill_profile(cid, "6"), cid + " E alias 6")
+		_check(skill == CombatFeelConfig.get_skill_profile(cid, "KP_6"), cid + " E alias KP_6")
+		_check(not String(skill.get("label", "")).strip_edges().is_empty()
+			and skill.get("hit_hitstop", 0) > 0 and skill.get("cast_ring_count", 0) >= 1,
+			cid + " E feedback")
+		_check_copy(skill, CombatFeelConfig.get_skill_profile(cid, "E"),
+			CombatFeelConfig.SKILL_PROFILES.get(cid + "_E", {}), "label", cid + " E")
+		var colors := CombatFeelConfig.get_accent_pair(cid)
+		_check(colors.get("primary") is Color and colors.get("core") is Color
+			and colors.get("rim") is Color, cid + " accent colors")
+		_check_copy(colors, CombatFeelConfig.get_accent_pair(cid),
+			CombatFeelConfig.ACCENTS.get(cid, {}), "primary", cid + " accents")
+
+	for kind in ["giant_whale", "fengjin", "gemini_super_star", "dragon"]:
+		var impact := CombatFeelConfig.get_projectile_profile(kind)
+		_check(impact.get("hitstop", 0) > 0 and impact.get("wave_size", 0) > 0
+			and impact.get("spark_count", 0) > 0, kind + " impact feedback")
+		_check_copy(impact, CombatFeelConfig.get_projectile_profile(kind),
+			CombatFeelConfig.PROJECTILE_PROFILES.get(kind, {}), "hitstop", kind)
+	var orb := CombatFeelConfig.get_projectile_profile("orb")
+	_check(not orb.is_empty() and CombatFeelConfig.get_projectile_profile("unknown") == orb,
+		"unknown projectile falls back to orb")
+
+	var overlap := Vector3(2, 3, -4)
+	for direction: Vector3 in [
+		CombatFeelConfig.safe_hit_dir(Vector3.ZERO, Vector3.ZERO),
+		CombatFeelConfig.safe_hit_dir(overlap, overlap, Vector3.ZERO),
+		CombatFeelConfig.safe_hit_dir(overlap, overlap, Vector3(3, 0, 4)),
+	]:
+		_check(direction.is_finite() and direction.is_normalized(), "overlap unit hit direction")
+
+func _check_copy(profile: Dictionary, other: Dictionary, source: Dictionary,
+		field: String, label: String) -> void:
+	var original := source.duplicate()
+	var valid := profile == original and profile.has(field) and not profile.is_read_only()
+	if valid:
+		profile.erase(field)
+		valid = not profile.has(field) and source == original and other == original
+		profile[field] = original[field]
+	_check(valid, label + " independent profile copy")
 
 func _scores() -> void:
 	GameState.set_best_of(3)

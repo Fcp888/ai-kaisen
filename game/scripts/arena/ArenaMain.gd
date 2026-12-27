@@ -18,6 +18,9 @@ var _mouse_before_settings := Input.MOUSE_MODE_VISIBLE
 var shake_amount: float = 0.0
 var _shake_noise := FastNoiseLite.new()
 var _shake_time := 0.0
+const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+var _push := Vector3.ZERO
+var _push_time := 0
 var hitstop_timer: float = 0.0
 const FOV_RELEASE_MS := 180
 var _fov_punch := 0.0
@@ -1098,6 +1101,8 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		) * shake_amount * shake_amount
 		shake_amount = maxf(0.0, shake_amount - delta * 2.2)
 
+	if AudioManager.camera_shake_enabled:
+		shake_off += _push * (1.0 - smoothstep(0.0, 135.0, float(Time.get_ticks_msec() - _push_time)))
 	# 转向时插值路径也可能穿过柱子，最终机位（含震屏）再做一次硬限位。
 	var safe_pos := _clear_camera_path(pivot, cam_current_pos + shake_off)
 	if safe_pos != cam_current_pos + shake_off:
@@ -1126,11 +1131,19 @@ class SignatureProjectile extends Projectile:
 			return
 		if proj_type in ["giant_whale", "fengjin", "gemini_super_star"]:
 			arena_ref.trigger_fov_punch(-3.2)
+		elif proj_type == "dragon_surge":
+			arena_ref.spawn_dragon_surge_hit(target.global_position + Vector3.UP, direction)
 		if GameState.mode != GameState.GameMode.TRAINING:
 			arena_ref.trigger_hitstop(0.07)
 
 func spawn_projectile(params: Dictionary) -> Projectile:
 	var signature: bool = params.get("type", "") in ["giant_whale", "fengjin", "dragon_surge", "gemini_super_star"]
+	var caster := params.get("owner") as Node3D
+	match params.get("type", ""):
+		"giant_whale":
+			spawn_skill_cast_burst(caster, "whale", "E")
+		"fengjin":
+			spawn_skill_cast_burst(caster, "claude", "E")
 	var p: Projectile = SignatureProjectile.new() if signature else Projectile.new()
 	add_child(p)
 	p.setup(params)
@@ -1612,6 +1625,7 @@ func spawn_star_rain(caster: FighterController, target_pos: Vector3, count: int,
 		})
 
 func spawn_gemini_supernova(caster: FighterController, aim: Vector3, count: int, dmg: float) -> void:
+	spawn_skill_cast_burst(caster, "gemini", "E")
 	hud.show_banner("超新星 · 紫星风暴！", Color(0.82, 0.46, 1.0), 1.3)
 	var right := aim.cross(Vector3.UP).normalized()
 	if right.length_squared() < 0.01: right = Vector3.RIGHT
@@ -1663,8 +1677,81 @@ func get_incoming_threat(target: FighterController) -> Vector3:
 			if d < 10.5 and child.direction.dot((target.global_position - child.global_position).normalized()) > 0.65:
 				return child.direction.cross(Vector3.UP).normalized() * (1.0 if randf() > 0.5 else -1.0)
 	return Vector3.ZERO
+func trigger_camera_punch(dir: Vector3, strength: float, fov_kick: float = 0.0) -> void:
+	if not AudioManager.camera_shake_enabled or not is_instance_valid(camera) or match_state == "ko":
+		return
+	var force := clampf(strength, 0.0, 0.65)
+	_push = Feel.safe_hit_dir(Vector3.ZERO, dir) * force * 0.32
+	_push_time = Time.get_ticks_msec()
+	add_screen_shake(force * 0.6)
+	var kick := minf(absf(fov_kick), 3.0)
+	if kick > absf(_fov_punch):
+		trigger_fov_punch(-kick)
+
+func spawn_skill_cast_burst(caster: Node3D, char_id: String, slot: String) -> void:
+	if not is_instance_valid(caster):
+		return
+	var p := Feel.get_skill_profile(char_id, slot)
+	var dir := -caster.global_basis.z
+	if caster is FighterController:
+		dir = Feel.safe_hit_dir(Vector3.ZERO, caster.cast_aim, dir)
+	var tint: Color = Feel.get_accent_pair(char_id).rim if char_id == "chatgpt" else p.cast_color
+	spawn_combat_burst(caster.global_position + Vector3.UP * 1.15, dir, tint, p.core_color,
+		p.cast_ring_scale, p.cast_ring_count, p.cast_spark_count, p.ground_ripple)
+	trigger_camera_punch(dir, p.cast_shake, p.cast_fov_kick)
+
+func spawn_dragon_surge_hit(pos: Vector3, dir: Vector3) -> void:
+	var p := Feel.get_skill_profile("chatgpt", "E")
+	spawn_combat_burst(pos, dir, Feel.get_accent_pair("chatgpt").rim, Color.WHITE, p.hit_ring_scale, 2, p.hit_spark_count, true)
+	trigger_camera_punch(dir, p.hit_shake, p.cast_fov_kick)
+
+func spawn_combat_burst(pos: Vector3, dir: Vector3, primary: Color, core: Color, ring_scale: float, ring_count: int, spark_count: int, ground_ripple: bool = false) -> void:
+	var axis := Feel.safe_hit_dir(Vector3.ZERO, dir)
+	var white := core.lerp(Color.WHITE, 0.85)
+	for i in range(ring_count + 1):
+		var radius := ring_scale * (0.85 if i == 0 else 1.3 + 0.48 * i)
+		spawn_shockwave(pos + axis * (0.16 * i), white if i == 0 else primary.lerp(core, 0.18 * (i - 1)), radius, 0.16 + 0.085 * i)
+		var ring: MeshInstance3D = shockwaves.back()["node"]
+		ring.quaternion = Quaternion(Vector3.UP, axis)
+		ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if ground_ripple:
+		spawn_dust_ring(Vector3(pos.x, 0.09, pos.z), primary, ring_scale * 2.65)
+	var shard := PrismMesh.new()
+	shard.size = Vector3(0.085, ring_scale * 0.44, 0.065)
+	var side := axis.cross(Vector3.UP).normalized()
+	if side.is_zero_approx():
+		side = Vector3.RIGHT
+	var up := side.cross(axis)
+	var low := is_instance_valid(settings_panel) and settings_panel.perf_mode_enabled
+	var count := ceili(spark_count * 0.5) if low else spark_count
+	for i in range(count):
+		var angle := i * 2.39996
+		var radial := side * cos(angle) + up * sin(angle)
+		var ray := (axis * (0.35 + (i % 5) * 0.32) + radial).normalized()
+		var m := MeshInstance3D.new()
+		var mat := StandardMaterial3D.new()
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.albedo_color = [white, core, primary][i % 3]
+		m.mesh = shard
+		m.material_override = mat
+		m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		m.quaternion = Quaternion(Vector3.UP, ray)
+		m.position = pos + ray * 0.42
+		add_child(m)
+		var life := 0.22 + (i % 7) * 0.025
+		fx_particles.append({"node": m, "mat": mat, "vel": ray * (8.0 + i % 9) * sqrt(ring_scale),
+			"life": life, "max_life": life})
 
 func spawn_fx_burst(pos: Vector3, color: Color, count: int, size_s: float = 0.35, life: float = 0.45) -> void:
+	# 龙翼突进仅在释放帧发出这次特效，无投射物。
+	if count == 18 and is_equal_approx(size_s, 0.42):
+		for f in fighters:
+			if not is_instance_valid(f) or f.char_id != "chatgpt" or f.state_name != "dodge":
+				continue
+			if f.cast_slot == "E" and f.cast_fired and pos.is_equal_approx(f.global_position + Vector3.UP):
+				spawn_skill_cast_burst(f, "chatgpt", "E")
+				return
 	for i in range(count):
 		var m := MeshInstance3D.new()
 		var sp := SphereMesh.new()
@@ -1918,7 +2005,10 @@ func _on_shake_changed(enabled: bool) -> void:
 		shake_amount = 0.0
 		_fov_peak = 0.0
 		_fov_punch = 0.0
-		camera.fov = base_fov
+		_push = Vector3.ZERO
+		_fov_release_at = 0
+		if is_instance_valid(camera):
+			camera.fov = base_fov
 
 func trigger_fov_punch(delta_fov: float) -> void:
 	if not AudioManager.camera_shake_enabled:
@@ -2090,10 +2180,7 @@ func _reset_field() -> void:
 	gemini_node_timer = 0.0
 	claude_pulse_timer = 0.0
 	hitstop_timer = 0.0
-	shake_amount = 0.0
-	if GameState.mode == GameState.GameMode.TRAINING:
-		_fov_peak = 0.0
-		_update_fov()
+	_on_shake_changed(false)
 	_restore_normal_speed()
 	arena_builder.build_stage(arena_builder.current_stage_id)
 	for prop in arena_builder.get_destructibles():
@@ -2251,6 +2338,7 @@ func _on_lan_rematch_started(_p1_char: String, _p2_char: String) -> void:
 	get_tree().reload_current_scene()
 
 func _exit_tree() -> void:
+	_on_shake_changed(false)
 	Projectile.clear_visual_cache()
 	if is_instance_valid(NetworkManager):
 		if NetworkManager.peer_disconnected_game.is_connected(_on_peer_left):

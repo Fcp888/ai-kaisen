@@ -3,6 +3,13 @@ class_name Projectile
 ## 统一技能弹体系统（电影感打磨版）：巨型蓝鲸破浪水幕、3D 立体「封禁」大字 + 猩红电弧锁链、
 ## Gemini 紫蓝渐变四角星 + 十字星芒、弯弧新月书页光刃、通用能量球
 
+const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const IMPACT_PALETTES := {
+	"giant_whale": "whale", "water": "whale", "whale": "whale", "vortex": "whale", "whirlpool": "whale",
+	"fengjin": "claude", "page": "claude", "blade": "claude", "claude": "claude",
+	"gemini_super_star": "gemini", "gemini_star": "gemini",
+	"dragon": "chatgpt", "chatgpt": "chatgpt",
+}
 const LIGHT_BOLTS := ["water", "page", "dragon", "gemini_star", "orb", "blade"]
 const HEAVY_BOLTS := ["giant_whale", "fengjin"]
 # 重击打击感判定专用（含超新星）：不参与弹体分组或对撞销毁判定，不影响原有对撞规则。
@@ -652,8 +659,7 @@ func _resolve_clashes() -> void:
 		var second := other._primary if other._primary != _primary else other._accent
 		if _heavy_bolt or other._heavy_bolt:
 			var heavy := self if _heavy_bolt else other
-			heavy._spawn_impact_rings(contact)
-			heavy._spawn_heavy_shock_sparks(contact, direction)
+			heavy._impact(contact, false)
 			heavy._request_hitstop(0.045)
 		else:
 			StageProps.spawn_ring(get_parent(), contact, Color(_primary, 0.86), 0.28, 1.85, 0.26)
@@ -771,8 +777,7 @@ func _process(delta: float) -> void:
 		var hit_cnt: int = arena_ref.arena_builder.query_hit_destructibles(global_position, radius, damage)
 		if hit_cnt > 0 and age >= _prop_fx_ready:
 			_prop_fx_ready = age + 0.12
-			var heavy := proj_type in ["giant_whale", "fengjin", "gemini_super_star"]
-			_impact(global_position, global_position, 6.0 if heavy else 1.6, 18 if heavy else 8, 0.42, 0.38, 0.0)
+			_impact(global_position)
 		if hit_cnt > 0 and not pierce:
 			queue_free()
 			return
@@ -795,21 +800,39 @@ func _process(delta: float) -> void:
 					queue_free()
 					return
 
-func _impact(pos: Vector3, wave_pos: Vector3, wave_size: float, count: int, strength: float, duration: float, shake: float) -> void:
+func _impact(pos: Vector3, fighter_hit: bool = false) -> void:
 	if not _node_available(arena_ref):
 		return
-	if arena_ref.has_method("spawn_shockwave"):
-		arena_ref.spawn_shockwave(wave_pos, _primary, wave_size)
-	if arena_ref.has_method("spawn_fx_burst"):
-		arena_ref.spawn_fx_burst(pos, _primary, count, strength, duration)
-		arena_ref.spawn_fx_burst(pos - direction * 0.12, _accent, 4, strength * 0.58, 0.26)
-	if shake > 0.0 and arena_ref.has_method("add_screen_shake"):
-		arena_ref.add_screen_shake(shake)
+	var p := Feel.get_projectile_profile(proj_type)
+	var id: String = IMPACT_PALETTES.get(proj_type, "default")
+	var palette := Feel.get_accent_pair(id)
+	var primary: Color = palette.rim if id == "chatgpt" else palette.primary
+	var core: Color = palette.rim if id == "whale" else palette.core
+	var hit_dir := Feel.safe_hit_dir(Vector3.ZERO, direction)
+	var heavy := fighter_hit and proj_type in HEAVY_IMPACT_TYPES
+	var skill := Feel.get_skill_profile(id, "E" if heavy else "Q")
+	var panel: Variant = arena_ref.get("settings_panel")
+	var low: bool = is_instance_valid(panel) and panel.get("perf_mode_enabled") == true
+	var ring_count: int = skill.cast_ring_count if heavy and not low else 1
+	# ArenaMain adds a white center and halves sparks in performance mode.
+	var ring_scale: float = p.wave_size / (1.3 + 0.48 * ring_count)
+	var spark_count: int = p.spark_count if fighter_hit else ceili(p.spark_count * 0.5)
+	if arena_ref.has_method("spawn_combat_burst"):
+		arena_ref.spawn_combat_burst(pos, hit_dir, primary, core, ring_scale, ring_count, spark_count, heavy and not low and skill.ground_ripple)
+	elif is_inside_tree():
+		_spawn_impact_rings(pos)
+	if not fighter_hit or not _node_available(arena_ref):
+		return
+	if arena_ref.has_method("trigger_camera_punch"):
+		arena_ref.trigger_camera_punch(hit_dir, p.shake, skill.cast_fov_kick)
+	elif arena_ref.has_method("add_screen_shake"):
+		arena_ref.add_screen_shake(p.shake)
+	_request_hitstop(p.hitstop)
+	if proj_type == "fengjin" and not low:
+		_spawn_fengjin_cross(pos)
 
 func _on_hit(target: Node) -> void:
 	var hit_pos: Vector3 = target.global_position
-	if is_inside_tree():
-		_spawn_impact_rings(hit_pos + Vector3.UP)
 	var kb_dir := Vector3(direction.x, 0.0, direction.z).normalized()
 	if kb_dir.length_squared() < 0.01:
 		kb_dir = Vector3.FORWARD
@@ -817,56 +840,20 @@ func _on_hit(target: Node) -> void:
 	target.take_hit(damage, kb_dir * knockback + Vector3(0, knockup, 0), proj_type in ["giant_whale", "fengjin", "gemini_super_star"], owner_fighter, silence_duration)
 	if is_queued_for_deletion():
 		return
-	if proj_type in HEAVY_IMPACT_TYPES and _node_available(target):
-		_spawn_heavy_shock_sparks(hit_pos + Vector3(0, 1.15, 0), direction)
-		var hp_after: Variant = target.get("hp")
-		# 仅在真实扣血命中时传递干净的止帧时长参数（未命中/被闪避不触发）
-		if hp_before < 0.0 or (hp_after != null and float(hp_after) < hp_before):
-			_request_hitstop(0.055 if proj_type == "gemini_super_star" else 0.07)
-	if _node_available(arena_ref):
-		if proj_type == "giant_whale":
-			AudioManager.play("impact_whale", 3.0)
-			_impact(hit_pos + Vector3.UP * 1.2, hit_pos + Vector3.UP * 0.2, 8.5, 28, 0.65, 0.75, 0.65)
-		elif proj_type == "fengjin":
-			AudioManager.play("impact_fengjin", 3.0)
-			_impact(hit_pos + Vector3.UP * 1.2, hit_pos + Vector3.UP * 0.3, 9.0, 28, 0.62, 0.75, 0.72)
-			# 命中瞬间：红色十字封条冲击波！
-			_spawn_fengjin_cross(hit_pos + Vector3(0, 1.2, 0))
-		elif proj_type == "gemini_super_star":
-			AudioManager.play("hit_heavy", 1.5)
-			_impact(hit_pos + Vector3.UP * 1.0, hit_pos + Vector3.UP * 0.4, 5.0, 16, 0.45, 0.55, 0.35)
-		else:
-			_impact(hit_pos + Vector3.UP * 1.0, hit_pos + Vector3.UP * 0.3, 1.6, 10, 0.30, 0.35, 0.16)
-
-# 锐利外扩冲击火花层：白炽热亮芯 + 环形小尺寸短寿命火花簇并赋予向外辐射初速度，只复用 spawn_fx_burst。
-func _spawn_heavy_shock_sparks(center: Vector3, dir_hint: Vector3) -> void:
-	if not _node_available(arena_ref) or not arena_ref.has_method("spawn_fx_burst"):
+	if not _node_available(arena_ref):
 		return
-	var fwd := Vector3(dir_hint.x, 0.0, dir_hint.z)
-	fwd = fwd.normalized() if fwd.length_squared() > 0.0001 else Vector3.FORWARD
-	var side := fwd.cross(Vector3.UP).normalized()
-	if side.length_squared() < 0.001:
-		side = Vector3.RIGHT
-	var up := side.cross(fwd).normalized()
-	var hot := _accent.lerp(Color.WHITE, 0.70)
-	var fx_list: Variant = arena_ref.get("fx_particles")
-	var fx_start: int = fx_list.size() if fx_list is Array else -1
-	arena_ref.spawn_fx_burst(center, hot, 10, 0.10, 0.20)
-	for i in range(8):
-		var ang := TAU * float(i) / 8.0
-		var radial := (side * cos(ang) + up * sin(ang)).normalized()
-		arena_ref.spawn_fx_burst(center + radial * 0.48 + fwd * 0.12, hot.lerp(_primary, 0.30), 3, 0.08, 0.16)
-	if fx_start >= 0 and fx_list is Array and fx_list.size() > fx_start:
-		for i in range(fx_start, fx_list.size()):
-			if not (fx_list[i] is Dictionary):
-				continue
-			var outward := Vector3.UP * 0.35
-			var node := fx_list[i].get("node") as Node3D
-			if node != null and is_instance_valid(node):
-				outward = node.global_position - center
-			if outward.length_squared() < 0.0001:
-				outward = fwd
-			fx_list[i]["vel"] = outward.normalized() * randf_range(13.0, 21.0) + fwd * 2.5 + Vector3.UP * randf_range(0.8, 3.5)
+	var hp_after: Variant = target.get("hp") if is_instance_valid(target) else null
+	if hp_before >= 0.0 and hp_after != null and float(hp_after) >= hp_before:
+		return
+	match proj_type:
+		"giant_whale":
+			AudioManager.play("impact_whale", 3.0)
+		"fengjin":
+			AudioManager.play("impact_fengjin", 3.0)
+		"gemini_super_star":
+			AudioManager.play("hit_heavy", 1.5)
+	var height := 1.2 if proj_type in HEAVY_BOLTS else 1.0
+	_impact(hit_pos + Vector3.UP * height, true)
 
 # 干净的命中止帧参数传递：单一 float 时长参数传给 trigger_hitstop，非战斗状态与训练场安全跳过。
 func _request_hitstop(duration: float) -> void:
@@ -915,6 +902,7 @@ func _spawn_fengjin_cross(pos: Vector3) -> void:
 func _spawn_expire_burst() -> void:
 	if not is_inside_tree():
 		return
-	_spawn_impact_rings(global_position)
-	if proj_type in ["giant_whale", "fengjin"]:
-		_impact(global_position, global_position, 7.0 if proj_type == "giant_whale" else 7.5, 20, 0.55, 0.65, 0.0)
+	if proj_type in HEAVY_BOLTS:
+		_impact(global_position)
+	else:
+		_spawn_impact_rings(global_position)
