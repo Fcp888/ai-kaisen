@@ -88,9 +88,32 @@ func _lan_lobby() -> void:
 	NetworkManager.lobby_peers = {1: {"slot": 0, "char": "whale"}, 7: {"slot": 1, "char": "claude"}}
 	NetworkManager.peer_pings = {}
 
+	var old_barrier := GameState.domain_barrier_mode
+	var old_scale := GameState.arena_scale_mode
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.OPEN
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.GIANT
+	GameState.match_format = GameState.MatchFormat.TEAM_2V2
+	var room := NetworkManager.build_discovery_payload()
+	GameState.domain_barrier_mode = old_barrier
+	GameState.arena_scale_mode = old_scale
+	GameState.match_format = GameState.MatchFormat.DUEL_1V1
+	check(room.get("barrier") == 1 and room.get("scale") == 1
+		and room.get("players") == 2 and room.get("max_players") == 4
+		and NetworkManager.build_discovery_payload().get("max_players") == 2, "LAN discovery rules and capacity")
+
 	var menu := MainMenu.new()
 	add_child(menu)
 	menu.current_page = MainMenu.Page.LAN
+	room["ip"] = "192.168.1.10"
+	room["name"] = "同学房"
+	room["stage"] = "star_temple"
+	menu._on_rooms_updated([room, {"name": "旧房", "ip": "192.168.1.11", "port": GameState.DEFAULT_PORT}])
+	var rich := menu.lan_rooms_box.get_child(0) as Button
+	var legacy := menu.lan_rooms_box.get_child(1) as Button
+	check(rich != null and legacy != null and "开放·4.5×" in rich.text and "2/4人" in rich.text
+		and "2v2" in rich.text and "星海神殿" in rich.text and "192.168.1.10" in rich.text
+		and "封闭·1×" in legacy.text and "1/2人" in legacy.text and "1v1" in legacy.text,
+		"LAN discovery rich and legacy room labels")
 	menu._refresh_lan_lobby()
 	var owner: Label = menu.lan_slot_owners[1]
 	var base_text := owner.text

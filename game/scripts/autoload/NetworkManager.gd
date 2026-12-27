@@ -31,7 +31,7 @@ var lobby_peers: Dictionary = {}  # peer_id -> {char, slot}，空字符串表示
 var peer_pings: Dictionary = {}  # peer_id -> 往返毫秒数
 var last_join_ip: String = ""
 var _last_join_port: int = GameState.DEFAULT_PORT
-var discovered_rooms: Dictionary = {}  # ip -> {ip, port, name, char, stage, format, time}
+var discovered_rooms: Dictionary = {}  # ip -> 房间信息和最近一次广播时间
 var room_name: String = "AI拟人乱斗房间"
 var current_ping_ms: int = 0
 var is_hosting: bool = false
@@ -313,6 +313,23 @@ func _sync_room_modes() -> void:
 	elif is_client_connected:
 		_apply_match_config(GameState.selected_stage_id, GameState.match_format, _room_barrier, _room_scale)
 
+func build_discovery_payload() -> Dictionary:
+	return {
+		"tag": "AI_FIGHT_ROOM_V1",
+		"name": room_name,
+		"char": GameState.local_char_id,
+		"port": GameState.DEFAULT_PORT,
+		"stage": GameState.selected_stage_id,
+		"format": GameState.match_format,
+		"barrier_mode": GameState.domain_barrier_mode,
+		"arena_scale_mode": GameState.arena_scale_mode,
+		"barrier": int(GameState.domain_barrier_mode),
+		"scale": int(GameState.arena_scale_mode),
+		"players": maxi(1, lobby_peers.size()),
+		"max_players": GameState.get_expected_fighter_count(),
+		"ver": "v0.9.3",
+	}
+
 func _process(delta: float) -> void:
 	_sync_room_modes()
 	# 主机每 1.0s 广播一次房间信息（仅在等待中或房间阶段）
@@ -320,19 +337,7 @@ func _process(delta: float) -> void:
 		_broadcast_timer += delta
 		if _broadcast_timer >= 1.0:
 			_broadcast_timer = 0.0
-			var payload := JSON.stringify({
-				"tag": "AI_FIGHT_ROOM_V1",
-				"name": room_name,
-				"char": GameState.local_char_id,
-				"port": GameState.DEFAULT_PORT,
-				"stage": GameState.selected_stage_id,
-				"format": GameState.match_format,
-				"barrier_mode": GameState.domain_barrier_mode,
-				"arena_scale_mode": GameState.arena_scale_mode,
-				"players": maxi(1, lobby_peers.size()),
-				"max_players": 2 if GameState.match_format == GameState.MatchFormat.DUEL_1V1 else 4,
-				"ver": "v0.9.3",
-			}).to_utf8_buffer()
+			var payload := JSON.stringify(build_discovery_payload()).to_utf8_buffer()
 			for target in _broadcast_targets():
 				if _udp_send.set_dest_address(target, GameState.DISCOVERY_PORT) == OK:
 					_udp_send.put_packet(payload)
@@ -350,6 +355,8 @@ func _process(delta: float) -> void:
 			if typeof(parsed) == TYPE_DICTIONARY and parsed.get("tag", "") == "AI_FIGHT_ROOM_V1":
 				var fmt := str(parsed.get("format", GameState.MatchFormat.DUEL_1V1)).to_int()
 				var capacity := 2 if fmt == GameState.MatchFormat.DUEL_1V1 else 4
+				var barrier := clampi(str(parsed.get("barrier", parsed.get("barrier_mode", 0))).to_int(), 0, 1)
+				var scale := clampi(str(parsed.get("scale", parsed.get("arena_scale_mode", 0))).to_int(), 0, 1)
 				var room := {
 					"ip": src_ip,
 					"port": str(parsed.get("port", GameState.DEFAULT_PORT)).to_int(),
@@ -357,10 +364,12 @@ func _process(delta: float) -> void:
 					"char": str(parsed.get("char", "whale")),
 					"stage": str(parsed.get("stage", "star_temple")),
 					"format": fmt,
-					"barrier_mode": _normalize_barrier_mode(parsed.get("barrier_mode", GameState.DomainBarrierMode.CLOSED)),
-					"arena_scale_mode": _normalize_arena_scale_mode(parsed.get("arena_scale_mode", GameState.ArenaScaleMode.STANDARD)),
+					"barrier": barrier,
+					"scale": scale,
+					"barrier_mode": barrier,
+					"arena_scale_mode": scale,
 					"players": maxi(1, str(parsed.get("players", 1)).to_int()),
-					"max_players": str(parsed.get("max_players", capacity)).to_int(),
+					"max_players": clampi(str(parsed.get("max_players", capacity)).to_int(), 2, 4),
 					"ver": str(parsed.get("ver", "")),
 				}
 				var previous: Dictionary = discovered_rooms.get(src_ip, {})

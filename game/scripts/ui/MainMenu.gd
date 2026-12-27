@@ -2947,12 +2947,28 @@ func _on_rooms_updated(rooms: Array) -> void:
 		return
 	for r in rooms:
 		var b := Button.new()
-		b.custom_minimum_size = Vector2(0, 40)
+		b.custom_minimum_size.y = 44
+		b.clip_text = true
+		b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		b.add_theme_font_size_override("font_size", 14)
 		var stage: Dictionary = GameState.STAGE_META.get(r.get("stage", ""), {})
 		var title := str(r.name).replace("\n", " ").replace("\r", " ")
-		b.tooltip_text = "%s  %s:%d" % [title, r.ip, r.port]
-		b.add_theme_font_size_override("font_size", 14)
-		b.text = "%s    %d/%d    %s    点击直接加入" % [title.left(12), r.get("players", 1), r.get("max_players", 2), stage.get("name", "未知场地")]
+		var fmt := int(r.get("format", GameState.MatchFormat.DUEL_1V1))
+		var format_text := "1v1"
+		if fmt == GameState.MatchFormat.TEAM_2V2:
+			format_text = "2v2"
+		elif fmt == GameState.MatchFormat.FFA_4P:
+			format_text = "4P"
+		var barrier := "开放" if int(r.get("barrier", 0)) == GameState.DomainBarrierMode.OPEN else "封闭"
+		var scale := "4.5×" if int(r.get("scale", 0)) == GameState.ArenaScaleMode.GIANT else "1×"
+		var capacity := 2 if fmt == GameState.MatchFormat.DUEL_1V1 else 4
+		var details := "%s  %s  %s·%s  %d/%d人  %s" % [
+			stage.get("name", "未知场地"), format_text, barrier, scale,
+			r.get("players", 1), r.get("max_players", capacity), r.ip,
+		]
+		var short_title := title if title.length() <= 10 else title.left(9) + "…"
+		b.text = "%s  %s" % [short_title, details]
+		b.tooltip_text = "%s  %s:%d" % [title, details, r.port]
 		_style_button(b, Color(0.08, 0.20, 0.16, 0.90), Color(0.12, 0.32, 0.24, 1.0), Color(0.38, 0.92, 0.66, 0.60), Color(0.70, 1.0, 0.85, 1.0), 6)
 		var rip: String = r["ip"]; var rport: int = r["port"]
 		b.pressed.connect(func():
