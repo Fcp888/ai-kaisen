@@ -1133,6 +1133,14 @@ func _begin_cast(slot: String, aim: Vector3) -> void:
 	spring_y_vel += 0.9 if slot == "F" else 0.35
 	_play_anim(_skill_clip(slot), 0.06, 1.05 if slot == "F" else 1.25)
 
+func _cast_anim_speed() -> float:
+	if not cast_fired:
+		return 1.05
+	var release_age := cast_elapsed - cast_release_at
+	if cast_slot == "R":
+		return lerpf(1.35, 0.92, smoothstep(0.16, 0.28, release_age))
+	return 1.35 if release_age < 0.22 else 0.92
+
 func _update_cast(dt: float) -> void:
 	cast_elapsed += dt
 	state_timer = maxf(0.0, cast_duration - cast_elapsed)
@@ -1155,8 +1163,7 @@ func _update_cast(dt: float) -> void:
 		velocity.x = move_toward(velocity.x, target.x, 22.0 * dt)
 		velocity.z = move_toward(velocity.z, target.z, 22.0 * dt)
 
-	var anim_speed: float = 1.05 if not cast_fired else (1.35 if cast_elapsed - cast_release_at < 0.22 else 0.92)
-	_play_anim(_skill_clip(cast_slot), 0.05, anim_speed)
+	_play_anim(_skill_clip(cast_slot), 0.05, _cast_anim_speed())
 	if cast_elapsed >= cast_duration:
 		state_name = "idle"
 		state_timer = 0.0
@@ -1185,8 +1192,7 @@ func _tick_remote_action(dt: float) -> void:
 			cast_fired = true
 			_execute_skill(cast_slot, cast_aim)
 		if state_name == "cast":
-			var anim_speed: float = 1.05 if not cast_fired else (1.35 if cast_elapsed - cast_release_at < 0.22 else 0.92)
-			_play_anim(_skill_clip(cast_slot), 0.05, anim_speed)
+			_play_anim(_skill_clip(cast_slot), 0.05, _cast_anim_speed())
 		if state_name == "cast" and cast_elapsed >= cast_duration:
 			state_name = "idle"
 			remote_action_only = false
@@ -1676,6 +1682,9 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 		dmg_mul *= 1.65
 		deep_think_timer = 0.0
 	var spawn_pos: Vector3 = global_position + Vector3(0, 1.25, 0) + aim * 1.5
+
+	if slot == "R" and is_instance_valid(arena_ref) and arena_ref.has_method("spawn_skill_cast_burst"):
+		arena_ref.spawn_skill_cast_burst(self, char_id, "R")
 
 	match char_id:
 		"whale":

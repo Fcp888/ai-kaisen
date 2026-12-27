@@ -1384,9 +1384,15 @@ class MinimapRadar:
 			draw_line(c + d2 * (MAP_R - 1.8), c + d2 * (MAP_R + 1.8), Color(0.72, 0.86, 1.0, 0.34), 1.0, true)
 		draw_circle(c, 1.1, Color(0.70, 0.86, 1.0, 0.34), true, -1.0, true)
 
-		# 4) 领域与角色共用世界坐标投影，只裁剪可见范围。
+		# 4) 场心参考圈与领域标记均在角色层下方，偏心领域按真实圆心裁剪。
 		if domain_active and domain_radius > 0.0:
-			_draw_domain(_map_world(domain_center.x, domain_center.z, -1.0), domain_radius * MAP_R / arena_r)
+			var dc := _map_world(domain_center.x, domain_center.z, -1.0)
+			if arena_r > 40.0:
+				draw_arc(c, MAP_R * 17.5 / arena_r, 0.0, TAU_F, 64, Color(0.78, 0.88, 1.0, 0.26), 0.8, true)
+			_draw_domain(dc, domain_radius * MAP_R / arena_r)
+			if arena_r > 40.0 and dc.distance_to(c) <= MAP_R:
+				draw_circle(dc, 2.3, Color(0.02, 0.05, 0.10, 0.88), true, -1.0, true)
+				draw_circle(dc, 1.4, Color(1.0, 0.96, 0.78, 0.96), true, -1.0, true)
 
 		# 5) 可拾取晶石：黄(+能量) / 绿(+生命) / 蓝(+法力) 小亮圆点，带轻微呼吸闪烁
 		for i in range(pickup_dots.size()):
@@ -3331,12 +3337,16 @@ func _refresh_keybind_labels() -> void:
 		card["full_name"] = full_name
 		if disc != null:
 			disc.skill_name = "领域" if slot == "F" else _format_skill_name(full_name)
-			if slot == "E":
-				var label := full_name
-				if not char_info.is_empty():
-					label = str(Feel.get_skill_profile(_bound_char_id, "E").get("label", full_name))
-				disc.ready_name = _format_skill_name(label)
-				disc.tooltip_text = "%s · %s" % [key_txt, label]
+			if slot == "E" or slot == "R":
+				var tooltip_name := full_name
+				if slot == "E":
+					var label := full_name
+					if not char_info.is_empty():
+						label = str(Feel.get_skill_profile(_bound_char_id, slot).get("label", full_name))
+					disc.ready_name = _format_skill_name(label)
+					if label != full_name and not label.is_empty():
+						tooltip_name += "（%s）" % label
+				disc.tooltip_text = "%s · %s" % [_format_disc_keys(action, 2), tooltip_name]
 				disc.mouse_filter = Control.MOUSE_FILTER_IGNORE if _touch_mode_enabled else Control.MOUSE_FILTER_PASS
 			disc.base_cd = maxf(cd_max, 0.5) if is_finite(cd_max) else 0.5
 			disc.cd_total = maxf(disc.base_cd, disc.cd_value)
@@ -3944,7 +3954,7 @@ func set_domain_badge(slot: int, text: String, col: Color, time_left: float = -1
 			display += " · %.1fs" % maxf(0.0, time_left)
 		if lb.text != display:
 			lb.text = display
-		var font_color := col.lightened(0.65 if urgent else 0.45)
+		var font_color := Color("#FFE3A3") if urgent else col.lightened(0.58)
 		if lb.get_theme_color("font_color") != font_color:
 			lb.add_theme_color_override("font_color", font_color)
 	badge.visible = true

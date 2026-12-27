@@ -1731,7 +1731,8 @@ func spawn_skill_cast_burst(caster: Node3D, char_id: String, slot: String) -> vo
 	if slot == "E":
 		match char_id:
 			"chatgpt", "whale", "claude":
-				VfxLib.spawn_lightning_strike(self, pos, 0.85, _is_low_perf())
+				var forward := Vector3.FORWARD.rotated(Vector3.UP, caster.global_rotation.y)
+				VfxLib.spawn_lightning_strike(self, pos + forward * 2.4, 0.56, _is_low_perf())
 			"gemini":
 				VfxLib.spawn_dark_orb_impact(self, pos + Vector3.UP * 1.15, 0.85, _is_low_perf())
 	spawn_combat_burst(pos + Vector3.UP * 1.15, dir, tint, p.core_color,
