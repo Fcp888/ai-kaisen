@@ -9,8 +9,9 @@ signal glow_changed(enabled: bool)
 signal bgm_mute_changed(muted: bool)
 signal closed()
 
-const SAVE_PATH: String = "user://settings.cfg"
-const CFG_SECTION: String = "settings"
+const StateScript = preload("res://scripts/autoload/GameState.gd")
+const SAVE_PATH: String = StateScript.SETTINGS_PATH
+const CFG_SECTION: String = StateScript.SETTINGS_SECTION
 const MIN_VOLUME_DB: float = -30.0
 const MAX_VOLUME_DB: float = 0.0
 const DEFAULT_BGM_VOLUME_DB: float = -10.0
@@ -30,6 +31,7 @@ var _menu_btn: Button
 var sfx_toggle: CheckButton
 var sfx_slider: HSlider
 var sfx_value_label: Label
+var haptics_btn: Button
 var shake_toggle: CheckButton
 var perf_mode_toggle: CheckButton
 
@@ -54,12 +56,15 @@ func _ready() -> void:
 	if get_viewport() != null and not get_viewport().size_changed.is_connected(_apply_safe_area):
 		get_viewport().size_changed.connect(_apply_safe_area)
 	load_settings()
+	GameState.haptics_changed.connect(_sync_haptics_btn)
 	if not GameState.touch_mode_changed.is_connected(_on_touch_mode_changed):
 		GameState.touch_mode_changed.connect(_on_touch_mode_changed)
 	if GameState.has_signal("touch_prefs_changed") and not GameState.is_connected("touch_prefs_changed", _on_touch_prefs_changed):
 		GameState.connect("touch_prefs_changed", _on_touch_prefs_changed)
 
 func _exit_tree() -> void:
+	if GameState.haptics_changed.is_connected(_sync_haptics_btn):
+		GameState.haptics_changed.disconnect(_sync_haptics_btn)
 	if GameState.touch_mode_changed.is_connected(_on_touch_mode_changed):
 		GameState.touch_mode_changed.disconnect(_on_touch_mode_changed)
 	if GameState.touch_prefs_changed.is_connected(_on_touch_prefs_changed):
@@ -115,6 +120,8 @@ func _build_ui() -> void:
 	sfx_value_label = _make_readout(sfx_slider)
 	glow_toggle = _make_toggle(vb, "辉光特效开关", "GlowToggle", _on_glow_toggled)
 	shake_toggle = _make_toggle(vb, "镜头震动", "ShakeToggle", _on_shake_toggled)
+	haptics_btn = _make_touch_sub_button(shake_toggle.get_parent() as Control, "HapticsButton", Vector2(130, 32), 14, "手机按键与战斗震动，不影响镜头震动")
+	haptics_btn.pressed.connect(_on_haptics_pressed)
 	perf_mode_toggle = _make_toggle(vb, "流畅画质（核显推荐）", "PerfModeToggle", _on_perf_mode_toggled)
 	touch_mode_btn = _make_touch_mode_button(vb)
 
@@ -205,8 +212,9 @@ func load_settings() -> void:
 	var touch_floating := false
 	var volume_db := clampf(AudioManager.bgm_volume_db, MIN_VOLUME_DB, MAX_VOLUME_DB)
 
-	var cfg := ConfigFile.new()
-	if cfg.load(SAVE_PATH) == OK:
+	var cfg := GameState.load_settings_config()
+	if cfg != null:
+		GameState.load_haptics(cfg)
 		if cfg.has_section_key(CFG_SECTION, "bgm_muted"):
 			bgm_enabled = not bool(cfg.get_value(CFG_SECTION, "bgm_muted"))
 		elif cfg.has_section_key(CFG_SECTION, "bgm_enabled"):
@@ -238,9 +246,10 @@ func load_settings() -> void:
 
 func save_settings() -> void:
 	bgm_enabled = not AudioManager.bgm_muted
-	var cfg := ConfigFile.new()
-	# 若已有文件则先读入，保留未来其他设置项
-	cfg.load(SAVE_PATH)
+	var cfg := GameState.load_settings_config()
+	if cfg == null:
+		return
+	cfg.set_value(CFG_SECTION, "haptics_enabled", GameState.is_haptics_enabled())
 	cfg.set_value(CFG_SECTION, "bgm_muted", AudioManager.bgm_muted)
 	cfg.set_value(CFG_SECTION, "bgm_volume_db", clampf(AudioManager.bgm_volume_db, MIN_VOLUME_DB, MAX_VOLUME_DB))
 	cfg.set_value(CFG_SECTION, "glow_enabled", glow_enabled)
@@ -252,9 +261,11 @@ func save_settings() -> void:
 	cfg.set_value(CFG_SECTION, "sfx_muted", AudioManager.sfx_muted)
 	cfg.set_value(CFG_SECTION, "sfx_volume_db", AudioManager.sfx_volume_db)
 	cfg.set_value(CFG_SECTION, "camera_shake_enabled", AudioManager.camera_shake_enabled)
-	cfg.save(SAVE_PATH)
+	if cfg.save(SAVE_PATH) != OK:
+		push_warning("设置保存失败")
 
 func restore_defaults() -> void:
+	GameState.apply_haptics_enabled(true)
 	bgm_enabled = true
 	glow_enabled = true
 	perf_mode_enabled = false
@@ -294,6 +305,7 @@ func _sync_controls() -> void:
 		return
 	_sync_toggle(sfx_toggle, not AudioManager.sfx_muted)
 	_sync_toggle(glow_toggle, glow_enabled)
+	_sync_haptics_btn(GameState.is_haptics_enabled())
 	_sync_toggle(shake_toggle, AudioManager.camera_shake_enabled)
 	_sync_toggle(perf_mode_toggle, perf_mode_enabled)
 	sfx_slider.set_value_no_signal(AudioManager.sfx_volume_db)
@@ -331,6 +343,13 @@ func _on_perf_mode_toggled(enabled: bool) -> void:
 	_sync_toggle(perf_mode_toggle, enabled)
 	_play_ui("confirm")
 	save_settings()
+
+func _sync_haptics_btn(enabled: bool) -> void:
+	haptics_btn.text = "触觉震动: 开" if enabled else "触觉震动: 关"
+
+func _on_haptics_pressed() -> void:
+	GameState.set_haptics_enabled(not GameState.is_haptics_enabled())
+	_play_ui("confirm")
 
 func _on_touch_mode_pressed() -> void:
 	var next_mode := (int(GameState.touch_control_mode) + 1) % 3

@@ -1,6 +1,8 @@
 extends Node
 ## 全局角色、技能、领域阵法、模式与比赛配置单件（v0.3 全员领域大阵版）
 
+const SETTINGS_PATH := "user://settings.cfg"
+const SETTINGS_SECTION := "settings"
 const APP_VERSION: String = "v0.14.3"
 const ARENA_RADIUS: float = 25.5   # 直径 51m ≈ 人物占地宽度 (1.7m) 的 30 倍 (1:30 大圆形角斗场!)
 const DOMAIN_RADIUS_CLOSED: float = 17.5
@@ -19,6 +21,7 @@ enum GameMode {
 
 signal touch_mode_changed(active: bool)
 signal touch_prefs_changed()
+signal haptics_changed(enabled: bool)
 
 enum MatchFormat { DUEL_1V1, FFA_4P, TEAM_2V2 }
 enum DomainBarrierMode { CLOSED, OPEN }
@@ -37,6 +40,7 @@ var mode: GameMode = GameMode.VS_AI
 var match_format: MatchFormat = MatchFormat.DUEL_1V1
 var domain_barrier_mode: int = DomainBarrierMode.CLOSED
 var arena_scale_mode: int = ArenaScaleMode.STANDARD
+var haptics_enabled: bool = true
 var touch_control_mode: TouchControlMode = TouchControlMode.AUTO
 var touch_opacity_level: int = 1  # 0=100% 清晰 1=80% 均衡（默认） 2=58% 轻透
 var touch_scale_level: int = 1  # 0=紧凑 85%  1=标准 100%  2=大号 115%
@@ -186,6 +190,39 @@ const CHARACTERS := {
 }
 
 const CHAR_ORDER := ["whale", "claude", "chatgpt", "gemini"]
+
+func _ready() -> void:
+	var cfg := load_settings_config()
+	if cfg != null:
+		load_haptics(cfg)
+
+# 首次启动允许新建，读取失败时禁止用空配置覆盖原文件。
+func load_settings_config() -> ConfigFile:
+	var cfg := ConfigFile.new()
+	if FileAccess.file_exists(SETTINGS_PATH) and cfg.load(SETTINGS_PATH) != OK:
+		push_warning("无法读取设置，保留原文件")
+		return null
+	return cfg
+
+func load_haptics(cfg: ConfigFile) -> void:
+	apply_haptics_enabled(bool(cfg.get_value(SETTINGS_SECTION, "haptics_enabled", true)))
+
+# 加载和批量恢复默认时只同步内存，避免额外写盘。
+func apply_haptics_enabled(enabled: bool) -> void:
+	if haptics_enabled != enabled:
+		haptics_enabled = enabled
+		haptics_changed.emit(enabled)
+
+func set_haptics_enabled(enabled: bool) -> void:
+	apply_haptics_enabled(enabled)
+	var cfg := load_settings_config()
+	if cfg != null:
+		cfg.set_value(SETTINGS_SECTION, "haptics_enabled", haptics_enabled)
+		if cfg.save(SETTINGS_PATH) != OK:
+			push_warning("触觉震动设置保存失败")
+
+func is_haptics_enabled() -> bool:
+	return haptics_enabled
 
 func set_best_of(bo: int) -> void:
 	match_rounds_to_win = 2 if bo == 3 else 1

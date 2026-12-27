@@ -396,6 +396,8 @@ func _update_stick_from_pos(pos: Vector2) -> void:
 	queue_redraw()
 
 func _trigger_haptic(action: String) -> void:
+	if not GameState.is_haptics_enabled():
+		return
 	if OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios"):
 		var ms := 24 if action in ["skill_f", "skill_e"] else 12
 		if action == "camera_recenter":

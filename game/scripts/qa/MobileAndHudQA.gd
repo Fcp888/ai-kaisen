@@ -40,9 +40,31 @@ func _run() -> void:
 	var cfg_abs := ProjectSettings.globalize_path(SettingsPanel.SAVE_PATH)
 	var had_cfg := FileAccess.file_exists(SettingsPanel.SAVE_PATH)
 	var cfg_backup := FileAccess.get_file_as_bytes(SettingsPanel.SAVE_PATH) if had_cfg else PackedByteArray()
+	var orig_haptics := GameState.is_haptics_enabled()
+	GameState.apply_haptics_enabled(true)
+	var haptic_events: Array[bool] = []
+	var haptic_cb := func(enabled: bool): haptic_events.append(enabled)
+	GameState.haptics_changed.connect(haptic_cb)
+	GameState.set_haptics_enabled(false)
+	GameState.set_haptics_enabled(true)
+	GameState.haptics_changed.disconnect(haptic_cb)
+	_expect(haptic_events == [false, true], "触觉震动信号按关闭、开启顺序触发")
+
 	var sp := SettingsPanel.new()
 	add_child(sp)
 	await get_tree().process_frame
+	var hbtn := sp.find_child("HapticsButton", true, false) as Button
+	_expect(hbtn != null, "SettingsPanel 包含 HapticsButton")
+	if hbtn != null:
+		GameState.set_haptics_enabled(false)
+		_expect(hbtn.text == "触觉震动: 关", "外部关闭触觉震动同步按钮")
+		hbtn.pressed.emit()
+		_expect(GameState.is_haptics_enabled() and hbtn.text == "触觉震动: 开", "按钮开启触觉震动")
+		hbtn.pressed.emit()
+		_expect(not GameState.is_haptics_enabled() and hbtn.text == "触觉震动: 关", "按钮关闭触觉震动")
+		GameState.apply_haptics_enabled(true)
+		sp.load_settings()
+		_expect(not GameState.is_haptics_enabled() and hbtn.text == "触觉震动: 关", "重新加载保留关闭状态")
 	var tbtn := sp.find_child("TouchModeButton", true, false) as Button
 	var tsbtn := sp.find_child("TouchScaleButton", true, false) as Button
 	_expect(tbtn != null, "SettingsPanel 包含 TouchModeButton")
@@ -70,8 +92,12 @@ func _run() -> void:
 			scale_btn_ok = s2_ok and s0_ok
 		_expect(scale_btn_ok, "SettingsPanel TouchScaleButton 循环 标准 -> 大 -> 小 并更新按钮标签")
 		sp.restore_defaults()
+		_expect(GameState.is_haptics_enabled() and hbtn != null and hbtn.text == "触觉震动: 开", "恢复默认开启触觉震动")
+		var saved := ConfigFile.new()
+		_expect(saved.load(SettingsPanel.SAVE_PATH) == OK and saved.get_value(SettingsPanel.CFG_SECTION, "haptics_enabled", false) == true, "默认触觉震动状态已保存")
 		_expect(int(GameState.touch_control_mode) == int(GameState.TouchControlMode.AUTO) and int(GameState.touch_scale_level) == 1, "SettingsPanel restore_defaults 复位为 AUTO 且触控缩放为标准")
 		sp.close_panel()
+	GameState.apply_haptics_enabled(orig_haptics)
 	sp.queue_free()
 	await get_tree().process_frame
 	if had_cfg:
@@ -556,6 +582,7 @@ func _run() -> void:
 	# 恢复原始模式与触控偏好，并二次兜底还原 user://settings.cfg
 	GameState.set_touch_prefs(orig_opacity, orig_floating, orig_scale)
 	GameState.set_touch_control_mode(orig_mode)
+	GameState.apply_haptics_enabled(orig_haptics)
 	if had_cfg:
 		var wf_final := FileAccess.open(SettingsPanel.SAVE_PATH, FileAccess.WRITE)
 		if wf_final != null:

@@ -1845,6 +1845,8 @@ func _on_perfect_dodge(_attacker: Node) -> void:
 	_vibrate_mobile(20)
 
 func _vibrate_mobile(ms: int) -> void:
+	if not GameState.is_haptics_enabled():
+		return
 	if is_local_player and not is_ai and (OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")):
 		Input.vibrate_handheld(ms)
 
