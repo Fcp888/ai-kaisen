@@ -220,10 +220,28 @@ func _run() -> void:
 		_expect(not arena.hud._hint_bg.visible, "触控模式激活时自动隐藏 PC 底部键盘提示条")
 
 	# 4.1 真手游去 PC 键帽穿帮与退出还原（v0.11.5）
+	var touch_reset_clean := arena.hud._training_reset_btn.text == "重置站位"
 	GameState.set_touch_control_mode(GameState.TouchControlMode.ALWAYS_OFF)
 	await get_tree().process_frame
 	await get_tree().process_frame
 	var hud_ref = arena.hud
+	_expect(touch_reset_clean and hud_ref._training_reset_btn.text == "重置站位 [F2]",
+		"训练场重置按钮在触控时隐藏 F2，关闭触控后恢复")
+	var adv_label: Label = hud_ref._frame_adv_label
+	hud_ref.set_training_frame_advantage(4)
+	var positive := adv_label.text == "帧差 +4F（有利）" and adv_label.get_theme_color("font_color") == Color("#52F2A8")
+	hud_ref.set_training_frame_advantage(-3)
+	var negative := adv_label.text == "帧差 -3F（不利）" and adv_label.get_theme_color("font_color") == Color("#FF7A85")
+	hud_ref.set_training_frame_advantage(0)
+	var even := adv_label.text == "帧差 ±0F（均势）" and adv_label.get_theme_color("font_color") == Color("#A8C5E8")
+	hud_ref.set_training_frame_advantage(-3)
+	hud_ref.update_training_stats(0, 0, 0)
+	_expect(positive and negative and even and hud_ref.last_frame_advantage == 0 and adv_label.text == "帧差 --",
+		"训练场帧差区分有利、不利、均势，重置后清空")
+	_expect(HUD.get_ping_quality_color(18) == Color("#52F2A8")
+		and HUD.get_ping_quality_color(75) == Color("#FFD166")
+		and HUD.get_ping_quality_color(180) == Color("#FF6B6B"),
+		"局域网延迟按低、中、高显示绿、金、红")
 	var pc_settings_text: String = str(hud_ref.settings_btn.text) if hud_ref.settings_btn != null else ""
 	var disc_list: Array = []
 	if hud_ref.melee_disc != null:

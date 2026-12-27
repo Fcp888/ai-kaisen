@@ -1,10 +1,10 @@
 # AI 拟人乱斗 · 玩家战斗手册
 
-**v0.12.0**
+**v0.12.5**
 
+- **v0.12.5** 血条升级连段掉血数字（`-xxx`）、回血翠绿扫光与 30% 斩杀菱标；大厅支持手机原生单指旋转 3D 展示台并覆盖 `2340×1080` 全面屏巡检（`ResponsiveLayoutQA 28/28`）；新增手机触控按键 3 档缩放（85% / 100% / 115%）；晶柱/散热核心受击与破盾接入动态音高层次；训练场新增 60fps 实时帧差读数并隐藏触控模式 `[F2]` 键帽，局域网延迟自动绿/金/红三档色标（`MobileAndHudQA 40/40`）。
 - **v0.12.0** 封闭结界新增攀岩/翻越穿界拦截与胶囊避墙回退（`DomainModesQA 52/52`）；相机升级 `FastNoiseLite` 平滑震动与地形层防遮挡拉近；4 进程 ENet 压测覆盖双领域/超大场全链路同步及零脏 ping 清理；优化 Gemini 在超大开放场的 13–20m 技能衔接；加固 `AudioManager` / `NetworkManager` 退出资源清理。
 - **v0.11.8** 新增 `ResponsiveLayoutQA` 跨 `1280×720 / 1600×720 / 1920×1080` 与刘海 SafeArea 20 项永久布局巡检，选人/联机页新增矮屏自适应滚动彻底根治 720p 手机端底部溢出；超大场远距对峙动态广角平滑构图与开局 `READY → FIGHT!` 弹性节奏；手机触控模式新增领域满能/濒死反杀呼吸脉冲环。
-- **v0.11.7** 新增受击来袭方向屏边红弧指示器（4P 混战/超大场一眼辨别背刺来袭方向）；`SettingsPanel` 与 `KeybindPanel` 补齐手机横屏 SafeArea 自动内缩与大触控按钮热区；根治 `DomainCutin` Tween 淡出并行 Bug 并新增第 18 帧国漫篆印自然实拍图；完成 5 组跨舞台与超大开放场 `BalanceSim` 平衡摸底。
 
 > 数据口径：本手册严格按 Godot 4.4.1 工程当前源码整理（`GameState.gd`、`FighterController.gd`、`Projectile.gd`、`ArenaMain.gd`、`DomainOverlay.gd`、`StageCatalog.gd`、`StageProps.gd`、`ParkourController.gd`、`KeybindManager.gd`、`NetworkManager.gd`、`MainMenu.gd`、`DomainCutin.gd`）。**当角色面板文案与代码判定不一致时，以代码实际判定为准**（正文已逐项标出）。
 >

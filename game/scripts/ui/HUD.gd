@@ -38,6 +38,10 @@ var _meter: TrainingMeter
 var _lab: PanelContainer
 var _lab_body: VBoxContainer = null
 var _lab_toggle_btn: Button = null
+var _training_reset_btn: Button = null
+var _frame_adv_label: Label = null
+var last_frame_advantage: int = 0
+var _previous_p2_stun: float = 0.0
 var _lab_collapsed: bool = false
 var _lab_values: Array[Label] = []
 var _training_peak_dps: float = 0.0
@@ -1388,6 +1392,7 @@ var _plate_layer: Control
 var _plates: Array[OverheadPlate] = []
 var _stage_caption := ""
 var _caption_scale := -1
+var _caption_lan_active := false
 var extra_fighters: Array[FighterController] = []
 var extra_cards_box: VBoxContainer = null
 var extra_bars: Array[Dictionary] = []
@@ -1571,6 +1576,8 @@ func _apply_touch_mode(enabled: bool) -> void:
 
 ## 真手游模式零 PC 键帽穿帮：右上角按钮去掉键盘快捷键后缀并略微加宽/加高最小点击区；退出触控立即还原 PC 文案
 func _apply_touch_top_buttons(enabled: bool) -> void:
+	if _training_reset_btn != null:
+		_training_reset_btn.text = "重置站位" if enabled else "重置站位 [F2]"
 	if settings_btn != null:
 		settings_btn.text = SETTINGS_TEXT_TOUCH if enabled else SETTINGS_TEXT_PC
 		settings_btn.custom_minimum_size = Vector2(92, 42) if enabled else Vector2.ZERO
@@ -1856,9 +1863,39 @@ func push_training_frame(p1_state: int, p2_state: int, p1_label: String = "") ->
 	if p2_state == 2 and p2 and p2.is_training_dodge_frame():
 		p2_state = TrainingMeter.DODGE
 	_meter.push(p1_state, p2_state)
+	if p1 == null or p2 == null:
+		return
+	# 状态 4 也包括沉默，只在实际受击硬直开始或延长时采样。
+	var stun := p2.hitstun_timer
+	if stun > _previous_p2_stun:
+		var recovery := p1.hitstun_timer
+		if p1.state_name == "attack" or p1.state_name == "cast":
+			recovery = maxf(recovery, p1.state_timer)
+		set_training_frame_advantage(ceili(stun * 60.0) - ceili(recovery * 60.0))
+	_previous_p2_stun = stun
+
+func set_training_frame_advantage(adv_frames: int) -> void:
+	last_frame_advantage = adv_frames
+	if adv_frames > 0:
+		_frame_adv_label.text = "帧差 +%dF（有利）" % adv_frames
+		_frame_adv_label.add_theme_color_override("font_color", Color("#52F2A8"))
+	elif adv_frames < 0:
+		_frame_adv_label.text = "帧差 %dF（不利）" % adv_frames
+		_frame_adv_label.add_theme_color_override("font_color", Color("#FF7A85"))
+	else:
+		_frame_adv_label.text = "帧差 ±0F（均势）"
+		_frame_adv_label.add_theme_color_override("font_color", Color("#A8C5E8"))
+
+func _reset_frame_advantage() -> void:
+	_previous_p2_stun = 0.0
+	last_frame_advantage = 0
+	if _frame_adv_label.text != "帧差 --":
+		_frame_adv_label.text = "帧差 --"
+		_frame_adv_label.add_theme_color_override("font_color", Color("#A8C5E8"))
 
 func clear_training_frames() -> void:
 	_meter.clear()
+	_reset_frame_advantage()
 
 func set_training_spot(index: int) -> void:
 	_spot_index = index
@@ -1885,6 +1922,10 @@ func _build_training(root: Control) -> void:
 	header_title.add_theme_font_size_override("font_size", 12)
 	header_title.add_theme_color_override("font_color", Color("#ffe2a3"))
 	header.add_child(header_title)
+	_frame_adv_label = Label.new()
+	_frame_adv_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_frame_adv_label.add_theme_font_size_override("font_size", 12)
+	header.add_child(_frame_adv_label)
 	_lab_toggle_btn = _action_button("收起")
 	_lab_toggle_btn.name = "TrainingCollapseButton"
 	_lab_toggle_btn.add_theme_font_size_override("font_size", 12)
@@ -1935,9 +1976,9 @@ func _build_training(root: Control) -> void:
 		training_toggle_changed.emit("dummy_mode", _dummy_mode)
 	)
 	actions.add_child(dummy)
-	var reset := _action_button("重置站位 [F2]")
-	reset.pressed.connect(func(): training_reset_pos_requested.emit())
-	actions.add_child(reset)
+	_training_reset_btn = _action_button("重置站位 [F2]")
+	_training_reset_btn.pressed.connect(func(): training_reset_pos_requested.emit())
+	actions.add_child(_training_reset_btn)
 	_spot_button = _action_button("")
 	_spot_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_spot_button.pressed.connect(cycle_training_spot)
@@ -1984,6 +2025,7 @@ func set_training_visible(active: bool) -> void:
 func update_training_stats(dps: float, combo_dmg: float, max_combo_dmg: float) -> void:
 	if dps == 0.0 and combo_dmg == 0.0 and max_combo_dmg == 0.0:
 		_training_peak_dps = 0.0
+		_reset_frame_advantage()
 	else:
 		_training_peak_dps = maxf(_training_peak_dps, dps)
 	_dps_heading.text = "DPS  峰值 %.1f" % _training_peak_dps
@@ -2585,7 +2627,8 @@ func set_stage_label(stage_name: String, fmt_label: String) -> void:
 
 func set_lan_status_badge(text: String, accent: Color = Color(0.75, 0.88, 1.0)) -> void:
 	_lan_status = text.strip_edges()
-	ping_label.add_theme_color_override("font_color", PING_COLOR if _lan_status.is_empty() else accent)
+	if not _lan_status.is_empty():
+		ping_label.add_theme_color_override("font_color", accent)
 	_refresh_stage_caption()
 
 func _get_domain_barrier_mode() -> int:
@@ -2596,14 +2639,26 @@ func _get_arena_scale_mode() -> int:
 	var v = GameState.get("arena_scale_mode")
 	return clampi(int(v), 0, 1) if v != null else 0
 
+static func get_ping_quality_color(ping_ms: int) -> Color:
+	if ping_ms < 45:
+		return Color("#52F2A8")
+	if ping_ms < 120:
+		return Color("#FFD166")
+	return Color("#FF6B6B")
+
 func _refresh_stage_caption() -> void:
+	_caption_lan_active = NetworkManager.is_lan_active()
 	var scale_mode := _get_arena_scale_mode()
 	_caption_scale = scale_mode
 	var scale_suffix := " · 超大场" if scale_mode == 1 else ""
 	if not _lan_status.is_empty():
 		ping_label.text = _lan_status + scale_suffix
 		return
-	var suffix := " · LAN %dms" % NetworkManager.current_ping_ms if NetworkManager.is_lan_active() else ""
+	var ping_ms := NetworkManager.current_ping_ms
+	var color := get_ping_quality_color(ping_ms) if _caption_lan_active else PING_COLOR
+	if ping_label.get_theme_color("font_color") != color:
+		ping_label.add_theme_color_override("font_color", color)
+	var suffix := " · LAN %dms" % ping_ms if _caption_lan_active else ""
 	ping_label.text = _stage_caption + scale_suffix + suffix
 
 func _fighter_color(f: FighterController) -> Color:
@@ -3327,7 +3382,7 @@ func update_timer(sec: float) -> void:
 		if fired and not _domain_fired:
 			_domain_count += 1
 		_domain_fired = fired
-	if NetworkManager.is_lan_active() or _caption_scale != _get_arena_scale_mode():
+	if NetworkManager.is_lan_active() or _caption_lan_active or _caption_scale != _get_arena_scale_mode():
 		_refresh_stage_caption()
 	var m := int(sec) / 60
 	var s := int(sec) % 60
