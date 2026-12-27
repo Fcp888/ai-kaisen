@@ -502,7 +502,7 @@ def check_stage_and_ai() -> int:
         else:
             print(f"         OK  {wav.name}")
 
-    for qa_name in ("scenes/UiSystemsQA.tscn", "scenes/DomainModesQA.tscn", "scenes/MobileAndHudQA.tscn"):
+    for qa_name in ("scenes/UiSystemsQA.tscn", "scenes/DomainModesQA.tscn", "scenes/MobileAndHudQA.tscn", "scenes/ResponsiveLayoutQA.tscn"):
         scene = GAME_DIR / qa_name
         if not scene.exists():
             print(f"  [SKIP] {qa_name} 尚未加入工程")

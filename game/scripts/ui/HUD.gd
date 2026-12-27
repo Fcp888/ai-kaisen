@@ -1383,6 +1383,8 @@ var _melee_flash: float = 0.0
 var _melee_prev_state: String = ""
 var _melee_prev_step: int = 0
 var _bound_char_id: String = ""
+var _touch_ult_fighter: FighterController = null
+var _touch_ult_char_id: String = ""
 
 # 领域对顶拉锯条与当前生效领域徽章
 var domain_clash_bar: DomainClashBar = null
@@ -1556,6 +1558,12 @@ func _refresh_touch_active() -> void:
 	if not active:
 		touch_controls.reset_touches()
 	touch_controls.set_controls_active(active)
+
+func _reset_touch_ult_ready() -> void:
+	_touch_ult_fighter = null
+	_touch_ult_char_id = ""
+	if touch_controls != null and is_instance_valid(touch_controls) and touch_controls.has_method("set_ult_ready_state"):
+		touch_controls.set_ult_ready_state(false, false)
 
 ## 把右下 5 个 SkillDisc 的圆形热区同步给触控层（右手多指直接点按技能轮盘）
 func _sync_touch_skill_rects() -> void:
@@ -2389,6 +2397,7 @@ func _build_ui() -> void:
 		if _rematch.disabled or NetworkManager.is_lan_active():
 			return
 		AudioManager.play("ui_click")
+		_reset_touch_ult_ready()
 		rematch_requested.emit()
 		rematch_pressed.emit()
 	)
@@ -2659,6 +2668,7 @@ func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 	bind_all_fighters([fp1, fp2])
 
 func bind_all_fighters(roster: Array[FighterController]) -> void:
+	_reset_touch_ult_ready()
 	_clear_events()
 	_hit_directions.clear()
 	if _edges != null:
@@ -3142,7 +3152,12 @@ func _process(delta: float) -> void:
 	else:
 		_combo_dmg_prop_count = 0
 		_sync_combo_damage(0)
+	var ult_ready: bool = false
+	var is_critical_ult: bool = false
 	if me and is_instance_valid(me):
+		var ult_char_switched := (not _touch_ult_char_id.is_empty() and me.char_id != _touch_ult_char_id) or (_touch_ult_fighter != null and me != _touch_ult_fighter) or me.char_id != _bound_char_id
+		_touch_ult_fighter = me
+		_touch_ult_char_id = me.char_id
 		if me.char_id != _bound_char_id:
 			_refresh_keybind_labels()
 
@@ -3185,6 +3200,11 @@ func _process(delta: float) -> void:
 				disc.ult_ratio = clampf(me.ult / maxf(me.max_ult, 1.0), 0.0, 1.0)
 				disc.ult_full = (me.ult >= ult_req)
 				disc.critical_ult = me.hp > 0.0 and me.hp < me.max_hp * 0.28 and me.ult >= 100.0
+				if not ult_char_switched:
+					# 与领域盘冷却/封禁状态联动：满能且冷却归零、未封禁可释放时才点亮触控外环
+					var f_cd := float(me.cooldowns.get("F", 0.0))
+					ult_ready = disc.ult_full and f_cd <= 0.01 and not silence and not me.is_dead and not _cinematic and (result_panel == null or not result_panel.visible)
+					is_critical_ult = ult_ready and me.hp > 0.0 and me.hp < me.max_hp * 0.28
 			if _touch_mode_enabled:
 				# 触控微标随战况实时刷新：Q/E/R 蓝耗，F 满能「可展开」/ 充能中「100能」
 				var touch_txt := _touch_disc_text(slot, cost, disc)
@@ -3193,6 +3213,8 @@ func _process(delta: float) -> void:
 			disc.anim_time = ui_time
 			disc.tick_visuals()
 	else:
+		_touch_ult_fighter = null
+		_touch_ult_char_id = ""
 		_melee_flash = 0.0
 		_melee_prev_state = ""
 		_melee_prev_step = 0
@@ -3211,6 +3233,9 @@ func _process(delta: float) -> void:
 					d0.mp_enough = true
 					d0.anim_time = ui_time
 					d0.tick_visuals()
+
+	if touch_controls != null and is_instance_valid(touch_controls) and touch_controls.has_method("set_ult_ready_state"):
+		touch_controls.set_ult_ready_state(ult_ready, is_critical_ult)
 
 	if banner_timer > 0.0:
 		banner_timer -= delta
@@ -3378,6 +3403,7 @@ func _update_result_mvp(stats: Dictionary) -> void:
 	_result_mvp.show()
 
 func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
+	_reset_touch_ult_ready()
 	set_cinematic_ko(false)
 	_help_card.hide()
 	_tip_card.hide()

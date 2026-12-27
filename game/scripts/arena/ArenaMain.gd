@@ -49,6 +49,8 @@ var _was_locked: bool = true
 const CAMERA_MARGIN := 0.45
 var _camera_ray := PhysicsRayQueryParameters3D.new()
 var _camera_recovery: float = 0.0
+var _giant_cam_pull: float = 0.0
+var _giant_cam_lift: float = 0.0
 var lock_reticle: Node3D = null
 var _reticle_diamond: MeshInstance3D = null
 var _reticle_ring: MeshInstance3D = null
@@ -157,8 +159,9 @@ func _ready() -> void:
 	settings_panel.glow_changed.connect(_on_glow_changed)
 	settings_panel.shake_toggle.toggled.connect(_on_shake_changed)
 	_on_glow_changed(settings_panel.glow_enabled)
-	var ready_text := "第 1 回合" if _to_win > 1 else "READY!"
-	hud.show_banner(ready_text, Color(0.35, 0.88, 1.0), 1.0)
+	# 常规非训练局与训练首次进入：亮青 READY（0.65s）弹性横幅 -> intro 结束时金辉 FIGHT!。
+	# 训练中途重置位置不再弹 READY/FIGHT!；QA 手动切 fighting 并清空 banner_label 后无任何回调重弹。
+	hud.show_banner("READY", Color(0.35, 0.88, 1.0), 0.65)
 	_show_round_intro(1)
 	AudioManager.play("buff", -2.0)
 
@@ -1020,6 +1023,19 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		if domain_overlay and domain_overlay.is_active:
 			cam_dist += 2.6
 			cam_h += 1.4
+		# 超大场（>40m）且锁定远距对峙（>16m）时低通平滑后拉/抬升；近战回落归零。标准场零偏移不走额外分支。
+		if get_arena_radius() > 40.0 or _giant_cam_pull > 0.0001 or _giant_cam_lift > 0.0001:
+			var target_pull := 0.0
+			var target_lift := 0.0
+			if get_arena_radius() > 40.0 and dist > 16.0:
+				var far_t := clampf((dist - 16.0) / 18.0, 0.0, 1.0)
+				target_pull = 2.8 * far_t
+				target_lift = 0.9 * far_t
+			var pull_w := 1.0 if initial else clampf(delta * 3.5, 0.0, 1.0)
+			_giant_cam_pull = lerpf(_giant_cam_pull, target_pull, pull_w)
+			_giant_cam_lift = lerpf(_giant_cam_lift, target_lift, pull_w)
+			cam_dist += _giant_cam_pull
+			cam_h += _giant_cam_lift
 		desired_pos = me.global_position + back * cam_dist + right * 1.15 + Vector3(0, cam_h, 0)
 		desired_look = me.global_position.lerp(foe.global_position, 0.56) + Vector3(0, 1.35, 0)
 		var cf: Vector2 = Vector2(desired_pos.x, desired_pos.z).limit_length(max_cam_r)

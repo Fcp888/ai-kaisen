@@ -1188,7 +1188,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.11.7"
+	sub.text = "AI 咒术回战 · v0.11.8"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -1519,9 +1519,17 @@ func _build_page_roster(root: Control) -> void:
 	mg.add_theme_constant_override("margin_bottom", 8 if compact else 12)
 	page_roster.add_child(mg)
 
+	var roster_scroll := ScrollContainer.new()
+	roster_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	roster_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	roster_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	roster_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	mg.add_child(roster_scroll)
+
 	var vb := VBoxContainer.new()
+	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	vb.add_theme_constant_override("separation", 2 if compact else 4)
-	mg.add_child(vb)
+	roster_scroll.add_child(vb)
 
 	var header := HBoxContainer.new()
 	header.add_theme_constant_override("separation", 8)
@@ -1834,9 +1842,17 @@ func _build_page_lan(root: Control) -> void:
 	mg.add_theme_constant_override("margin_top", 6 if compact else 12); mg.add_theme_constant_override("margin_bottom", 6 if compact else 12)
 	page_lan.add_child(mg)
 
+	var lan_scroll := ScrollContainer.new()
+	lan_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	lan_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
+	lan_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lan_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	mg.add_child(lan_scroll)
+
 	var vb := VBoxContainer.new()
+	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	vb.add_theme_constant_override("separation", 2 if compact else 5)
-	mg.add_child(vb)
+	lan_scroll.add_child(vb)
 
 	# 顶部角色快切
 	var my_hdr := Label.new()
@@ -1910,7 +1926,7 @@ func _build_page_lan(root: Control) -> void:
 		var format_btn: Button = lan_fmt_btns[GameState.match_format]
 		var domain_txt := "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
 		var scale_txt := "标准 1×" if _get_arena_scale_mode() == 0 else "超大 4.5×"
-		var invite := "AI拟人乱斗 v0.11.7 · 房间 %s · %s · %s · %s · IP: %s:%d（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0], GameState.DEFAULT_PORT]
+		var invite := "AI拟人乱斗 v0.11.8 · 房间 %s · %s · %s · %s · IP: %s:%d（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0], GameState.DEFAULT_PORT]
 		DisplayServer.clipboard_set(invite)
 		invite_btn.text = "已复制邀请 ✓" if DisplayServer.clipboard_get() == invite else "复制失败"
 		invite_timer.start(1.6)

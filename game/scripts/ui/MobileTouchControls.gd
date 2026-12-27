@@ -27,6 +27,11 @@ var _cam_last_pos: Vector2 = Vector2.ZERO
 var _button_fingers: Dictionary = {}   # finger_index -> action_id
 var _action_pulses: Dictionary = {}    # action_id -> remaining flash [0..1]
 
+# 领域（skill_f）满能外圈提示：仅在触控激活且就绪时推进呼吸相位并重绘
+var _ult_ready: bool = false
+var _ult_critical: bool = false
+var _ult_pulse_time: float = 0.0
+
 # 手感偏好：透明度与浮动摇杆（固定模式下始终使用 get_stick_center()，逻辑与原版一致）
 var _floating_stick_enabled: bool = false
 var _dynamic_stick_center: Vector2 = Vector2.ZERO
@@ -66,6 +71,20 @@ func set_lock_state(locked: bool) -> void:
 		_locked_visual = locked
 		if visible:
 			queue_redraw()
+
+## 由 HUD 同步领域就绪/濒死反杀状态；controls_active=false 或稳态 ready=false 时不触发任何重绘
+func set_ult_ready_state(ready: bool, critical: bool = false) -> void:
+	var next_critical := ready and critical
+	if _ult_ready == ready and _ult_critical == next_critical:
+		return
+	var was_ring_visible := controls_active and _ult_ready
+	if ready and (not _ult_ready or next_critical != _ult_critical):
+		_ult_pulse_time = 0.0
+	_ult_ready = ready
+	_ult_critical = next_critical
+	# 仅在激活态点亮或熄灭旧环时请求重绘，其余情况零重绘开销
+	if controls_active and (ready or was_ring_visible):
+		queue_redraw()
 
 func set_target_switch_visible(show_btn: bool) -> void:
 	if _show_cycle_target != show_btn:
@@ -181,9 +200,16 @@ func _process(delta: float) -> void:
 		if visible:
 			queue_redraw()
 
-	if not visible or _action_pulses.is_empty():
+	var ult_pulsing := controls_active and visible and _ult_ready
+	if ult_pulsing:
+		_ult_pulse_time += delta
+	if not visible:
 		return
-	var dirty := false
+	if _action_pulses.is_empty():
+		if ult_pulsing:
+			queue_redraw()
+		return
+	var dirty := ult_pulsing
 	for k in _action_pulses.keys():
 		var next_v: float = float(_action_pulses[k]) - delta * 3.8
 		if next_v <= 0.0:
@@ -371,6 +397,26 @@ func _draw() -> void:
 			draw_arc(c, r + 3.5, 0.0, TAU, 48, Color(1.0, 0.92, 0.55, 0.92), 3.0, true)
 		if pulse > 0.01:
 			draw_arc(c, r + 4.0 + (1.0 - pulse) * 14.0, 0.0, TAU, 48, Color(0.45, 0.95, 1.0, 0.82 * pulse), 2.2, true)
+
+	# 2.1) 领域就绪外圈：暗金细底线 + 炽金呼吸环；濒死反杀切换为快节奏金红双环（纯锐线、无外发光）
+	if _ult_ready and _skill_hit_circles.has("skill_f"):
+		var ult_info: Dictionary = _skill_hit_circles["skill_f"]
+		var uc: Vector2 = ult_info["center"]
+		var ur: float = float(ult_info["radius"])
+		if _ult_critical:
+			var fast_phase := _ult_pulse_time * TAU / 0.68
+			var fast_wave := 0.5 + 0.5 * sin(fast_phase)
+			var outer_wave := 0.5 + 0.5 * sin(fast_phase - 0.85)
+			var outer_col := Color(1.0, 0.24, 0.16).lerp(Color(1.0, 0.64, 0.24), outer_wave)
+			outer_col.a = 0.62 + 0.34 * outer_wave
+			draw_arc(uc, ur + 0.8 + fast_wave * 1.4, 0.0, TAU, 96, Color(1.0, 0.85, 0.38, 0.64 + 0.32 * fast_wave), 2.2, true)
+			draw_arc(uc, ur + 4.6 + outer_wave * 2.2, 0.0, TAU, 96, outer_col, 2.0, true)
+		else:
+			var wave := 0.5 - 0.5 * cos(_ult_pulse_time * TAU / 1.6)
+			var gold_col := Color(0.86, 0.64, 0.22).lerp(Color(1.0, 0.90, 0.54), wave)
+			gold_col.a = 0.58 + 0.38 * wave
+			draw_arc(uc, ur + 0.4, 0.0, TAU, 96, Color(0.56, 0.40, 0.14, 0.48), 1.2, true)
+			draw_arc(uc, ur + 1.6 + wave * 2.2, 0.0, TAU, 96, gold_col, 1.8 + 0.6 * wave, true)
 
 	# 3) 3+1 副动作圆形触控按钮（闪避 / 跳跃 / 锁敌 / 切目标）
 	for btn in _aux_buttons:
