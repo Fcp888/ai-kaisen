@@ -5,7 +5,7 @@ class_name StageProps
 static func reset_all_props(root: Node = null) -> void:
 	var tree := Engine.get_main_loop() as SceneTree
 	for prop in tree.get_nodes_in_group("destructible"):
-		if prop is DestructibleProp and (root == null or root.is_ancestor_of(prop)):
+		if prop is DestructibleProp and not prop.is_queued_for_deletion() and (root == null or root.is_ancestor_of(prop)):
 			prop.reset_prop()
 
 static func _part(parent: Node3D, mesh: Mesh, mat: StandardMaterial3D, pos: Vector3) -> MeshInstance3D:
@@ -213,7 +213,7 @@ class UpdraftPad extends Area3D:
 		try_launch(body)
 
 	func try_launch(body: Node3D) -> bool:
-		if body == null or not is_instance_valid(body):
+		if is_queued_for_deletion() or not is_instance_valid(body) or body.is_queued_for_deletion():
 			return false
 		if not (body is CharacterBody3D):
 			return false
@@ -381,8 +381,10 @@ class EnergyPickup extends Area3D:
 	func try_collect(body: Node3D) -> bool:
 		if is_queued_for_deletion() or not is_instance_valid(body) or not (body is CharacterBody3D):
 			return false
-		if body.get("is_dead") == true:
+		if body.is_queued_for_deletion() or body.get("is_dead") == true:
 			return false
+		# Claim before callbacks can re-enter try_collect.
+		queue_free()
 		if body.has_method("collect_pickup"):
 			body.call("collect_pickup", kind, amount)
 		else:
@@ -401,7 +403,6 @@ class EnergyPickup extends Area3D:
 		if DisplayServer.get_name() != "headless" and is_instance_valid(AudioManager):
 			AudioManager.play_pickup(kind)
 		collected.emit(body, kind, amount)
-		queue_free()
 		return true
 
 
@@ -430,6 +431,7 @@ class DestructibleProp extends StaticBody3D:
 	var _base_color: Color
 	var _accent_color: Color
 	var _drop: EnergyPickup
+	var _chips: Array[MeshInstance3D] = []
 	var _ground_ring: MeshInstance3D
 	var _ground_mat: StandardMaterial3D
 	var _ground_fade: Tween
@@ -504,10 +506,19 @@ class DestructibleProp extends StaticBody3D:
 		_accent_color = _accent.albedo_color
 		_build_health_bar()
 
-	func reset_prop() -> void:
-		if is_instance_valid(_drop):
+	func _clear_break_effects() -> void:
+		if is_instance_valid(_drop) and not _drop.is_queued_for_deletion():
 			_drop.queue_free()
-			_drop = null
+		_drop = null
+		for chip in _chips:
+			if is_instance_valid(chip) and not chip.is_queued_for_deletion():
+				chip.queue_free()
+		_chips.clear()
+
+	func reset_prop() -> void:
+		if is_queued_for_deletion():
+			return
+		_clear_break_effects()
 		hp = max_hp
 		is_broken = false
 		_shake = 0.0
@@ -904,6 +915,7 @@ class DestructibleProp extends StaticBody3D:
 			var angle := TAU * i / 8.0
 			var dir := Vector3(sin(angle), 0.0, cos(angle))
 			var chip := StageProps._part(parent, shard, _mat if _bamboo and i % 2 else _accent, position + Vector3.UP * prop_height * 0.4)
+			_chips.append(chip)
 			chip.rotation = Vector3(0.8, angle, 0.0)
 			var tween := chip.create_tween().set_parallel()
 			tween.tween_property(chip, "position", chip.position + dir * 1.6 + Vector3.UP * (0.3 + i % 3 * 0.35), 0.32).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
@@ -911,7 +923,7 @@ class DestructibleProp extends StaticBody3D:
 			tween.chain().tween_callback(chip.queue_free)
 
 	func take_prop_damage(dmg: float, _hit_pos: Vector3 = Vector3.ZERO) -> bool:
-		if is_broken or dmg <= 0.0:
+		if is_queued_for_deletion() or is_broken or dmg <= 0.0:
 			return false
 		var prev_hp := hp
 		hp = maxf(0.0, hp - dmg)
@@ -947,6 +959,7 @@ class DestructibleProp extends StaticBody3D:
 		return false
 
 	func _exit_tree() -> void:
+		_clear_break_effects()
 		if _ground_fade != null and _ground_fade.is_valid():
 			_ground_fade.kill()
 		_ground_fade = null

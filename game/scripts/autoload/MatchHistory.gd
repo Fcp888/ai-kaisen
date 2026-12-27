@@ -50,7 +50,8 @@ static func _read() -> Dictionary:
 		return data
 	var length := file.get_length()
 	if length > 4 * 1024 * 1024:
-		data.error = ERR_FILE_CORRUPT
+		file.close()
+		data.corrupt = true
 		return data
 	var bytes := file.get_buffer(length)
 	var read_error := file.get_error()
@@ -119,10 +120,14 @@ static func record_match(entry: Dictionary) -> Error:
 		return data.error
 	# 仅在恢复写入时保留损坏原件，读取战绩不会产生文件。
 	if data.erase("corrupt"):
-		var backup := PATH + ".corrupt-" + str(Time.get_unix_time_from_system())
-		if FileAccess.file_exists(backup):
-			return ERR_ALREADY_EXISTS
-		var err := DirAccess.copy_absolute(PATH, backup)
+		var source := ProjectSettings.globalize_path(PATH)
+		var prefix := source + ".corrupt-" + str(int(Time.get_unix_time_from_system()))
+		var backup := prefix
+		var suffix := 0
+		while FileAccess.file_exists(backup):
+			suffix += 1
+			backup = prefix + "-" + str(suffix)
+		var err := DirAccess.copy_absolute(source, backup)
 		if err != OK:
 			return err
 	_count(data.career, row)

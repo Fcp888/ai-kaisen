@@ -44,6 +44,18 @@ static var _fengjin_scene: PackedScene = null
 static var _star_scene: PackedScene = null
 static var _last_clash_popup_ms: int = -10000
 
+static var _ring_shader: Shader
+static var _bow_shader: Shader
+static var _flare_shader: Shader
+
+static func clear_visual_cache() -> void:
+	_whale_scene = null
+	_fengjin_scene = null
+	_star_scene = null
+	_ring_shader = null
+	_bow_shader = null
+	_flare_shader = null
+
 static func preload_props() -> void:
 	if _whale_scene == null and ResourceLoader.exists("res://assets/props/giant_whale.glb"):
 		_whale_scene = load("res://assets/props/giant_whale.glb")
@@ -51,6 +63,9 @@ static func preload_props() -> void:
 		_fengjin_scene = load("res://assets/props/fengjin_stamp.glb")
 	if _star_scene == null and ResourceLoader.exists("res://assets/props/gemini_star.glb"):
 		_star_scene = load("res://assets/props/gemini_star.glb")
+
+func _node_available(node: Variant) -> bool:
+	return is_instance_valid(node) and not node.is_queued_for_deletion() and node.is_inside_tree()
 
 func setup(params: Dictionary) -> void:
 	preload_props()
@@ -71,7 +86,8 @@ func setup(params: Dictionary) -> void:
 	knockup = float(params.get("knockup", 2.0))
 	silence_duration = float(params.get("silence", 0.0))
 	pierce = bool(params.get("pierce", false))
-	homing_target = params.get("homing_target", null)
+	var candidate: Variant = params.get("homing_target")
+	homing_target = candidate if _node_available(candidate) else null
 	homing_strength = float(params.get("homing_strength", 0.0))
 	tint_color = params.get("color", Color(0.3, 0.8, 1.0))
 
@@ -127,7 +143,7 @@ func _get_arena_boundary_radius() -> float:
 	var limit_r: float = GameState.ARENA_RADIUS
 	if GameState.has_method("get_active_arena_radius"):
 		limit_r = float(GameState.call("get_active_arena_radius"))
-	if arena_ref != null and is_instance_valid(arena_ref) and arena_ref.get("arena_builder") != null:
+	if _node_available(arena_ref) and _node_available(arena_ref.get("arena_builder")):
 		limit_r = maxf(limit_r, float(arena_ref.arena_builder.arena_radius))
 	return limit_r
 
@@ -174,8 +190,6 @@ func _make_arc_band(r_in: float, r_out: float, arc_deg: float, segments: int, co
 	return mi
 
 var _ground_ring: MeshInstance3D
-static var _ring_shader: Shader
-
 func _build_ground_ring() -> void:
 	if _ring_shader == null:
 		_ring_shader = Shader.new()
@@ -414,8 +428,9 @@ func _build_visual() -> void:
 					anim_player.play(pick)
 					anim_player.speed_scale = 2.1
 			# 头部破浪水幕锥形半透明能量罩（Shader 流动水纹，朝向前方 -Z）
-			var wsh := Shader.new()
-			wsh.code = """
+			if _bow_shader == null:
+				_bow_shader = Shader.new()
+				_bow_shader.code = """
 shader_type spatial;
 render_mode unshaded, cull_disabled, depth_draw_never;
 uniform float u_time = 0.0;
@@ -430,7 +445,7 @@ void fragment() {
 }
 """
 			bow_shield_mat = ShaderMaterial.new()
-			bow_shield_mat.shader = wsh
+			bow_shield_mat.shader = _bow_shader
 			bow_shield = MeshInstance3D.new()
 			var cone := CylinderMesh.new()
 			cone.top_radius = 0.12
@@ -513,8 +528,9 @@ void fragment() {
 				st.scale = Vector3.ONE * (1.25 if is_big else 0.56)
 				visual_root.add_child(st)
 			# 十字交叉柔和紫粉星芒片（billboard 始终朝相机，晶莹四芒星辉）
-			var fsh := Shader.new()
-			fsh.code = """
+			if _flare_shader == null:
+				_flare_shader = Shader.new()
+				_flare_shader.code = """
 shader_type spatial;
 render_mode unshaded, cull_disabled, depth_draw_never;
 uniform float u_time = 0.0;
@@ -547,7 +563,7 @@ void fragment() {
 }
 """
 			star_flare_mat = ShaderMaterial.new()
-			star_flare_mat.shader = fsh
+			star_flare_mat.shader = _flare_shader
 			star_flare_mat.set_shader_parameter("u_col", Color(0.82, 0.48, 1.0) if is_big else Color(0.70, 0.55, 1.0))
 			var flare := MeshInstance3D.new()
 			var fpm := QuadMesh.new()
@@ -627,7 +643,7 @@ func _resolve_clashes() -> void:
 		if global_position.distance_squared_to(other.global_position) > reach * reach:
 			continue
 		var enemy := other.owner_fighter
-		if not is_instance_valid(enemy) or enemy == owner_fighter:
+		if not _node_available(enemy) or enemy == owner_fighter:
 			continue
 		if owner_fighter is FighterController and enemy is FighterController:
 			if GameState.are_allies(owner_fighter.team_id, enemy.team_id, GameState.match_format):
@@ -642,13 +658,13 @@ func _resolve_clashes() -> void:
 		else:
 			StageProps.spawn_ring(get_parent(), contact, Color(_primary, 0.86), 0.28, 1.85, 0.26)
 			StageProps.spawn_ring(get_parent(), contact, Color(second, 0.86), 0.28, 1.65, 0.24, Vector3(PI / 2.0, 0, 0))
-		if is_instance_valid(arena_ref) and arena_ref.has_method("spawn_fx_burst"):
+		if _node_available(arena_ref) and arena_ref.has_method("spawn_fx_burst"):
 			arena_ref.spawn_fx_burst(contact, _primary, 8, 0.34, 0.22)
 			arena_ref.spawn_fx_burst(contact, second.lightened(0.25), 6, 0.24, 0.16)
 		if is_instance_valid(AudioManager):
 			AudioManager.play_projectile_clash()
 		var now_ms := Time.get_ticks_msec()
-		if now_ms - _last_clash_popup_ms >= 360 and is_instance_valid(arena_ref) and arena_ref.has_method("spawn_status_text"):
+		if now_ms - _last_clash_popup_ms >= 360 and _node_available(arena_ref) and arena_ref.has_method("spawn_status_text"):
 			_last_clash_popup_ms = now_ms
 			if _heavy_bolt or other._heavy_bolt:
 				arena_ref.spawn_status_text(contact, "破弹!", Color("#FFD466"))
@@ -662,8 +678,16 @@ func _resolve_clashes() -> void:
 			queue_free()
 			return
 
+func _lost_context() -> bool:
+	if not is_same(owner_fighter, null) and not _node_available(owner_fighter):
+		return true
+	return not is_same(arena_ref, null) and not _node_available(arena_ref)
+
 func _process(delta: float) -> void:
 	if is_queued_for_deletion():
+		return
+	if _lost_context():
+		queue_free()
 		return
 	age += delta
 	life_left -= delta
@@ -673,7 +697,9 @@ func _process(delta: float) -> void:
 		return
 
 	# 可选软追踪（目标倒地后停止拐弯鞭尸）
-	if homing_target != null and is_instance_valid(homing_target) and not bool(homing_target.get("is_dead")) and homing_strength > 0.0:
+	if not _node_available(homing_target) or bool(homing_target.get("is_dead")):
+		homing_target = null
+	elif homing_strength > 0.0:
 		var target_pos: Vector3 = homing_target.global_position + Vector3(0, 1.0, 0)
 		var to_t := (target_pos - global_position).normalized()
 		direction = direction.lerp(to_t, minf(1.0, homing_strength * delta)).normalized()
@@ -741,7 +767,7 @@ func _process(delta: float) -> void:
 			return
 
 	# 可破坏掩体 / 散热核心命中判定
-	if arena_ref != null and arena_ref.get("arena_builder") != null and arena_ref.arena_builder.has_method("query_hit_destructibles"):
+	if _node_available(arena_ref) and _node_available(arena_ref.get("arena_builder")) and arena_ref.arena_builder.has_method("query_hit_destructibles"):
 		var hit_cnt: int = arena_ref.arena_builder.query_hit_destructibles(global_position, radius, damage)
 		if hit_cnt > 0 and age >= _prop_fx_ready:
 			_prop_fx_ready = age + 0.12
@@ -752,9 +778,9 @@ func _process(delta: float) -> void:
 			return
 
 	# 命中判定（支持 2v2 友伤免疫与 4 人混战）
-	if arena_ref != null and arena_ref.has_method("get_fighters"):
+	if _node_available(arena_ref) and arena_ref.has_method("get_fighters"):
 		for f in arena_ref.get_fighters():
-			if f == owner_fighter or not is_instance_valid(f) or f in hit_targets:
+			if not _node_available(f) or f == owner_fighter or f in hit_targets:
 				continue
 			if owner_fighter is FighterController and f is FighterController:
 				if GameState.are_allies((owner_fighter as FighterController).team_id, (f as FighterController).team_id, GameState.match_format):
@@ -765,11 +791,13 @@ func _process(delta: float) -> void:
 			if global_position.distance_to(f_center) <= radius + 0.72:
 				hit_targets.append(f)
 				_on_hit(f)
-				if not pierce:
+				if not pierce or is_queued_for_deletion() or _lost_context():
 					queue_free()
 					return
 
 func _impact(pos: Vector3, wave_pos: Vector3, wave_size: float, count: int, strength: float, duration: float, shake: float) -> void:
+	if not _node_available(arena_ref):
+		return
 	if arena_ref.has_method("spawn_shockwave"):
 		arena_ref.spawn_shockwave(wave_pos, _primary, wave_size)
 	if arena_ref.has_method("spawn_fx_burst"):
@@ -779,37 +807,40 @@ func _impact(pos: Vector3, wave_pos: Vector3, wave_size: float, count: int, stre
 		arena_ref.add_screen_shake(shake)
 
 func _on_hit(target: Node) -> void:
+	var hit_pos: Vector3 = target.global_position
 	if is_inside_tree():
-		_spawn_impact_rings(target.global_position + Vector3.UP)
+		_spawn_impact_rings(hit_pos + Vector3.UP)
 	var kb_dir := Vector3(direction.x, 0.0, direction.z).normalized()
 	if kb_dir.length_squared() < 0.01:
 		kb_dir = Vector3.FORWARD
 	var hp_before: float = float(target.get("hp")) if target.get("hp") != null else -1.0
 	target.take_hit(damage, kb_dir * knockback + Vector3(0, knockup, 0), proj_type in ["giant_whale", "fengjin", "gemini_super_star"], owner_fighter, silence_duration)
-	if proj_type in HEAVY_IMPACT_TYPES and is_instance_valid(target):
-		_spawn_heavy_shock_sparks(target.global_position + Vector3(0, 1.15, 0), direction)
+	if is_queued_for_deletion():
+		return
+	if proj_type in HEAVY_IMPACT_TYPES and _node_available(target):
+		_spawn_heavy_shock_sparks(hit_pos + Vector3(0, 1.15, 0), direction)
 		var hp_after: Variant = target.get("hp")
 		# 仅在真实扣血命中时传递干净的止帧时长参数（未命中/被闪避不触发）
 		if hp_before < 0.0 or (hp_after != null and float(hp_after) < hp_before):
 			_request_hitstop(0.055 if proj_type == "gemini_super_star" else 0.07)
-	if arena_ref != null:
+	if _node_available(arena_ref):
 		if proj_type == "giant_whale":
 			AudioManager.play("impact_whale", 3.0)
-			_impact(target.global_position + Vector3.UP * 1.2, target.global_position + Vector3.UP * 0.2, 8.5, 28, 0.65, 0.75, 0.65)
+			_impact(hit_pos + Vector3.UP * 1.2, hit_pos + Vector3.UP * 0.2, 8.5, 28, 0.65, 0.75, 0.65)
 		elif proj_type == "fengjin":
 			AudioManager.play("impact_fengjin", 3.0)
-			_impact(target.global_position + Vector3.UP * 1.2, target.global_position + Vector3.UP * 0.3, 9.0, 28, 0.62, 0.75, 0.72)
+			_impact(hit_pos + Vector3.UP * 1.2, hit_pos + Vector3.UP * 0.3, 9.0, 28, 0.62, 0.75, 0.72)
 			# 命中瞬间：红色十字封条冲击波！
-			_spawn_fengjin_cross(target.global_position + Vector3(0, 1.2, 0))
+			_spawn_fengjin_cross(hit_pos + Vector3(0, 1.2, 0))
 		elif proj_type == "gemini_super_star":
 			AudioManager.play("hit_heavy", 1.5)
-			_impact(target.global_position + Vector3.UP * 1.0, target.global_position + Vector3.UP * 0.4, 5.0, 16, 0.45, 0.55, 0.35)
+			_impact(hit_pos + Vector3.UP * 1.0, hit_pos + Vector3.UP * 0.4, 5.0, 16, 0.45, 0.55, 0.35)
 		else:
-			_impact(target.global_position + Vector3.UP * 1.0, target.global_position + Vector3.UP * 0.3, 1.6, 10, 0.30, 0.35, 0.16)
+			_impact(hit_pos + Vector3.UP * 1.0, hit_pos + Vector3.UP * 0.3, 1.6, 10, 0.30, 0.35, 0.16)
 
 # 锐利外扩冲击火花层：白炽热亮芯 + 环形小尺寸短寿命火花簇并赋予向外辐射初速度，只复用 spawn_fx_burst。
 func _spawn_heavy_shock_sparks(center: Vector3, dir_hint: Vector3) -> void:
-	if not is_instance_valid(arena_ref) or not arena_ref.has_method("spawn_fx_burst"):
+	if not _node_available(arena_ref) or not arena_ref.has_method("spawn_fx_burst"):
 		return
 	var fwd := Vector3(dir_hint.x, 0.0, dir_hint.z)
 	fwd = fwd.normalized() if fwd.length_squared() > 0.0001 else Vector3.FORWARD
@@ -841,7 +872,7 @@ func _spawn_heavy_shock_sparks(center: Vector3, dir_hint: Vector3) -> void:
 func _request_hitstop(duration: float) -> void:
 	if duration <= 0.0 or GameState.mode == GameState.GameMode.TRAINING:
 		return
-	if not is_instance_valid(arena_ref) or not arena_ref.has_method("trigger_hitstop"):
+	if not _node_available(arena_ref) or not arena_ref.has_method("trigger_hitstop"):
 		return
 	if str(arena_ref.get("match_state")) != "fighting":
 		return
@@ -885,7 +916,5 @@ func _spawn_expire_burst() -> void:
 	if not is_inside_tree():
 		return
 	_spawn_impact_rings(global_position)
-	if arena_ref == null:
-		return
 	if proj_type in ["giant_whale", "fengjin"]:
 		_impact(global_position, global_position, 7.0 if proj_type == "giant_whale" else 7.5, 20, 0.55, 0.65, 0.0)

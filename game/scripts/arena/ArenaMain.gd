@@ -408,7 +408,7 @@ func get_local_fighter() -> FighterController:
 func get_fighters() -> Array:
 	var out: Array = []
 	for f in fighters:
-		if f != null and is_instance_valid(f):
+		if is_instance_valid(f) and not f.is_queued_for_deletion() and f.is_inside_tree():
 			out.append(f)
 	return out
 
@@ -611,7 +611,7 @@ func _process(delta: float) -> void:
 		_update_fx(delta)
 		return
 	elif hitstop_timer > 0.0:
-		hitstop_timer -= delta / Engine.time_scale
+		hitstop_timer -= delta / maxf(Engine.time_scale, 0.0001)
 		Engine.time_scale = 0.08
 		if hitstop_timer <= 0.0:
 			Engine.time_scale = 1.0
@@ -1120,6 +1120,8 @@ class SignatureProjectile extends Projectile:
 	func _on_hit(target: Node) -> void:
 		var before: float = target.hp
 		super._on_hit(target)
+		if is_queued_for_deletion() or not _node_available(target) or not _node_available(arena_ref):
+			return
 		if target.hp >= before or arena_ref.match_state != "fighting":
 			return
 		if proj_type in ["giant_whale", "fengjin", "gemini_super_star"]:
@@ -1634,8 +1636,8 @@ func _update_rain(delta: float) -> void:
 		var r := rain_timers[i]
 		r["delay"] = float(r["delay"]) - delta
 		if float(r["delay"]) <= 0.0:
-			var caster: FighterController = r["caster"]
-			if is_instance_valid(caster):
+			if is_instance_valid(r["caster"]) and not r["caster"].is_queued_for_deletion() and r["caster"].is_inside_tree():
+				var caster: FighterController = r["caster"]
 				if r.has("dir"):
 					spawn_projectile({
 						"type": r["type"], "owner": caster, "arena": self,
@@ -1968,7 +1970,7 @@ func _update_fx(delta: float) -> void:
 	for i in range(shockwaves.size() - 1, -1, -1):
 		var s := shockwaves[i]
 		s["age"] = float(s["age"]) + delta
-		var t := float(s["age"]) / float(s["dur"])
+		var t := float(s["age"]) / maxf(0.0001, float(s["dur"]))
 		var m: MeshInstance3D = s["node"]
 		if t >= 1.0: m.queue_free(); shockwaves.remove_at(i); continue
 		var r := lerpf(0.6, float(s["max_r"]), 1.0 - pow(1.0 - t, 3.0))
@@ -1977,7 +1979,7 @@ func _update_fx(delta: float) -> void:
 	for i in range(slash_arcs.size() - 1, -1, -1):
 		var a := slash_arcs[i]
 		a["age"] = float(a["age"]) + delta
-		var t := float(a["age"]) / float(a["dur"])
+		var t := float(a["age"]) / maxf(0.0001, float(a["dur"]))
 		var m: MeshInstance3D = a["node"]
 		if t >= 1.0: m.queue_free(); slash_arcs.remove_at(i); continue
 		m.scale = Vector3(1.0 + t * 0.85, 0.14, 1.0 + t * 0.85)
@@ -2249,6 +2251,7 @@ func _on_lan_rematch_started(_p1_char: String, _p2_char: String) -> void:
 	get_tree().reload_current_scene()
 
 func _exit_tree() -> void:
+	Projectile.clear_visual_cache()
 	if is_instance_valid(NetworkManager):
 		if NetworkManager.peer_disconnected_game.is_connected(_on_peer_left):
 			NetworkManager.peer_disconnected_game.disconnect(_on_peer_left)

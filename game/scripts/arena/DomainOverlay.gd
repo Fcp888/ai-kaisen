@@ -69,9 +69,14 @@ uniform vec4 u_primary_b : source_color;
 uniform vec4 u_secondary_b : source_color;
 varying vec3 world;
 
+float safe_angle(vec2 p) {
+	if (p.x == 0.0) { return sign(p.y) * (0.5 * PI); }
+	return atan(p.y, p.x);
+}
+
 float ripple(float z) {
 	// Match the curtain mesh pitch.
-	float cell = z*(192.0/(2.0*u_radius));
+	float cell = z*(192.0/(2.0*max(u_radius, 0.01)));
 	float tooth = 4.0*abs(fract(cell*0.5)-0.5)-1.0;
 	float bend = 4.0*abs(fract(cell/6.0)-0.5)-1.0;
 	return 0.17*bend + tooth*(0.085+0.035*sin(3.8*u_time+z));
@@ -105,12 +110,12 @@ float box_dist(vec2 p, vec2 half_size) {
 }
 // 折叠到单个扇区，x 沿经线，y 为切向距离。
 vec2 sector(float r, float a, float n) {
-	float span = TAU / n;
+	float span = TAU / max(n, 1.0);
 	float t = mod(a + 0.5*span, span) - 0.5*span;
 	return r * vec2(cos(t), sin(t));
 }
 float ticks(float r, float a, float n, float radius, float h, float aa) {
-	float d = abs(fract(a*n/TAU + 0.5)-0.5) * (TAU*radius/n);
+	float d = abs(fract(a*n/TAU + 0.5)-0.5) * (TAU*radius/max(n, 1.0));
 	return stroke(d, 0.048, aa) * (1.0 - smoothstep(h-aa, h+aa, abs(r-radius)));
 }
 float node(vec2 p, float size, float aa) {
@@ -133,7 +138,7 @@ float rail(float r, vec2 cell, float radius, float gap, float aa) {
 }
 float segment(vec2 p, vec2 a, vec2 b) {
 	vec2 v = b-a;
-	return length(p-a-v*clamp(dot(p-a,v)/dot(v,v), 0.0, 1.0));
+	return length(p-a-v*clamp(dot(p-a,v)/max(dot(v,v), 0.0001), 0.0, 1.0));
 }
 float star4(vec2 p, float size) {
 	vec2 q = abs(p);
@@ -257,7 +262,7 @@ void fragment() {
 	vec2 p = world.xz;
 	float aa = clamp(0.38*length(fwidth(p)),0.012,0.105);
 	float r = length(p);
-	float a = atan(p.y,p.x+0.00001);
+	float a = safe_angle(p);
 	bool b = side_b(p);
 	vec3 primary = b ? u_primary_b.rgb : u_primary_a.rgb;
 	vec3 secondary = b ? u_secondary_b.rgb : u_secondary_a.rgb;
@@ -285,14 +290,14 @@ void fragment() {
 		// 内环跟随移动的展开圆心，十二道短刻线只在波前附近计算。
 		float echo = 0.0;
 		if (u_expand < 1.0 && abs(front+1.55) < 0.45) {
-			float angle = atan(radial.y,radial.x+0.00001);
+			float angle = safe_angle(radial);
 			float marks = ticks(distance_from_center,angle,12.0,u_radius*u_expand-1.55,0.32,aa);
 			echo = max(stroke(front+1.55,0.068,aa),marks)
 				*smoothstep(0.08,0.16,u_expand)*(1.0-smoothstep(0.86,1.0,u_expand));
 		}
 		// 阵图按当前领域半径等比缩放，17.5m 封闭结界内圈纹样不会被裁掉。
 		float unit = u_radius / 25.5;
-		float pattern_scale = 25.5 / u_radius;
+		float pattern_scale = 25.5 / max(u_radius, 0.01);
 		vec2 fp = p * pattern_scale;
 		float fr = r * pattern_scale;
 		float faa = aa * pattern_scale;
@@ -353,7 +358,7 @@ void fragment() {
 		if (u_clash > 0.5 && abs(p.x-u_split_x) < 1.6) {
 			float d = abs(border(p));
 			// Positive pressure expands A (left). Lengthen its sparks as it advances.
-			float advantage = (b ? -1.0 : 1.0)*u_split_x/(0.7843137*u_radius);
+			float advantage = (b ? -1.0 : 1.0)*u_split_x/(0.7843137*max(u_radius, 0.01));
 			float z = p.y + (b ? 0.86 : 0.0);
 			float pulse = 0.5+0.5*sin(5.4*u_time+floor(z/1.72)*2.4);
 			vec2 spark = vec2(d-0.54,mod(z,1.72)-0.86);
@@ -394,7 +399,7 @@ void fragment() {
 	vec2 p = world.xz;
 	float aa = clamp(0.38*length(fwidth(p)),0.015,0.12);
 	float r = length(p);
-	float a = atan(p.y,p.x+0.00001);
+	float a = safe_angle(p);
 	float angle = a+u_time*u_speed;
 	bool b = side_b(p);
 	vec3 primary = b ? u_primary_b.rgb : u_primary_a.rgb;
@@ -426,7 +431,7 @@ void fragment() {
 	vec3 primary = b ? u_primary_b.rgb : u_primary_a.rgb;
 	vec3 secondary = b ? u_secondary_b.rgb : u_secondary_a.rgb;
 	float rise = smoothstep(0.56,1.0,u_expand);
-	float unit = u_radius / 25.0;
+	float unit = max(u_radius, 0.01) / 25.0;
 	float h = world.y-0.09;
 	if (h < 0.0 || (!u_pillar && h > rise*(u_radius+0.1*unit))) { discard; }
 	float cap = step(18.0*unit*rise-0.62*unit,h);
@@ -525,7 +530,7 @@ void fragment() {
 	float rise = smoothstep(0.0, 1.6, h);
 	float fall = 1.0 - smoothstep(10.5, 17.0, h);
 	float fade = rise * fall;
-	float a = atan(world.z, world.x + 0.00001);
+	float a = safe_angle(world.xz);
 	float strands = 1.0 - smoothstep(0.10, 0.30, abs(fract(a * 3.0 / TAU + h * 0.028 - u_time * 0.14) - 0.5));
 	float bands = 1.0 - smoothstep(0.035, 0.095, abs(fract(h * 0.42 - u_time * 0.45) - 0.5));
 	float core = 1.0 - smoothstep(0.0, 1.35, length(world.xz));

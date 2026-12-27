@@ -100,14 +100,14 @@ func get_spawn_points() -> Array[Vector3]:
 func get_updraft_pads() -> Array[StageProps.UpdraftPad]:
 	var alive: Array[StageProps.UpdraftPad] = []
 	for p in jump_pads:
-		if p != null and is_instance_valid(p):
+		if is_instance_valid(p) and not p.is_queued_for_deletion():
 			alive.append(p)
 	return alive
 
 func get_destructibles() -> Array[StageProps.DestructibleProp]:
 	var alive: Array[StageProps.DestructibleProp] = []
 	for d in destructibles:
-		if d != null and is_instance_valid(d) and not d.is_broken:
+		if is_instance_valid(d) and not d.is_queued_for_deletion() and not d.is_broken:
 			alive.append(d)
 	return alive
 
@@ -1393,6 +1393,10 @@ func build_stage(stage_id: String) -> void:
 		stage_root.add_child(_frost_decor)
 
 	# 1) 可攀爬高台 / 浮空仙岛 / 机房天台
+	var stage_materials := {}
+	var rock_m: StandardMaterial3D
+	var steel_m: StandardMaterial3D
+	var truss_m: StandardMaterial3D
 	var plats: Array = stage_info.get("platforms", [])
 	for pd in plats:
 		var pos: Vector3 = pd["pos"]
@@ -1410,8 +1414,9 @@ func build_stage(stage_id: String) -> void:
 		var bm := BoxMesh.new()
 		bm.size = sz
 		mi.mesh = bm
-		var body_mat := _make_stage_mat(th, accent)
-		mi.material_override = body_mat
+		if not stage_materials.has(th):
+			stage_materials[th] = _make_stage_mat(th, accent)
+		mi.material_override = stage_materials[th]
 		sb.add_child(mi)
 		# 顶部细镶边（克制透明与发光，领域展开时同步压暗）
 		var cap := MeshInstance3D.new()
@@ -1445,9 +1450,10 @@ func build_stage(stage_id: String) -> void:
 				var skm := CylinderMesh.new()
 				var base_r := maxf(sz.x, sz.z) * 0.54
 				skm.top_radius = base_r; skm.bottom_radius = 0.62; skm.height = skirt_h; skm.radial_segments = 7
-				var rock_m := StandardMaterial3D.new()
-				rock_m.albedo_color = Color(0.11, 0.19, 0.20)
-				rock_m.roughness = 0.72; rock_m.metallic = 0.10
+				if rock_m == null:
+					rock_m = StandardMaterial3D.new()
+					rock_m.albedo_color = Color(0.11, 0.19, 0.20)
+					rock_m.roughness = 0.72; rock_m.metallic = 0.10
 				skirt.mesh = skm; skirt.material_override = rock_m
 				skirt.position.y = -sz.y * 0.5 - skirt_h * 0.5 + 0.06
 				sb.add_child(skirt)
@@ -1459,9 +1465,10 @@ func build_stage(stage_id: String) -> void:
 			sb.add_child(cornice)
 		elif th == "cyber":
 			# 机房天台四角钢构立柱与侧向散热桁架条
-			var steel_m := StandardMaterial3D.new()
-			steel_m.albedo_color = Color(0.14, 0.16, 0.24)
-			steel_m.metallic = 0.88; steel_m.roughness = 0.26
+			if steel_m == null:
+				steel_m = StandardMaterial3D.new()
+				steel_m.albedo_color = Color(0.14, 0.16, 0.24)
+				steel_m.metallic = 0.88; steel_m.roughness = 0.26
 			for sx in [-1.0, 1.0]:
 				for sz_s in [-1.0, 1.0]:
 					var pil := MeshInstance3D.new()
@@ -1470,9 +1477,10 @@ func build_stage(stage_id: String) -> void:
 					pil.mesh = pm; pil.material_override = steel_m
 					pil.position = Vector3(sx * (sz.x * 0.5 - 0.08), 0.0, sz_s * (sz.z * 0.5 - 0.08))
 					sb.add_child(pil)
-			var truss_m := StandardMaterial3D.new()
-			truss_m.albedo_color = Color(0.20, 0.24, 0.34)
-			truss_m.metallic = 0.82; truss_m.roughness = 0.32
+			if truss_m == null:
+				truss_m = StandardMaterial3D.new()
+				truss_m.albedo_color = Color(0.20, 0.24, 0.34)
+				truss_m.metallic = 0.82; truss_m.roughness = 0.32
 			for ry in [-0.28, 0.24]:
 				var band := MeshInstance3D.new()
 				var trm := BoxMesh.new()
@@ -1516,7 +1524,11 @@ func build_stage(stage_id: String) -> void:
 		var mi := MeshInstance3D.new()
 		var bm := BoxMesh.new()
 		bm.size = Vector3(w, 0.36, blen)
-		mi.mesh = bm; mi.material_override = _make_stage_mat(th, accent)
+		mi.mesh = bm
+		if th != "bamboo":
+			if not stage_materials.has(th):
+				stage_materials[th] = _make_stage_mat(th, accent)
+			mi.material_override = stage_materials[th]
 		sb.add_child(mi)
 		var rail_m := StandardMaterial3D.new()
 		rail_m.albedo_color = accent.darkened(0.28)
@@ -1691,7 +1703,8 @@ void sky() {
 		col = mix(vec3(0.014, 0.016, 0.042), col, smoothstep(-0.18, 0.02, h));
 		float scan = (1.0 - smoothstep(0.0, 0.022, abs(fract(th * 20.0 - u_time * 0.08) - 0.5))) * (1.0 - smoothstep(0.0, 0.28, th));
 		col += mix(vec3(0.24, 0.82, 1.0), vec3(0.76, 0.32, 1.0), 0.5 + 0.5 * sin(dir.x * 2.5)) * scan * 0.22;
-		float beams = pow(max(0.0, sin(atan(dir.z, dir.x) * 8.0 + 0.6)), 14.0) * (1.0 - smoothstep(0.02, 0.45, th));
+		float azimuth = dot(dir.xz, dir.xz) > 0.0 ? atan(dir.z, dir.x) : 0.0;
+		float beams = pow(max(0.0, sin(azimuth * 8.0 + 0.6)), 14.0) * (1.0 - smoothstep(0.02, 0.45, th));
 		col += mix(vec3(0.18, 0.78, 1.0), vec3(0.72, 0.28, 1.0), 0.5 + 0.5 * cos(dir.x * 4.0)) * beams * 0.20;
 		col += vec3(0.84, 0.90, 1.0) * star * tw * smoothstep(0.12, 0.42, th) * 0.95;
 		col = min(col, vec3(0.95));
@@ -1865,7 +1878,7 @@ float fbm(vec2 p) {
 void fragment() {
 	vec2 p = wpos.xz;
 	float r = length(p);
-	float ang = atan(p.y, p.x);
+	float ang = r > 0.0 ? atan(p.y, p.x) : 0.0;
 	float n1 = noise(p * 0.35);
 	float n2 = noise(p * 2.3);
 	float n3 = fbm(p * 0.13);
@@ -2863,10 +2876,10 @@ func set_domain_blend(blend: float, accent_color: Color = Color(0.32, 0.78, 1.0)
 		if m.emission_enabled:
 			m.emission_energy_multiplier = float(entry["base_emit"]) * dim_mul
 	for pad in jump_pads:
-		if pad != null and is_instance_valid(pad) and pad.has_method("set_domain_dim"):
+		if is_instance_valid(pad) and not pad.is_queued_for_deletion() and pad.has_method("set_domain_dim"):
 			pad.set_domain_dim(b)
 	for prop in destructibles:
-		if prop != null and is_instance_valid(prop) and prop.has_method("set_domain_dim"):
+		if is_instance_valid(prop) and not prop.is_queued_for_deletion() and prop.has_method("set_domain_dim"):
 			prop.set_domain_dim(b)
 
 

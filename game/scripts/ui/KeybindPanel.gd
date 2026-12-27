@@ -17,6 +17,8 @@ var status_label: Label = null
 var _note_label: Label = null
 var _preset_label: Label
 var _preset_buttons: Array[Button] = []
+var _footer: HFlowContainer
+var _reset_all: Button
 
 var listening_action: String = ""
 var listening_idx: int = -1
@@ -33,9 +35,9 @@ func _ready() -> void:
 	KeybindManager.bindings_changed.connect(_rebuild_rows)
 
 func _exit_tree() -> void:
-	listening_action = ""
-	listening_idx = -1
-	listen_armed = false
+	_cancel_listen()
+	if visible and is_instance_valid(KeybindManager):
+		KeybindManager.is_rebind_open = false
 	if is_instance_valid(KeybindManager) and KeybindManager.bindings_changed.is_connected(_rebuild_rows):
 		KeybindManager.bindings_changed.disconnect(_rebuild_rows)
 	var viewport := get_viewport()
@@ -77,8 +79,8 @@ func _build_ui() -> void:
 	vb.add_theme_constant_override("separation", 10)
 	mg.add_child(vb)
 
-	var header := HBoxContainer.new()
-	header.add_theme_constant_override("separation", 12)
+	var header := HFlowContainer.new()
+	header.add_theme_constant_override("h_separation", 12)
 	vb.add_child(header)
 	var title := Label.new()
 	title.text = "键位设置 · 自动保存"
@@ -86,6 +88,7 @@ func _build_ui() -> void:
 	title.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
 	header.add_child(title)
 	_preset_label = Label.new()
+	_preset_label.custom_minimum_size.x = 164
 	_preset_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_preset_label.add_theme_font_size_override("font_size", 14)
 	_preset_label.add_theme_color_override("font_color", Color("#afc1d5"))
@@ -99,7 +102,7 @@ func _build_ui() -> void:
 	for laptop in [false, true]:
 		var preset := Button.new()
 		preset.text = "笔记本/全键预设" if laptop else "小键盘预设（默认）"
-		preset.custom_minimum_size = Vector2(176, 40)
+		preset.custom_minimum_size = Vector2(176, 44)
 		preset.toggle_mode = true
 		preset.add_theme_stylebox_override("pressed", active)
 		preset.add_theme_stylebox_override("hover_pressed", active)
@@ -119,12 +122,16 @@ func _build_ui() -> void:
 	vb.add_child(note)
 
 	var reset_hint := Label.new()
+	reset_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	reset_hint.text = "快捷：F2 / Backspace 重置站位 · F3 切换站位 · M 一键静音（不占用笔记本技能 3 的 R 键）"
 	reset_hint.add_theme_font_size_override("font_size", 13)
 	reset_hint.add_theme_color_override("font_color", Color(0.72, 0.79, 0.86))
 	vb.add_child(reset_hint)
 
 	status_label = Label.new()
+	status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	status_label.custom_minimum_size.y = 42
+	status_label.max_lines_visible = 2
 	status_label.text = "点击任意键位开始修改（监听时按 ESC 取消）。"
 	status_label.add_theme_font_size_override("font_size", 14)
 	status_label.add_theme_color_override("font_color", Color(1.0, 0.86, 0.36))
@@ -145,7 +152,7 @@ func _build_ui() -> void:
 
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
 	vb.add_child(scroll)
 
 	rows_box = VBoxContainer.new()
@@ -153,17 +160,21 @@ func _build_ui() -> void:
 	rows_box.add_theme_constant_override("separation", 8)
 	scroll.add_child(rows_box)
 
-	var btn_row := HBoxContainer.new()
-	btn_row.alignment = BoxContainer.ALIGNMENT_END
-	btn_row.add_theme_constant_override("separation", 14)
+	var btn_row := HFlowContainer.new()
+	_footer = btn_row
+	btn_row.alignment = FlowContainer.ALIGNMENT_END
+	btn_row.add_theme_constant_override("h_separation", 14)
 	vb.add_child(btn_row)
 
 	var b_reset_all := Button.new()
+	_reset_all = b_reset_all
 	b_reset_all.text = "恢复全部默认"
-	b_reset_all.custom_minimum_size = Vector2(150, 42)
+	b_reset_all.custom_minimum_size = Vector2(150, 44)
 	b_reset_all.pressed.connect(func():
 		AudioManager.play("ui_click")
-		_cancel_listen()
+		if listening_action != "":
+			_abort_listen()
+			return
 		KeybindManager.reset_all()
 		status_label.text = "已恢复全部默认键位（含小键盘 4/5/6/7/8）。"
 	)
@@ -171,7 +182,7 @@ func _build_ui() -> void:
 
 	var b_close := Button.new()
 	b_close.text = "关闭（已自动保存）"
-	b_close.custom_minimum_size = Vector2(180, 42)
+	b_close.custom_minimum_size = Vector2(180, 44)
 	b_close.pressed.connect(close_panel)
 	btn_row.add_child(b_close)
 
@@ -199,7 +210,7 @@ func _apply_safe_area() -> void:
 	_safe_center.offset_right = -inset_r
 	_safe_center.offset_bottom = -inset_b
 	if _card_panel != null and vp_sz.x > 100.0 and vp_sz.y > 100.0:
-		var avail_w := maxf(540.0, vp_sz.x - inset_l - inset_r - 36.0)
+		var avail_w := maxf(0.0, vp_sz.x - inset_l - inset_r - 36.0)
 		var avail_h := maxf(420.0, vp_sz.y - inset_t - inset_b - 28.0)
 		_card_panel.custom_minimum_size = Vector2(minf(920.0, avail_w), minf(650.0, avail_h))
 
@@ -293,12 +304,22 @@ func _cancel_listen() -> void:
 	listening_action = ""
 	listening_idx = -1
 	listen_armed = false
+	if is_instance_valid(_reset_all):
+		_reset_all.text = "恢复全部默认"
+
+func _abort_listen() -> void:
+	_cancel_listen()
+	status_label.text = "已取消修改。"
+	_rebuild_rows()
 
 func _start_listen(action: String, idx: int) -> void:
+	if not visible:
+		return
+	_reset_all.text = "取消监听"
 	listening_action = action
 	listening_idx = idx
 	listen_armed = false
-	status_label.text = "正在等待按键：请为「%s」按下任意键盘或鼠标键（按 ESC 取消）…" % KeybindManager.get_action_label(action)
+	status_label.text = "请为「%s」按下键盘或鼠标键，按 ESC 或点击下方「取消监听」。" % KeybindManager.get_action_label(action)
 	_rebuild_rows()
 	call_deferred("_arm_listen")
 
@@ -318,20 +339,23 @@ func _input(event: InputEvent) -> void:
 		return
 	if event is InputEventKey:
 		var ke := event as InputEventKey
-		if not ke.pressed or ke.echo:
+		if not ke.pressed:
 			return
 		get_viewport().set_input_as_handled()
+		if ke.echo:
+			return
 		if ke.keycode == KEY_ESCAPE or ke.physical_keycode == KEY_ESCAPE:
-			_cancel_listen()
-			status_label.text = "已取消修改。"
-			_rebuild_rows()
+			_abort_listen()
 			return
 		var spec := KeybindManager.event_to_spec(ke)
 		if spec != "":
 			_commit_spec(spec)
 	elif event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
-		if not mb.pressed:
+		# 触摸模拟的点击交给 GUI，真实鼠标也要能点取消和关闭。
+		if not mb.pressed or mb.device == InputEvent.DEVICE_ID_EMULATION:
+			return
+		if mb.button_index == MOUSE_BUTTON_LEFT and _footer.get_global_rect().has_point(mb.position):
 			return
 		var spec := KeybindManager.event_to_spec(mb)
 		if spec == "":
@@ -345,6 +369,10 @@ func _commit_spec(spec: String) -> void:
 	var a_lbl := KeybindManager.get_action_label(aid)
 	var k_lbl := KeybindManager.format_spec_full(spec)
 	_cancel_listen()
+	if spec in KeybindManager.get_specs(aid):
+		status_label.text = "「%s」已绑定 %s，保留原有键位。" % [a_lbl, k_lbl]
+		_rebuild_rows()
+		return
 	var conflict := KeybindManager.set_binding_at(aid, idx, spec)
 	if conflict != "":
 		status_label.text = "⚠️ 检测到键位冲突：已将「%s」设为 %s，已从「%s」移除。" % [a_lbl, k_lbl, conflict]
@@ -407,7 +435,7 @@ func _rebuild_rows() -> void:
 			var is_listening := (listening_action == aid and listening_idx == i)
 			var kb := Button.new()
 			kb.text = "按下按键…" if is_listening else KeybindManager.format_spec_full(sp)
-			kb.custom_minimum_size = Vector2(74, 30)
+			kb.custom_minimum_size = Vector2(74, 44)
 			kb.add_theme_font_size_override("font_size", 13)
 			var bs := StyleBoxFlat.new()
 			bs.bg_color = Color(0.36, 0.24, 0.06, 0.96) if is_listening else Color(0.14, 0.22, 0.36, 0.95)
@@ -424,7 +452,7 @@ func _rebuild_rows() -> void:
 
 			var del_b := Button.new()
 			del_b.text = "×"
-			del_b.custom_minimum_size = Vector2(24, 30)
+			del_b.custom_minimum_size = Vector2(44, 44)
 			del_b.add_theme_font_size_override("font_size", 13)
 			del_b.pressed.connect(func():
 				AudioManager.play("ui_click")
@@ -437,14 +465,14 @@ func _rebuild_rows() -> void:
 
 		var add_b := Button.new()
 		add_b.text = "等待按键…" if (listening_action == aid and listening_idx == -1) else "+ 绑定"
-		add_b.custom_minimum_size = Vector2(78, 30)
+		add_b.custom_minimum_size = Vector2(78, 44)
 		add_b.add_theme_font_size_override("font_size", 13)
 		add_b.pressed.connect(func(): _start_listen(aid, -1))
 		hb.add_child(add_b)
 
 		var rst_b := Button.new()
 		rst_b.text = "重置"
-		rst_b.custom_minimum_size = Vector2(56, 30)
+		rst_b.custom_minimum_size = Vector2(56, 44)
 		rst_b.add_theme_font_size_override("font_size", 13)
 		rst_b.pressed.connect(func():
 			AudioManager.play("ui_click")

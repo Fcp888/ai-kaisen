@@ -24,6 +24,10 @@ var _base_pitch: Dictionary = {}
 var _gain: float = 0.0
 var _out_gain: float = 0.0
 var _last_sfx_ms: Dictionary = {}
+var _app_paused := false
+var _unfocused := false
+var _pending_track := ""
+var _pending_fade := 0.0
 
 const SFX_LIST := [
 	"whoosh_light", "whoosh_heavy", "hit_light", "hit_heavy",
@@ -44,11 +48,37 @@ func _ready() -> void:
 	for sfx in SFX_LIST:
 		var path := "res://assets/audio/%s.wav" % sfx
 		if ResourceLoader.exists(path):
-			_streams[sfx] = load(path)
-	for i in range(18):
+			var sound := load(path) as AudioStreamWAV
+			if sound != null and sound.get_length() > 0.0:
+				_streams[sfx] = sound
+	for i in range(12 if OS.has_feature("mobile") else 18):
 		var p := AudioStreamPlayer.new()
 		add_child(p)
 		_players.append(p)
+
+func _notification(what: int) -> void:
+	var was_suspended := _app_paused or _unfocused
+	match what:
+		NOTIFICATION_APPLICATION_PAUSED: _app_paused = true
+		NOTIFICATION_APPLICATION_RESUMED: _app_paused = false
+		NOTIFICATION_APPLICATION_FOCUS_OUT: _unfocused = true
+		NOTIFICATION_APPLICATION_FOCUS_IN: _unfocused = false
+		_: return
+	var suspended := _app_paused or _unfocused
+	if suspended == was_suspended or not is_instance_valid(bgm_player):
+		return
+	if suspended:
+		_cancel_clash_echo()
+		for player in _players:
+			player.stop()
+	_mix_bgm()
+	for player in [bgm_player, _outgoing]:
+		if player.stream != null:
+			player.stream_paused = suspended or not player.can_process()
+	if not suspended and not _pending_track.is_empty():
+		var track := _pending_track
+		_pending_track = ""
+		play_bgm(track, _pending_fade)
 
 func play(sfx: String, volume_db: float = 0.0, pitch_jitter: float = 0.06) -> void:
 	_play_sound(sfx, volume_db, pitch_jitter, 1.0)
@@ -103,7 +133,7 @@ func play_pickup(kind: String = "mp") -> void:
 		_play_sound("buff", -11.0, 0.0, 1.28 if kind == "ult" else 1.12)
 
 func play_projectile_clash() -> void:
-	if sfx_muted or not is_inside_tree():
+	if sfx_muted or _app_paused or _unfocused or not is_inside_tree():
 		return
 	_play_sound("hit_light", -3.0, 0.0, 1.36)
 	_cancel_clash_echo()
@@ -151,22 +181,27 @@ func play_prop_break(is_core: bool = false) -> void:
 		_play_sound("pillar_break", -1.0, 0.0, 1.06)
 
 func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> bool:
-	if sfx_muted or _players.is_empty() or not _streams.has(sfx):
+	var sound := _streams.get(sfx) as AudioStream
+	if sfx_muted or _app_paused or _unfocused or sound == null:
 		return false
 	if THROTTLED_SFX.has(sfx):
 		var now_ms := Time.get_ticks_msec()
 		if _last_sfx_ms.has(sfx) and now_ms - int(_last_sfx_ms[sfx]) < SFX_THROTTLE_MS:
 			return false
-		_last_sfx_ms[sfx] = now_ms
 	var target: AudioStreamPlayer = null
-	for p in _players:
+	# 留出 UI 和 KO 声道，满池时不截断正在播放的波形。
+	var reserve := 0 if sfx in ["ui_click", "ko"] else 2
+	for i in range(_players.size() - reserve):
+		var p := _players[i]
 		if not p.playing:
 			target = p
 			break
 	if target == null:
-		target = _players[0]
+		return false
+	if THROTTLED_SFX.has(sfx):
+		_last_sfx_ms[sfx] = Time.get_ticks_msec()
 	target.process_mode = PROCESS_MODE_ALWAYS if sfx == "ui_click" else PROCESS_MODE_INHERIT
-	target.stream = _streams[sfx]
+	target.stream = sound
 	target.volume_db = volume_db + sfx_volume_db + linear_to_db(max(master_volume, 0.01))
 	if pitch_jitter > 0.0:
 		pitch = 1.0 + randf_range(-pitch_jitter, pitch_jitter)
@@ -207,7 +242,7 @@ func _setup_bgm() -> void:
 		if not ResourceLoader.exists(path):
 			continue
 		var music := load(path) as AudioStreamWAV
-		if music == null:
+		if music == null or music.get_length() <= 0.0:
 			continue
 		music.loop_begin = 0
 		# Imported WAVs may be compressed. Loop points use decoded frames.
@@ -220,7 +255,7 @@ func _setup_bgm() -> void:
 func _mix_bgm() -> void:
 	if bgm_player == null:
 		return
-	var level := -100.0 if bgm_muted else bgm_volume_db + _duck_factor
+	var level := -100.0 if bgm_muted or _app_paused or _unfocused else bgm_volume_db + _duck_factor
 	bgm_player.volume_db = level + linear_to_db(maxf(_gain, 0.00001))
 	_outgoing.volume_db = level + linear_to_db(maxf(_out_gain, 0.00001))
 
@@ -257,9 +292,16 @@ func play_bgm(track: String, fade_sec: float = 0.5) -> void:
 	var key := track.trim_prefix("bgm_").trim_suffix(".wav")
 	if key == "menu":
 		set_ko_slowmo(false)
-	if not _tracks.has(key) or (current_bgm == key and bgm_player.playing):
+	var music := _tracks.get(key) as AudioStreamWAV
+	if music == null or not is_instance_valid(bgm_player):
 		return
-	var music: AudioStreamWAV = _tracks[key]
+	if _app_paused or _unfocused:
+		_pending_track = key
+		_pending_fade = fade_sec
+		return
+	if not current_bgm.is_empty() and bgm_player.playing and bgm_player.stream == music:
+		current_bgm = key
+		return
 	if _outgoing.playing and _outgoing.stream == music:
 		_swap_players()
 	elif not bgm_player.playing or bgm_player.stream != music:
@@ -274,6 +316,7 @@ func play_bgm(track: String, fade_sec: float = 0.5) -> void:
 	_fade_to(1.0, fade_sec)
 
 func stop_bgm(fade_sec: float = 0.4) -> void:
+	_pending_track = ""
 	if bgm_player == null:
 		return
 	current_bgm = ""
@@ -311,6 +354,7 @@ func set_bgm_duck(active: bool) -> void:
 	_duck.tween_method(_set_duck, _duck_factor, -7.0 if active else 0.0, 0.2)
 
 func stop_all_audio() -> void:
+	_pending_track = ""
 	_cancel_clash_echo()
 	for tween in [_pitch_tween, _fade, _duck]:
 		if is_instance_valid(tween) and tween.is_valid():
