@@ -1220,9 +1220,13 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 
 	# 若对方已经展开单人领域 → 触发「阵法对顶 / 双领域对抗」！
 	if domain_overlay.is_active and not domain_overlay.clash_active and domain_overlay.owner_fighter != null and is_instance_valid(domain_overlay.owner_fighter) and domain_overlay.owner_fighter != caster:
+		if not _is_enemy_of(domain_overlay.owner_fighter, caster):
+			return
 		_clear_domain_trap_state()
 		if domain_cutin != null:
-			domain_cutin.try_play(cid)
+			domain_cutin.try_play(cid, true)
+			if domain_cutin.has_method("is_playing_cutin") and domain_cutin.is_playing_cutin():
+				_clear_local_virtual_move()
 		domain_overlay.start_clash(domain_overlay.owner_fighter, caster, 5.0)
 		clash_tick_timer = 0.0
 		hud.show_banner("阵法对顶 · 双领域展开！", Color(1.0, 0.90, 0.45), 1.6)
@@ -1232,6 +1236,7 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 		if hud.has_method("set_screen_fx"):
 			hud.set_screen_fx("ult_flash", 0.55)
 		spawn_shockwave(Vector3(0, 0.25, 0), Color(1.0, 0.92, 0.65), 24.0)
+		spawn_shockwave(caster.global_position + Vector3(0, 0.28, 0), d_col, 16.0)
 		return
 
 	# 若已在对顶状态，忽略重复触发

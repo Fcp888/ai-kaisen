@@ -51,6 +51,7 @@ func _run() -> void:
 			"offline perfect dodge callback and exact rewards")
 		_perfect_dodge(player.max_mp - 3.0, player.max_ult - 2.0)
 		_shield_deflect()
+		_counter_domain_under_tick()
 		_round_reset()
 		await _training()
 		_dummy_modes(arena.p2_ai)
@@ -99,6 +100,43 @@ func _shield_deflect() -> void:
 	var hp := player.hp
 	player.take_hit(40.0, Vector3.LEFT, false, dummy)
 	_check(player.hp == hp - 10.0 and player._shield_feedback_cd > 0.0, "shield quarter damage and feedback")
+
+func _counter_domain_under_tick() -> void:
+	player.reset_for_new_round(Vector3.LEFT * 4.0, Vector3.RIGHT * 4.0)
+	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)
+	arena.domain_overlay.cancel_all()
+	arena.domain_cutin.stop_cutin()
+	arena.activate_domain(dummy, Vector3.ZERO)
+	arena.domain_cutin.stop_cutin()
+	player.ult = player.max_ult
+	player.mp = player.max_mp
+	player.cooldowns["F"] = 0.0
+	var cast_ok := player.try_skill("F")
+	var hp_before := player.hp
+	var mp_before := player.mp
+	# 模拟敌方领域 0.45s 周期跳伤 + Claude 沉默脉冲 + 按量计费扣费在 0.24s 抬手期命中
+	arena.apply_domain_tick(dummy, "chatgpt")
+	player.take_hit(23.0, Vector3.UP, false, dummy, 0.45)
+	player.take_domain_drain(11.0, 4.0)
+	_check(cast_ok and player.state_name == "cast" and player.cast_slot == "F" and not player.cast_fired,
+		"domain startup resists enemy domain tick without aborting cast")
+	_check(player.hp == hp_before and player.mp == mp_before and player.silence_timer == 0.0 and player._perfect_dodge_cd == 0.0,
+		"domain startup i-frames block damage/silence/drain without perfect-dodge bonus")
+	for _i in range(20):
+		player._physics_process(STEP)
+	_check(arena.domain_overlay.clash_active and arena.domain_overlay.challenger_fighter == player,
+		"counter-domain reliably enters clash after windup")
+	_check(arena.domain_cutin.is_playing_cutin() and arena.domain_cutin._banner_mode_tag.text == "【阵法对顶 · 争夺主权】",
+		"counter-domain triggers clash cutin animation and badge")
+	player.state_name = "idle"
+	player.ult = player.max_ult
+	player.mp = player.max_mp
+	player.cooldowns["F"] = 0.0
+	var blocked := not player.try_skill("F")
+	_check(blocked and player.ult == player.max_ult and player.cooldowns["F"] == 0.0,
+		"cannot waste ult/CD casting domain while clash is already active")
+	arena.domain_overlay.cancel_all()
+	arena.domain_cutin.stop_cutin()
 
 func _round_reset() -> void:
 	var spawn := player.global_position

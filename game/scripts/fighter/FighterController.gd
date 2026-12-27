@@ -1537,6 +1537,18 @@ func try_skill(slot: String) -> bool:
 		show_combat_status("封禁!", Color("#ff3455"))
 		state_badge_changed.emit("违规连发！封禁 1.0s", Color(1.0, 0.16, 0.22))
 		return false
+	if slot == "F" and arena_ref != null:
+		if arena_ref.has_method("is_clash_active") and arena_ref.is_clash_active():
+			show_combat_status("阵法对顶中!", Color("#ffda65"))
+			return false
+		if arena_ref.has_method("is_domain_active") and arena_ref.is_domain_active() and arena_ref.has_method("get_domain_owner"):
+			var d_owner: Variant = arena_ref.get_domain_owner()
+			if d_owner == self:
+				show_combat_status("领域展开中!", _character_accent())
+				return false
+			if d_owner is FighterController and GameState.are_allies(team_id, (d_owner as FighterController).team_id, GameState.match_format):
+				show_combat_status("友方领域中!", _character_accent())
+				return false
 
 	mp -= cost
 	if ult_req > 0.0:
@@ -1841,7 +1853,7 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 	if attacker != null and attacker != self and attacker is FighterController:
 		if GameState.are_allies(team_id, (attacker as FighterController).team_id, GameState.match_format):
 			return
-	if _dodge_invulnerable and _blocks_hit(attacker):
+	if _blocks_hit(attacker):
 		return
 	var damage_mul: float = 0.65 if domain_buff_id == "claude" else 1.0
 	if shield_timer > 0.0:
@@ -1905,7 +1917,7 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 		_finish_ko()
 
 func take_domain_drain(hp_dmg: float, mp_loss: float) -> void:
-	if is_dead:
+	if is_dead or invuln_timer > 0.0:
 		return
 	if hp_dmg > 0.0 or (mp_loss > 0.0 and mp > 0.0):
 		show_combat_status("-Token!", Color("#39efff"))

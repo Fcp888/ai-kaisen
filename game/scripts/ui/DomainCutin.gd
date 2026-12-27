@@ -417,10 +417,10 @@ static func resolve_cutin_path(char_id: String) -> String:
 static func has_cutin(char_id: String) -> bool:
 	return resolve_cutin_path(char_id) != ""
 
-func try_play(char_id: String) -> bool:
+func try_play(char_id: String, clash_counter: bool = false) -> bool:
 	var path := resolve_cutin_path(char_id)
 	if path == "":
-		_play_banner_cutin(char_id)
+		_play_banner_cutin(char_id, clash_counter)
 		return false
 	var stream: VideoStream = null
 	if path.begins_with("res://"):
@@ -430,7 +430,7 @@ func try_play(char_id: String) -> bool:
 		ogv.file = path
 		stream = ogv
 	if stream == null:
-		_play_banner_cutin(char_id)
+		_play_banner_cutin(char_id, clash_counter)
 		return false
 	_stop_banner_only()
 	_layout_banner()
@@ -446,8 +446,11 @@ func try_play(char_id: String) -> bool:
 	_player.play()
 	return true
 
-func _play_banner_sound() -> void:
+func _play_banner_sound(force_clash: bool = false) -> void:
 	if _active or not AudioManager.has_method("play"):
+		return
+	if force_clash:
+		AudioManager.play("impact_domain", -1.5, 0.04)
 		return
 	# 同一时间只保留一条领域展开提示音，避免连放叠音。
 	for player in AudioManager.get_children():
@@ -471,13 +474,21 @@ func _is_closed_domain_mode() -> bool:
 	var mode_v: Variant = GameState.get("domain_barrier_mode")
 	return true if mode_v == null else int(mode_v) == 0
 
-func _apply_domain_mode_badge() -> void:
+func _apply_domain_mode_badge(clash_counter: bool = false) -> void:
 	var closed := _is_closed_domain_mode()
-	_banner_mode_tag.text = "【封闭结界 · 困敌】" if closed else "【开放领域 · 无壁】"
-	_banner_mode_tag.add_theme_color_override("font_color", Color("#ffc466") if closed else Color("#64d8ff"))
+	if clash_counter:
+		_banner_mode_tag.text = "【阵法对顶 · 争夺主权】"
+		_banner_mode_tag.add_theme_color_override("font_color", Color("#ffe07a"))
+	else:
+		_banner_mode_tag.text = "【封闭结界 · 困敌】" if closed else "【开放领域 · 无壁】"
+		_banner_mode_tag.add_theme_color_override("font_color", Color("#ffc466") if closed else Color("#64d8ff"))
 	var box := StyleBoxFlat.new()
-	box.bg_color = Color(0.20, 0.08, 0.03, 0.68) if closed else Color(0.03, 0.12, 0.21, 0.68)
-	box.border_color = Color(1.0, 0.55, 0.24, 0.78) if closed else Color(0.32, 0.82, 1.0, 0.78)
+	if clash_counter:
+		box.bg_color = Color(0.24, 0.15, 0.03, 0.78)
+		box.border_color = Color(1.0, 0.82, 0.32, 0.88)
+	else:
+		box.bg_color = Color(0.20, 0.08, 0.03, 0.68) if closed else Color(0.03, 0.12, 0.21, 0.68)
+		box.border_color = Color(1.0, 0.55, 0.24, 0.78) if closed else Color(0.32, 0.82, 1.0, 0.78)
 	box.set_border_width_all(1)
 	box.set_corner_radius_all(3)
 	box.content_margin_left = 9.0
@@ -486,16 +497,16 @@ func _apply_domain_mode_badge() -> void:
 	box.content_margin_bottom = 1.0
 	_banner_mode_badge.add_theme_stylebox_override("panel", box)
 
-func _play_banner_cutin(char_id: String) -> void:
+func _play_banner_cutin(char_id: String, clash_counter: bool = false) -> void:
 	if _banner_wrap == null:
 		return
-	_play_banner_sound()
+	_play_banner_sound(clash_counter)
 	var c_info: Dictionary = GameState.get_char(char_id)
 	var d_info: Dictionary = GameState.get_domain(char_id)
 	var palette: Array = ACCENTS.get(char_id, [d_info.get("primary", Color.SKY_BLUE), d_info.get("secondary", Color.GOLD)])
 	var pri: Color = palette[0]
 	var sec: Color = palette[1]
-	_apply_domain_mode_badge()
+	_apply_domain_mode_badge(clash_counter)
 	_banner_rule.text = str(RULES.get(char_id, ""))
 	_banner_rule.visible = not _banner_rule.text.is_empty()
 	_banner_rule.add_theme_color_override("font_color", sec.lerp(Color("#e4eafa"), 0.70))
@@ -504,7 +515,7 @@ func _play_banner_cutin(char_id: String) -> void:
 		bar.color = sec if i % 4 < 2 else pri
 		bar.pivot_offset.x = bar.size.x if i < 4 else 0.0
 		bar.scale.x = 0.0
-	_banner_sub.text = "领域展开  ·  %s" % str(c_info.get("short", char_id))
+	_banner_sub.text = ("领域反制 · 阵法对顶  ·  %s" if clash_counter else "领域展开  ·  %s") % str(c_info.get("short", char_id))
 	_banner_sub.add_theme_color_override("font_color", sec.lightened(0.2))
 	_banner_title.text = "「 %s 」" % str(d_info.get("name", "领域展开"))
 	_banner_title.add_theme_color_override("font_color", Color("#f1dfc3"))
