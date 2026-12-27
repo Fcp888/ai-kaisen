@@ -134,13 +134,29 @@ func play_hit_combo(heavy: bool, combo_count: int) -> void:
 		bonus_db = 0.8
 	_play_sound("hit_heavy" if heavy else "hit_light", bonus_db, 0.0, pitch)
 
-func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> void:
+func play_prop_hit(hp_ratio: float, is_core: bool = false) -> void:
+	var r := clampf(hp_ratio, 0.0, 1.0)
+	# Keep the ring on the same throttle as the primary hit.
+	if is_core:
+		if _play_sound("hit_heavy", -4.0, 0.0, lerpf(1.14, 0.82, r)):
+			_play_sound("shield", -10.0, 0.0, lerpf(1.22, 0.88, r))
+	elif _play_sound("hit_light", -3.5, 0.0, lerpf(1.32, 0.94, r)):
+		_play_sound("shield", -11.0, 0.0, lerpf(1.42, 1.02, r))
+
+func play_prop_break(is_core: bool = false) -> void:
+	if is_core:
+		_play_sound("pillar_break", -0.5, 0.0, 0.86)
+		_play_sound("impact_domain", -7.0, 0.0, 1.18)
+	else:
+		_play_sound("pillar_break", -1.0, 0.0, 1.06)
+
+func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> bool:
 	if sfx_muted or _players.is_empty() or not _streams.has(sfx):
-		return
+		return false
 	if THROTTLED_SFX.has(sfx):
 		var now_ms := Time.get_ticks_msec()
 		if _last_sfx_ms.has(sfx) and now_ms - int(_last_sfx_ms[sfx]) < SFX_THROTTLE_MS:
-			return
+			return false
 		_last_sfx_ms[sfx] = now_ms
 	var target: AudioStreamPlayer = null
 	for p in _players:
@@ -161,6 +177,7 @@ func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: floa
 		_base_pitch[target] = pitch
 		target.pitch_scale = pitch * lerpf(1.0, 0.90, _ko_mix)
 	target.play()
+	return true
 
 func set_sfx_muted(muted: bool) -> void:
 	sfx_muted = muted

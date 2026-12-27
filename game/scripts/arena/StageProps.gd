@@ -927,7 +927,7 @@ class DestructibleProp extends StaticBody3D:
 			_ground_fade = _ground_ring.create_tween()
 			_ground_fade.tween_method(_set_ground_opacity, 1.0, 0.0, 0.18)
 			_ground_fade.tween_callback(_ground_ring.hide)
-			AudioManager.play("pillar_break", -1.0)
+			AudioManager.play_prop_break(prop_kind == "cooling_core")
 			var parent := get_parent()
 			if parent != null and parent.is_inside_tree() and not parent.is_queued_for_deletion():
 				var tint := Color(0.95, 0.58, 0.12) if prop_kind == "cooling_core" or _bamboo else Color(0.22, 0.87, 0.95)
@@ -942,8 +942,14 @@ class DestructibleProp extends StaticBody3D:
 			set_process(false)
 			prop_broken.emit(self, global_position, prop_kind, drop_kind)
 			return true
+		AudioManager.play_prop_hit(hp / maxf(max_hp, 0.001), prop_kind == "cooling_core")
 		_show_health_bar_hit(prev_hp / maxf(max_hp, 0.001), hp / maxf(max_hp, 0.001))
 		return false
+
+	func _exit_tree() -> void:
+		if _ground_fade != null and _ground_fade.is_valid():
+			_ground_fade.kill()
+		_ground_fade = null
 
 
 static func tag_climbable(body: StaticBody3D, visual_parent: Node3D, size: Vector3, accent: Color) -> Array[StandardMaterial3D]:
