@@ -256,6 +256,20 @@ func _run() -> void:
 	var ghost_val: float = float(arena.hud.p2_hp.get("ghost_value")) if arena.hud.p2_hp.get("ghost_value") != null else arena.hud.p2_ghost_val
 	_expect(ghost_val > arena.p2.hp + 100.0, "受击瞬间残影血条悬停于旧血量上方形成清晰掉血残影")
 
+	var p2_bar := arena.hud.p2_hp as HUD.CombatHealthBar
+	arena.p2.hp -= 120.0
+	arena.p2.hp_changed.emit(arena.p2.hp, arena.p2.max_hp)
+	await get_tree().process_frame
+	_expect(p2_bar != null and p2_bar.burst_damage >= 350.0 and p2_bar.burst_display_left > 0.0
+		and p2_bar.ghost_value > arena.p2.hp + 1.0, "连续两击累计伤害至少 350，残影追赶期间显示伤害数字")
+
+	arena.p2.hp += 180.0
+	arena.p2.hp_changed.emit(arena.p2.hp, arena.p2.max_hp)
+	await get_tree().process_frame
+	_expect(p2_bar != null and p2_bar.heal_flash > 0.0 and p2_bar.burst_damage == 0.0
+		and p2_bar.burst_display_left == 0.0 and is_equal_approx(p2_bar.ghost_value, arena.p2.hp),
+		"战中回血触发翠绿高光，清空伤害数字并同步残影")
+
 	# 验证虚拟摇杆驱动真实位移 & 动作脉冲
 	var start_pos := arena.p1.global_position
 	arena.hud.touch_move_changed.emit(Vector2(1.0, 0.0))
@@ -347,15 +361,25 @@ func _run() -> void:
 		"damage_dealt": 120,
 		"domain_count": 0,
 	})
-	await get_tree().process_frame
+	# 落章动画延迟创建，放慢标题动画以免低帧率下提前播完。
+	var title_tween: Tween = hud_ref._result_tween
+	if title_tween != null and title_tween.is_valid():
+		title_tween.set_speed_scale(0.01)
 	await get_tree().process_frame
 	var stamp_low = arena.hud._result_rank_stamp
 	var rank_low_ok: bool = stamp_low != null and is_instance_valid(stamp_low) and stamp_low.is_visible_in_tree() and str(stamp_low.rank_key) == "B" and str(stamp_low.epithet) != ""
 	_expect(rank_high_ok and rank_low_ok and arena.hud.result_panel.visible and str(arena.hud.result_title.text) == "K.O. — 败北", "结算评级勋章按战绩切换：高战绩胜利为 S+，低战绩败北压级为 B 且勋章持续可见")
 
-	# 恢复原始模式与触控偏好，并二次兜底还原 user://settings.cfg
+	# 同步触发退出，在释放节点前检查原动画及 HUD 引用。
+	var rank_tween: Tween = hud_ref._result_rank_tween
+	var both_active := title_tween != null and title_tween.is_running() and rank_tween != null and rank_tween.is_running()
+	remove_child(arena)
+	_expect(both_active and not title_tween.is_running() and not rank_tween.is_running()
+		and hud_ref._result_tween == null and hud_ref._result_rank_tween == null,
+		"退出 Arena 时 HUD 终止并清空结算标题与评级动画")
 	arena.queue_free()
 	await get_tree().process_frame
+	# 恢复原始模式与触控偏好，并二次兜底还原 user://settings.cfg
 	GameState.set_touch_prefs(orig_opacity, orig_floating)
 	GameState.set_touch_control_mode(orig_mode)
 	if had_cfg:

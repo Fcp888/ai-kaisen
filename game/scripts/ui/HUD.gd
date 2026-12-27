@@ -107,6 +107,8 @@ class CombatHealthBar:
 	const SKEW_PX := 12.0
 	const SKEW_RATIO := 0.43
 	const HIT_FLASH_TIME := 0.10
+	const HEAL_FLASH_TIME := 0.42
+	const BURST_DISPLAY_TIME := 0.65
 	const HANG_TIME := 0.28
 	const SHAKE_TIME := 0.12
 	const SHAKE_AMP := 3.0
@@ -115,6 +117,10 @@ class CombatHealthBar:
 
 	var is_right_side: bool = false
 	var ghost_value: float = -1.0
+	var heal_flash: float = 0.0
+	var heal_from_value: float = -1.0
+	var burst_damage: float = 0.0
+	var burst_display_left: float = 0.0
 	var hit_flash: float = 0.0
 	var shake_offset: Vector2 = Vector2.ZERO
 	var shield_active: bool = false
@@ -150,6 +156,10 @@ class CombatHealthBar:
 
 	func reset_state() -> void:
 		ghost_value = -1.0
+		heal_flash = 0.0
+		heal_from_value = -1.0
+		burst_damage = 0.0
+		burst_display_left = 0.0
 		hit_flash = 0.0
 		shake_offset = Vector2.ZERO
 		_hang_left = 0.0
@@ -176,16 +186,26 @@ class CombatHealthBar:
 		if cur < _last_value - 0.001:
 			# 受击：0.10s 亮白冲击闪 + 0.28s 悬停保持，之后才平滑追赶
 			ghost_value = maxf(ghost_value, _last_value)
+			burst_damage = maxf(burst_damage, ghost_value - cur)
+			burst_display_left = BURST_DISPLAY_TIME
 			hit_flash = HIT_FLASH_TIME
 			_hang_left = HIT_FLASH_TIME + HANG_TIME
 			if AudioManager.camera_shake_enabled:
 				_shake_left = SHAKE_TIME
 		elif cur > _last_value + 0.001:
-			# 回血 / 新回合重置：残影立即跟上，无残影
+			# 连续回血保留起点，从零复活时不闪绿。
+			if _last_value > 0.0:
+				heal_from_value = minf(heal_from_value, _last_value) if heal_flash > 0.0 else _last_value
+				heal_flash = HEAL_FLASH_TIME
+			else:
+				heal_flash = 0.0
 			ghost_value = cur
 			_hang_left = 0.0
+			burst_damage = 0.0
+			burst_display_left = 0.0
 		_last_value = cur
 
+		heal_flash = maxf(0.0, heal_flash - delta)
 		if hit_flash > 0.0:
 			hit_flash = maxf(0.0, hit_flash - delta)
 		if _hang_left > 0.0:
@@ -194,6 +214,12 @@ class CombatHealthBar:
 			ghost_value = move_toward(ghost_value, cur, maxf(mx * 1.25, 30.0) * delta)
 		if ghost_value < cur:
 			ghost_value = cur
+		if ghost_value > cur + 1.0:
+			burst_display_left = maxf(burst_display_left, 0.25)
+		else:
+			burst_display_left = maxf(0.0, burst_display_left - delta)
+			if burst_display_left <= 0.0:
+				burst_damage = 0.0
 
 		if _shake_left > 0.0:
 			_shake_left = maxf(0.0, _shake_left - delta)
@@ -334,6 +360,16 @@ class CombatHealthBar:
 			var edge_bot := _quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 1.0)
 			draw_line(edge_top, edge_bot, Color(1.0, 1.0, 1.0, 0.78), 1.6, true)
 
+		if heal_flash > 0.001:
+			var hf := clampf(heal_flash / HEAL_FLASH_TIME, 0.0, 1.0)
+			var h_from := clampf(heal_from_value / mx, 0.0, ratio)
+			if ratio > h_from + 0.001:
+				draw_colored_polygon(_quad(ix, iy, iw, ih, iskew, mirror, h_from, ratio), Color(0.28, 0.98, 0.68, 0.52 * hf))
+				draw_colored_polygon(_band_quad(ix, iy, iw, ih, iskew, mirror, 0.0, 0.25, h_from, ratio), Color(0.75, 1.0, 0.90, 0.62 * hf))
+				var mint_top := _quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 0.0)
+				var mint_bot := _quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 1.0)
+				draw_line(mint_top, mint_bot, Color(0.75, 1.0, 0.90, 0.92 * hf), 2.0)
+
 		# 4) 濒死警示：边框呼吸红线
 		if near_death:
 			var red_a := 0.42 + 0.55 * pulse
@@ -345,6 +381,19 @@ class CombatHealthBar:
 			var sp := 0.5 + 0.5 * sin(anim_time * 7.0)
 			draw_polyline(_closed_poly(_quad(-2.4, -2.4, w + 4.8, h + 4.8, skew * (h + 4.8) / h, mirror, 0.0, 1.0)), Color(0.70, 0.97, 1.0, 0.78 + 0.20 * sp), 1.8, true)
 			draw_polyline(_closed_poly(_quad(-1.0, -1.0, w + 2.0, h + 2.0, skew * (h + 2.0) / h, mirror, 0.0, 1.0)), Color(0.92, 1.0, 1.0, 0.42), 1.0, true)
+
+		# 上沿菱标对齐 30% 刻度，两端短刻线沿斜切边向内收。
+		if w >= skew + 24.0:
+			var pip_x := _quad_pt(ix, iy, iw, ih, iskew, mirror, 0.30, 0.0).x
+			draw_colored_polygon(PackedVector2Array([
+				Vector2(pip_x, 0.5), Vector2(pip_x + 3.5, 4.0),
+				Vector2(pip_x, 7.5), Vector2(pip_x - 3.5, 4.0),
+			]), Color(1.0, 0.79, 0.35))
+			var tick := Color(0.54, 0.39, 0.16, 0.95)
+			for end_index in range(2):
+				var corner := _quad_pt(ix, iy, iw, ih, iskew, mirror, float(end_index), 0.0)
+				var inward := 1.0 if (end_index == 0) != mirror else -1.0
+				draw_line(corner, corner + Vector2(5.0 * inward, 0.0), tick, 1.0)
 
 		# 6) 血槽内侧实时血量数字（黑描边清晰可读，靠内侧端）
 		if not display_text.is_empty():
@@ -378,6 +427,18 @@ class CombatHealthBar:
 			var base_y := by + bh * 0.5 + fs2 * 0.36
 			draw_string_outline(font2, Vector2(bx, base_y), "反杀领域!", HORIZONTAL_ALIGNMENT_CENTER, bw, fs2, 3, Color(0.02, 0.01, 0.02, 0.95))
 			draw_string(font2, Vector2(bx, base_y), "反杀领域!", HORIZONTAL_ALIGNMENT_CENTER, bw, fs2, Color(1.0, 0.94, 0.72, blink))
+		elif burst_damage >= 5.0 and burst_display_left > 0.0:
+			var tag_font := get_theme_default_font()
+			var tag := "-%d" % roundi(burst_damage)
+			var tag_size := tag_font.get_string_size(tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 12)
+			var hp_width := tag_font.get_string_size(display_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
+			# 两端边距 12 + 16，数字之间预留 12px 给描边和间隔。
+			if tag_size.x + hp_width + 40.0 <= w and tag_size.y + 6.0 <= h:
+				var alpha := smoothstep(0.0, 0.20, burst_display_left)
+				var tag_x := w - 12.0 - tag_size.x if mirror else 12.0
+				var pos := Vector2(tag_x, floorf((h - tag_size.y) * 0.5) + tag_font.get_ascent(12))
+				draw_string_outline(tag_font, pos, tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, 3, Color(0.0, 0.0, 0.0, alpha))
+				draw_string(tag_font, pos, tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(1.0, 0.78, 0.29, alpha))
 
 		draw_set_transform(Vector2.ZERO)
 
@@ -3313,6 +3374,24 @@ func _clear_events() -> void:
 
 func _exit_tree() -> void:
 	_clear_events()
+	for tween: Tween in [_ko_fade, _cutin_fade, _banner_tween, _result_tween, _result_rank_tween, _combo_tween, _combo_dmg_tween]:
+		if tween != null and tween.is_valid():
+			tween.kill()
+	_ko_fade = null
+	_cutin_fade = null
+	_banner_tween = null
+	_result_tween = null
+	_result_rank_tween = null
+	_combo_tween = null
+	_combo_dmg_tween = null
+	if is_instance_valid(KeybindManager) and KeybindManager.bindings_changed.is_connected(_refresh_keybind_labels):
+		KeybindManager.bindings_changed.disconnect(_refresh_keybind_labels)
+	if is_instance_valid(GameState) and GameState.touch_mode_changed.is_connected(_on_touch_mode_changed):
+		GameState.touch_mode_changed.disconnect(_on_touch_mode_changed)
+	var vp := get_viewport()
+	if is_instance_valid(vp) and vp.size_changed.is_connected(_on_viewport_size_changed):
+		vp.size_changed.disconnect(_on_viewport_size_changed)
+	_hit_directions.clear()
 
 func _update_events() -> void:
 	# 用同一时钟驱动入场和过期，避免慢动作拉长提示或留下定时器。
@@ -3497,6 +3576,8 @@ func _apply_result_rank(rank_key: String) -> void:
 	_result_rank_stamp.show()
 
 func _animate_rank_stamp() -> void:
+	if not is_inside_tree():
+		return
 	if _result_rank_stamp == null or not is_instance_valid(_result_rank_stamp):
 		return
 	if result_panel == null or not result_panel.visible:
