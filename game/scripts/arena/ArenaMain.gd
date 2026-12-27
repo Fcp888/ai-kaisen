@@ -85,6 +85,7 @@ var _dummy_hp := 0.0
 var _training_spot := 0
 var _spectate_target: FighterController = null
 var _spectate_hint_text: String = ""
+var _hp_watch_prev: Dictionary = {}
 
 func _ready() -> void:
 	# 在角色（priority=0）物理步进之后执行结界壁钳制与训练帧采样，保证本帧位置不被二次推出。
@@ -237,6 +238,8 @@ func _spawn_fighters() -> void:
 		f.setup_fighter(cid, slot, is_local, is_ai_slot, self)
 		f.team_id = team
 		f.defeated.connect(_on_fighter_defeated)
+		f.hp_changed.connect(_on_fighter_hp_changed_direction.bind(f))
+		_hp_watch_prev[f.get_instance_id()] = f.hp
 		fighters.append(f)
 
 		if is_ai_slot:
@@ -313,6 +316,78 @@ func _on_stage_prop_broken(_prop: Node3D, pos: Vector3, kind: String, _drop: Str
 				away = away.normalized() if away.length_squared() > 0.01 else Vector3.RIGHT
 				f.apply_overload(1.4)
 				f.take_hit(65.0, away * 12.0 + Vector3(0, 4.5, 0), true, null, 0.0)
+
+func _on_fighter_hp_changed_direction(hp: float, max_hp: float, victim: FighterController) -> void:
+	if victim == null or not is_instance_valid(victim):
+		return
+	var id := victim.get_instance_id()
+	var prev_hp := float(_hp_watch_prev.get(id, maxf(hp, max_hp)))
+	_hp_watch_prev[id] = hp
+	if hp >= prev_hp - 0.001:
+		return
+	var me := get_local_fighter()
+	if victim != me and not victim.is_local_player:
+		return
+	if hud == null or not is_instance_valid(hud) or not hud.has_method("show_hit_direction"):
+		return
+	var info := _resolve_hit_direction_source(victim)
+	if bool(info.get("found", false)):
+		hud.call("show_hit_direction", info["pos"] as Vector3, bool(info.get("heavy", false)))
+
+func _resolve_hit_direction_source(victim: FighterController) -> Dictionary:
+	var vpos := victim.global_position
+	var vcenter := vpos + Vector3(0, 0.95, 0)
+	# 1. 优先匹配刚命中本地玩家的敌方弹道（queue_free 为帧末延迟销毁，hp_changed 触发时仍在树内）。
+	var best_proj: Projectile = null
+	var best_proj_d2 := INF
+	for child in get_children():
+		if not (child is Projectile) or child.is_queued_for_deletion():
+			continue
+		var p := child as Projectile
+		if p.owner_fighter == victim:
+			continue
+		if p.owner_fighter is FighterController and GameState.are_allies(victim.team_id, (p.owner_fighter as FighterController).team_id, GameState.match_format):
+			continue
+		var hit_r := maxf(p.radius, 0.6) + 2.4
+		var d2 := p.global_position.distance_squared_to(vcenter)
+		if d2 <= hit_r * hit_r and d2 < best_proj_d2:
+			best_proj = p
+			best_proj_d2 = d2
+	if best_proj != null:
+		var src_pos := Vector3.ZERO
+		if best_proj.owner_fighter != null and is_instance_valid(best_proj.owner_fighter) and best_proj.owner_fighter is Node3D and best_proj.owner_fighter != victim:
+			src_pos = (best_proj.owner_fighter as Node3D).global_position
+		else:
+			var back_dir := Vector3(best_proj.direction.x, 0.0, best_proj.direction.z)
+			src_pos = best_proj.global_position if back_dir.length_squared() < 0.01 else vpos - back_dir.normalized() * 10.0
+		var proj_heavy := best_proj.proj_type in ["giant_whale", "fengjin", "gemini_super_star"]
+		return {"found": true, "pos": src_pos, "heavy": proj_heavy}
+
+	# 2. 近战/近身技能：选取附近最可能的敌方攻击者。
+	var best_foe: FighterController = null
+	var best_score := INF
+	for f in fighters:
+		if f == null or not is_instance_valid(f) or f == victim or f.is_dead or f.hp <= 0.0:
+			continue
+		if GameState.are_allies(victim.team_id, f.team_id, GameState.match_format):
+			continue
+		var dist := f.global_position.distance_to(vpos)
+		if dist > 8.5:
+			continue
+		var score := dist - (2.5 if f.state_name in ["attack", "cast"] else 0.0)
+		if score < best_score:
+			best_score = score
+			best_foe = f
+	if best_foe != null:
+		return {"found": true, "pos": best_foe.global_position, "heavy": best_foe.attack_step >= 3}
+
+	# 3. 领域持续伤害/扣血：来源为敌方阵主。
+	if domain_overlay != null and is_instance_valid(domain_overlay) and domain_overlay.is_active \
+			and domain_overlay.owner_fighter != null and is_instance_valid(domain_overlay.owner_fighter) \
+			and domain_overlay.owner_fighter is Node3D and domain_overlay.owner_fighter != victim \
+			and is_enemy_affected_by_domain(domain_overlay.owner_fighter, victim):
+		return {"found": true, "pos": (domain_overlay.owner_fighter as Node3D).global_position, "heavy": false}
+	return {"found": false}
 
 func get_local_fighter() -> FighterController:
 	for f in fighters:

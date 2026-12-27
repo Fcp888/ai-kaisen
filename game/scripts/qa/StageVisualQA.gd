@@ -404,6 +404,35 @@ func _run() -> void:
 	if GameState.has_method("set_touch_control_mode"):
 		GameState.call("set_touch_control_mode", orig_touch_mode)
 
+	# 18) v0.11.7 国漫篆印领域切入实拍：star_temple + CLOSED 封闭结界，立绘/速度线/双环篆印/封闭结界副标定格高光
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.STANDARD
+	var seal := await _swap_to_arena("star_temple", GameState.MatchFormat.DUEL_1V1, "whale", "chatgpt")
+	if seal == null or _failed:
+		return
+	if seal.domain_cutin == null:
+		_fail("领域切入节点 domain_cutin 缺失")
+		return
+	# DomainCutin.gd 实际公开签名为 try_play(char_id: String) -> bool（无 .ogv 时内部走 _play_banner_cutin 国漫切入）。
+	seal.domain_cutin.try_play("whale")
+	await get_tree().create_timer(0.38).timeout
+	if _failed:
+		return
+	var dc: DomainCutin = seal.domain_cutin
+	if not dc.is_playing_cutin() or not dc.visible or float(dc.get("_banner_wrap").modulate.a) < 0.90:
+		_fail("领域切入未自然展开显现（playing=%s vis=%s alpha=%.2f）" % [dc.is_playing_cutin(), dc.visible, float(dc.get("_banner_wrap").modulate.a)])
+		return
+	if not await _capture("v0117_domain_cutin_seal.png"):
+		return
+	dc.stop_cutin()
+	dc._stop_banner_only()
+	await get_tree().process_frame
+	if dc.is_playing_cutin() or dc.visible:
+		_fail("领域切入关闭后未干净复位")
+		return
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.STANDARD
+
 	await _free_cur_scene()
 	NetworkManager.close_connection()
 	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED

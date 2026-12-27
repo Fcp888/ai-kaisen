@@ -5,6 +5,8 @@ class_name KeybindPanel
 signal closed()
 
 var backdrop: ColorRect = null
+var _safe_center: CenterContainer = null
+var _card_panel: PanelContainer = null
 var rows_box: VBoxContainer = null
 const COMBAT_ACTIONS := ["attack", "skill_q", "skill_e", "skill_r", "skill_f", "lock_toggle"]
 const NUMPAD := [KEY_KP_4, KEY_KP_5, KEY_KP_7, KEY_KP_6, KEY_KP_8, KEY_KP_9]
@@ -25,6 +27,9 @@ func _ready() -> void:
 	layer = 20
 	visible = false
 	_build_ui()
+	_apply_safe_area()
+	if get_viewport() != null and not get_viewport().size_changed.is_connected(_apply_safe_area):
+		get_viewport().size_changed.connect(_apply_safe_area)
 	KeybindManager.bindings_changed.connect(_rebuild_rows)
 
 func _build_ui() -> void:
@@ -34,10 +39,12 @@ func _build_ui() -> void:
 	add_child(backdrop)
 
 	var center := CenterContainer.new()
+	_safe_center = center
 	center.set_anchors_preset(Control.PRESET_FULL_RECT)
 	backdrop.add_child(center)
 
 	var panel := PanelContainer.new()
+	_card_panel = panel
 	panel.custom_minimum_size = Vector2(920, 650)
 	var pst := StyleBoxFlat.new()
 	pst.bg_color = Color(0.06, 0.08, 0.16, 0.96)
@@ -82,7 +89,7 @@ func _build_ui() -> void:
 	for laptop in [false, true]:
 		var preset := Button.new()
 		preset.text = "笔记本/全键预设" if laptop else "小键盘预设（默认）"
-		preset.custom_minimum_size = Vector2(176, 38)
+		preset.custom_minimum_size = Vector2(176, 40)
 		preset.toggle_mode = true
 		preset.add_theme_stylebox_override("pressed", active)
 		preset.add_theme_stylebox_override("hover_pressed", active)
@@ -159,6 +166,32 @@ func _build_ui() -> void:
 	btn_row.add_child(b_close)
 
 	_rebuild_rows()
+
+func _apply_safe_area() -> void:
+	if _safe_center == null or not is_inside_tree():
+		return
+	var win_sz := DisplayServer.window_get_size()
+	var safe := DisplayServer.get_display_safe_area()
+	var vp_sz := get_viewport().get_visible_rect().size
+	var inset_l := 0.0
+	var inset_t := 0.0
+	var inset_r := 0.0
+	var inset_b := 0.0
+	if win_sz.x > 0 and win_sz.y > 0 and safe.size.x > 0 and safe.size.y > 0 and vp_sz.x > 0.0 and vp_sz.y > 0.0:
+		var sx := vp_sz.x / float(win_sz.x)
+		var sy := vp_sz.y / float(win_sz.y)
+		inset_l = maxf(0.0, float(safe.position.x) * sx)
+		inset_t = maxf(0.0, float(safe.position.y) * sy)
+		inset_r = maxf(0.0, float(win_sz.x - (safe.position.x + safe.size.x)) * sx)
+		inset_b = maxf(0.0, float(win_sz.y - (safe.position.y + safe.size.y)) * sy)
+	_safe_center.offset_left = inset_l
+	_safe_center.offset_top = inset_t
+	_safe_center.offset_right = -inset_r
+	_safe_center.offset_bottom = -inset_b
+	if _card_panel != null and vp_sz.x > 100.0 and vp_sz.y > 100.0:
+		var avail_w := maxf(540.0, vp_sz.x - inset_l - inset_r - 36.0)
+		var avail_h := maxf(420.0, vp_sz.y - inset_t - inset_b - 28.0)
+		_card_panel.custom_minimum_size = Vector2(minf(920.0, avail_w), minf(650.0, avail_h))
 
 func _keyboard_specs(specs: Array) -> Array:
 	var keys := specs.filter(func(spec): return spec.begins_with("key:"))

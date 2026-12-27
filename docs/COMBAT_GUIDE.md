@@ -1,10 +1,10 @@
 # AI 拟人乱斗 · 玩家战斗手册
 
-**v0.11.6**
+**v0.11.7**
 
+- **v0.11.7** 新增受击来袭方向屏边红弧指示器（4P 混战/超大场一眼辨别背刺来袭方向）；`SettingsPanel` 与 `KeybindPanel` 补齐手机横屏 SafeArea 自动内缩与大触控按钮热区；`StageVisualQA` 扩充至第 18 帧实拍国漫篆印领域切入；完成 5 组跨舞台与超大开放场 `BalanceSim` 平衡摸底。
 - **v0.11.6** `DomainCutin` 适配 20:9 手机超宽全面屏并新增国漫暗金双环篆印；超大场新增 12 座外圈方位界碑灯柱与 `17.5m / 25.5m` 地面参考刻线；`AudioManager` 新增 4P 混战 `35ms` 同类短音效防破音限流与连段音高递增激励；历史战绩与分享摘要同步记录 `S+/S/A/B` 评级徽标与双领域/超大场规则标签。
 - **v0.11.5** 真手游模式自动去 PC 键帽穿帮（切为设置/技能/连击/蓝耗/能量原生微标并隐藏重复锁敌条）；战后结算新增 `S+/S/A/B` 落章段位评级；训练场面板支持一键折叠；AI 新增开放领域最短路径出圈躲避与超大场拉近/抢晶石策略，`BalanceSim` 支持跨地图与双领域/超大场参数模拟；大厅 3D 展台换角加主题光圈涟漪。
-- **v0.11.4** 升级高可读 3D 浮动伤害数字（三档分级配色与弹射缩放 + 扇形错位防重叠）；强化受击方向火花、重型弹道对撞火花与手机差异化触觉震动；局域网联机新增「粘贴识别」邀请口令自动提 IP 与记忆上次直连 IP；HUD 新增连段累计伤害副栏与 4P 侧边小血条残影/`[KO]` 标识。
 
 > 数据口径：本手册严格按 Godot 4.4.1 工程当前源码整理（`GameState.gd`、`FighterController.gd`、`Projectile.gd`、`ArenaMain.gd`、`DomainOverlay.gd`、`StageCatalog.gd`、`StageProps.gd`、`ParkourController.gd`、`KeybindManager.gd`、`NetworkManager.gd`、`MainMenu.gd`、`DomainCutin.gd`）。**当角色面板文案与代码判定不一致时，以代码实际判定为准**（正文已逐项标出）。
 >

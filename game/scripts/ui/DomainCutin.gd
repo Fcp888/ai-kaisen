@@ -532,12 +532,14 @@ func _play_banner_cutin(char_id: String) -> void:
 	_banner_tween.tween_property(_portrait_root, "position", Vector2.ZERO, 0.18).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
 	for bar in _brackets:
 		_banner_tween.tween_property(bar, "scale:x", 1.0, 0.21).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	# 与角标展开并行，保留原来的 0.21 秒展开和 0.50 秒停留。
+	# 与角标展开并行，保留原来的 0.21 秒展开和 0.50 秒停留；
+	# Godot 4 中 chain() 后不可再调 set_parallel(true)（否则会把淡出并回首组并行，瞬间压暗），
+	# 应先 chain() 再对同组后续属性单独用 parallel()！
 	_banner_tween.tween_method(_move_speedlines, 0.0, 1.0, 0.71)
-	_banner_tween.chain().set_parallel(true)
+	_banner_tween.set_parallel(false)
 	_banner_tween.tween_property(_banner_wrap, "modulate:a", 0.0, 0.24).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
-	_banner_tween.tween_property(_banner_bar, "scale:y", 0.08, 0.24).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
-	_banner_tween.chain().tween_callback(_stop_banner_only)
+	_banner_tween.parallel().tween_property(_banner_bar, "scale:y", 0.08, 0.24).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
+	_banner_tween.tween_callback(_stop_banner_only)
 
 func _stop_banner_only() -> void:
 	if _banner_tween != null and _banner_tween.is_valid():

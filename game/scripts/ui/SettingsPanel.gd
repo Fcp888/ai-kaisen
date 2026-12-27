@@ -32,6 +32,7 @@ var shake_toggle: CheckButton
 var perf_mode_toggle: CheckButton
 
 var backdrop: ColorRect = null
+var _safe_center: CenterContainer = null
 var bgm_toggle: CheckButton = null
 var volume_slider: HSlider = null
 var volume_value_label: Label = null
@@ -45,6 +46,9 @@ func _ready() -> void:
 	layer = 30
 	visible = false
 	_build_ui()
+	_apply_safe_area()
+	if get_viewport() != null and not get_viewport().size_changed.is_connected(_apply_safe_area):
+		get_viewport().size_changed.connect(_apply_safe_area)
 	load_settings()
 	if GameState.has_signal("touch_prefs_changed") and not GameState.is_connected("touch_prefs_changed", _on_touch_prefs_changed):
 		GameState.connect("touch_prefs_changed", _on_touch_prefs_changed)
@@ -58,6 +62,7 @@ func _build_ui() -> void:
 	add_child(backdrop)
 
 	var center := CenterContainer.new()
+	_safe_center = center
 	center.set_anchors_preset(Control.PRESET_FULL_RECT)
 	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	backdrop.add_child(center)
@@ -110,6 +115,25 @@ func _build_ui() -> void:
 	footer.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	vb.add_child(footer)
 	set_in_match_mode(in_match_mode, _lan_live)
+
+func _apply_safe_area() -> void:
+	if _safe_center == null or not is_inside_tree():
+		return
+	var win_sz := DisplayServer.window_get_size()
+	var safe := DisplayServer.get_display_safe_area()
+	var vp_sz := get_viewport().get_visible_rect().size
+	if win_sz.x <= 0 or win_sz.y <= 0 or safe.size.x <= 0 or safe.size.y <= 0 or vp_sz.x <= 0.0 or vp_sz.y <= 0.0:
+		_safe_center.offset_left = 0.0
+		_safe_center.offset_top = 0.0
+		_safe_center.offset_right = 0.0
+		_safe_center.offset_bottom = 0.0
+		return
+	var sx := vp_sz.x / float(win_sz.x)
+	var sy := vp_sz.y / float(win_sz.y)
+	_safe_center.offset_left = maxf(0.0, float(safe.position.x) * sx)
+	_safe_center.offset_top = maxf(0.0, float(safe.position.y) * sy)
+	_safe_center.offset_right = -maxf(0.0, float(win_sz.x - (safe.position.x + safe.size.x)) * sx)
+	_safe_center.offset_bottom = -maxf(0.0, float(win_sz.y - (safe.position.y + safe.size.y)) * sy)
 
 func set_in_match_mode(enabled: bool, is_lan_live: bool = false) -> void:
 	in_match_mode = enabled

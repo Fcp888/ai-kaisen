@@ -85,6 +85,9 @@ var _combo_dmg_bounce_count: int = 0
 var _combo_rank: Label
 var _edges: Control
 var _urgency := 0.0
+const HIT_DIRECTION_MAX := 4
+const HIT_DIRECTION_DURATION := 0.48
+var _hit_directions: Array[Dictionary] = []
 
 const ALLY_COLOR := Color("#45d6ff")
 const ENEMY_COLOR := Color("#ff697b")
@@ -2315,6 +2318,7 @@ func _build_ui() -> void:
 		if result_panel.visible:
 			_clear_events()
 			set_spectator_hint("")
+			_hit_directions.clear()
 		_refresh_minimap_visibility()
 	)
 
@@ -2656,6 +2660,9 @@ func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 
 func bind_all_fighters(roster: Array[FighterController]) -> void:
 	_clear_events()
+	_hit_directions.clear()
+	if _edges != null:
+		_edges.queue_redraw()
 	set_spectator_hint("")
 	_minimap_should_show = false
 	if _minimap != null:
@@ -3740,9 +3747,57 @@ func _update_edges(delta: float) -> void:
 	var low := active and me.hp > 0 and me.hp < me.max_hp * 0.25
 	var was_active := _edges.visible
 	_urgency = move_toward(_urgency, 1.0 if low else 0.0, delta * 5.0)
-	_edges.visible = active and (_urgency > 0.0 or all_fighters.size() > 2)
+	if result_panel.visible:
+		_hit_directions.clear()
+	elif not _hit_directions.is_empty():
+		for i in range(_hit_directions.size() - 1, -1, -1):
+			var left := float(_hit_directions[i].get("remaining", 0.0)) - delta
+			if left <= 0.0:
+				_hit_directions.remove_at(i)
+			else:
+				_hit_directions[i]["remaining"] = left
+	var has_hits := not _hit_directions.is_empty() and not result_panel.visible
+	_edges.visible = (active and (_urgency > 0.0 or all_fighters.size() > 2)) or has_hits
 	if _edges.visible or was_active:
 		_edges.queue_redraw()
+
+## 受击来袭方向屏边指示：投影攻击源水平方向到屏幕平面角度，最多 4 条，0.48s 线性淡出。
+func show_hit_direction(attacker_world_pos: Vector3, heavy: bool = false) -> void:
+	if result_panel != null and result_panel.visible:
+		return
+	_hit_directions.append({
+		"angle": _hit_direction_angle(attacker_world_pos),
+		"remaining": HIT_DIRECTION_DURATION,
+		"duration": HIT_DIRECTION_DURATION,
+		"heavy": heavy,
+		"source": attacker_world_pos,
+	})
+	while _hit_directions.size() > HIT_DIRECTION_MAX:
+		_hit_directions.remove_at(0)
+	if _edges != null:
+		_edges.visible = true
+		_edges.queue_redraw()
+
+func _hit_direction_angle(attacker_world_pos: Vector3) -> float:
+	var cam := get_viewport().get_camera_3d()
+	var ref_pos := Vector3.ZERO
+	if is_instance_valid(_local_fighter):
+		ref_pos = _local_fighter.global_position
+	elif cam != null:
+		ref_pos = cam.global_position
+	var rel := attacker_world_pos - ref_pos
+	rel.y = 0.0
+	var right_v := Vector3.RIGHT
+	var fwd_v := Vector3.FORWARD
+	if cam != null:
+		var cb := cam.global_transform.basis
+		right_v = Vector3(cb.x.x, 0.0, cb.x.z)
+		fwd_v = Vector3(-cb.z.x, 0.0, -cb.z.z)
+		right_v = right_v.normalized() if right_v.length_squared() > 0.00001 else Vector3.RIGHT
+		fwd_v = fwd_v.normalized() if fwd_v.length_squared() > 0.00001 else Vector3.FORWARD
+	if rel.length_squared() < 0.0001:
+		rel = fwd_v
+	return Vector2(rel.dot(right_v), -rel.dot(fwd_v)).angle()
 
 func _draw_edges() -> void:
 	var bounds := _edges.size
@@ -3752,6 +3807,7 @@ func _draw_edges() -> void:
 			var inset := 1.0 + i * 2.0
 			var strength := 1.0 if i == 0 else 0.72 * pow(1.0 - i / 24.0, 2.0)
 			_edges.draw_rect(Rect2(Vector2.ONE * inset, bounds - Vector2.ONE * inset * 2.0), Color(0.95, 0.04, 0.14, alpha * strength), false, 2.0)
+	_draw_hit_directions()
 	var cam := get_viewport().get_camera_3d()
 	if cam == null or all_fighters.size() <= 2 or not is_instance_valid(_local_fighter):
 		return
@@ -3794,6 +3850,67 @@ func _draw_edges() -> void:
 			pos.y = _lab.get_global_rect().end.y + 20
 		used.append(pos)
 		_draw_enemy_marker(pos.round(), dir, _fighter_color(f), roundi(f.global_position.distance_to(_local_fighter.global_position)))
+
+func _draw_hit_directions() -> void:
+	if _hit_directions.is_empty() or _edges == null:
+		return
+	if result_panel != null and result_panel.visible:
+		return
+	var bounds := _edges.size
+	if bounds.x < 16.0 or bounds.y < 16.0:
+		bounds = get_viewport().get_visible_rect().size
+	var center := bounds * 0.5
+	var radius := minf(bounds.x, bounds.y) * 0.34
+	if radius < 24.0:
+		radius = 160.0
+	for item in _hit_directions:
+		var dur := maxf(float(item.get("duration", HIT_DIRECTION_DURATION)), 0.01)
+		var alpha := clampf(float(item.get("remaining", 0.0)) / dur, 0.0, 1.0)
+		if alpha <= 0.001:
+			continue
+		var heavy := bool(item.get("heavy", false))
+		var ang := float(item.get("angle", 0.0))
+		var half_span := 0.46 if heavy else 0.34
+		var arc_w := 15.0 if heavy else 9.5
+		var half_w := arc_w * 0.5
+		var outline_col := Color(0.06, 0.015, 0.025, 0.92 * alpha)
+		_edges.draw_arc(center, radius, ang - half_span - 0.025, ang + half_span + 0.025, 32, outline_col, arc_w + 5.0, true)
+		var segs := 10
+		var seg_step := (half_span * 2.0) / float(segs)
+		var c_edge := Color(0.86, 0.12, 0.10) if heavy else Color(0.60, 0.05, 0.11)
+		var c_core := Color(1.0, 0.86, 0.32) if heavy else Color(1.0, 0.68, 0.20)
+		for i in range(segs):
+			var a0 := ang - half_span + float(i) * seg_step
+			var t := (float(i) + 0.5) / float(segs)
+			var peak := 1.0 - absf(t - 0.5) * 2.0
+			var col := c_edge.lerp(c_core, peak * peak)
+			col.a = alpha
+			_edges.draw_arc(center, radius, a0, a0 + seg_step + 0.006, 4, col, arc_w, true)
+		if heavy:
+			var gold_rim := Color(1.0, 0.86, 0.40, 0.96 * alpha)
+			_edges.draw_arc(center, radius - half_w - 0.6, ang - half_span, ang + half_span, 28, gold_rim, 2.0, true)
+			_edges.draw_arc(center, radius + half_w + 0.6, ang - half_span, ang + half_span, 28, gold_rim, 2.0, true)
+		var dir_v := Vector2(cos(ang), sin(ang))
+		var perp := Vector2(-dir_v.y, dir_v.x)
+		var tip_in := 17.0 if heavy else 12.0
+		var tip_a := center + dir_v * (radius - half_w - tip_in)
+		var tip_b := center + dir_v * (radius + half_w + 2.0) + perp * (half_w + 5.0)
+		var tip_c := center + dir_v * (radius + half_w + 2.0) - perp * (half_w + 5.0)
+		var head_col := Color(1.0, 0.82, 0.30, alpha) if heavy else Color(0.86, 0.10, 0.12, alpha)
+		_edges.draw_colored_polygon(PackedVector2Array([tip_a, tip_b, tip_c]), head_col)
+		_edges.draw_polyline(PackedVector2Array([tip_a, tip_b, tip_c, tip_a]), outline_col, 2.0, true)
+		for side_sign in [-1.0, 1.0]:
+			var s := float(side_sign)
+			var a_end: float = ang + half_span * s
+			var p_dir := Vector2(cos(a_end), sin(a_end))
+			var t_dir: Vector2 = Vector2(-sin(a_end), cos(a_end)) * s
+			var base_c := center + p_dir * radius
+			var wing_a := base_c - p_dir * half_w
+			var wing_b := base_c + p_dir * half_w
+			var wing_tip: Vector2 = base_c + t_dir * (13.0 if heavy else 9.5)
+			var wing_col := Color(1.0, 0.76, 0.26, alpha) if heavy else Color(0.72, 0.06, 0.11, alpha)
+			_edges.draw_colored_polygon(PackedVector2Array([wing_a, wing_b, wing_tip]), wing_col)
+			_edges.draw_polyline(PackedVector2Array([wing_a, wing_b, wing_tip, wing_a]), outline_col, 1.8, true)
 
 func _draw_enemy_marker(pos: Vector2, dir: Vector2, ink: Color, meters: int) -> void:
 	var wing := dir.orthogonal() * 11.0
