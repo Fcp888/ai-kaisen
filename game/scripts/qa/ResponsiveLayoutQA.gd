@@ -214,6 +214,13 @@ func _run() -> void:
 		"HUD 20:9 手机触控模式：左摇杆与圆形雷达同时可见且零重叠")
 	_expect(not arena.hud.settings_btn.text.contains("[Esc]"),
 		"HUD 20:9 手机触控模式：右上设置按钮无 [Esc] PC 键帽穿帮")
+	var mute_btn: Button = arena.hud._touch_mute_btn
+	var mute_r := mute_btn.get_global_rect() if mute_btn != null else Rect2()
+	_expect(mute_btn != null and mute_btn.is_visible_in_tree() and mute_r.has_area()
+		and _rect_inside_vp(mute_r, vp20, 0.0) and not mute_r.intersects(hp2_r)
+		and not mute_r.intersects(arena.hud.settings_btn.get_global_rect())
+		and arena.hud._help_btn != null and not mute_r.intersects(arena.hud._help_btn.get_global_rect()),
+		"HUD 1600x720 静音按钮完整可见，与 P2 血条、设置、帮助零重叠 (rect=%s)" % mute_r)
 
 	# 同帧读取已布局的 HUD，避免下一帧训练场状态覆盖模拟对顶。
 	arena.hud.update_domain_clash(true, "按量计费", "算力碾压", Color("#38B6FF"), Color("#2ED5A8"), 0.30, 3.4)

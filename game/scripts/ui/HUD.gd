@@ -941,13 +941,13 @@ class SkillDisc:
 			mode = "cd"
 			cd_txt = _cd_text(cd_value)
 
-		var sig := "%s|%s|%s|%s|%s" % [mode, cd_txt, pct_txt, skill_name, key_text]
+		var sig := "%s|%s|%s|%s|%s|%d" % [mode, cd_txt, pct_txt, skill_name, key_text, int(mp_enough)]
 		if sig == _label_sig:
 			return
 		_label_sig = sig
 
 		key_label.text = key_text
-		key_label.modulate = Color(1.0, 1.0, 1.0, 0.66 if (mode == "cd" or mode == "silence") else 0.98)
+		key_label.modulate.a = 0.68 if not mp_enough and mode == "ready" else 0.98
 
 		match mode:
 			"melee":
@@ -964,7 +964,7 @@ class SkillDisc:
 				title.add_theme_font_size_override("font_size", 14 if skill_name.length() > 3 else 15)
 				var ncol := accent.lightened(0.55).lerp(Color(1.0, 1.0, 1.0), 0.30)
 				if not mp_enough:
-					ncol = Color(0.58, 0.68, 0.80)
+					ncol = Color("#94ADCC")
 				title.add_theme_color_override("font_color", ncol)
 				title.add_theme_constant_override("outline_size", 2)
 				title.position.y = size.y * 0.5 - 26.0
@@ -1410,6 +1410,8 @@ var _minimap_should_show: bool = false
 var _plate_layer: Control
 var _plates: Array[OverheadPlate] = []
 var _stage_caption := ""
+var _alive_caption_sig: String = ""
+var _alive_counts := Vector3i.ZERO
 var _caption_scale := -1
 var _caption_lan_active := false
 var extra_fighters: Array[FighterController] = []
@@ -2729,7 +2731,7 @@ func set_lan_status_badge(text: String, accent: Color = Color(0.75, 0.88, 1.0)) 
 	_lan_status = text.strip_edges()
 	if not _lan_status.is_empty():
 		ping_label.add_theme_color_override("font_color", accent)
-	_refresh_stage_caption()
+	_update_alive_caption(true)
 
 func _get_domain_barrier_mode() -> int:
 	var v = GameState.get("domain_barrier_mode")
@@ -2746,6 +2748,32 @@ static func get_ping_quality_color(ping_ms: int) -> Color:
 		return Color("#FFD166")
 	return Color("#FF6B6B")
 
+func _update_alive_caption(force_refresh: bool = false) -> void:
+	var counts := Vector3i.ZERO
+	if all_fighters.size() > 2 and _lan_status.is_empty():
+		var teams := GameState.match_format == GameState.MatchFormat.TEAM_2V2
+		if teams or GameState.match_format == GameState.MatchFormat.FFA_4P:
+			# 组队用 (蓝, 红, -1)，混战用 (存活, 0, 总数)，无计数用 ZERO。
+			counts.z = -1 if teams else all_fighters.size()
+			for f in all_fighters:
+				if is_instance_valid(f) and not f.is_dead and f.hp > 0.0:
+					if teams and f.team_id == 1:
+						counts.y += 1
+					else:
+						counts.x += 1
+	if counts == _alive_counts:
+		if force_refresh:
+			_refresh_stage_caption()
+		return
+	_alive_counts = counts
+	if counts.z == -1:
+		_alive_caption_sig = " · 蓝%d:红%d" % [counts.x, counts.y]
+	elif counts.z > 0:
+		_alive_caption_sig = " · 存活 %d/%d" % [counts.x, counts.z]
+	else:
+		_alive_caption_sig = ""
+	_refresh_stage_caption()
+
 func _refresh_stage_caption() -> void:
 	_caption_lan_active = NetworkManager.is_lan_active()
 	var scale_mode := _get_arena_scale_mode()
@@ -2759,7 +2787,7 @@ func _refresh_stage_caption() -> void:
 	if ping_label.get_theme_color("font_color") != color:
 		ping_label.add_theme_color_override("font_color", color)
 	var suffix := " · LAN %dms" % ping_ms if _caption_lan_active else ""
-	ping_label.text = _stage_caption + scale_suffix + suffix
+	ping_label.text = _stage_caption + scale_suffix + suffix + _alive_caption_sig
 
 func _fighter_color(f: FighterController) -> Color:
 	if GameState.match_format == GameState.MatchFormat.TEAM_2V2:
@@ -2909,6 +2937,7 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 	_tip_card.hide()
 	_refresh_touch_active()
 	all_fighters = roster.duplicate()
+	_update_alive_caption()
 	timer_label.queue_redraw()
 	set_cinematic_ko(false)
 	extra_fighters.clear()
@@ -3310,6 +3339,8 @@ func _sync_hp_visual_state(f: FighterController, hp_bar: ProgressBar, ghost_bar:
 		ghost_bar.visible = false
 
 func _process(delta: float) -> void:
+	if all_fighters.size() > 2:
+		_update_alive_caption()
 	if _touch_mode_enabled and _last_bgm_muted != AudioManager.bgm_muted:
 		_refresh_touch_mute()
 	_update_status_badges()

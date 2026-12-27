@@ -297,6 +297,22 @@ func _run() -> void:
 		and HUD.get_ping_quality_color(180) == Color("#FF6B6B"),
 		"局域网延迟按低、中、高显示绿、金、红")
 	var pc_settings_text: String = str(hud_ref.settings_btn.text) if hud_ref.settings_btn != null else ""
+	var disc := HUD.SkillDisc.new()
+	disc.cd_value = 0.0
+	disc.mp_enough = true
+	disc._apply_labels()
+	var bright := disc.accent.lightened(0.55).lerp(Color.WHITE, 0.30)
+	var mp_ok := disc.title.get_theme_color("font_color").is_equal_approx(bright)
+	disc.mp_enough = false
+	disc._apply_labels()
+	mp_ok = mp_ok and disc.title.get_theme_color("font_color").is_equal_approx(Color("#94ADCC")) \
+		and is_equal_approx(disc.key_label.modulate.a, 0.68)
+	disc.mp_enough = true
+	disc._apply_labels()
+	_expect(mp_ok and disc.title.get_theme_color("font_color").is_equal_approx(bright)
+		and is_equal_approx(disc.key_label.modulate.a, 0.98),
+		"SkillDisc 零冷却时缺蓝立即变暗，回蓝立即恢复标题色与键帽透明度")
+	disc.free()
 	var disc_list: Array = []
 	if hud_ref.melee_disc != null:
 		disc_list.append(hud_ref.melee_disc)
@@ -451,7 +467,16 @@ func _run() -> void:
 	p4.is_local_player = false
 	p3.fighter_slot = 2
 	p4.fighter_slot = 3
+	var old_format := GameState.match_format
+	GameState.match_format = GameState.MatchFormat.FFA_4P
+	p3.hp = 100.0
+	p4.hp = 100.0
 	arena.hud.bind_all_fighters([arena.p1, arena.p2, p3, p4])
+	var alive_ok := arena.hud.ping_label.text.ends_with(" · 存活 4/4")
+	p4.is_dead = true
+	p4.hp = 0.0
+	arena.hud._update_alive_caption()
+	alive_ok = alive_ok and arena.hud.ping_label.text.ends_with(" · 存活 3/4")
 	var suffix_ok := arena.hud.extra_bars.size() == 2
 	if suffix_ok:
 		var entry: Dictionary = arena.hud.extra_bars[0]
@@ -463,7 +488,10 @@ func _run() -> void:
 		p3.silence_timer = 0.0
 		arena.hud._update_extra_title(entry, p3, false)
 		suffix_ok = suffix_ok and title_label.text == clean_title
+	GameState.match_format = old_format
 	arena.hud.bind_fighters(arena.p1, arena.p2)
+	_expect(alive_ok and not arena.hud.ping_label.text.contains(" · 存活 "),
+		"四人混战 KO 后字幕从存活 4/4 更新为存活 3/4，切回双人移除计数")
 	p3.free()
 	p4.free()
 	_expect(suffix_ok, "四人侧卡显示 [封]，封禁解除后恢复原始标题")
