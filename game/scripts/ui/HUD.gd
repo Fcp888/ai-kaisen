@@ -1456,6 +1456,8 @@ var _touch_ult_char_id: String = ""
 var domain_clash_bar: DomainClashBar = null
 var p1_domain_badge: PanelContainer = null
 var p2_domain_badge: PanelContainer = null
+var p1_status_badge: PanelContainer = null
+var p2_status_badge: PanelContainer = null
 
 # 延迟残影血条状态
 var p1_ghost_val: float = -1.0
@@ -1753,6 +1755,53 @@ func _make_domain_badge() -> PanelContainer:
 	lb.add_theme_constant_override("outline_size", 3)
 	badge.add_child(lb)
 	return badge
+
+func _make_status_badge() -> PanelContainer:
+	var badge := _make_domain_badge()
+	var label := badge.get_node("DomainText") as Label
+	label.name = "StatusText"
+	label.add_theme_font_size_override("font_size", 12)
+	var style := badge.get_theme_stylebox("panel") as StyleBoxFlat
+	style.content_margin_left = 5
+	style.content_margin_right = 5
+	return badge
+
+func _update_status_badges() -> void:
+	_update_status_badge(p1_status_badge, p1)
+	_update_status_badge(p2_status_badge, p2)
+
+func _update_status_badge(badge: PanelContainer, fighter: FighterController) -> void:
+	if not is_instance_valid(fighter) or fighter.is_dead or fighter.hp <= 0.0:
+		badge.hide()
+		return
+	var silence := fighter.silence_timer > 0.05
+	var overload := fighter.overload_timer > 0.05
+	var shield := fighter.shield_timer > 0.05
+	if not (silence or overload or shield):
+		badge.hide()
+		return
+	var parts := PackedStringArray()
+	if silence:
+		parts.append("封禁 %.1fs" % fighter.silence_timer)
+	if overload:
+		parts.append("过载 %.1fs" % fighter.overload_timer)
+	if shield:
+		parts.append("护盾 %.1fs" % fighter.shield_timer)
+	var accent := Color("#8EF5DA")
+	if silence:
+		accent = Color("#FF697B")
+	elif overload:
+		accent = Color("#52D6FF")
+	var label := badge.get_node("StatusText") as Label
+	var countdown := " · ".join(parts)
+	if label.text != countdown:
+		label.text = countdown
+	var style := badge.get_theme_stylebox("panel") as StyleBoxFlat
+	if style.border_color != accent:
+		style.border_color = accent
+		label.add_theme_color_override("font_color", accent)
+	if not badge.visible:
+		badge.show()
 
 func set_round_score(p1_w: int, p2_w: int, to_win: int) -> void:
 	var next := Vector2i(maxi(0, p1_w), maxi(0, p2_w))
@@ -2109,6 +2158,8 @@ func _build_ui() -> void:
 	p1_name_row.add_child(p1_name)
 	p1_domain_badge = _make_domain_badge()
 	p1_name_row.add_child(p1_domain_badge)
+	p1_status_badge = _make_status_badge()
+	p1_name_row.add_child(p1_status_badge)
 	var p1_name_spacer := Control.new()
 	p1_name_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	p1_name_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -2165,6 +2216,8 @@ func _build_ui() -> void:
 	p2_name_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	p2_name_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	p2_name_row.add_child(p2_name_spacer)
+	p2_status_badge = _make_status_badge()
+	p2_name_row.add_child(p2_status_badge)
 	p2_domain_badge = _make_domain_badge()
 	p2_name_row.add_child(p2_domain_badge)
 	p2_name = Label.new()
@@ -3192,6 +3245,7 @@ func _sync_hp_visual_state(f: FighterController, hp_bar: ProgressBar, ghost_bar:
 		ghost_bar.visible = false
 
 func _process(delta: float) -> void:
+	_update_status_badges()
 	if not _event_rows.is_empty():
 		_update_events()
 	ui_time += delta

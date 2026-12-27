@@ -243,6 +243,26 @@ func _run() -> void:
 	arena.p2.set_physics_process(true)
 
 	_expect(arena.hud != null and arena.hud.p1_hp is ProgressBar and arena.hud.p2_hp is ProgressBar, "HUD p1_hp / p2_hp 保持 ProgressBar 类型兼容")
+	var badge1 := arena.hud.p1_status_badge
+	var badge2 := arena.hud.p2_status_badge
+	var neutral := not badge1.visible and not badge2.visible
+	arena.p1.silence_timer = 1.5
+	arena.p1.shield_timer = 2.0
+	arena.p2.overload_timer = 3.0
+	arena.hud._update_status_badges()
+	var text1 := badge1.get_node("StatusText") as Label
+	var text2 := badge2.get_node("StatusText") as Label
+	_expect(neutral and badge1.visible and badge2.visible
+		and text1.text == "封禁 1.5s · 护盾 2.0s" and text2.text == "过载 3.0s"
+		and text1.get_theme_color("font_color") == Color("#FF697B")
+		and text2.get_theme_color("font_color") == Color("#52D6FF"), "双方状态徽章默认隐藏，激活后按优先级显示倒计时和颜色")
+	arena.p1.silence_timer = 0.0
+	arena.p2.overload_timer = 0.0
+	arena.hud._update_status_badges()
+	var shield_only := badge1.visible and not badge2.visible and text1.text == "护盾 2.0s" and text1.get_theme_color("font_color") == Color("#8EF5DA")
+	arena.p1.shield_timer = 0.0
+	arena.hud._update_status_badges()
+	_expect(shield_only and not badge1.visible and not badge2.visible, "封禁结束后切换为护盾色，双方状态清空后各自隐藏")
 	_expect(arena.hud.get("touch_controls") != null and arena.hud.touch_controls.visible, "ALWAYS_ON 下 HUD 自动显示 MobileTouchControls")
 	if arena.hud.get("_hint_bg") != null:
 		_expect(not arena.hud._hint_bg.visible, "触控模式激活时自动隐藏 PC 底部键盘提示条")

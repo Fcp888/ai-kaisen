@@ -149,9 +149,18 @@ func _match_history() -> bool:
 	var written := file.store_string('{"entries":[')
 	file.close()
 	check(written and History.load_entries().is_empty() and History.get_career_summary().total == 0, "corrupt JSON fallback")
-	check(History.record_match({"result": "胜", "max_combo": 5, "damage_dealt": 90}) == OK, "record after corruption")
+	check(History.record_match({"result": "胜", "rank": "S+", "max_combo": 5, "damage_dealt": 90}) == OK, "record after corruption")
 	stats = History.get_career_summary()
 	check(History.load_entries().size() == 1 and stats.total == 1 and stats.wins == 1, "fresh history after recovery")
+	# 已有一胜，再写入负、胜、胜，确保连胜在负场截断，评级仍跨负场累计。
+	var recorded := History.record_match({"result": "负", "rank": "A"}) == OK
+	recorded = recorded and History.record_match({"result": "胜", "rank": "S+"}) == OK
+	recorded = recorded and History.record_match({"result": "胜", "rank": "S+"}) == OK
+	stats = History.get_career_summary()
+	check(recorded and stats.win_streak == 2 and stats.rank_counts["S+"] == 3, "leading wins stop at loss and S+ ranks count")
+	var share := History.format_share_summary()
+	check(share.contains(GameState.APP_VERSION) and share.contains("当前 %d 连胜" % 2)
+		and share.contains("S+×%d" % 3), "share includes version, current streak and S+ count")
 	check(History.clear_history() == OK and History.load_entries().is_empty(), "clear matches")
 	stats = History.get_career_summary()
 	check(stats.total == 0 and stats.wins == 0 and stats.losses == 0 and stats.win_rate == 0.0
