@@ -434,6 +434,31 @@ class DestructibleProp extends StaticBody3D:
 	var _ground_mat: StandardMaterial3D
 	var _ground_fade: Tween
 	var _ground_opacity := 1.0
+	# 微型血条状态（纯节点构建，满血隐藏；受击显示，3.0s 未受击淡出，击碎即销毁）
+	const BAR_TOP_OFFSET := 0.45
+	const BAR_HOLD_TIME := 3.0
+	const BAR_FADE_TIME := 0.45
+	const GHOST_DELAY_TIME := 0.07
+	const GHOST_DRAIN_TIME := 0.30
+	var _bar_root: Node3D = null
+	var _bar_fill: MeshInstance3D = null
+	var _bar_ghost: MeshInstance3D = null
+	var _bar_fill_mesh: QuadMesh = null
+	var _bar_ghost_mesh: QuadMesh = null
+	var _bar_rim_mat: StandardMaterial3D = null
+	var _bar_trough_mat: StandardMaterial3D = null
+	var _bar_fill_mat: StandardMaterial3D = null
+	var _bar_ghost_mat: StandardMaterial3D = null
+	var _bar_width: float = 1.6
+	var _bar_height: float = 0.15
+	var _bar_hold: float = 0.0
+	var _bar_fade: float = 1.0
+	var _bar_fading: bool = false
+	var _ghost_active: bool = false
+	var _ghost_delay: float = 0.0
+	var _ghost_time: float = 0.0
+	var _ghost_from: float = 1.0
+	var _ghost_to: float = 1.0
 
 	func setup(pos: Vector3, radius: float, height: float, init_hp: float, kind: String, drop: String) -> void:
 		position = pos
@@ -477,6 +502,7 @@ class DestructibleProp extends StaticBody3D:
 		_update_glow()
 		_base_color = _mat.albedo_color
 		_accent_color = _accent.albedo_color
+		_build_health_bar()
 
 	func reset_prop() -> void:
 		if is_instance_valid(_drop):
@@ -486,6 +512,8 @@ class DestructibleProp extends StaticBody3D:
 		is_broken = false
 		_shake = 0.0
 		_pulse = 0.0
+		_reset_health_bar_state()
+		_build_health_bar()
 		position = _base_pos
 		_visual.rotation = Vector3.ZERO
 		_visual.show()
@@ -631,19 +659,26 @@ class DestructibleProp extends StaticBody3D:
 		_set_ground_opacity(_ground_opacity)
 		var factor := lerpf(1.0, 0.12, _domain_dim)
 		var wave := 0.5 + 0.5 * sin(_pulse)
+		var damaged := hp < max_hp
 		if hp < max_hp * 0.6:
 			var critical := hp < max_hp * 0.3
 			var warning := Color("#ff093a") if critical else Color("#ffac16")
 			var edge := Color("#ff3451") if critical else Color("#ffe080")
 			_mat.albedo_color = Color(warning.darkened(0.48), _mat.albedo_color.a)
 			_mat.emission = warning
-			_mat.emission_energy_multiplier = (lerpf(0.55, 1.65, wave) if critical else 0.76) * factor
 			_accent.albedo_color = edge
 			_accent.emission = edge
-			_accent.emission_energy_multiplier = (lerpf(0.5, 2.1, wave) if critical else 0.94) * factor
+			if critical:
+				_mat.emission_energy_multiplier = lerpf(0.55, 1.65, wave) * factor
+				_accent.emission_energy_multiplier = lerpf(0.5, 2.1, wave) * factor
+			else:
+				# 残血越少，琥珀警示脉冲越明显；脉冲频率由 _pulse_rate 随残血升高。
+				var urgency := clampf((max_hp * 0.6 - hp) / maxf(max_hp * 0.3, 0.001), 0.0, 1.0)
+				_mat.emission_energy_multiplier = lerpf(0.76, lerpf(0.5, 1.5, wave), urgency) * factor
+				_accent.emission_energy_multiplier = lerpf(0.94, lerpf(0.45, 1.9, wave), urgency) * factor
 		elif prop_kind == "cooling_core":
 			_mat.emission = Color(0.95, 0.36, 0.1)
-			_mat.emission_energy_multiplier = 0.4 * factor
+			_mat.emission_energy_multiplier = (0.4 + ((0.26 * wave) if damaged else 0.0)) * factor
 			_accent.emission = Color(1.0, 0.16, 0.09).lerp(Color(1.0, 0.61, 0.04), wave)
 			_accent.emission_energy_multiplier = lerpf(0.15, 0.55, wave) * factor
 		else:
@@ -652,17 +687,209 @@ class DestructibleProp extends StaticBody3D:
 			_mat.emission = Color(0.54, 1.0, 0.98) if _frost else Color(0.34, 0.8, 1.0)
 			if _bamboo:
 				_mat.emission = Color(0.25, 0.84, 0.44)
-			_mat.emission_energy_multiplier = 0.32 * factor
+			_mat.emission_energy_multiplier = (0.32 + ((0.28 * wave) if damaged else 0.0)) * factor
 			_accent.emission = _accent.albedo_color
-			_accent.emission_energy_multiplier = (0.48 + (0.32 * wave if _frost else 0.0)) * factor
+			var accent_amp := 0.32 if _frost else 0.0
+			if damaged:
+				accent_amp = maxf(accent_amp, 0.42)
+			_accent.emission_energy_multiplier = (0.48 + accent_amp * wave) * factor
 		if hp > 0.0 and _shake > RECOIL_TIME - FLASH_TIME:
 			_mat.emission_energy_multiplier = minf(2.0, _mat.emission_energy_multiplier + 0.35 * factor)
 
+	# 残血越少，晶核脉冲频率越高：满血 3.2 -> 30% 时 14.0 -> 濒碎 21.0（连续单调，无 smoothstep）
+	func _pulse_rate(ratio: float) -> float:
+		var r := clampf(ratio, 0.0, 1.0)
+		if r < 0.3:
+			return lerpf(14.0, 21.0, 1.0 - r / 0.3)
+		return lerpf(3.2, 14.0, pow(1.0 - clampf((r - 0.3) / 0.7, 0.0, 1.0), 1.35))
+
+	# ================= 3D 世界空间微型血条（纯节点构建，满血隐藏） =================
+	func _bar_material(tint: Color, priority: int) -> StandardMaterial3D:
+		var mat := StageProps._material(tint, 0.0, 1.0)
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+		mat.billboard_keep_scale = true
+		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		mat.disable_receive_shadows = true
+		mat.render_priority = priority
+		return mat
+
+	func _bar_fill_color(ratio: float) -> Color:
+		var r := clampf(ratio, 0.0, 1.0)
+		# 70% 以上保持青绿，30% 以下转为亮金，中间平滑过渡。
+		var heat := 1.0 - clampf((r - 0.3) / 0.45, 0.0, 1.0)
+		if prop_kind == "cooling_core":
+			return Color(1.0, 0.82, 0.28).lerp(Color(1.0, 0.58, 0.14), heat)
+		var cool := Color(0.42, 1.0, 0.58) if _bamboo else Color(0.20, 0.96, 0.82)
+		return cool.lerp(Color(1.0, 0.84, 0.30), heat)
+
+	func _set_bar_span(mesh: QuadMesh, node: MeshInstance3D, ratio: float) -> void:
+		if mesh == null or not is_instance_valid(node):
+			return
+		var r := clampf(ratio, 0.002, 1.0)
+		node.scale.x = r
+		# 广告牌材质在相机空间按 scale.x 缩放；反向补偿网格中心偏移，使残血条始终贴左端缩短。
+		mesh.center_offset = Vector3(-_bar_width * (1.0 - r) / (2.0 * r), 0.0, 0.0)
+
+	func _build_health_bar() -> void:
+		if is_instance_valid(_bar_root) or not is_inside_tree() or is_queued_for_deletion():
+			return
+		_bar_width = clampf(prop_radius * 1.55, 1.15, 2.4)
+		_bar_height = clampf(prop_radius * 0.135, 0.115, 0.2)
+		_bar_root = Node3D.new()
+		_bar_root.name = "PropHealthBar"
+		_bar_root.position = Vector3(0.0, prop_height + BAR_TOP_OFFSET, 0.0)
+		add_child(_bar_root)
+
+		var rim_mesh := QuadMesh.new()
+		rim_mesh.size = Vector2(_bar_width + 0.20, _bar_height + 0.16)
+		_bar_rim_mat = _bar_material(Color(0.74, 0.82, 0.92, 0.38), 0)
+		StageProps._part(_bar_root, rim_mesh, _bar_rim_mat, Vector3.ZERO)
+
+		var trough_mesh := QuadMesh.new()
+		trough_mesh.size = Vector2(_bar_width + 0.14, _bar_height + 0.10)
+		_bar_trough_mat = _bar_material(Color(0.028, 0.038, 0.062, 0.90), 1)
+		StageProps._part(_bar_root, trough_mesh, _bar_trough_mat, Vector3.ZERO)
+
+		_bar_ghost_mesh = QuadMesh.new()
+		_bar_ghost_mesh.size = Vector2(_bar_width, _bar_height)
+		_bar_ghost_mat = _bar_material(Color(1.0, 1.0, 1.0, 0.95), 2)
+		_bar_ghost = StageProps._part(_bar_root, _bar_ghost_mesh, _bar_ghost_mat, Vector3.ZERO)
+		_bar_ghost.visible = false
+
+		_bar_fill_mesh = QuadMesh.new()
+		_bar_fill_mesh.size = Vector2(_bar_width, _bar_height)
+		_bar_fill_mat = _bar_material(_bar_fill_color(1.0), 3)
+		_bar_fill = StageProps._part(_bar_root, _bar_fill_mesh, _bar_fill_mat, Vector3.ZERO)
+		_set_bar_span(_bar_fill_mesh, _bar_fill, 1.0)
+		_bar_fill_mat.albedo_color = Color(_bar_fill_color(1.0), 1.0)
+		_bar_root.visible = false
+
+	func _reset_health_bar_state() -> void:
+		_ghost_active = false
+		_bar_fading = false
+		_bar_hold = 0.0
+		_bar_fade = 1.0
+		_ghost_delay = 0.0
+		_ghost_time = 0.0
+		_ghost_from = 1.0
+		_ghost_to = 1.0
+		if is_instance_valid(_bar_root):
+			_bar_root.visible = false
+		if is_instance_valid(_bar_ghost):
+			_bar_ghost.visible = false
+		if is_instance_valid(_bar_fill) and _bar_fill_mesh:
+			_set_bar_span(_bar_fill_mesh, _bar_fill, 1.0)
+		if _bar_fill_mat:
+			_bar_fill_mat.albedo_color = Color(_bar_fill_color(1.0), 1.0)
+		if _bar_rim_mat:
+			_bar_rim_mat.albedo_color = Color(0.74, 0.82, 0.92, 0.38)
+		if _bar_trough_mat:
+			_bar_trough_mat.albedo_color = Color(0.028, 0.038, 0.062, 0.90)
+		if _bar_ghost_mat:
+			_bar_ghost_mat.albedo_color = Color(1.0, 1.0, 1.0, 0.95)
+
+	func _destroy_health_bar() -> void:
+		_ghost_active = false
+		_bar_fading = false
+		_bar_hold = 0.0
+		_bar_fade = 1.0
+		_ghost_delay = 0.0
+		_ghost_time = 0.0
+		_ghost_from = 1.0
+		_ghost_to = 1.0
+		_bar_fill = null
+		_bar_ghost = null
+		_bar_fill_mesh = null
+		_bar_ghost_mesh = null
+		_bar_rim_mat = null
+		_bar_trough_mat = null
+		_bar_fill_mat = null
+		_bar_ghost_mat = null
+		if is_instance_valid(_bar_root):
+			_bar_root.visible = false
+			_bar_root.queue_free()
+		_bar_root = null
+
+	func _show_health_bar_hit(prev_ratio: float, new_ratio: float) -> void:
+		if is_broken or new_ratio <= 0.0:
+			_destroy_health_bar()
+			return
+		_build_health_bar()
+		if not is_instance_valid(_bar_root):
+			return
+		_bar_root.visible = true
+		_bar_hold = BAR_HOLD_TIME
+		_bar_fading = false
+		_bar_fade = 1.0
+		if is_instance_valid(_bar_fill) and _bar_fill_mesh:
+			_set_bar_span(_bar_fill_mesh, _bar_fill, new_ratio)
+			_bar_fill_mat.albedo_color = Color(_bar_fill_color(new_ratio), 1.0)
+		_ghost_from = clampf(prev_ratio, 0.0, 1.0)
+		_ghost_to = clampf(new_ratio, 0.0, 1.0)
+		_ghost_delay = GHOST_DELAY_TIME
+		_ghost_time = 0.0
+		_ghost_active = is_instance_valid(_bar_ghost) and _ghost_from > _ghost_to + 0.0005
+		if is_instance_valid(_bar_ghost):
+			_bar_ghost.visible = _ghost_active
+			if _ghost_active:
+				_set_bar_span(_bar_ghost_mesh, _bar_ghost, _ghost_from)
+		_apply_health_bar_visuals()
+
+	func _apply_health_bar_visuals() -> void:
+		if not is_instance_valid(_bar_root):
+			return
+		var a := clampf(_bar_fade, 0.0, 1.0)
+		if _bar_rim_mat:
+			_bar_rim_mat.albedo_color = Color(0.74, 0.82, 0.92, 0.38 * a)
+		if _bar_trough_mat:
+			_bar_trough_mat.albedo_color = Color(0.028, 0.038, 0.062, 0.90 * a)
+		if _bar_fill_mat:
+			var ratio := clampf(hp / maxf(max_hp, 0.001), 0.0, 1.0)
+			var tint := _bar_fill_color(ratio)
+			var wave := 0.5 + 0.5 * sin(_pulse)
+			var lift := (0.14 * wave) if ratio < 0.6 else (0.04 * wave)
+			_bar_fill_mat.albedo_color = Color(tint.lerp(Color.WHITE, lift), a)
+		if _bar_ghost_mat:
+			var ga := 0.95 * a
+			if _ghost_active and _ghost_delay <= 0.0:
+				var k := clampf(_ghost_time / GHOST_DRAIN_TIME, 0.0, 1.0)
+				ga *= 1.0 - 0.8 * k
+			_bar_ghost_mat.albedo_color = Color(1.0, 1.0, 1.0, maxf(0.0, ga))
+
+	func _update_health_bar(delta: float) -> void:
+		if not is_instance_valid(_bar_root) or not _bar_root.visible:
+			return
+		if _bar_hold > 0.0:
+			_bar_hold = maxf(0.0, _bar_hold - delta)
+			if _bar_hold <= 0.0:
+				_bar_fading = true
+		elif _bar_fading:
+			_bar_fade = maxf(0.0, _bar_fade - delta / BAR_FADE_TIME)
+			if _bar_fade <= 0.0:
+				_reset_health_bar_state()
+				return
+		if _ghost_active and is_instance_valid(_bar_ghost):
+			if _ghost_delay > 0.0:
+				_ghost_delay = maxf(0.0, _ghost_delay - delta)
+			else:
+				_ghost_time += delta
+				var k := clampf(_ghost_time / GHOST_DRAIN_TIME, 0.0, 1.0)
+				var eased := k * k * (3.0 - 2.0 * k)
+				_set_bar_span(_bar_ghost_mesh, _bar_ghost, lerpf(_ghost_from, _ghost_to, eased))
+				if k >= 1.0:
+					_ghost_active = false
+					_bar_ghost.visible = false
+		_apply_health_bar_visuals()
+
 	func _process(delta: float) -> void:
-		var critical := hp < max_hp * 0.3
-		if critical or (hp >= max_hp * 0.6 and (_frost or prop_kind == "cooling_core")):
-			_pulse += delta * (14.0 if critical else 3.2)
+		var ratio := clampf(hp / maxf(max_hp, 0.001), 0.0, 1.0)
+		var damaged := hp < max_hp
+		if damaged or _frost or prop_kind == "cooling_core":
+			_pulse += delta * _pulse_rate(ratio)
 			_update_glow()
+		_update_health_bar(delta)
 		if _shake > 0.0:
 			var flashing := _shake > RECOIL_TIME - FLASH_TIME
 			_shake = maxf(0.0, _shake - delta)
@@ -686,11 +913,13 @@ class DestructibleProp extends StaticBody3D:
 	func take_prop_damage(dmg: float, _hit_pos: Vector3 = Vector3.ZERO) -> bool:
 		if is_broken or dmg <= 0.0:
 			return false
+		var prev_hp := hp
 		hp = maxf(0.0, hp - dmg)
 		_shake = RECOIL_TIME
 		_update_glow()
 		if hp <= 0.0:
 			is_broken = true
+			_destroy_health_bar()
 			if _col_shape:
 				_col_shape.set_deferred("disabled", true)
 			if _visual:
@@ -713,6 +942,7 @@ class DestructibleProp extends StaticBody3D:
 			set_process(false)
 			prop_broken.emit(self, global_position, prop_kind, drop_kind)
 			return true
+		_show_health_bar_hit(prev_hp / maxf(max_hp, 0.001), hp / maxf(max_hp, 0.001))
 		return false
 
 

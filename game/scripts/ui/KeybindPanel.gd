@@ -12,6 +12,7 @@ const LAPTOP := [KEY_J, KEY_Q, KEY_E, KEY_R, KEY_F, KEY_TAB]
 
 var conflict_label: Label
 var status_label: Label = null
+var _note_label: Label = null
 var _preset_label: Label
 var _preset_buttons: Array[Button] = []
 
@@ -71,6 +72,7 @@ func _build_ui() -> void:
 	_preset_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_preset_label.add_theme_font_size_override("font_size", 14)
 	_preset_label.add_theme_color_override("font_color", Color("#afc1d5"))
+	_preset_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	header.add_child(_preset_label)
 	var active := StyleBoxFlat.new()
 	active.bg_color = Color("#504021")
@@ -92,7 +94,8 @@ func _build_ui() -> void:
 		header.add_child(preset)
 
 	var note := Label.new()
-	note.text = "预设只替换普攻、技能、领域和锁敌的键盘按键，保留鼠标绑定。点击键位替换，× 删除，+ 绑定追加。"
+	_note_label = note
+	note.text = _note_base_text()
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD
 	note.add_theme_font_size_override("font_size", 13)
 	note.add_theme_color_override("font_color", Color(0.62, 0.88, 1.0))
@@ -181,6 +184,16 @@ func _refresh_preset() -> void:
 	elif laptop:
 		layout = "笔记本/全键预设"
 	_preset_label.text = "当前方案：" + layout
+	if _note_label != null:
+		_note_label.text = _note_base_text() + _touch_keybind_hint()
+
+func _note_base_text() -> String:
+	return "预设只替换普攻、技能、领域和锁敌的键盘按键，保留鼠标绑定。点击键位替换，× 删除，+ 绑定追加。"
+
+func _touch_keybind_hint() -> String:
+	if GameState.has_method("is_touch_controls_active") and GameState.is_touch_controls_active():
+		return "\n当前已启用触控按键；此处键位用于 PC / 外接键盘"
+	return ""
 
 func _apply_preset(laptop: bool) -> void:
 	_cancel_listen()
@@ -220,6 +233,8 @@ func open_panel() -> void:
 	_cancel_listen()
 	_rebuild_rows()
 	visible = true
+	if _note_label != null:
+		_note_label.text = _note_base_text() + _touch_keybind_hint()
 	KeybindManager.is_rebind_open = true
 	status_label.text = "点击任意键位开始修改（按 ESC 取消监听或关闭窗口）。"
 

@@ -17,6 +17,7 @@ enum GameMode {
 }
 
 signal touch_mode_changed(active: bool)
+signal touch_prefs_changed()
 
 enum MatchFormat { DUEL_1V1, FFA_4P, TEAM_2V2 }
 enum DomainBarrierMode { CLOSED, OPEN }
@@ -36,6 +37,8 @@ var match_format: MatchFormat = MatchFormat.DUEL_1V1
 var domain_barrier_mode: int = DomainBarrierMode.CLOSED
 var arena_scale_mode: int = ArenaScaleMode.STANDARD
 var touch_control_mode: TouchControlMode = TouchControlMode.AUTO
+var touch_opacity_level: int = 1  # 0=100% 清晰 1=80% 均衡（默认） 2=58% 轻透
+var touch_floating_stick: bool = false  # false=固定底盘（默认） true=左下半屏随手浮现、抬手回位
 var selected_stage_id: String = "star_temple"
 var slot_chars: Array[String] = ["whale", "chatgpt", "claude", "gemini"]
 # 全网统一按房主视角排序。单机玩家占 0 号位，peer_id 为 0 表示 AI。
@@ -206,6 +209,29 @@ func get_touch_mode_label() -> String:
 			return "始终关闭"
 		_:
 			return "自动（手机开启）"
+
+func set_touch_prefs(opacity_lvl: int, floating: bool) -> void:
+	touch_opacity_level = clampi(opacity_lvl, 0, 2)
+	touch_floating_stick = floating
+	touch_prefs_changed.emit()
+
+func get_touch_opacity_alpha() -> float:
+	match clampi(touch_opacity_level, 0, 2):
+		0:
+			return 1.0
+		2:
+			return 0.58
+		_:
+			return 0.8
+
+func get_touch_opacity_label() -> String:
+	match clampi(touch_opacity_level, 0, 2):
+		0:
+			return "透明 100%"
+		2:
+			return "透明 58%"
+		_:
+			return "透明 80%"
 
 func get_active_arena_radius() -> float:
 	return ARENA_RADIUS_GIANT if arena_scale_mode == ArenaScaleMode.GIANT else ARENA_RADIUS

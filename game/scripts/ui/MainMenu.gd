@@ -1117,7 +1117,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.11.2"
+	sub.text = "AI 咒术回战 · v0.11.3"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -1839,7 +1839,7 @@ func _build_page_lan(root: Control) -> void:
 		var format_btn: Button = lan_fmt_btns[GameState.match_format]
 		var domain_txt := "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
 		var scale_txt := "标准 1×" if _get_arena_scale_mode() == 0 else "超大 4.5×"
-		var invite := "AI拟人乱斗 v0.11.2 · 房间 %s · %s · %s · %s · IP: %s（打开游戏→局域网联机直连）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0]]
+		var invite := "AI拟人乱斗 v0.11.3 · 房间 %s · %s · %s · %s · IP: %s（打开游戏→局域网联机直连）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0]]
 		DisplayServer.clipboard_set(invite)
 		invite_btn.text = "已复制邀请 ✓" if DisplayServer.clipboard_get() == invite else "复制失败"
 		invite_timer.start(1.6)

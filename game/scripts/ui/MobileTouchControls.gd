@@ -27,6 +27,10 @@ var _cam_last_pos: Vector2 = Vector2.ZERO
 var _button_fingers: Dictionary = {}   # finger_index -> action_id
 var _action_pulses: Dictionary = {}    # action_id -> remaining flash [0..1]
 
+# 手感偏好：透明度与浮动摇杆（固定模式下始终使用 get_stick_center()，逻辑与原版一致）
+var _floating_stick_enabled: bool = false
+var _dynamic_stick_center: Vector2 = Vector2.ZERO
+
 # 由 HUD 同步过来的右下角 5 个 SkillDisc 圆形热区（{action: {"center": Vector2, "radius": float}}）
 var _skill_hit_circles: Dictionary = {}
 # 副动作按钮布局（闪避 / 跳跃 / 锁敌 / 切目标）
@@ -39,8 +43,14 @@ func _ready() -> void:
 	visible = false
 	resized.connect(_rebuild_aux_layout)
 	_rebuild_aux_layout()
+	_dynamic_stick_center = get_stick_center()
+	_sync_touch_prefs()
+	if GameState.has_signal("touch_prefs_changed") and not GameState.is_connected("touch_prefs_changed", _on_touch_prefs_changed):
+		GameState.connect("touch_prefs_changed", _on_touch_prefs_changed)
 
 func set_controls_active(active: bool) -> void:
+	if active:
+		_sync_touch_prefs()
 	if controls_active == active and visible == active:
 		return
 	controls_active = active
@@ -93,6 +103,31 @@ func reset_touches() -> void:
 func get_stick_center() -> Vector2:
 	return Vector2(128.0, maxf(size.y - 126.0, 220.0))
 
+func _on_touch_prefs_changed() -> void:
+	_sync_touch_prefs()
+
+func _sync_touch_prefs() -> void:
+	if GameState.has_method("get_touch_opacity_alpha"):
+		modulate.a = float(GameState.call("get_touch_opacity_alpha"))
+	var floating_val: Variant = GameState.get("touch_floating_stick")
+	_floating_stick_enabled = bool(floating_val) if floating_val != null else false
+	if not _floating_stick_enabled or _stick_finger == -1:
+		_dynamic_stick_center = get_stick_center()
+	queue_redraw()
+
+func _get_active_stick_center() -> Vector2:
+	return _dynamic_stick_center if _floating_stick_enabled else get_stick_center()
+
+func _clamp_dynamic_stick_center(pos: Vector2) -> Vector2:
+	var w := size.x if size.x > 10.0 else 1280.0
+	var h := size.y if size.y > 10.0 else 720.0
+	var pad := STICK_RADIUS + 16.0
+	var min_x := pad
+	var max_x := maxf(min_x, minf(w * 0.5, w - pad))
+	var min_y := maxf(116.0 + pad, h * 0.5)
+	var max_y := maxf(min_y, h - pad)
+	return Vector2(clampf(pos.x, min_x, max_x), clampf(pos.y, min_y, max_y))
+
 func get_stick_vector() -> Vector2:
 	return _stick_vec
 
@@ -132,6 +167,20 @@ func _rebuild_aux_layout() -> void:
 		})
 
 func _process(delta: float) -> void:
+	var home_center := get_stick_center()
+	if not _floating_stick_enabled:
+		if not _dynamic_stick_center.is_equal_approx(home_center):
+			_dynamic_stick_center = home_center
+			if visible:
+				queue_redraw()
+	elif _stick_finger == -1 and not _dynamic_stick_center.is_equal_approx(home_center):
+		var next_c := _dynamic_stick_center.lerp(home_center, clampf(delta * 14.0, 0.0, 1.0))
+		if next_c.distance_to(home_center) < 0.5:
+			next_c = home_center
+		_dynamic_stick_center = next_c
+		if visible:
+			queue_redraw()
+
 	if not visible or _action_pulses.is_empty():
 		return
 	var dirty := false
@@ -210,8 +259,13 @@ func _handle_pointer_down(finger_id: int, pos: Vector2, is_mouse: bool = false) 
 		return false
 	# 1) 左下虚拟摇杆热区
 	var stick_c := get_stick_center()
-	if _stick_finger == -1 and (pos.distance_to(stick_c) <= STICK_HIT_RADIUS or (pos.x < size.x * 0.34 and pos.y > size.y * 0.56)):
+	var in_stick_zone := (pos.distance_to(stick_c) <= STICK_HIT_RADIUS or (pos.x < size.x * 0.34 and pos.y > size.y * 0.56))
+	if _floating_stick_enabled:
+		in_stick_zone = pos.x < size.x * 0.5 and pos.y >= size.y * 0.5
+	if _stick_finger == -1 and in_stick_zone:
 		_stick_finger = finger_id
+		if _floating_stick_enabled:
+			_dynamic_stick_center = _clamp_dynamic_stick_center(pos)
 		_update_stick_from_pos(pos)
 		return true
 	# 2) 右下动作与技能圆盘
@@ -261,7 +315,7 @@ func _handle_pointer_up(finger_id: int) -> bool:
 	return false
 
 func _update_stick_from_pos(pos: Vector2) -> void:
-	var offset := pos - get_stick_center()
+	var offset := pos - _get_active_stick_center()
 	var dist := offset.length()
 	var norm := clampf(dist / STICK_RADIUS, 0.0, 1.0)
 	var next_vec := Vector2.ZERO
@@ -284,7 +338,7 @@ func _draw() -> void:
 	var font := get_theme_default_font()
 
 	# 1) 左下虚拟摇杆底盘 + 方向高亮弧 + 拇指球
-	var sc := get_stick_center()
+	var sc := _get_active_stick_center()
 	var active_stick := _stick_finger != -1
 	draw_circle(sc, STICK_RADIUS + 4.0, Color(0.015, 0.024, 0.048, 0.72), true, -1.0, true)
 	draw_circle(sc, STICK_RADIUS, Color(0.045, 0.075, 0.145, 0.62), true, -1.0, true)
