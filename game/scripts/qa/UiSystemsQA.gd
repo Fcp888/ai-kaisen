@@ -57,6 +57,7 @@ func _run() -> void:
 	arena.settings_panel.closed.connect(arena._on_settings_closed)
 	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
 	check(with_empty_history(_match_history), "history fixture and cleanup")
+	_lan_lobby()
 	_audio()
 	_settings(arena)
 	_keys(arena.hud.keybind_panel)
@@ -72,6 +73,59 @@ func _run() -> void:
 	print("UI checks=", checks, " failures=", failures)
 	print("UI_SYSTEMS_QA=PASS" if failures == 0 else "UI_SYSTEMS_QA=FAIL")
 	get_tree().quit(0 if failures == 0 else 1)
+
+func _lan_lobby() -> void:
+	var old_format := GameState.match_format
+	var old_host := NetworkManager.is_hosting
+	var old_client := NetworkManager.is_client_connected
+	var old_remote := NetworkManager.remote_peer_id
+	var old_peers := NetworkManager.lobby_peers
+	var old_pings := NetworkManager.peer_pings
+	GameState.match_format = GameState.MatchFormat.DUEL_1V1
+	NetworkManager.is_hosting = true
+	NetworkManager.is_client_connected = false
+	NetworkManager.remote_peer_id = 7
+	NetworkManager.lobby_peers = {1: {"slot": 0, "char": "whale"}, 7: {"slot": 1, "char": "claude"}}
+	NetworkManager.peer_pings = {}
+
+	var menu := MainMenu.new()
+	add_child(menu)
+	menu.current_page = MainMenu.Page.LAN
+	menu._refresh_lan_lobby()
+	var owner: Label = menu.lan_slot_owners[1]
+	var base_text := owner.text
+	var base_color := owner.get_theme_color("font_color")
+	NetworkManager.peer_pings[7] = 18
+	NetworkManager.ping_updated.emit(18)
+	var green := owner.text == base_text + " · 18ms" and owner.get_theme_color("font_color") == Color("#52F2A8")
+	NetworkManager.peer_pings[7] = 145
+	NetworkManager.ping_updated.emit(145)
+	var red := owner.text == base_text + " · 145ms" and owner.get_theme_color("font_color") == Color("#FF6B6B")
+	NetworkManager.peer_pings[7] = 0
+	NetworkManager.ping_updated.emit(0)
+	check(green and red and owner.text == base_text and owner.get_theme_color("font_color") == base_color, "LAN peer ping and reset")
+
+	NetworkManager.remote_peer_id = 0
+	NetworkManager.lobby_peers.erase(7)
+	menu._refresh_lan_lobby()
+	var start: Button = menu.lan_start_btn
+	var host_wait := start.disabled and start.text == "等待对手加入…"
+	NetworkManager.is_hosting = false
+	NetworkManager.is_client_connected = true
+	NetworkManager.remote_peer_id = 1
+	menu._refresh_lan_lobby()
+	var client_wait := start.disabled and start.text == "等待房主开战…"
+	var connected := NetworkManager.ping_updated.is_connected(menu._on_ping_updated)
+	remove_child(menu)
+	check(host_wait and client_wait and connected and not NetworkManager.ping_updated.is_connected(menu._on_ping_updated), "LAN waiting labels and ping disconnect")
+	menu.free()
+
+	NetworkManager.peer_pings = old_pings
+	NetworkManager.lobby_peers = old_peers
+	NetworkManager.remote_peer_id = old_remote
+	NetworkManager.is_client_connected = old_client
+	NetworkManager.is_hosting = old_host
+	GameState.match_format = old_format
 
 func _match_history() -> bool:
 	check(History.load_entries().is_empty(), "empty history on first run")

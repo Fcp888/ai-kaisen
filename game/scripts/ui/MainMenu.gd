@@ -209,6 +209,11 @@ func _ready() -> void:
 	NetworkManager.remote_char_selected.connect(_on_remote_char_selected)
 	NetworkManager.match_config_changed.connect(_on_match_config_changed)
 	NetworkManager.lobby_updated.connect(_on_lobby_updated)
+	NetworkManager.ping_updated.connect(_on_ping_updated)
+
+func _on_ping_updated(_ms: int) -> void:
+	if current_page == Page.LAN:
+		_refresh_lan_lobby()
 
 func _on_match_config_changed(_stage_id: String, _fmt: int) -> void:
 	_refresh_stage_fmt_btns()
@@ -242,6 +247,7 @@ func _exit_tree() -> void:
 	_disconnect_if_connected(NetworkManager.remote_char_selected, _on_remote_char_selected)
 	_disconnect_if_connected(NetworkManager.match_config_changed, _on_match_config_changed)
 	_disconnect_if_connected(NetworkManager.lobby_updated, _on_lobby_updated)
+	_disconnect_if_connected(NetworkManager.ping_updated, _on_ping_updated)
 
 # 供 QA 与外部脚本切换页面：home / roster / training / lan
 func show_page(page_name: String) -> void:
@@ -2741,6 +2747,7 @@ func _compute_lan_slot_states(fmt: int, peers: Dictionary) -> Array[Dictionary]:
 		states.append({
 			"active": active, "team": team_txt, "team_col": team_col,
 			"owner": owner_txt, "owner_col": owner_col, "char_id": cid,
+			"peer_id": int(slot_to_peer.get(s, 0)),
 		})
 	return states
 
@@ -2795,20 +2802,31 @@ func _refresh_lan_lobby() -> void:
 			head.text = "P%d · %s" % [s + 1, str(st["team"])]
 		head.add_theme_color_override("font_color", team_col)
 		owner_l.text = str(st["owner"])
-		owner_l.add_theme_color_override("font_color", st["owner_col"])
+		var pid: int = st["peer_id"]
+		var ping_ms := 0
+		if NetworkManager.is_hosting and s != 0 and pid > 1:
+			ping_ms = int(NetworkManager.peer_pings.get(pid, 0))
+		elif not NetworkManager.is_hosting and NetworkManager.is_client_connected and pid == 1:
+			ping_ms = NetworkManager.current_ping_ms
+		var owner_color: Color = st["owner_col"]
+		if ping_ms > 0:
+			owner_l.text += " · %dms" % ping_ms
+			owner_color = HUD.get_ping_quality_color(ping_ms)
+		owner_l.add_theme_color_override("font_color", owner_color)
 		char_l.text = str(info["short"])
 		char_l.add_theme_color_override("font_color", acc.lightened(0.12))
 
 	if lan_start_btn != null:
-		if fmt == GameState.MatchFormat.DUEL_1V1:
-			lan_start_btn.disabled = not (NetworkManager.is_hosting and NetworkManager.remote_peer_id != 0)
-			lan_start_btn.text = "开始联机对战"
-		elif not NetworkManager.is_hosting:
+		var duel := fmt == GameState.MatchFormat.DUEL_1V1
+		if not NetworkManager.is_hosting:
 			lan_start_btn.disabled = true
-			lan_start_btn.text = "开始联机对战"
+			lan_start_btn.text = "等待房主开战…" if NetworkManager.is_client_connected else "开始联机对战"
+		elif duel and NetworkManager.remote_peer_id == 0:
+			lan_start_btn.disabled = true
+			lan_start_btn.text = "等待对手加入…"
 		else:
 			lan_start_btn.disabled = false
-			lan_start_btn.text = "开始联机对战" if peers.size() >= 4 else "开始联机对战 (AI自动补位)"
+			lan_start_btn.text = "开始联机对战" if duel or peers.size() >= 4 else "开始联机对战 (AI自动补位)"
 
 # ====================== 网络回调 ======================
 func _set_lan_status(text: String, is_error: bool = false) -> void:
