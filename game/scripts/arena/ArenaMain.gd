@@ -47,6 +47,15 @@ var clash_tick_timer: float = 0.0
 const GEMINI_DOMAIN_STAR_DAMAGE := 24.0
 var gemini_node_timer: float = 0.0
 var claude_pulse_timer: float = 0.0
+# 封闭结界：本次单人领域中被卷入/捕获的敌方 instance_id，以及撞壁反馈节流（按物理帧计 0.35s = 21 帧）。
+var _domain_trapped_ids: Dictionary = {}
+var _domain_wall_last_fx_frame: Dictionary = {}
+var _active_domain_radius_cache: float = 25.5
+var _active_domain_closed_cache: bool = true
+# ChatGPT 领域施加的过载目标，用于开放领域出圈时只清领域来源的过载、保留散热核心爆炸造成的过载。
+var _domain_overload_ids: Dictionary = {}
+const DOMAIN_WALL_FX_INTERVAL_FRAMES := 21
+const DOMAIN_WALL_REBOUND_SPEED := 3.2
 
 const HistoryStore := preload("res://scripts/autoload/MatchHistory.gd")
 var _history_queued := false
@@ -66,6 +75,8 @@ var _dummy_hp := 0.0
 var _training_spot := 0
 
 func _ready() -> void:
+	# 在角色（priority=0）物理步进之后执行结界壁钳制与训练帧采样，保证本帧位置不被二次推出。
+	process_physics_priority = 1
 	GameState.reset_round_scores()
 	if GameState.mode == GameState.GameMode.VS_AI and not NetworkManager.is_lan_active() and GameState.match_format != GameState.MatchFormat.FFA_4P:
 		_to_win = maxi(1, GameState.match_rounds_to_win)
@@ -394,6 +405,11 @@ func _process(delta: float) -> void:
 		return
 
 	# 全屏氛围状态暗角反馈（克制不糊眼，保证阵法线条锐利可读）
+	# 清理已离场/失效或过载计时结束的追踪项，避免字典残留。
+	for tracked_id in _domain_overload_ids.keys():
+		var tracked_obj := instance_from_id(int(tracked_id))
+		if not is_instance_id_valid(int(tracked_id)) or not (tracked_obj is FighterController) or (tracked_obj as FighterController).overload_timer <= 0.0:
+			_domain_overload_ids.erase(tracked_id)
 	if hud and hud.has_method("set_screen_fx"):
 		var me := get_local_fighter()
 		if me != null and is_instance_valid(me):
@@ -401,9 +417,9 @@ func _process(delta: float) -> void:
 				hud.set_screen_fx("ban", clampf(me.silence_timer * 0.45, 0.20, 0.72))
 			elif me.overload_timer > 0.0:
 				hud.set_screen_fx("overload", 0.55)
-			elif me.domain_debuff_id == "whale":
+			elif me.domain_debuff_id == "whale" and is_position_in_domain(me.global_position):
 				hud.set_screen_fx("billing", 0.65)
-			elif me.domain_debuff_id == "claude":
+			elif me.domain_debuff_id == "claude" and is_position_in_domain(me.global_position):
 				hud.set_screen_fx("audit", 0.65)
 			else:
 				hud.set_screen_fx("none", 0.0)
@@ -412,6 +428,8 @@ func _process(delta: float) -> void:
 		_tick_training(delta)
 
 func _physics_process(_delta: float) -> void:
+	if match_state == "fighting" and domain_overlay != null and domain_overlay.is_active and not domain_overlay.clash_active:
+		_enforce_closed_domain_barrier()
 	if GameState.mode == GameState.GameMode.TRAINING and match_state == "fighting":
 		hud.push_training_frame(p1.get_training_frame_state(), p2.get_training_frame_state())
 
@@ -489,21 +507,22 @@ func _apply_training_spot(spawns: Array[Vector3]) -> void:
 			spawns[0] = edge + Vector3.LEFT * 2.5
 			spawns[1] = edge + Vector3.RIGHT * 2.5
 			return
-	# 场界只是坐标限位。优先选外圈可攀墙，让木桩背靠墙面。
+	# 场界只是坐标限位。优先选外圈可攀墙，让木桩背靠墙面（半径随实际场地 arena_radius 动态适配）。
+	var arena_r := get_arena_radius()
 	for platform in arena_builder.stage_info.get("platforms", []):
 		var center: Vector3 = platform["pos"]
 		var box: Vector3 = platform["size"]
 		if not platform.get("climbable", true) or absf(center.x) > 0.1 or center.z >= 0:
 			continue
 		var wall := center.z - box.z * 0.5
-		if -wall < arena_builder.arena_radius * 0.6 or -wall + 4.1 > arena_builder.arena_radius:
+		if -wall < arena_r * 0.6 or -wall + 4.1 > arena_r:
 			continue
 		spawns[0] = Vector3(0, 0.15, wall - 3.2)
 		spawns[1] = Vector3(0, 0.15, wall - 0.7)
 		return
 	# 无合适墙面时沿外圈切线排开。
 	var outward := Vector3(1, 0, -1).normalized()
-	var rim := outward * (arena_builder.arena_radius - 1.5) + Vector3.UP * 0.15
+	var rim := outward * maxf(1.0, arena_r - 1.5) + Vector3.UP * 0.15
 	var tangent := outward.cross(Vector3.UP) * 1.8
 	spawns[0] = rim - tangent
 	spawns[1] = rim + tangent
@@ -603,7 +622,7 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 
 	var desired_pos: Vector3
 	var desired_look: Vector3
-	var max_cam_r: float = (arena_builder.arena_radius if arena_builder != null else GameState.ARENA_RADIUS) + 1.8
+	var max_cam_r: float = get_arena_radius() + 1.8
 	if locked and has_target:
 		var to_foe: Vector3 = foe.global_position - me.global_position
 		var dist: float = maxf(to_foe.length(), 1.0)
@@ -703,6 +722,79 @@ func get_domain_owner() -> Node:
 		return domain_overlay.owner_fighter
 	return null
 
+# ====================== 动态场地半径与领域参数（兼容并行接口） ======================
+
+func get_arena_radius() -> float:
+	# 优先取当前舞台实际构建半径（标准舞台约 25.0~28.0m，超大场约 53m），缺失时回退 GameState helper / 常量。
+	if arena_builder != null and is_instance_valid(arena_builder):
+		var built_r := float(arena_builder.arena_radius)
+		if built_r > 0.0:
+			return built_r
+	if GameState.has_method("get_active_arena_radius"):
+		return maxf(1.0, float(GameState.call("get_active_arena_radius")))
+	return float(GameState.ARENA_RADIUS)
+
+func _game_state_domain_radius(closed: bool) -> float:
+	if GameState.has_method("get_domain_radius"):
+		return float(GameState.call("get_domain_radius", 0 if closed else 1))
+	return 17.5 if closed else 25.5
+
+func get_active_domain_center() -> Vector3:
+	# 阵盘、穹顶与结界壁在 DomainOverlay 中以节点本地坐标绘制，因此领域中心就是 overlay 的世界坐标（通常是世界原点）。
+	if domain_overlay != null and is_instance_valid(domain_overlay):
+		return domain_overlay.global_position if domain_overlay.is_inside_tree() else domain_overlay.position
+	return Vector3.ZERO
+
+func get_active_domain_radius() -> float:
+	if domain_overlay != null and is_instance_valid(domain_overlay):
+		var ov_r: Variant = domain_overlay.get("active_radius")
+		if ov_r != null and float(ov_r) > 0.0:
+			return float(ov_r)
+	if _active_domain_radius_cache > 0.0:
+		return _active_domain_radius_cache
+	return _game_state_domain_radius(is_domain_closed_barrier())
+
+func is_domain_closed_barrier() -> bool:
+	if domain_overlay != null and is_instance_valid(domain_overlay) and domain_overlay.is_active:
+		var ov_closed: Variant = domain_overlay.get("is_closed_barrier")
+		if ov_closed != null:
+			return bool(ov_closed)
+	if GameState.has_method("is_closed_domain"):
+		return bool(GameState.call("is_closed_domain"))
+	var mode_v: Variant = GameState.get("domain_barrier_mode")
+	return int(mode_v) != 1 if mode_v != null else _active_domain_closed_cache
+
+func _domain_barrier_label(closed: bool) -> String:
+	return "封闭结界" if closed else "开放领域"
+
+func _is_enemy_of(caster: Node, target: Node) -> bool:
+	if caster == null or target == null or caster == target:
+		return false
+	if caster is FighterController and target is FighterController:
+		return not GameState.are_allies((caster as FighterController).team_id, (target as FighterController).team_id, GameState.match_format)
+	return true
+
+func _flat_distance(a: Vector3, b: Vector3) -> float:
+	return Vector2(a.x - b.x, a.z - b.z).length()
+
+func is_position_in_domain(pos: Vector3, include_grace: bool = false) -> bool:
+	if domain_overlay == null or not is_instance_valid(domain_overlay) or not domain_overlay.is_active:
+		return false
+	return _flat_distance(pos, get_active_domain_center()) <= get_active_domain_radius() + (0.5 if include_grace else 0.0)
+
+# 领域负面效果只对「圈内敌方」生效；开放领域跑出 d_r 圈外立即不受负面效果，封闭结界被钳在圈内则持续生效。
+func is_enemy_affected_by_domain(caster: Node, target: Node) -> bool:
+	if target == null or not is_instance_valid(target) or not _is_enemy_of(caster, target):
+		return false
+	if domain_overlay == null or not is_instance_valid(domain_overlay) or not domain_overlay.is_active or domain_overlay.clash_active:
+		return false
+	var target_node := target as Node3D
+	return target_node != null and is_position_in_domain(target_node.global_position, false)
+
+# 供角色控制器查询自身是否仍受当前领域负面效果影响（开放领域出圈后按量计费等立即停扣）。
+func is_domain_debuff_active_on(target: Node) -> bool:
+	return domain_overlay != null and is_instance_valid(domain_overlay) and is_enemy_affected_by_domain(domain_overlay.owner_fighter, target)
+
 func activate_domain(caster: FighterController, center: Vector3) -> void:
 	var cid := caster.char_id
 	var d_info := GameState.get_domain(cid)
@@ -710,13 +802,13 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 
 	# 若对方已经展开单人领域 → 触发「阵法对顶 / 双领域对抗」！
 	if domain_overlay.is_active and not domain_overlay.clash_active and domain_overlay.owner_fighter != null and is_instance_valid(domain_overlay.owner_fighter) and domain_overlay.owner_fighter != caster:
+		_clear_domain_trap_state()
 		if domain_cutin != null:
 			domain_cutin.try_play(cid)
 		domain_overlay.start_clash(domain_overlay.owner_fighter, caster, 5.0)
 		clash_tick_timer = 0.0
 		hud.show_banner("阵法对顶 · 双领域展开！", Color(1.0, 0.90, 0.45), 1.6)
-		if hud != null and hud.has_method("push_event"):
-			hud.push_event("双方领域对顶！", Color("#f5c249"))
+		# HUD.show_banner 对「阵法对顶」前缀已自动 push_event，无需重复推送。
 		add_screen_shake(0.55)
 		trigger_fov_punch(-4.5)
 		if hud.has_method("set_screen_fx"):
@@ -728,19 +820,124 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 	if domain_overlay.clash_active:
 		return
 
+	# 读取模式开关（兼容旧版 GameState 缺少 helper / 字段的情况）。
+	var closed: bool = true
+	if GameState.has_method("is_closed_domain"):
+		closed = bool(GameState.call("is_closed_domain"))
+	else:
+		var mode_v: Variant = GameState.get("domain_barrier_mode")
+		closed = int(mode_v) != 1 if mode_v != null else true
+	var d_r: float = _game_state_domain_radius(closed)
+	_active_domain_closed_cache = closed
+	_active_domain_radius_cache = d_r
+
 	if domain_cutin != null:
 		domain_cutin.try_play(cid)
-	domain_overlay.activate(caster, center, float(d_info.get("duration", 6.0)), cid)
+	# 按 DomainOverlay.activate 的参数个数兼容新旧签名（4 参旧版 / 6 参新版 radius_override + closed_barrier）。
+	var args: Array = [caster, center, float(d_info.get("duration", 6.0)), cid]
+	var activate_arg_count := 4
+	for m in domain_overlay.get_method_list():
+		if str(m.get("name", "")) == "activate":
+			activate_arg_count = (m.get("args", []) as Array).size()
+			break
+	if activate_arg_count >= 6:
+		args.append(d_r)
+		args.append(closed)
+	domain_overlay.callv("activate", args)
+	_active_domain_radius_cache = get_active_domain_radius()
+	_active_domain_closed_cache = is_domain_closed_barrier()
+	var mode_tag := _domain_barrier_label(_active_domain_closed_cache)
+	_domain_trapped_ids.clear()
+	_domain_wall_last_fx_frame.clear()
 	gemini_node_timer = 0.0
 	claude_pulse_timer = 0.0
-	hud.show_banner(str(d_info.get("title", "领域展开！")), d_col, 1.6)
-	if hud != null and hud.has_method("push_event"):
-		hud.push_event("%s 展开「%s」" % [GameState.get_char(cid)["short"], str(d_info.get("name", "领域"))], d_col)
+
+	# 领域展开瞬间：先记录初始被卷入的敌方（或当前已在圈内的敌方），封闭结界当帧即可建立困敌壁。
+	_capture_initial_domain_enemies(caster)
+
+	var title_txt := str(d_info.get("title", "领域展开！"))
+	hud.show_banner("%s（%s）" % [title_txt, mode_tag], d_col, 1.6)
+	# 若横幅文本不以「领域展开」开头，HUD.show_banner 不会自动推战报，这里统一兜底补推带模式标签的战报。
+	if not title_txt.begins_with("领域展开") and hud != null and hud.has_method("push_event"):
+		hud.push_event("%s 展开「%s」（%s）" % [GameState.get_char(cid)["short"], str(d_info.get("name", "领域")), mode_tag], d_col)
 	add_screen_shake(0.45)
 	trigger_fov_punch(-4.5)
 	if hud.has_method("set_screen_fx"):
 		hud.set_screen_fx("ult_flash", 0.48)
-	spawn_shockwave(center + Vector3(0, 0.22, 0), d_col, 22.0)
+	spawn_shockwave(get_active_domain_center() + Vector3(0, 0.22, 0), d_col, maxf(8.0, get_active_domain_radius() - 0.5))
+
+func _capture_initial_domain_enemies(owner_f: FighterController) -> void:
+	if owner_f == null or not is_instance_valid(owner_f):
+		return
+	var center := get_active_domain_center()
+	var catch_r := get_active_domain_radius() + 0.5
+	for f in get_fighters():
+		if f == null or not is_instance_valid(f) or f.is_dead or not _is_enemy_of(owner_f, f):
+			continue
+		if _flat_distance(f.global_position, center) <= catch_r:
+			_domain_trapped_ids[f.get_instance_id()] = true
+
+func _clear_domain_trap_state() -> void:
+	_domain_trapped_ids.clear()
+	_domain_wall_last_fx_frame.clear()
+	# 领域结束/取消时，清理由 ChatGPT 领域 tick 施加但尚未自然衰减完的过载（出圈或领域消失不应继续吃减速）。
+	for tracked_id in _domain_overload_ids.keys():
+		var obj := instance_from_id(int(tracked_id))
+		if obj is FighterController and is_instance_valid(obj) and not obj.is_dead:
+			(obj as FighterController).overload_timer = 0.0
+	_domain_overload_ids.clear()
+
+func _enforce_closed_domain_barrier() -> void:
+	if domain_overlay == null or not is_instance_valid(domain_overlay) or not domain_overlay.is_active or domain_overlay.clash_active:
+		_clear_domain_trap_state()
+		return
+	if not is_domain_closed_barrier():
+		_clear_domain_trap_state()
+		return
+	var owner_f: FighterController = domain_overlay.owner_fighter as FighterController
+	if owner_f == null or not is_instance_valid(owner_f):
+		return
+
+	# 规则说明：封闭式结界只困「施法者的敌方角色」，施法者本人及其队友完全自由出入、不受结界壁阻挡。
+	# 敌方只要「初始被卷入（或进入过 d_r + 0.5 捕获范围）」或「当前距离中心 <= d_r + 0.5」即被结界捕获；
+	# 一旦被捕获，维持期间持续受困（即使被外力/瞬移送到圈外也会拉回壁内），直到领域结束。
+	var center := get_active_domain_center()
+	var wall_r := maxf(0.5, get_active_domain_radius() - 0.8)
+	var capture_r := get_active_domain_radius() + 0.5
+	var now_frame := Engine.get_physics_frames()
+	for f in get_fighters():
+		if f == null or not is_instance_valid(f) or f.is_dead or not _is_enemy_of(owner_f, f):
+			continue
+		var offset := Vector3(f.global_position.x - center.x, 0.0, f.global_position.z - center.z)
+		var dist := offset.length()
+		var id: int = f.get_instance_id()
+		if dist <= capture_r:
+			_domain_trapped_ids[id] = true
+		elif not _domain_trapped_ids.has(id):
+			continue
+		var outward: Vector3 = offset / dist if dist > 0.001 else Vector3.RIGHT
+		var radial_v: float = f.velocity.x * outward.x + f.velocity.z * outward.z
+		# 超过壁面立即钳制；若已被压回壁内边缘但仍持续向外推挤（dash/闪避速度），也给予壁面阻尼与节流波纹。
+		var pressing_wall: bool = dist >= wall_r - 0.25 and radial_v > 2.0
+		if dist <= wall_r and not pressing_wall:
+			continue
+
+		# 水平钳制回 d_r - 0.8，消除向外径向速度并附加轻微向内弹性回推（纵向速度保留）。
+		if dist > wall_r:
+			var clamped: Vector3 = center + outward * wall_r
+			f.global_position = Vector3(clamped.x, f.global_position.y, clamped.z)
+		if radial_v > 0.0:
+			f.velocity -= outward * radial_v
+		f.velocity -= outward * maxf(1.2, minf(radial_v * 0.25, DOMAIN_WALL_REBOUND_SPEED))
+
+		# 每 0.35s（21 物理帧）节流触发一次结界波纹与「结界封锁!」飘字。
+		var last_fx: int = int(_domain_wall_last_fx_frame.get(id, -100000))
+		if now_frame - last_fx >= DOMAIN_WALL_FX_INTERVAL_FRAMES:
+			_domain_wall_last_fx_frame[id] = now_frame
+			var fx_pos: Vector3 = center + outward * wall_r
+			spawn_fx_burst(Vector3(fx_pos.x + outward.x * 0.6, f.global_position.y + 1.2, fx_pos.z + outward.z * 0.6), Color(0.45, 0.90, 1.0, 0.9), 8, 0.24, 0.36)
+			spawn_shockwave(Vector3(fx_pos.x, f.global_position.y + 0.2, fx_pos.z), Color(0.55, 0.92, 1.0), 2.6, 0.28)
+			spawn_status_text(f.global_position, "结界封锁!", Color("#5ee7ff"))
 
 func report_clash_damage(attacker: Node, dmg: float) -> void:
 	if domain_overlay == null or not domain_overlay.clash_active or attacker == null or dmg <= 0.0:
@@ -764,6 +961,7 @@ func _update_domain_gameplay(delta: float) -> void:
 			f.domain_debuff_id = ""
 
 	if domain_overlay == null or not domain_overlay.is_active:
+		_clear_domain_trap_state()
 		_duck_bgm(false)
 		if hud and hud.has_method("update_domain_clash"):
 			hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
@@ -775,6 +973,8 @@ func _update_domain_gameplay(delta: float) -> void:
 	var owner_f: FighterController = domain_overlay.owner_fighter as FighterController
 	var chal_f: FighterController = domain_overlay.challenger_fighter as FighterController
 
+	if domain_overlay.clash_active:
+		_clear_domain_trap_state()
 	if domain_overlay.clash_active and owner_f != null and is_instance_valid(owner_f) and chal_f != null and is_instance_valid(chal_f):
 		var d1 := GameState.get_domain(owner_f.char_id)
 		var d2 := GameState.get_domain(chal_f.char_id)
@@ -797,60 +997,84 @@ func _update_domain_gameplay(delta: float) -> void:
 		clash_tick_timer += delta
 		if clash_tick_timer >= 0.35:
 			clash_tick_timer = 0.0
-			var split_x := lerpf(-20.0, 20.0, clampf(domain_overlay.clash_balance * 0.5 + 0.5, 0.0, 1.0))
-			spawn_fx_burst(Vector3(split_x, 0.8, randf_range(-8.0, 8.0)), Color(1.0, 0.92, 0.62), 4, 0.16, 0.25)
+			var clash_half := 20.0 * (get_active_domain_radius() / 25.5)
+			var split_x := lerpf(-clash_half, clash_half, clampf(domain_overlay.clash_balance * 0.5 + 0.5, 0.0, 1.0))
+			spawn_fx_burst(get_active_domain_center() + Vector3(split_x, 0.8, randf_range(-8.0, 8.0)), Color(1.0, 0.92, 0.62), 4, 0.16, 0.25)
 		return
 
-	# 单人领域：施加己方 buff 与敌方 debuff
+	# 单人领域：施法者本人及友方获得己方 buff（不受结界壁限制）；敌方 debuff 仅对当前水平距离 <= d_r 的圈内敌人生效。
+	# 开放领域下 ChatGPT 过载若来源于本领域且目标已跑出圈外，立即解除剩余过载减速。
+	for tracked_id in _domain_overload_ids.keys():
+		var obj := instance_from_id(int(tracked_id))
+		if obj is FighterController and is_instance_valid(obj) and not obj.is_dead:
+			var f_ov := obj as FighterController
+			if not is_enemy_affected_by_domain(owner_f, f_ov):
+				f_ov.overload_timer = 0.0
+				_domain_overload_ids.erase(tracked_id)
 	if hud and hud.has_method("update_domain_clash"):
 		hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
 	if owner_f != null and is_instance_valid(owner_f):
 		var cid := domain_overlay.active_char_id if domain_overlay.active_char_id != "" else owner_f.char_id
 		var dinfo := GameState.get_domain(cid)
 		owner_f.domain_buff_id = cid
-		var enemy: FighterController = owner_f.opponent
-		if enemy != null and is_instance_valid(enemy) and not enemy.is_dead:
-			enemy.domain_debuff_id = cid
-		if hud and hud.has_method("set_domain_badge"):
-			var p_col: Color = dinfo.get("primary", Color.CYAN)
-			hud.set_domain_badge(owner_f.fighter_slot, "【%s】阵主" % str(dinfo.get("name", "")), p_col)
-			if enemy != null and is_instance_valid(enemy):
-				hud.set_domain_badge(enemy.fighter_slot, str(dinfo.get("effect_tag", "")), dinfo.get("secondary", Color.WHITE))
+		var mode_tag := _domain_barrier_label(is_domain_closed_barrier())
+		var p_col: Color = dinfo.get("primary", Color.CYAN)
 
-		# Gemini 阵法：周期从星图节点降下细锐紫星精准打击对手
-		if cid == "gemini" and enemy != null and is_instance_valid(enemy) and not enemy.is_dead:
-			gemini_node_timer += delta
-			if gemini_node_timer >= 0.85:
-				gemini_node_timer = 0.0
-				spawn_star_rain(owner_f, enemy.global_position, 2, GEMINI_DOMAIN_STAR_DAMAGE)
-		# Claude 阵法：周期合规脉冲击退+短暂封技 0.45s
-		elif cid == "claude" and enemy != null and is_instance_valid(enemy) and not enemy.is_dead:
-			claude_pulse_timer += delta
-			if claude_pulse_timer >= 1.8:
-				claude_pulse_timer = 0.0
-				enemy.take_hit(23.0, Vector3(0, 1.0, 0), false, owner_f, 0.45)
-				spawn_shockwave(enemy.global_position + Vector3(0, 0.15, 0), Color(0.92, 0.18, 0.24), 4.2)
+		# 遍历所有非友方存活角色（兼容 1v1 与 4P/2v2 多敌），只有站在领域半径 d_r 内才挂 debuff。
+		for cand in get_fighters():
+			var foe := cand as FighterController
+			if foe == null or not is_instance_valid(foe) or foe.is_dead or not _is_enemy_of(owner_f, foe):
+				continue
+			var in_domain := is_enemy_affected_by_domain(owner_f, foe)
+			if in_domain:
+				foe.domain_debuff_id = cid
+			if hud and hud.has_method("set_domain_badge"):
+				var badge_txt: String = str(dinfo.get("effect_tag", "")) if in_domain else "已脱离%s范围" % mode_tag
+				hud.set_domain_badge(foe.fighter_slot, badge_txt, dinfo.get("secondary", Color.WHITE) if in_domain else Color(0.62, 0.68, 0.76))
+		if hud and hud.has_method("set_domain_badge"):
+			hud.set_domain_badge(owner_f.fighter_slot, "【%s·%s】阵主" % [str(dinfo.get("name", "")), mode_tag], p_col)
+
+		# 兼容主锁定目标指针：若 owner.opponent 不是当前圈内敌人但恰好也是敌方，上面循环已覆盖。
+		var primary_enemy: FighterController = owner_f.opponent
+		var primary_in: bool = is_enemy_affected_by_domain(owner_f, primary_enemy)
+		# Gemini 阵法：仅当目标在领域内时，周期从星图节点降下紫星精准打击（出圈即不落星，计时暂停累积）。
+		if cid == "gemini":
+			if primary_in:
+				gemini_node_timer += delta
+				if gemini_node_timer >= 0.85:
+					gemini_node_timer = 0.0
+					spawn_star_rain(owner_f, primary_enemy.global_position, 2, GEMINI_DOMAIN_STAR_DAMAGE)
+		# Claude 阵法：仅当目标在领域内时，周期合规脉冲击退 + 短暂封技 0.45s。
+		elif cid == "claude":
+			if primary_in:
+				claude_pulse_timer += delta
+				if claude_pulse_timer >= 1.8:
+					claude_pulse_timer = 0.0
+					primary_enemy.take_hit(23.0, Vector3(0, 1.0, 0), false, owner_f, 0.45)
+					spawn_shockwave(primary_enemy.global_position + Vector3(0, 0.15, 0), Color(0.92, 0.18, 0.24), 4.2)
 
 func apply_domain_tick(caster: Node, char_id: String = "") -> void:
 	if caster == null or not is_instance_valid(caster):
+		return
+	# 阵法对顶中不触发单人领域持续扣费/过载 tick。
+	if domain_overlay != null and is_instance_valid(domain_overlay) and domain_overlay.clash_active:
 		return
 	var cid := char_id if char_id != "" else str(caster.get("char_id"))
 	var dinfo := GameState.get_domain(cid)
 	var pcol: Color = dinfo.get("primary", Color(0.45, 0.88, 1.0))
 	for f in get_fighters():
-		if f == caster or f == null or not is_instance_valid(f) or f.is_dead:
+		# 必须先判定目标水平距离 <= d_r：跑出领域圈外立即不再吃到按量计费底费、ChatGPT 过载减速等持续效果。
+		if f == null or not is_instance_valid(f) or f.is_dead or not is_enemy_affected_by_domain(caster, f):
 			continue
-		if caster is FighterController and f is FighterController:
-			if GameState.are_allies((caster as FighterController).team_id, (f as FighterController).team_id, GameState.match_format):
-				continue
 		match cid:
 			"chatgpt":
 				f.apply_overload(0.60)
+				_domain_overload_ids[f.get_instance_id()] = true
 				f.show_combat_status("过载减速!", Color("#ffb536"))
 				f.take_hit(28.0, Vector3(0, 0.4, 0), false, caster, 0.0)
 				spawn_fx_burst(f.global_position + Vector3(0, 1.2, 0), pcol, 4, 0.18, 0.3)
 			"whale":
-				# 按量计费：除了行动扣费外，每周期稳定计收底费
+				# 按量计费：除了行动扣费外，每周期稳定计收底费（仅限圈内）
 				if f.has_method("take_domain_drain"):
 					f.take_domain_drain(11.0, 4.0)
 				else:
@@ -863,22 +1087,28 @@ func apply_domain_tick(caster: Node, char_id: String = "") -> void:
 func apply_domain_collapse(caster: Node, char_id: String = "") -> void:
 	if caster == null or not is_instance_valid(caster):
 		return
+	# 保留领域最后的中心与半径快照（DomainOverlay._finish 已将 is_active 置 false，但节点位置与 active_radius 仍在）。
+	var center := get_active_domain_center()
+	var radius := get_active_domain_radius()
 	var cid := char_id if char_id != "" else str(caster.get("char_id"))
 	var dinfo := GameState.get_domain(cid)
 	var collapse_dmg: float = float(dinfo.get("collapse_dmg", 115.0))
 	var title_txt := "白洞坍缩！" if cid == "chatgpt" else ("账单结算！" if cid == "whale" else ("终审封禁！" if cid == "claude" else "星穹归寂！"))
 	hud.show_banner(title_txt, dinfo.get("secondary", Color.WHITE), 1.0)
 	add_screen_shake(0.62)
-	spawn_shockwave(domain_overlay.center_pos + Vector3(0, 0.3, 0), dinfo.get("primary", Color.CYAN), 24.0)
+	spawn_shockwave(center + Vector3(0, 0.3, 0), dinfo.get("primary", Color.CYAN), radius)
 	for f in get_fighters():
-		if f == caster or f == null or not is_instance_valid(f) or f.is_dead:
+		if f == null or not is_instance_valid(f) or f.is_dead or not _is_enemy_of(caster, f):
 			continue
-		if caster is FighterController and f is FighterController:
-			if GameState.are_allies((caster as FighterController).team_id, (f as FighterController).team_id, GameState.match_format):
-				continue
-		var push: Vector3 = (f.global_position - domain_overlay.center_pos).normalized() * 14.0 + Vector3(0, 7.0, 0)
+		# 收束/坍缩伤害同样要求目标在收束瞬间仍处于领域半径 d_r 内，开放领域跑出圈外即可规避。
+		if _flat_distance(f.global_position, center) > radius:
+			continue
+		var away: Vector3 = f.global_position - center
+		away.y = 0.0
+		var push: Vector3 = (away.normalized() if away.length_squared() > 0.01 else Vector3.RIGHT) * 14.0 + Vector3(0, 7.0, 0)
 		var sil := 1.0 if cid == "claude" else 0.0
 		f.take_hit(collapse_dmg, push, true, caster, sil)
+	_clear_domain_trap_state()
 
 func apply_domain_clash_result(defender: Node, challenger: Node, balance: float) -> void:
 	if hud and hud.has_method("update_domain_clash"):

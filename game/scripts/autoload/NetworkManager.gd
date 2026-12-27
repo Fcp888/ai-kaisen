@@ -157,6 +157,11 @@ func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 		return ERR_INVALID_PARAMETER
 	last_join_ip = ip
 	_last_join_port = port
+	# 客户端从房间广播里先写入房主的双领域/超大场配置，连入后再由 RPC 权威同步覆盖。
+	if discovered_rooms.has(ip):
+		var room: Dictionary = discovered_rooms[ip]
+		GameState.domain_barrier_mode = _normalize_barrier_mode(room.get("barrier_mode", GameState.DomainBarrierMode.CLOSED))
+		GameState.arena_scale_mode = _normalize_arena_scale_mode(room.get("arena_scale_mode", GameState.ArenaScaleMode.STANDARD))
 	close_connection()
 	peer = ENetMultiplayerPeer.new()
 	var err := peer.create_client(ip, port)
@@ -229,6 +234,8 @@ func _process(delta: float) -> void:
 				"port": GameState.DEFAULT_PORT,
 				"stage": GameState.selected_stage_id,
 				"format": GameState.match_format,
+				"barrier_mode": GameState.domain_barrier_mode,
+				"arena_scale_mode": GameState.arena_scale_mode,
 				"players": maxi(1, lobby_peers.size()),
 				"max_players": 2 if GameState.match_format == GameState.MatchFormat.DUEL_1V1 else 4,
 				"ver": "v0.9.3",
@@ -257,6 +264,8 @@ func _process(delta: float) -> void:
 					"char": str(parsed.get("char", "whale")),
 					"stage": str(parsed.get("stage", "star_temple")),
 					"format": fmt,
+					"barrier_mode": _normalize_barrier_mode(parsed.get("barrier_mode", GameState.DomainBarrierMode.CLOSED)),
+					"arena_scale_mode": _normalize_arena_scale_mode(parsed.get("arena_scale_mode", GameState.ArenaScaleMode.STANDARD)),
 					"players": maxi(1, str(parsed.get("players", 1)).to_int()),
 					"max_players": str(parsed.get("max_players", capacity)).to_int(),
 					"ver": str(parsed.get("ver", "")),
@@ -286,7 +295,7 @@ func _on_peer_connected(id: int) -> void:
 			peer.disconnect_peer(id)
 			return
 		lobby_peers[id] = {"char": "", "slot": lobby_peers.size()}
-		rpc_id(id, "_rpc_sync_match_config", GameState.selected_stage_id, GameState.match_format)
+		rpc_id(id, "_rpc_sync_match_config", GameState.selected_stage_id, GameState.match_format, GameState.domain_barrier_mode, GameState.arena_scale_mode)
 		_publish_lobby()
 	elif id == 1:
 		# connected_to_server 与 peer_connected(1) 只通知旧 UI 一次。
@@ -345,7 +354,23 @@ func _rpc_sync_char(char_id: String) -> void:
 		lobby_peers[sender]["char"] = char_id
 		_publish_lobby()
 
-func set_match_config(stage_id: String, fmt: int) -> void:
+func _normalize_barrier_mode(value: Variant) -> int:
+	var raw := 0
+	if typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT:
+		raw = int(value)
+	elif typeof(value) == TYPE_STRING:
+		raw = str(value).to_int()
+	return GameState.DomainBarrierMode.OPEN if raw == GameState.DomainBarrierMode.OPEN else GameState.DomainBarrierMode.CLOSED
+
+func _normalize_arena_scale_mode(value: Variant) -> int:
+	var raw := 0
+	if typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT:
+		raw = int(value)
+	elif typeof(value) == TYPE_STRING:
+		raw = str(value).to_int()
+	return GameState.ArenaScaleMode.GIANT if raw == GameState.ArenaScaleMode.GIANT else GameState.ArenaScaleMode.STANDARD
+
+func set_match_config(stage_id: String, fmt: int, barrier_mode: int = -1, scale_mode: int = -1) -> void:
 	if not is_hosting or _match_started or not GameState.STAGE_META.has(stage_id):
 		return
 	if not GameState.MatchFormat.values().has(fmt):
@@ -353,18 +378,28 @@ func set_match_config(stage_id: String, fmt: int) -> void:
 	# 已入房的玩家不能因切换为单挑被静默移出。
 	if fmt == GameState.MatchFormat.DUEL_1V1 and lobby_peers.size() > 2:
 		return
-	rpc("_rpc_sync_match_config", stage_id, fmt)
-	_apply_match_config(stage_id, fmt)
+	var next_barrier: int = GameState.domain_barrier_mode if barrier_mode < 0 else _normalize_barrier_mode(barrier_mode)
+	var next_scale: int = GameState.arena_scale_mode if scale_mode < 0 else _normalize_arena_scale_mode(scale_mode)
+	rpc("_rpc_sync_match_config", stage_id, fmt, next_barrier, next_scale)
+	_apply_match_config(stage_id, fmt, next_barrier, next_scale)
 	_emit_lobby()
 
-func _apply_match_config(stage_id: String, fmt: int) -> void:
+func set_room_modes(barrier_mode: int, scale_mode: int) -> void:
+	set_match_config(GameState.selected_stage_id, int(GameState.match_format), barrier_mode, scale_mode)
+
+func _apply_match_config(stage_id: String, fmt: int, barrier_mode: int = -1, scale_mode: int = -1) -> void:
 	GameState.selected_stage_id = stage_id
 	GameState.match_format = fmt as GameState.MatchFormat
+	if barrier_mode >= 0:
+		GameState.domain_barrier_mode = _normalize_barrier_mode(barrier_mode)
+	if scale_mode >= 0:
+		GameState.arena_scale_mode = _normalize_arena_scale_mode(scale_mode)
 	match_config_changed.emit(stage_id, fmt)
 
 @rpc("authority", "reliable")
-func _rpc_sync_match_config(stage_id: String, fmt: int) -> void:
-	_apply_match_config(stage_id, fmt)
+func _rpc_sync_match_config(stage_id: String, fmt: int, barrier_mode: int = 0, scale_mode: int = 0) -> void:
+	# 旧包缺少两个模式字段时按 CLOSED / STANDARD 处理。
+	_apply_match_config(stage_id, fmt, _normalize_barrier_mode(barrier_mode), _normalize_arena_scale_mode(scale_mode))
 	if not lobby_peers.is_empty():
 		_emit_lobby()
 
@@ -427,10 +462,10 @@ func host_start_match() -> void:
 			if not remaining.has(fighter["char_id"]):
 				fighter["char_id"] = remaining[0]
 			remaining.erase(fighter["char_id"])
-	rpc("_rpc_start_match_v2", slots, GameState.selected_stage_id, GameState.match_format)
+	rpc("_rpc_start_match_v2", slots, GameState.selected_stage_id, GameState.match_format, GameState.domain_barrier_mode, GameState.arena_scale_mode)
 
 @rpc("authority", "call_local", "reliable")
-func _rpc_start_match_v2(slots: Array, stage_id: String, fmt: int) -> void:
+func _rpc_start_match_v2(slots: Array, stage_id: String, fmt: int, barrier_mode: int = 0, scale_mode: int = 0) -> void:
 	_match_started = true
 	# 用完整开赛快照重建归属，重赛或有人离开时也不依赖旧槽位。
 	lobby_peers.clear()
@@ -442,13 +477,17 @@ func _rpc_start_match_v2(slots: Array, stage_id: String, fmt: int) -> void:
 		else:
 			lobby_peers[id] = {"char": fighter["char_id"], "slot": slot}
 	GameState.sync_lan_peers(lobby_peers, multiplayer.get_unique_id())
-	if stage_id != GameState.selected_stage_id or fmt != GameState.match_format:
-		_apply_match_config(stage_id, fmt)
+	var next_barrier := _normalize_barrier_mode(barrier_mode)
+	var next_scale := _normalize_arena_scale_mode(scale_mode)
+	if stage_id != GameState.selected_stage_id or fmt != GameState.match_format or next_barrier != GameState.domain_barrier_mode or next_scale != GameState.arena_scale_mode:
+		_apply_match_config(stage_id, fmt, next_barrier, next_scale)
 	_refresh_lobby()
 	start_match_signal.emit(slots[0]["char_id"], slots[1]["char_id"])
 
 @rpc("authority", "call_local", "reliable")
-func _rpc_start_match(p1_char: String, p2_char: String) -> void:
+func _rpc_start_match(p1_char: String, p2_char: String, barrier_mode: int = 0, scale_mode: int = 0) -> void:
+	GameState.domain_barrier_mode = _normalize_barrier_mode(barrier_mode)
+	GameState.arena_scale_mode = _normalize_arena_scale_mode(scale_mode)
 	if is_hosting:
 		GameState.local_char_id = p1_char
 		GameState.remote_char_id = p2_char

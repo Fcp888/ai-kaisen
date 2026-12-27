@@ -100,7 +100,7 @@ func _build_ui() -> void:
 	_close_btn = _make_button(actions, "CloseButton", "关闭", close_panel, true)
 	_restart_btn = _make_button(actions, "RestartButton", "重新开局", _request_restart)
 	_menu_btn = _make_button(actions, "ReturnMenuButton", "返回大厅", _request_menu)
-	var footer := _label("F1 操作帮助  ·  F2 训练重置  ·  F3 切换站位  ·  Esc 关闭设置", 12, Color(0.68, 0.78, 0.92, 0.82))
+	var footer := _label("F1 帮助  ·  F2 训练重置  ·  F3 站位  ·  M 静音  ·  Esc 设置", 12, Color(0.68, 0.78, 0.92, 0.82))
 	footer.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	vb.add_child(footer)
 	set_in_match_mode(in_match_mode, _lan_live)

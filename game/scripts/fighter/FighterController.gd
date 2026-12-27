@@ -520,9 +520,18 @@ func _physics_process(delta: float) -> void:
 	_update_procedural_body_lean(dt)
 	_broadcast_net_state(dt)
 
+# 领域标签由 ArenaMain 按圈内范围刷新；若本帧角色物理先于 ArenaMain 执行，再向 ArenaMain 复核一次实时距离，
+# 确保开放领域出圈瞬间立即停掉 Claude 缓冷/封技与按量计费，而不必多等一帧。
+func _is_domain_debuff_live(cid: String) -> bool:
+	if domain_debuff_id != cid or is_dead:
+		return false
+	if is_instance_valid(arena_ref) and arena_ref.has_method("is_domain_debuff_active_on"):
+		return bool(arena_ref.call("is_domain_debuff_active_on", self))
+	return true
+
 func _tick_timers(dt: float) -> void:
 	var cooldown_rate: float = 1.0
-	if domain_debuff_id == "claude":
+	if _is_domain_debuff_live("claude"):
 		cooldown_rate *= 0.58
 	if domain_buff_id == "gemini":
 		cooldown_rate *= 1.60
@@ -1308,7 +1317,7 @@ func _update_procedural_body_lean(dt: float) -> void:
 
 func _update_domain_billing(dt: float) -> void:
 	var flat_speed: float = Vector2(velocity.x, velocity.z).length()
-	if domain_debuff_id != "whale" or flat_speed <= 0.8 or is_dead:
+	if not _is_domain_debuff_live("whale") or flat_speed <= 0.8 or is_dead:
 		domain_billing_acc = 0.0
 		return
 	var speed_factor: float = flat_speed / maxf(move_speed, 0.01)
@@ -1419,7 +1428,7 @@ func try_attack() -> bool:
 	_play_anim(_attack_clip(attack_step), 0.04, 0.65)
 	if NetworkManager.is_lan_active() and is_local_player:
 		rpc("_rpc_anim_event", "attack_%d" % attack_step, global_position, rotation.y, Vector3.ZERO)
-	if domain_debuff_id == "whale":
+	if _is_domain_debuff_live("whale"):
 		take_domain_drain(6.0, 3.0)
 	return true
 
@@ -1477,7 +1486,7 @@ func try_skill(slot: String) -> bool:
 		return false
 	if mp < cost:
 		return false
-	if domain_debuff_id == "claude" and slot != "F" and slot == last_cast_slot:
+	if _is_domain_debuff_live("claude") and slot != "F" and slot == last_cast_slot:
 		silence_timer = maxf(silence_timer, 1.05)
 		show_combat_status("封禁!", Color("#ff3455"))
 		state_badge_changed.emit("违规连发！封禁 1.0s", Color(1.0, 0.16, 0.22))
@@ -1500,7 +1509,7 @@ func try_skill(slot: String) -> bool:
 	_begin_cast(slot, aim)
 	if NetworkManager.is_lan_active() and is_local_player:
 		rpc("_rpc_skill_event", slot, global_position, rotation.y, aim)
-	if domain_debuff_id == "whale" and slot != "F":
+	if _is_domain_debuff_live("whale") and slot != "F":
 		take_domain_drain(16.0, 8.0)
 	return true
 
@@ -1838,11 +1847,24 @@ func play_victory() -> void:
 	velocity.z = 0.0
 	_play_anim("Victory", 0.12, 1.0)
 
+func _effective_arena_radius() -> float:
+	# 优先取实际构建舞台半径（超大场 arena_builder.arena_radius 约 53m），缺失时回退 GameState 动态半径接口。
+	if is_instance_valid(arena_ref):
+		if arena_ref.has_method("get_arena_radius"):
+			var helper_r := float(arena_ref.call("get_arena_radius"))
+			if helper_r > 0.0:
+				return helper_r
+		var builder: Variant = arena_ref.get("arena_builder")
+		if builder != null and is_instance_valid(builder):
+			var built_r := float(builder.get("arena_radius"))
+			if built_r > 0.0:
+				return built_r
+	if GameState.has_method("get_active_arena_radius"):
+		return maxf(1.0, float(GameState.call("get_active_arena_radius")))
+	return float(GameState.ARENA_RADIUS)
+
 func _clamp_to_arena() -> void:
-	var r_lim: float = GameState.ARENA_RADIUS
-	if arena_ref != null and arena_ref.get("arena_builder") != null:
-		r_lim = float(arena_ref.arena_builder.arena_radius)
-	var max_r: float = r_lim - 0.85
+	var max_r: float = maxf(1.0, _effective_arena_radius() - 0.85)
 	var flat: Vector2 = Vector2(global_position.x, global_position.z)
 	if flat.length() > max_r:
 		flat = flat.normalized() * max_r

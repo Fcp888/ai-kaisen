@@ -2,6 +2,9 @@ extends Node
 ## 全局角色、技能、领域阵法、模式与比赛配置单件（v0.3 全员领域大阵版）
 
 const ARENA_RADIUS: float = 25.5   # 直径 51m ≈ 人物占地宽度 (1.7m) 的 30 倍 (1:30 大圆形角斗场!)
+const DOMAIN_RADIUS_CLOSED: float = 17.5
+const DOMAIN_RADIUS_OPEN: float = 25.5
+const ARENA_RADIUS_GIANT: float = 53.0   # 面积 ≈ (53/25)^2 = 4.49× 标准场
 const CHAR_FOOTPRINT: float = 1.7
 const DEFAULT_PORT: int = 27890
 const DISCOVERY_PORT: int = 27891
@@ -14,6 +17,8 @@ enum GameMode {
 }
 
 enum MatchFormat { DUEL_1V1, FFA_4P, TEAM_2V2 }
+enum DomainBarrierMode { CLOSED, OPEN }
+enum ArenaScaleMode { STANDARD, GIANT }
 
 const STAGE_META := {
 	"star_temple": {"id": "star_temple", "name": "星海神殿", "tag": "经典升级", "accent": Color(0.42, 0.78, 1.0)},
@@ -25,6 +30,8 @@ const STAGE_META := {
 
 var mode: GameMode = GameMode.VS_AI
 var match_format: MatchFormat = MatchFormat.DUEL_1V1
+var domain_barrier_mode: int = DomainBarrierMode.CLOSED
+var arena_scale_mode: int = ArenaScaleMode.STANDARD
 var selected_stage_id: String = "star_temple"
 var slot_chars: Array[String] = ["whale", "chatgpt", "claude", "gemini"]
 # 全网统一按房主视角排序。单机玩家占 0 号位，peer_id 为 0 表示 AI。
@@ -173,6 +180,16 @@ const CHAR_ORDER := ["whale", "claude", "chatgpt", "gemini"]
 
 func set_best_of(bo: int) -> void:
 	match_rounds_to_win = 2 if bo == 3 else 1
+
+func get_active_arena_radius() -> float:
+	return ARENA_RADIUS_GIANT if arena_scale_mode == ArenaScaleMode.GIANT else ARENA_RADIUS
+
+func get_domain_radius(mode: int = -1) -> float:
+	var m := domain_barrier_mode if mode < 0 else mode
+	return DOMAIN_RADIUS_CLOSED if m == DomainBarrierMode.CLOSED else DOMAIN_RADIUS_OPEN
+
+func is_closed_domain() -> bool:
+	return domain_barrier_mode == DomainBarrierMode.CLOSED
 
 func reset_round_scores() -> void:
 	round_wins_p1 = 0

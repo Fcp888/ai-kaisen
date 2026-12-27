@@ -546,6 +546,7 @@ var _local_fighter: FighterController
 var _plate_layer: Control
 var _plates: Array[OverheadPlate] = []
 var _stage_caption := ""
+var _caption_scale := -1
 var extra_fighters: Array[FighterController] = []
 var extra_cards_box: VBoxContainer = null
 var extra_bars: Array[Dictionary] = []
@@ -1383,7 +1384,9 @@ func show_stage_intro(stage_name: String, subtitle: String) -> void:
 		_stage_intro.queue_free()
 	_stage_intro = Label.new()
 	_stage_intro.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_stage_intro.text = stage_name + "    │    " + subtitle
+	var domain_txt := "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
+	var scale_txt := " · 超大场" if _get_arena_scale_mode() == 1 else ""
+	_stage_intro.text = "%s    │    %s · %s%s" % [stage_name, subtitle, domain_txt, scale_txt]
 	_stage_intro.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_stage_intro.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_stage_intro.custom_minimum_size = Vector2(360, 38)
@@ -1416,12 +1419,23 @@ func set_lan_status_badge(text: String, accent: Color = Color(0.75, 0.88, 1.0)) 
 	ping_label.add_theme_color_override("font_color", PING_COLOR if _lan_status.is_empty() else accent)
 	_refresh_stage_caption()
 
+func _get_domain_barrier_mode() -> int:
+	var v = GameState.get("domain_barrier_mode")
+	return clampi(int(v), 0, 1) if v != null else 0
+
+func _get_arena_scale_mode() -> int:
+	var v = GameState.get("arena_scale_mode")
+	return clampi(int(v), 0, 1) if v != null else 0
+
 func _refresh_stage_caption() -> void:
+	var scale_mode := _get_arena_scale_mode()
+	_caption_scale = scale_mode
+	var scale_suffix := " · 超大场" if scale_mode == 1 else ""
 	if not _lan_status.is_empty():
-		ping_label.text = _lan_status
+		ping_label.text = _lan_status + scale_suffix
 		return
 	var suffix := " · LAN %dms" % NetworkManager.current_ping_ms if NetworkManager.is_lan_active() else ""
-	ping_label.text = _stage_caption + suffix
+	ping_label.text = _stage_caption + scale_suffix + suffix
 
 func _fighter_color(f: FighterController) -> Color:
 	if GameState.match_format == GameState.MatchFormat.TEAM_2V2:
@@ -1875,7 +1889,7 @@ func update_timer(sec: float) -> void:
 		if fired and not _domain_fired:
 			_domain_count += 1
 		_domain_fired = fired
-	if NetworkManager.is_lan_active():
+	if NetworkManager.is_lan_active() or _caption_scale != _get_arena_scale_mode():
 		_refresh_stage_caption()
 	var m := int(sec) / 60
 	var s := int(sec) % 60
@@ -2215,6 +2229,11 @@ func _build_cards(root: Control) -> void:
 	sep.color = Color(0.86, 0.72, 0.36, 0.35)
 	guide.add_child(sep)
 	_help_keys = _card_line(guide, 13, Color("#9fdfff"))
+	var crystal_tip := _card_line(guide, 12, Color("#ffe08a"))
+	crystal_tip.name = "CrystalPickupTip"
+	crystal_tip.text = "提示：打碎晶柱掉落黄(+能量) / 绿(+生命) / 蓝(+法力) 小晶石，走近即可拾取！"
+	crystal_tip.autowrap_mode = TextServer.AUTOWRAP_OFF
+	crystal_tip.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_help_card.anchor_left = 0.5
 	_help_card.anchor_right = 0.5
 	_help_card.anchor_top = 0.5

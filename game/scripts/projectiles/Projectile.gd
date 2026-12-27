@@ -62,6 +62,8 @@ func setup(params: Dictionary) -> void:
 	damage = float(params.get("damage", 40.0))
 	radius = float(params.get("radius", 0.7))
 	life_left = float(params.get("life", 2.8))
+	if _get_arena_boundary_radius() > 40.0:
+		life_left *= 1.35  # 仅超大场温和放大寿命，标准场保持原值
 	knockback = float(params.get("knockback", 7.0))
 	knockup = float(params.get("knockup", 2.0))
 	silence_duration = float(params.get("silence", 0.0))
@@ -117,6 +119,14 @@ func _build_speed_streaks() -> void:
 	var mat := streaks.material_override as StandardMaterial3D
 	mat.vertex_color_use_as_albedo = true
 	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+
+func _get_arena_boundary_radius() -> float:
+	var limit_r: float = GameState.ARENA_RADIUS
+	if GameState.has_method("get_active_arena_radius"):
+		limit_r = float(GameState.call("get_active_arena_radius"))
+	if arena_ref != null and is_instance_valid(arena_ref) and arena_ref.get("arena_builder") != null:
+		limit_r = maxf(limit_r, float(arena_ref.arena_builder.arena_radius))
+	return limit_r
 
 func _orient_to_dir() -> void:
 	if direction.length_squared() > 0.001:
@@ -703,10 +713,8 @@ func _process(delta: float) -> void:
 
 	_update_wake(delta)
 
-	# 边界检测（使用当前舞台动态半径，支持浮空仙岛/算力塔等更大舞台）
-	var stage_r: float = GameState.ARENA_RADIUS
-	if arena_ref != null and arena_ref.get("arena_builder") != null:
-		stage_r = float(arena_ref.arena_builder.arena_radius)
+	# 边界检测（安全读取当前活动场地半径，并兼容具体舞台的 arena_builder 半径）
+	var stage_r: float = _get_arena_boundary_radius()
 	var flat_r := Vector2(global_position.x, global_position.z).length()
 	if flat_r > stage_r + 2.5 or global_position.y < -4.0:
 		_spawn_expire_burst()

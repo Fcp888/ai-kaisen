@@ -108,6 +108,8 @@ var roster_stage_btns: Dictionary = {}
 var roster_fmt_btns: Dictionary = {}
 var roster_bo_row: HBoxContainer
 var roster_bo_btns: Dictionary = {}
+var domain_mode_btns: Array[Button] = []
+var arena_scale_btns: Array[Button] = []
 var roster_stage_desc_label: Label = null
 var lan_stage_btns: Dictionary = {}
 var lan_fmt_btns: Dictionary = {}
@@ -1022,7 +1024,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.10.5"
+	sub.text = "AI 咒术回战 · v0.11.0"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -1159,6 +1161,100 @@ func _make_stage_button(sid: String, height: int) -> Button:
 	btn.add_theme_font_size_override("font_size", 12)
 	return btn
 
+# 并行接入期间通过 Object.get/set 安全访问 GameState 新字段，缺字段时回退默认值。
+func _get_domain_barrier_mode() -> int:
+	var v = GameState.get("domain_barrier_mode")
+	return clampi(int(v), 0, 1) if v != null else 0
+
+func _get_arena_scale_mode() -> int:
+	var v = GameState.get("arena_scale_mode")
+	return clampi(int(v), 0, 1) if v != null else 0
+
+func _set_domain_barrier_mode(value: int) -> void:
+	AudioManager.play("ui_click", -2.0)
+	GameState.set("domain_barrier_mode", clampi(value, 0, 1))
+	_refresh_domain_scale_btns()
+
+func _set_arena_scale_mode(value: int) -> void:
+	AudioManager.play("ui_click", -2.0)
+	GameState.set("arena_scale_mode", clampi(value, 0, 1))
+	_refresh_domain_scale_btns()
+
+func _build_domain_scale_switches(row_height: int = 28) -> HBoxContainer:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 4)
+
+	var d_lbl := Label.new()
+	d_lbl.text = "领域"
+	d_lbl.add_theme_font_size_override("font_size", 12)
+	d_lbl.add_theme_color_override("font_color", Color("#e6c77a"))
+	row.add_child(d_lbl)
+
+	var domain_specs := [
+		{"value": 0, "text": "封闭结界", "btn_name": "DomainClosedBtn", "tip": "半径约 17.5m，参考《咒术回战》封闭结界，维持期间敌方无法逃出结界壁！"},
+		{"value": 1, "text": "开放领域", "btn_name": "DomainOpenBtn", "tip": "半径约 25.5m，无结界壁，敌方可在领域内外自由进出！"},
+	]
+	for spec in domain_specs:
+		var btn := Button.new()
+		btn.name = str(spec["btn_name"])
+		btn.text = str(spec["text"])
+		btn.tooltip_text = str(spec["tip"])
+		btn.custom_minimum_size = Vector2(68, row_height)
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn.add_theme_font_size_override("font_size", 12)
+		btn.set_meta("mode_value", int(spec["value"]))
+		btn.pressed.connect(_set_domain_barrier_mode.bind(int(spec["value"])))
+		row.add_child(btn)
+		domain_mode_btns.append(btn)
+
+	var group_gap := Control.new()
+	group_gap.custom_minimum_size = Vector2(8, 0)
+	group_gap.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(group_gap)
+
+	var s_lbl := Label.new()
+	s_lbl.text = "规模"
+	s_lbl.add_theme_font_size_override("font_size", 12)
+	s_lbl.add_theme_color_override("font_color", Color("#e6c77a"))
+	row.add_child(s_lbl)
+
+	var scale_specs := [
+		{"value": 0, "text": "标准 1×", "btn_name": "ScaleStandardBtn", "tip": "标准 1× 场地：半径约 25m，领域大小与场地比例保持默认基准。"},
+		{"value": 1, "text": "超大 4.5×", "btn_name": "ScaleLargeBtn", "tip": "半径扩至约 53m（4.5 倍面积），领域大小不变，在超大场中仅占约 1/4–1/5！"},
+	]
+	for s_spec in scale_specs:
+		var sbtn := Button.new()
+		sbtn.name = str(s_spec["btn_name"])
+		sbtn.text = str(s_spec["text"])
+		sbtn.tooltip_text = str(s_spec["tip"])
+		sbtn.custom_minimum_size = Vector2(72, row_height)
+		sbtn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		sbtn.add_theme_font_size_override("font_size", 12)
+		sbtn.set_meta("mode_value", int(s_spec["value"]))
+		sbtn.pressed.connect(_set_arena_scale_mode.bind(int(s_spec["value"])))
+		row.add_child(sbtn)
+		arena_scale_btns.append(sbtn)
+	return row
+
+func _style_domain_capsule(btn: Button, selected: bool) -> void:
+	var radius := maxi(8, int(btn.custom_minimum_size.y * 0.5))
+	if selected:
+		_style_button(btn, Color(0.40, 0.30, 0.12, 0.98), Color(0.50, 0.38, 0.16, 1.0), Color(0.98, 0.80, 0.38, 1.0), Color(1.0, 0.90, 0.58, 1.0), radius)
+		btn.add_theme_color_override("font_color", Color("#ffe7ad"))
+	else:
+		_style_button(btn, Color(0.12, 0.10, 0.07, 0.94), Color(0.22, 0.17, 0.09, 0.98), Color(0.50, 0.39, 0.20, 0.88), Color(0.88, 0.70, 0.34, 0.96), radius)
+		btn.add_theme_color_override("font_color", Color(0.80, 0.73, 0.58))
+
+func _refresh_domain_scale_btns() -> void:
+	var d_mode := _get_domain_barrier_mode()
+	for b in domain_mode_btns:
+		if is_instance_valid(b):
+			_style_domain_capsule(b, int(b.get_meta("mode_value", 0)) == d_mode)
+	var s_mode := _get_arena_scale_mode()
+	for b2 in arena_scale_btns:
+		if is_instance_valid(b2):
+			_style_domain_capsule(b2, int(b2.get_meta("mode_value", 0)) == s_mode)
+
 func _pick_other(ids: Array, current: String) -> String:
 	var choices := ids.duplicate()
 	choices.erase(current)
@@ -1201,7 +1297,7 @@ func _build_page_roster(root: Control) -> void:
 	page_roster.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 3 if compact else 4)
+	vb.add_theme_constant_override("separation", 2 if compact else 4)
 	mg.add_child(vb)
 
 	var header := HBoxContainer.new()
@@ -1228,7 +1324,7 @@ func _build_page_roster(root: Control) -> void:
 	var crow := HBoxContainer.new()
 	crow.add_theme_constant_override("separation", 10)
 	for cid in GameState.CHAR_ORDER:
-		var card := _make_portrait_card(cid, 126, 100 if compact else 114, true, func():
+		var card := _make_portrait_card(cid, 126, 88 if compact else 110, true, func():
 			AudioManager.play("ui_click")
 			GameState.local_char_id = cid
 			NetworkManager.send_char_choice(cid)
@@ -1243,11 +1339,11 @@ func _build_page_roster(root: Control) -> void:
 	info_panel.add_theme_stylebox_override("panel", _style_box(Color(0.07, 0.10, 0.19, 0.76), Color(0.32, 0.48, 0.72, 0.38), 1, 8))
 	var img := MarginContainer.new()
 	img.add_theme_constant_override("margin_left", 14); img.add_theme_constant_override("margin_right", 14)
-	img.add_theme_constant_override("margin_top", 5 if compact else 10)
-	img.add_theme_constant_override("margin_bottom", 5 if compact else 10)
+	img.add_theme_constant_override("margin_top", 5 if compact else 8)
+	img.add_theme_constant_override("margin_bottom", 5 if compact else 8)
 	info_panel.add_child(img)
 	var ivb := VBoxContainer.new()
-	ivb.add_theme_constant_override("separation", 6)
+	ivb.add_theme_constant_override("separation", 4 if compact else 5)
 	img.add_child(ivb)
 
 	var name_r := HBoxContainer.new()
@@ -1304,7 +1400,7 @@ func _build_page_roster(root: Control) -> void:
 			card.add_child(row)
 		else:
 			var tb := Button.new()
-			tb.custom_minimum_size.y = 22 if compact else 25
+			tb.custom_minimum_size.y = 20 if compact else 24
 			var sl: String = slot
 			tb.pressed.connect(func():
 				AudioManager.play("ui_click", -2.0)
@@ -1321,7 +1417,7 @@ func _build_page_roster(root: Control) -> void:
 			var cell := Label.new()
 			cell.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			cell.custom_minimum_size.x = width
-			cell.add_theme_font_size_override("font_size", 13)
+			cell.add_theme_font_size_override("font_size", 12 if compact else 13)
 			cell.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 			cell.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 			if width == 0:
@@ -1361,7 +1457,7 @@ func _build_page_roster(root: Control) -> void:
 	for i in range(ROSTER_DIFF_NAMES.size()):
 		var db := Button.new()
 		db.text = ROSTER_DIFF_NAMES[i]
-		db.custom_minimum_size = Vector2(0, 30)
+		db.custom_minimum_size = Vector2(0, 26 if compact else 28)
 		db.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		db.add_theme_font_size_override("font_size", 11)
 		var di := i
@@ -1403,7 +1499,7 @@ func _build_page_roster(root: Control) -> void:
 	st_lbl.add_theme_color_override("font_color", Color(0.85, 0.90, 0.96))
 	stage_row.add_child(st_lbl)
 	for sid in GameState.get_stage_order():
-		var sb := _make_stage_button(sid, 32)
+		var sb := _make_stage_button(sid, 28 if compact else 32)
 		var s_id: String = sid
 		sb.pressed.connect(func():
 			AudioManager.play("ui_click", -2.0)
@@ -1426,7 +1522,7 @@ func _build_page_roster(root: Control) -> void:
 	for pair in fmts:
 		var fb := Button.new()
 		fb.text = str(pair[1])
-		fb.custom_minimum_size = Vector2(0, 32)
+		fb.custom_minimum_size = Vector2(0, 28 if compact else 32)
 		fb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		fb.add_theme_font_size_override("font_size", 12)
 		var fid: int = int(pair[0])
@@ -1446,7 +1542,7 @@ func _build_page_roster(root: Control) -> void:
 	for bo in [1, 3]:
 		var option := Button.new()
 		option.text = "一局决胜" if bo == 1 else "三局两胜"
-		option.custom_minimum_size = Vector2(0, 32)
+		option.custom_minimum_size = Vector2(0, 28 if compact else 32)
 		option.add_theme_font_size_override("font_size", 12)
 		option.pressed.connect(func():
 			AudioManager.play("ui_click", -2.0)
@@ -1457,6 +1553,9 @@ func _build_page_roster(root: Control) -> void:
 		roster_bo_btns[bo] = option
 	fmt_row.add_child(roster_bo_row)
 	vb.add_child(fmt_row)
+
+	var domain_scale_row := _build_domain_scale_switches(26 if compact else 28)
+	vb.add_child(domain_scale_row)
 
 	roster_stage_desc_label = Label.new()
 	roster_stage_desc_label.add_theme_font_size_override("font_size", 11)
@@ -1499,6 +1598,7 @@ func _build_page_roster(root: Control) -> void:
 
 # -------------------- PAGE 2: 独立局域网联机界面 --------------------
 func _build_page_lan(root: Control) -> void:
+	var compact := get_viewport().get_visible_rect().size.y < 777
 	page_lan = PanelContainer.new()
 	page_lan.set_anchors_preset(Control.PRESET_LEFT_WIDE)
 	page_lan.offset_left = 44; page_lan.offset_top = 80; page_lan.offset_right = 620; page_lan.offset_bottom = -28
@@ -1507,11 +1607,11 @@ func _build_page_lan(root: Control) -> void:
 
 	var mg := MarginContainer.new()
 	mg.add_theme_constant_override("margin_left", 22); mg.add_theme_constant_override("margin_right", 22)
-	mg.add_theme_constant_override("margin_top", 12); mg.add_theme_constant_override("margin_bottom", 12)
+	mg.add_theme_constant_override("margin_top", 8 if compact else 12); mg.add_theme_constant_override("margin_bottom", 8 if compact else 12)
 	page_lan.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 5)
+	vb.add_theme_constant_override("separation", 3 if compact else 5)
 	mg.add_child(vb)
 
 	# 顶部角色快切
@@ -1584,7 +1684,9 @@ func _build_page_lan(root: Control) -> void:
 			return
 		var stage := StageCatalog.get_stage(GameState.selected_stage_id)
 		var format_btn: Button = lan_fmt_btns[GameState.match_format]
-		var invite := "AI拟人乱斗 v0.10.2 · 房间 %s · %s · IP: %s（打开游戏→局域网联机直连）" % [stage.name, format_btn.text, ips[0]]
+		var domain_txt := "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
+		var scale_txt := "标准 1×" if _get_arena_scale_mode() == 0 else "超大 4.5×"
+		var invite := "AI拟人乱斗 v0.11.0 · 房间 %s · %s · %s · %s · IP: %s（打开游戏→局域网联机直连）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0]]
 		DisplayServer.clipboard_set(invite)
 		invite_btn.text = "已复制邀请 ✓" if DisplayServer.clipboard_get() == invite else "复制失败"
 		invite_timer.start(1.6)
@@ -1602,11 +1704,11 @@ func _build_page_lan(root: Control) -> void:
 	host_row.add_theme_constant_override("separation", 10)
 	lan_room_input = LineEdit.new()
 	lan_room_input.placeholder_text = "房间名（默认 AI角斗场房间）"
-	lan_room_input.custom_minimum_size = Vector2(0, 40)
+	lan_room_input.custom_minimum_size = Vector2(0, 36 if compact else 40)
 	lan_room_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var b_host := Button.new()
 	b_host.text = "创建房间"
-	b_host.custom_minimum_size = Vector2(126, 40)
+	b_host.custom_minimum_size = Vector2(126, 36 if compact else 40)
 	_style_button(b_host, Color(0.08, 0.24, 0.18, 0.92), Color(0.12, 0.36, 0.26, 1.0), Color(0.38, 0.92, 0.66, 0.72), Color(0.68, 1.0, 0.84, 1.0), 8)
 	b_host.pressed.connect(func():
 		AudioManager.play("ui_click")
@@ -1636,7 +1738,7 @@ func _build_page_lan(root: Control) -> void:
 	vb.add_child(discovery_row)
 
 	var list_panel := PanelContainer.new()
-	list_panel.custom_minimum_size = Vector2(0, 96)
+	list_panel.custom_minimum_size = Vector2(0, 64 if compact else 96)
 	list_panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	list_panel.add_theme_stylebox_override("panel", _style_box(Color(0.03, 0.05, 0.10, 0.72), Color(0.28, 0.44, 0.66, 0.42), 1, 8))
 	var lmg := MarginContainer.new()
@@ -1673,11 +1775,11 @@ func _build_page_lan(root: Control) -> void:
 	join_row.add_theme_constant_override("separation", 10)
 	lan_ip_input = LineEdit.new()
 	lan_ip_input.placeholder_text = "输入同学 IP（如 192.168.1.25）"
-	lan_ip_input.custom_minimum_size = Vector2(0, 40)
+	lan_ip_input.custom_minimum_size = Vector2(0, 36 if compact else 40)
 	lan_ip_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var b_join := Button.new()
 	b_join.text = "直连加入"
-	b_join.custom_minimum_size = Vector2(126, 40)
+	b_join.custom_minimum_size = Vector2(126, 36 if compact else 40)
 	_style_button(b_join, Color(0.10, 0.16, 0.30, 0.92), Color(0.16, 0.24, 0.44, 1.0), Color(0.45, 0.72, 1.0, 0.68), Color(0.72, 0.90, 1.0, 1.0), 8)
 	b_join.pressed.connect(func():
 		AudioManager.play("ui_click")
@@ -1690,7 +1792,7 @@ func _build_page_lan(root: Control) -> void:
 	var lcfg_row := HBoxContainer.new()
 	lcfg_row.add_theme_constant_override("separation", 4)
 	for sid in GameState.get_stage_order():
-		var lsb := _make_stage_button(sid, 30)
+		var lsb := _make_stage_button(sid, 28 if compact else 30)
 		var s_id2: String = sid
 		lsb.pressed.connect(func():
 			AudioManager.play("ui_click", -2.0)
@@ -1706,7 +1808,7 @@ func _build_page_lan(root: Control) -> void:
 	for pair2 in [[0, "1v1 单挑"], [2, "2v2 组队"], [1, "4人混战"]]:
 		var lfb := Button.new()
 		lfb.text = str(pair2[1])
-		lfb.custom_minimum_size = Vector2(0, 30)
+		lfb.custom_minimum_size = Vector2(0, 28 if compact else 30)
 		lfb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		lfb.add_theme_font_size_override("font_size", 12)
 		var fid2: int = int(pair2[0])
@@ -1719,6 +1821,9 @@ func _build_page_lan(root: Control) -> void:
 		lfmt_row.add_child(lfb)
 		lan_fmt_btns[fid2] = lfb
 	vb.add_child(lfmt_row)
+
+	var lan_domain_scale_row := _build_domain_scale_switches(26 if compact else 28)
+	vb.add_child(lan_domain_scale_row)
 
 	# 对阵状态、4 槽位大厅预览与开始按钮
 	var status_card := PanelContainer.new()
@@ -1761,7 +1866,7 @@ func _build_page_lan(root: Control) -> void:
 
 	lan_start_btn = Button.new()
 	lan_start_btn.text = "开始联机对战"
-	lan_start_btn.custom_minimum_size = Vector2(0, 48)
+	lan_start_btn.custom_minimum_size = Vector2(0, 40 if compact else 48)
 	lan_start_btn.disabled = true
 	lan_start_btn.add_theme_font_size_override("font_size", 17)
 	lan_start_btn.add_theme_color_override("font_color", Color(0.06, 0.10, 0.06))
@@ -1975,6 +2080,7 @@ func _switch_page(target: Page, animate: bool = true) -> void:
 	page_home.visible = is_home
 	page_roster.visible = is_roster
 	page_lan.visible = is_lan
+	_refresh_domain_scale_btns()
 	if is_lan:
 		NetworkManager.refresh_discovery()
 	if animate:
@@ -2184,6 +2290,7 @@ func _refresh_stage_fmt_btns() -> void:
 		}
 		roster_stage_desc_label.tooltip_text = str(st_desc_info.get("desc", ""))
 		roster_stage_desc_label.text = stage_tags.get(st_desc_info.id, roster_stage_desc_label.tooltip_text)
+	_refresh_domain_scale_btns()
 	_refresh_lan_lobby()
 
 func _refresh_lan_cards() -> void:

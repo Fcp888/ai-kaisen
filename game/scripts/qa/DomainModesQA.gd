@@ -1,0 +1,318 @@
+extends Node
+## v0.11.0 领域双模式（封闭结界 / 开放领域）× 场地规模（标准 1× / 超大 4.5×）无头回归测试。
+## 覆盖：GameState 配置与面积比、DomainOverlay 参数化表现、实战封闭困敌 vs 开放自由进出、
+## EnergyPickup / UpdraftPad 物理层 collision_mask 断言。
+
+const TIMEOUT_SEC := 90.0
+var checks := 0
+var failures := 0
+var arena: ArenaMain = null
+
+func _ready() -> void:
+	get_tree().create_timer(TIMEOUT_SEC, true, false, true).timeout.connect(_timeout)
+	_run.call_deferred()
+
+func _timeout() -> void:
+	_check(false, "suite timed out after %.0fs" % TIMEOUT_SEC)
+	_restore_defaults()
+	await _free_arena()
+	print("DOMAIN_MODES_QA=FAIL (checks=%d failures=%d timeout)" % [checks, failures])
+	get_tree().quit(1)
+
+func _check(ok: bool, label: String) -> bool:
+	checks += 1
+	if ok:
+		print("[DomainModesQA] PASS  %s" % label)
+	else:
+		failures += 1
+		printerr("[DomainModesQA] FAIL  %s" % label)
+	return ok
+
+func _flat_radius(pos: Vector3) -> float:
+	return Vector2(pos.x, pos.z).length()
+
+func _run() -> void:
+	await get_tree().process_frame
+	_check_game_state()
+	await _check_overlay_parameters()
+	await _run_closed_case()
+	await _free_arena()
+	await _run_open_giant_case()
+	await _free_arena()
+	_restore_defaults()
+	AudioManager.stop_all_audio()
+	# 允许无头音频混音器释放已停止的 WAV 播放。
+	await get_tree().create_timer(0.5, true, false, true).timeout
+	print("DOMAIN_MODES_QA=%s (checks=%d failures=%d)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
+	get_tree().quit(0 if failures == 0 else 1)
+
+func _restore_defaults() -> void:
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.STANDARD
+	GameState.mode = GameState.GameMode.VS_AI
+	GameState.match_format = GameState.MatchFormat.DUEL_1V1
+	GameState.selected_stage_id = "star_temple"
+	GameState.training_infinite_mp = false
+	GameState.training_zero_cd = false
+	GameState.training_dummy_mode = 0
+	NetworkManager.close_connection()
+
+# ---------------------------------------------------------------------------
+# 1. GameState 配置与面积比
+# ---------------------------------------------------------------------------
+func _check_game_state() -> void:
+	print("[DomainModesQA] ===== 1. GameState 配置与面积比 =====")
+	_check(is_equal_approx(GameState.DOMAIN_RADIUS_CLOSED, 17.5), "GameState.DOMAIN_RADIUS_CLOSED = 17.5m")
+	_check(is_equal_approx(GameState.DOMAIN_RADIUS_OPEN, 25.5), "GameState.DOMAIN_RADIUS_OPEN = 25.5m")
+	# 标准场沿用既有 ARENA_RADIUS（25.5m，W1-A 约定保留旧常量不破坏），约 25m 档。
+	_check(GameState.ARENA_RADIUS >= 25.0 and GameState.ARENA_RADIUS <= 25.5,
+		"GameState.ARENA_RADIUS (STANDARD) = %.2fm（≈25m 档，沿用旧值兼容）" % GameState.ARENA_RADIUS)
+	_check(is_equal_approx(GameState.ARENA_RADIUS_GIANT, 53.0), "GameState.ARENA_RADIUS_GIANT = 53.0m")
+
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.STANDARD
+	var standard_r: float = GameState.get_active_arena_radius()
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.GIANT
+	var giant_r: float = GameState.get_active_arena_radius()
+	_check(standard_r >= 25.0 and standard_r <= 25.5, "get_active_arena_radius() STANDARD = %.2fm（≈25m 档）" % standard_r)
+	_check(is_equal_approx(giant_r, 53.0), "get_active_arena_radius() GIANT = %.2fm" % giant_r)
+
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	var closed_r: float = GameState.get_domain_radius()
+	var closed_flag: bool = GameState.is_closed_domain()
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.OPEN
+	var open_r: float = GameState.get_domain_radius()
+	var open_flag: bool = GameState.is_closed_domain()
+	_check(is_equal_approx(closed_r, 17.5) and closed_flag, "domain_barrier_mode=CLOSED -> get_domain_radius()=%.2fm, is_closed_domain()=true" % closed_r)
+	_check(is_equal_approx(open_r, 25.5) and not open_flag, "domain_barrier_mode=OPEN -> get_domain_radius()=%.2fm, is_closed_domain()=false" % open_r)
+	_check(is_equal_approx(GameState.get_domain_radius(GameState.DomainBarrierMode.CLOSED), 17.5)
+		and is_equal_approx(GameState.get_domain_radius(GameState.DomainBarrierMode.OPEN), 25.5),
+		"get_domain_radius(mode) 显式参数 CLOSED=17.5 / OPEN=25.5")
+
+	# 领域半径不随场地规模放大：GIANT 下仍为 17.5 / 25.5。
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.OPEN
+	var giant_open_r: float = GameState.get_domain_radius()
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	var giant_closed_r: float = GameState.get_domain_radius()
+	_check(is_equal_approx(giant_open_r, 25.5) and is_equal_approx(giant_closed_r, 17.5),
+		"GIANT 场地中领域半径保持 OPEN=%.2fm / CLOSED=%.2fm（不随场地放大）" % [giant_open_r, giant_closed_r])
+
+	var standard_area := standard_r * standard_r
+	var giant_area := giant_r * giant_r
+	var giant_ratio: float = giant_area / standard_area
+	_check(giant_ratio >= 4.0 and giant_ratio <= 5.0, "GIANT / STANDARD 面积比 = %.2f× ∈ [4.0, 5.0]（约 4.49×）" % giant_ratio)
+
+	var open_ratio: float = (giant_open_r * giant_open_r) / giant_area
+	var closed_ratio: float = (giant_closed_r * giant_closed_r) / giant_area
+	_check(open_ratio < 0.25, "GIANT 下 OPEN 领域面积 / 超大场面积 = %.3f < 0.25（约 1/4–1/5）" % open_ratio)
+	_check(closed_ratio < 0.15, "GIANT 下 CLOSED 领域面积 / 超大场面积 = %.3f < 0.15" % closed_ratio)
+
+# ---------------------------------------------------------------------------
+# 2. DomainOverlay 参数化表现
+# ---------------------------------------------------------------------------
+func _check_overlay_parameters() -> void:
+	print("[DomainModesQA] ===== 2. DomainOverlay 参数化表现 =====")
+	var probe_root := Node3D.new()
+	probe_root.name = "DomainOverlayProbe"
+	add_child(probe_root)
+	var overlay := DomainOverlay.new()
+	overlay.name = "DomainOverlay"
+	probe_root.add_child(overlay)
+	var caster := Node.new()
+	var challenger := Node.new()
+	add_child(caster)
+	add_child(challenger)
+
+	# 2a) 封闭结界：17.5m + 阵壁可见
+	overlay.activate(caster, Vector3.ZERO, 30.0, "whale", 17.5, true)
+	var cage_nodes: Array[Node] = []
+	for path in ["Canopy/Pillars", "Canopy/Meridians", "Canopy/LatitudeRings"]:
+		var n := overlay.get_node_or_null(path) as Node3D
+		if n != null:
+			cage_nodes.append(n)
+	var beam := overlay.get_node_or_null("Canopy/OpenEyeBeam") as Node3D
+	_check(cage_nodes.size() == 3, "封闭结界阵壁节点齐全（Pillars/Meridians/LatitudeRings x%d）" % cage_nodes.size())
+	_check(is_equal_approx(overlay.active_radius, 17.5), "activate(..., 17.5, true) -> active_radius=%.2fm ≈ 17.5" % overlay.active_radius)
+	_check(overlay.is_closed_barrier, "activate(..., 17.5, true) -> is_closed_barrier == true")
+	var all_cage_visible := cage_nodes.size() == 3
+	for n in cage_nodes:
+		if not (n as Node3D).is_visible_in_tree():
+			all_cage_visible = false
+	_check(all_cage_visible, "封闭结界下阵壁节点全部可见")
+	_check(beam != null and not beam.is_visible_in_tree(), "封闭结界下开放领域中心光柱隐藏")
+
+	# 2b) 开放领域：25.5m + 围壁圆柱笼隐藏
+	overlay.activate(caster, Vector3.ZERO, 30.0, "whale", 25.5, false)
+	_check(is_equal_approx(overlay.active_radius, 25.5), "activate(..., 25.5, false) -> active_radius=%.2fm ≈ 25.5" % overlay.active_radius)
+	_check(not overlay.is_closed_barrier, "activate(..., 25.5, false) -> is_closed_barrier == false")
+	var all_cage_hidden := cage_nodes.size() == 3
+	for n in cage_nodes:
+		if (n as Node3D).is_visible_in_tree():
+			all_cage_hidden = false
+	_check(all_cage_hidden, "开放领域下围壁圆柱笼（Pillars/Meridians/LatitudeRings）全部隐藏")
+	_check(beam != null and beam.is_visible_in_tree(), "开放领域下中心阵眼光柱可见")
+
+	# 2c) 阵法对顶：取标准较大半径 25.5m
+	overlay.start_clash(caster, challenger, 5.0)
+	_check(overlay.clash_active and is_equal_approx(overlay.active_radius, 25.5), "start_clash() -> active_radius=%.2fm ≈ 25.5（对顶不穿模）" % overlay.active_radius)
+
+	overlay.cancel_all()
+	caster.queue_free()
+	challenger.queue_free()
+	probe_root.queue_free()
+	await get_tree().process_frame
+
+# ---------------------------------------------------------------------------
+# 3. 实战封闭困敌 vs 开放自由进出（加载 Arena.tscn）
+# ---------------------------------------------------------------------------
+func _spawn_arena() -> bool:
+	NetworkManager.close_connection()
+	GameState.mode = GameState.GameMode.TRAINING
+	GameState.match_format = GameState.MatchFormat.DUEL_1V1
+	GameState.selected_stage_id = "star_temple"
+	GameState.local_char_id = "whale"
+	GameState.remote_char_id = "chatgpt"
+	GameState.training_infinite_mp = false
+	GameState.training_zero_cd = false
+	GameState.training_dummy_mode = 0
+	GameState.ai_difficulty = 1
+	var ps := load("res://scenes/Arena.tscn") as PackedScene
+	if ps == null:
+		return false
+	arena = ps.instantiate() as ArenaMain
+	if arena == null:
+		return false
+	add_child(arena)
+	await get_tree().process_frame
+	await get_tree().physics_frame
+	await get_tree().process_frame
+	if arena == null or not is_instance_valid(arena):
+		return false
+	if arena.arena_builder == null or arena.domain_overlay == null or arena.p1 == null or arena.p2 == null:
+		return false
+	arena.match_state = "fighting"
+	arena.intro_timer = 0.0
+	arena.p1.set_physics_process(true)
+	arena.p2.set_physics_process(true)
+	# 冻结 AI 决策，避免其主动走位干扰半径钳制观测；敌方角色仍保留 FighterController 物理步进。
+	for ai in arena.ai_controllers:
+		if ai != null and is_instance_valid(ai):
+			ai.set_physics_process(false)
+	return true
+
+func _free_arena() -> void:
+	if arena != null and is_instance_valid(arena):
+		arena.queue_free()
+	arena = null
+	await get_tree().process_frame
+	await get_tree().process_frame
+
+func _run_closed_case() -> void:
+	print("[DomainModesQA] ===== 3a. 实战封闭结界困敌（STANDARD + CLOSED） =====")
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.STANDARD
+	if not await _spawn_arena():
+		_check(false, "加载 Arena.tscn（CLOSED 场景）")
+		return
+	var arena_r: float = arena.arena_builder.arena_radius
+	_check(arena_r >= 24.0 and arena_r <= 30.0, "STANDARD 场地半径 arena_builder.arena_radius=%.2fm（约 25m）" % arena_r)
+	var overlay := arena.domain_overlay
+	var caster := arena.p1
+	var enemy := arena.p2
+	# 领域以世界原点为阵心展开；p1 / p2 出生点均在 17.5m 结界内。
+	arena.activate_domain(caster, Vector3.ZERO)
+	# 先让领域完成一帧登记（敌方此刻位于结界内），再把敌方移到圈外观察钳制。
+	await get_tree().process_frame
+	await get_tree().physics_frame
+	_check(overlay.is_active, "CLOSED：arena.activate_domain() 后领域激活")
+	_check(is_equal_approx(overlay.active_radius, GameState.DOMAIN_RADIUS_CLOSED), "CLOSED：overlay.active_radius=%.2fm == 17.5m" % overlay.active_radius)
+	_check(overlay.is_closed_barrier, "CLOSED：overlay.is_closed_barrier == true")
+
+	# 取 135° 方向 r=20.0m 的空地（避开星海神殿外圈看台/晶柱/风柱），观察结界壁是否把敌方钳回。
+	var probe_dir := Vector3(-1.0, 0.0, 1.0).normalized()
+	enemy.velocity = Vector3.ZERO
+	enemy.global_position = probe_dir * 20.0 + Vector3.UP * 0.15
+	var before_r := _flat_radius(enemy.global_position)
+	_check(absf(before_r - 20.0) < 0.05, "CLOSED：敌方已移至 r=%.2fm（结界半径 17.5m 之外）" % before_r)
+	for _i in range(12):
+		await get_tree().physics_frame
+		await get_tree().process_frame
+	var after_r := _flat_radius(enemy.global_position)
+	print("[DomainModesQA] CLOSED 结界钳制：敌方 r %.2fm -> %.2fm" % [before_r, after_r])
+	_check(after_r <= GameState.DOMAIN_RADIUS_CLOSED + 0.05, "CLOSED：敌方被结界壁物理钳制回 r=%.2fm（<= 17.5m）" % after_r)
+	_check(not enemy.is_dead, "CLOSED：探测期间敌方存活")
+	overlay.cancel_all()
+	await get_tree().process_frame
+
+func _run_open_giant_case() -> void:
+	print("[DomainModesQA] ===== 3b. 实战开放领域自由进出（GIANT + OPEN） =====")
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.OPEN
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.GIANT
+	if not await _spawn_arena():
+		_check(false, "加载 Arena.tscn（GIANT + OPEN 场景）")
+		return
+	var arena_r: float = arena.arena_builder.arena_radius
+	_check(arena_r > 45.0, "GIANT：arena_builder.arena_radius=%.2fm（超大场，约 53m）" % arena_r)
+	_check(is_equal_approx(GameState.get_active_arena_radius(), 53.0), "GIANT：get_active_arena_radius()=%.2fm == 53.0m" % GameState.get_active_arena_radius())
+	var overlay := arena.domain_overlay
+	var caster := arena.p1
+	var enemy := arena.p2
+	arena.activate_domain(caster, Vector3.ZERO)
+	await get_tree().process_frame
+	await get_tree().physics_frame
+	_check(overlay.is_active, "OPEN：arena.activate_domain() 后领域激活")
+	_check(is_equal_approx(overlay.active_radius, GameState.DOMAIN_RADIUS_OPEN), "OPEN：overlay.active_radius=%.2fm == 25.5m（领域不随超大场放大）" % overlay.active_radius)
+	_check(not overlay.is_closed_barrier, "OPEN：overlay.is_closed_barrier == false")
+
+	enemy.velocity = Vector3.ZERO
+	enemy.global_position = Vector3(32.0, 0.15, 0.0)
+	var before_r := _flat_radius(enemy.global_position)
+	_check(is_equal_approx(before_r, 32.0), "OPEN：敌方已放到 r=%.2fm（GIANT 超大场内、领域 25.5m 之外）" % before_r)
+	for _i in range(12):
+		await get_tree().physics_frame
+		await get_tree().process_frame
+	var after_r := _flat_radius(enemy.global_position)
+	print("[DomainModesQA] OPEN 领域：敌方 r %.2fm -> %.2fm（场地半径 %.2fm）" % [before_r, after_r, arena_r])
+	_check(after_r > GameState.DOMAIN_RADIUS_OPEN, "OPEN：敌方未被拉回圈内，仍待在 r=%.2fm（> 25.5m）" % after_r)
+	_check(after_r >= 31.0, "OPEN：敌方位置未被内向钳制（r=%.2fm ≈ 32.0m）" % after_r)
+	_check(after_r <= arena_r, "OPEN：敌方仍在超大场边界内（r=%.2fm <= %.2fm）" % [after_r, arena_r])
+	overlay.cancel_all()
+	await get_tree().process_frame
+
+	print("[DomainModesQA] ===== 4. EnergyPickup / UpdraftPad 真实物理层断言 =====")
+	await _check_props_physics_layer()
+
+func _check_props_physics_layer() -> void:
+	if arena == null or not is_instance_valid(arena) or arena.arena_builder == null:
+		_check(false, "道具物理层检查需要已加载的 Arena")
+		return
+	# UpdraftPad：当前场地真实生成的风柱全部命中角色物理层（layer 2）。
+	var pads := arena.arena_builder.get_updraft_pads()
+	var pads_ok := not pads.is_empty()
+	var pad_mask := -1
+	for pad in pads:
+		if pad == null or not is_instance_valid(pad) or not (pad is StageProps.UpdraftPad):
+			pads_ok = false
+			continue
+		if pad_mask < 0:
+			pad_mask = pad.collision_mask
+		if (pad.collision_mask & 2) == 0 or not pad.monitoring:
+			pads_ok = false
+	_check(pads_ok, "UpdraftPad x%d：(collision_mask & 2) != 0（mask=%d, monitoring=true）" % [pads.size(), pad_mask])
+
+	# EnergyPickup：击碎当前场地真实可破坏晶柱，检查掉落的悬浮小晶石。
+	var pickup: StageProps.EnergyPickup = null
+	var dests := arena.arena_builder.get_destructibles()
+	if not dests.is_empty():
+		var prop: StageProps.DestructibleProp = dests[0]
+		if prop != null and is_instance_valid(prop) and not prop.is_broken:
+			prop.take_prop_damage(999.0, prop.global_position)
+			await get_tree().physics_frame
+			await get_tree().process_frame
+			for n in get_tree().get_nodes_in_group("pickup"):
+				if n is StageProps.EnergyPickup and is_instance_valid(n) and arena.arena_builder.is_ancestor_of(n):
+					pickup = n
+					break
+	_check(pickup != null, "EnergyPickup：击碎晶柱后真实掉落生成")
+	if pickup != null:
+		_check((pickup.collision_mask & 2) != 0 and pickup.monitoring,
+			"EnergyPickup：(collision_mask & 2) != 0（mask=%d, monitoring=true）" % pickup.collision_mask)

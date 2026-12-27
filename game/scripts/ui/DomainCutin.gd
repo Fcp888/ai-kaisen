@@ -13,7 +13,10 @@ var _banner_line_top: ColorRect = null
 var _banner_line_bot: ColorRect = null
 var _banner_sub: Label = null
 var _banner_title: Label = null
-var _banner_rule: Label
+var _banner_rule_row: HBoxContainer = null
+var _banner_mode_badge: PanelContainer = null
+var _banner_mode_tag: Label = null
+var _banner_rule: Label = null
 var _brackets: Array[ColorRect] = []
 var _speedlines: Array[ColorRect] = []
 const STREAK_OFFSETS := [0.0, 0.018, 0.17, 0.36, 0.39, 0.61, 0.78, 0.796]
@@ -74,8 +77,8 @@ func _ready() -> void:
 	_banner_bar = ColorRect.new()
 	_banner_bar.color = Color(0.012, 0.016, 0.04, 0.90)
 	_banner_bar.set_anchors_preset(Control.PRESET_TOP_WIDE)
-	_banner_bar.offset_top = -244
-	_banner_bar.offset_bottom = -110
+	_banner_bar.offset_top = -248
+	_banner_bar.offset_bottom = -108
 	_banner_bar.anchor_top = 0.5
 	_banner_bar.anchor_bottom = 0.5
 	_banner_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -112,13 +115,13 @@ func _ready() -> void:
 				_banner_bar.add_child(bar)
 				bar.set_anchors_preset(Control.PRESET_CENTER)
 				bar.size = length
-				bar.position = _banner_bar.size * 0.5 + Vector2(x * (318 - length.x / 2), y * (53 - length.y / 2)) - length / 2
+				bar.position = _banner_bar.size * 0.5 + Vector2(x * (336 - length.x / 2), y * (59 - length.y / 2)) - length / 2
 				_brackets.append(bar)
 
 	var vb := VBoxContainer.new()
 	vb.set_anchors_preset(Control.PRESET_FULL_RECT)
 	vb.alignment = BoxContainer.ALIGNMENT_CENTER
-	vb.add_theme_constant_override("separation", 2)
+	vb.add_theme_constant_override("separation", 3)
 	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_banner_bar.add_child(vb)
 
@@ -136,12 +139,34 @@ func _ready() -> void:
 	_banner_title.add_theme_constant_override("outline_size", 6)
 	vb.add_child(_banner_title)
 
+	_banner_rule_row = HBoxContainer.new()
+	_banner_rule_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	_banner_rule_row.add_theme_constant_override("separation", 12)
+	_banner_rule_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(_banner_rule_row)
+
+	_banner_mode_badge = PanelContainer.new()
+	_banner_mode_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_banner_mode_badge.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	_banner_mode_badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_banner_rule_row.add_child(_banner_mode_badge)
+
+	_banner_mode_tag = Label.new()
+	_banner_mode_tag.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_banner_mode_tag.add_theme_font_size_override("font_size", 15)
+	_banner_mode_tag.add_theme_constant_override("outline_size", 3)
+	_banner_mode_tag.add_theme_color_override("font_outline_color", Color(0.02, 0.03, 0.06, 0.95))
+	_banner_mode_tag.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_banner_mode_badge.add_child(_banner_mode_tag)
+
 	_banner_rule = Label.new()
 	_banner_rule.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_banner_rule.add_theme_font_size_override("font_size", 18)
+	_banner_rule.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	_banner_rule.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_banner_rule.add_theme_font_size_override("font_size", 17)
 	_banner_rule.add_theme_constant_override("outline_size", 3)
 	_banner_rule.add_theme_color_override("font_outline_color", Color("#08101d"))
-	vb.add_child(_banner_rule)
+	_banner_rule_row.add_child(_banner_rule)
 
 static func resolve_cutin_path(char_id: String) -> String:
 	var fname := "%s_domain.ogv" % char_id
@@ -199,6 +224,27 @@ func _move_speedlines(progress: float) -> void:
 		var phase := fposmod(STREAK_OFFSETS[i] + progress, 1.0)
 		_speedlines[i].position = Vector2(phase * span, -18.0)
 
+func _is_closed_domain_mode() -> bool:
+	if GameState.has_method("is_closed_domain"):
+		return bool(GameState.call("is_closed_domain"))
+	var mode_v: Variant = GameState.get("domain_barrier_mode")
+	return true if mode_v == null else int(mode_v) == 0
+
+func _apply_domain_mode_badge() -> void:
+	var closed := _is_closed_domain_mode()
+	_banner_mode_tag.text = "【封闭结界 · 困敌】" if closed else "【开放领域 · 无壁】"
+	_banner_mode_tag.add_theme_color_override("font_color", Color("#ffc466") if closed else Color("#64d8ff"))
+	var box := StyleBoxFlat.new()
+	box.bg_color = Color(0.20, 0.08, 0.03, 0.68) if closed else Color(0.03, 0.12, 0.21, 0.68)
+	box.border_color = Color(1.0, 0.55, 0.24, 0.78) if closed else Color(0.32, 0.82, 1.0, 0.78)
+	box.set_border_width_all(1)
+	box.set_corner_radius_all(3)
+	box.content_margin_left = 9.0
+	box.content_margin_right = 9.0
+	box.content_margin_top = 1.0
+	box.content_margin_bottom = 1.0
+	_banner_mode_badge.add_theme_stylebox_override("panel", box)
+
 func _play_banner_cutin(char_id: String) -> void:
 	if _banner_wrap == null:
 		return
@@ -208,9 +254,10 @@ func _play_banner_cutin(char_id: String) -> void:
 	var palette: Array = ACCENTS.get(char_id, [d_info.get("primary", Color.SKY_BLUE), d_info.get("secondary", Color.GOLD)])
 	var pri: Color = palette[0]
 	var sec: Color = palette[1]
-	_banner_rule.text = RULES.get(char_id, "")
+	_apply_domain_mode_badge()
+	_banner_rule.text = str(RULES.get(char_id, ""))
 	_banner_rule.visible = not _banner_rule.text.is_empty()
-	_banner_rule.add_theme_color_override("font_color", sec.lerp(Color("#e4eafa"), 0.65))
+	_banner_rule.add_theme_color_override("font_color", sec.lerp(Color("#e4eafa"), 0.70))
 	for i in _brackets.size():
 		var bar := _brackets[i]
 		bar.color = sec if i % 4 < 2 else pri
@@ -235,7 +282,7 @@ func _play_banner_cutin(char_id: String) -> void:
 		_banner_tween.kill()
 	_banner_wrap.modulate.a = 0.0
 	_banner_bar.scale = Vector2(1.0, 0.12)
-	_banner_bar.pivot_offset = Vector2(0.0, 67.0)
+	_banner_bar.pivot_offset = Vector2(0.0, _banner_bar.size.y * 0.5)
 	_banner_tween = create_tween()
 	_banner_tween.set_parallel(true)
 	_banner_tween.tween_property(_banner_wrap, "modulate:a", 1.0, 0.10).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)

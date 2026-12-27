@@ -11,6 +11,11 @@ var jump_pads: Array[StageProps.UpdraftPad] = []
 var destructibles: Array[StageProps.DestructibleProp] = []
 var platform_bodies: Array[StaticBody3D] = []
 var _floor_col_shape: CylinderShape3D = null
+var _boundary_col_shapes: Array[CollisionShape3D] = []
+var _ambient_dust: GPUParticles3D = null
+var _ambient_dust_pm: ParticleProcessMaterial = null
+var _audience_mm: MultiMesh = null
+var _audience_base_pos: PackedVector3Array = PackedVector3Array()
 
 # ---- 对外/内部引用 ----
 var world_env: WorldEnvironment = null
@@ -164,6 +169,142 @@ func _stage_mode_for(stage_id: String) -> int:
 		_:
 			return 0
 
+# 超大场（4.5× 面积，线性 ~2.12×）半径换算；标准模式原样返回。
+func _effective_radius(base_r: float) -> float:
+	var big := false
+	var mode_val = GameState.get("arena_scale_mode")
+	if mode_val != null and int(mode_val) == 1:
+		big = true
+	elif GameState.has_method("get_active_arena_radius"):
+		var active_r = GameState.call("get_active_arena_radius")
+		if active_r != null and float(active_r) > 40.0:
+			big = true
+	return base_r * (53.0 / 25.0) if big else base_r
+
+func _scale_xz(v: Vector3, k: float) -> Vector3:
+	return Vector3(v.x * k, v.y, v.z * k)
+
+# 超大场内部布局平面等比外扩（高度不变，保证高台顶面、跳板与掉落点相对关系一致），
+# 并在外环 r≈0.62*R 对称补置 4 座弹跳风柱 + 4 根可破坏晶柱/散热核。
+func _expand_stage_layout(k: float) -> void:
+	var spawns: Array = stage_info.get("spawns", [])
+	for i in range(spawns.size()):
+		spawns[i] = _scale_xz(spawns[i] as Vector3, k)
+	var plats: Array = stage_info.get("platforms", [])
+	for pd in plats:
+		pd["pos"] = _scale_xz(pd["pos"] as Vector3, k)
+		var sz: Vector3 = pd["size"]
+		pd["size"] = Vector3(sz.x * k, sz.y, sz.z * k)
+	var brs: Array = stage_info.get("bridges", [])
+	for bd in brs:
+		bd["from"] = _scale_xz(bd["from"] as Vector3, k)
+		bd["to"] = _scale_xz(bd["to"] as Vector3, k)
+	var pads: Array = stage_info.get("jump_pads", [])
+	for jp in pads:
+		jp["pos"] = _scale_xz(jp["pos"] as Vector3, k)
+	var ds: Array = stage_info.get("destructibles", [])
+	for d in ds:
+		d["pos"] = _scale_xz(d["pos"] as Vector3, k)
+
+	var ring_r: float = arena_radius * 0.62
+	var pad_col: Color = stage_info.get("accent", Color(0.42, 0.78, 1.0))
+	if not pads.is_empty():
+		pad_col = pads[0].get("color", pad_col)
+	for i in range(4):
+		var ang_pad := TAU * float(i) / 4.0 + deg_to_rad(67.5)
+		pads.append({
+			"pos": Vector3(cos(ang_pad) * ring_r, 0.05, sin(ang_pad) * ring_r),
+			"radius": 1.75,
+			"launch_velocity": 18.0,
+			"color": pad_col,
+		})
+	stage_info["jump_pads"] = pads
+	var core_kind := "cooling_core" if current_stage_id == "cyber_tower" else "crystal_pillar"
+	var drops := ["mp", "ult", "hp", "mp"]
+	for i in range(4):
+		var ang_prop := TAU * float(i) / 4.0 + deg_to_rad(22.5)
+		ds.append({
+			"pos": Vector3(cos(ang_prop) * ring_r, 0.0, sin(ang_prop) * ring_r),
+			"radius": 1.05,
+			"height": 3.6,
+			"hp": 110.0,
+			"kind": core_kind,
+			"drop_kind": str(drops[i]),
+		})
+	stage_info["destructibles"] = ds
+
+# 外墙碰撞环：48 段切向盒体碰撞，随 arena_radius 同步外扩（位于限位半径之外，不影响角色原有限位手感）。
+func _update_boundary_collision(radius: float) -> void:
+	if _boundary_col_shapes.is_empty():
+		var body := StaticBody3D.new()
+		body.name = "BoundaryWallRing"
+		body.collision_layer = 1
+		body.collision_mask = 0
+		add_child(body)
+		for i in range(48):
+			var cs := CollisionShape3D.new()
+			cs.shape = BoxShape3D.new()
+			body.add_child(cs)
+			_boundary_col_shapes.append(cs)
+	var ring_r: float = radius + 0.6
+	var segs := float(_boundary_col_shapes.size())
+	var seg_len: float = 2.0 * ring_r * tan(PI / segs) + 0.35
+	for i in range(_boundary_col_shapes.size()):
+		var cs := _boundary_col_shapes[i]
+		var ang: float = TAU * float(i) / segs
+		var box := cs.shape as BoxShape3D
+		box.size = Vector3(seg_len, 6.0, 0.8)
+		cs.position = Vector3(cos(ang) * ring_r, 3.0, sin(ang) * ring_r)
+		cs.rotation = Vector3(0.0, -ang + PI * 0.5, 0.0)
+
+# 看台/护栏环/高空星环/浮石/观众灯海/环境光尘/赛博远景天际线按 s 等比外扩；s=1 时精确还原标准布局。
+func _adapt_stadium_layout(s: float) -> void:
+	if _audience_base_pos.is_empty():
+		for c in _stadium.get_children():
+			if c is MultiMeshInstance3D and (c as MultiMeshInstance3D).multimesh != null:
+				_audience_mm = (c as MultiMeshInstance3D).multimesh
+				for i in range(_audience_mm.instance_count):
+					_audience_base_pos.append(_audience_mm.get_instance_transform(i).origin)
+			elif c is MeshInstance3D:
+				c.set_meta("base_pos", c.position)
+				c.set_meta("base_scale", c.scale)
+				var mi := c as MeshInstance3D
+				if mi.mesh is TorusMesh:
+					var tm := mi.mesh as TorusMesh
+					c.set_meta("base_inner", tm.inner_radius)
+					c.set_meta("base_outer", tm.outer_radius)
+	if _audience_mm != null:
+		var count := mini(_audience_mm.instance_count, _audience_base_pos.size())
+		for i in range(count):
+			var bp: Vector3 = _audience_base_pos[i]
+			_audience_mm.set_instance_transform(i, Transform3D(Basis(), Vector3(bp.x * s, bp.y, bp.z * s)))
+	for c in _stadium.get_children():
+		if c is MeshInstance3D and c.has_meta("base_pos"):
+			var mi := c as MeshInstance3D
+			var bp: Vector3 = c.get_meta("base_pos")
+			var bs: Vector3 = c.get_meta("base_scale")
+			if mi.mesh is TorusMesh:
+				var tm := mi.mesh as TorusMesh
+				tm.inner_radius = float(c.get_meta("base_inner")) * s
+				tm.outer_radius = float(c.get_meta("base_outer")) * s
+				mi.position = bp
+				mi.scale = bs
+			else:
+				mi.position = Vector3(bp.x * s, bp.y, bp.z * s)
+				mi.scale = Vector3(bs.x * s, bs.y, bs.z) if mi.mesh is BoxMesh else bs
+	if _cyber_skyline != null:
+		for h in _cyber_skyline.get_children():
+			if h is Node3D:
+				var n3 := h as Node3D
+				if not n3.has_meta("base_pos"):
+					n3.set_meta("base_pos", n3.position)
+				var hp: Vector3 = n3.get_meta("base_pos")
+				n3.position = Vector3(hp.x * s, hp.y, hp.z * s)
+	if _ambient_dust_pm != null:
+		_ambient_dust_pm.emission_box_extents = Vector3(30.0 * s, 2.0, 30.0 * s)
+	if _ambient_dust != null:
+		_ambient_dust.visibility_aabb = AABB(Vector3(-36.0 * s, -10.0, -36.0 * s), Vector3(72.0 * s, 24.0, 72.0 * s))
+
 class AtmosphereDecor extends Node3D:
 	var tint := StandardMaterial3D.new()
 	var rings: StandardMaterial3D
@@ -173,8 +314,12 @@ class AtmosphereDecor extends Node3D:
 	var islets: Array[Node3D] = []
 	var base_heights: Array[float] = []
 	var landmark_colors := {}
+	var _landmark_scale := 1.0
+	var _rim_radius := 25.5
 
 	func setup(mode: int, radius: float) -> void:
+		_landmark_scale = (radius / GameState.ARENA_RADIUS) if radius > 40.0 else 1.0
+		_rim_radius = radius if radius > 40.0 else GameState.ARENA_RADIUS
 		name = ["StarDustDecor", "SkyMistDecor", "CyberRainDecor"][mode]
 		set_process(mode != 2)
 		var rain := mode == 2
@@ -245,7 +390,7 @@ class AtmosphereDecor extends Node3D:
 		batch.transform_format = MultiMesh.TRANSFORM_3D
 		batch.use_custom_data = true
 		var shader := Shader.new()
-		var rim := GameState.ARENA_RADIUS
+		var rim := _rim_radius
 		match mode:
 			0:
 				var fleck := BoxMesh.new()
@@ -393,7 +538,7 @@ void fragment() {
 			orbit.rotation.z = 0.043 if i == 0 else -0.04
 			add_child(orbit)
 			orbits.append(orbit)
-			var radius := 33.0 + i * 5.0
+			var radius := (33.0 + i * 5.0) * _landmark_scale
 			var step := TAU / 144.0
 			var chord := 2.0 * radius * tan(step * 0.5)
 			var stones: Array[Transform3D] = []
@@ -441,7 +586,7 @@ void fragment() {
 			island.name = "JadeIslet%d" % i
 			var angle := i * TAU / 6.0 + 0.27 + sin(i * 2.0) * 0.15
 			island.rotation.y = angle
-			island.position = island.basis.z * (37.0 + (i * 7) % 11)
+			island.position = island.basis.z * ((37.0 + (i * 7) % 11) * _landmark_scale)
 			island.position.y = 2.5 + (i * 5) % 9
 			base_heights.append(island.position.y)
 			add_child(island)
@@ -465,7 +610,7 @@ void fragment() {
 			var sign := Node3D.new()
 			sign.name = "HoloRing%d" % i
 			sign.rotation.y = PI + i * TAU / 3.0
-			sign.position = sign.basis.z * (35.0 + i * 3.0)
+			sign.position = sign.basis.z * ((35.0 + i * 3.0) * _landmark_scale)
 			sign.position.y = 12.4 + i * 0.6
 			add_child(sign)
 			var rim: Array[Transform3D] = []
@@ -514,12 +659,13 @@ class DistantRidges extends MeshInstance3D:
 			var far_layer := i % 2 == 1
 			var angle := TAU * i / 6.0 + 0.14 if frozen else (i - 2.5) * 0.35
 			var axis := Basis(Vector3.UP, angle)
-			var center := -axis.z * (radius + (59.0 if far_layer else 36.0))
+			var extra: float = maxf(0.0, radius - 40.0) * 2.4
+			var center := -axis.z * (radius + (59.0 if far_layer else 36.0) + extra)
 			var tint := Color(0.10, 0.19, 0.33) if frozen else Color(0.08, 0.24, 0.20)
 			var haze := Color(0.29, 0.42, 0.55) if frozen else Color(0.36, 0.52, 0.45)
 			if far_layer:
 				tint = tint.lerp(haze, 0.42)
-			var width := 24.0 if frozen else 33.0
+			var width := (24.0 if frozen else 33.0) * (1.0 + extra * 0.01)
 			var steps := 8 if frozen else 24
 			var prev := Vector3.ZERO
 			var foot := Vector3.ZERO
@@ -610,7 +756,7 @@ class BambooDecor extends Node3D:
 				_put(stone, foot + Vector3.UP * 3.68, Basis.IDENTITY, Vector3(0.17, 0.32, 0.17))
 		_moon_gate(radius, stone)
 		_flush()
-		_drift()
+		_drift(radius)
 		var hills := DistantRidges.new()
 		hills.setup(radius, false)
 		add_child(hills)
@@ -747,16 +893,17 @@ class BambooDecor extends Node3D:
 			add_child(group)
 		_batches.clear()
 
-	func _drift() -> void:
+	func _drift(radius: float = 27.5) -> void:
+		var ext_scale: float = (radius / 27.5) if radius > 40.0 else 1.0
 		var leaves := GPUParticles3D.new()
 		leaves.amount = 110
 		leaves.lifetime = 12.0
 		leaves.preprocess = 8.0
 		leaves.position.y = 12.0
-		leaves.visibility_aabb = AABB(Vector3(-32, -17, -32), Vector3(64, 21, 64))
+		leaves.visibility_aabb = AABB(Vector3(-32.0 * ext_scale, -17, -32.0 * ext_scale), Vector3(64.0 * ext_scale, 21, 64.0 * ext_scale))
 		var wind := ParticleProcessMaterial.new()
 		wind.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
-		wind.emission_box_extents = Vector3(23, 2, 23)
+		wind.emission_box_extents = Vector3(23.0 * ext_scale, 2, 23.0 * ext_scale)
 		wind.direction = Vector3(0.55, -1.0, 0.15)
 		wind.spread = 18.0
 		wind.initial_velocity_min = 0.85
@@ -1166,10 +1313,14 @@ func build_stage(stage_id: String) -> void:
 	current_stage_id = stage_id
 	_stage_mode = _stage_mode_for(stage_id)
 	stage_info = StageCatalog.get_stage(stage_id)
-	arena_radius = float(stage_info.get("arena_radius", GameState.ARENA_RADIUS))
+	var stage_base_r: float = float(stage_info.get("arena_radius", GameState.ARENA_RADIUS))
+	arena_radius = _effective_radius(stage_base_r)
+	var xy_scale: float = arena_radius / maxf(0.01, stage_base_r)
+	if xy_scale > 1.001:
+		_expand_stage_layout(xy_scale)
 	_stadium.visible = _stage_mode != 4
-	# 旧场地沿用原始看台尺寸，竹谷的石环与结界贴合实际边界。
-	var visual_radius := arena_radius if _stage_mode == 4 else GameState.ARENA_RADIUS
+	# 旧场地沿用原始看台尺寸，竹谷的石环与结界贴合实际边界；超大场全部贴合新边界。
+	var visual_radius := arena_radius if (_stage_mode == 4 or arena_radius > 40.0) else GameState.ARENA_RADIUS
 	if _disc_mesh != null:
 		_disc_mesh.top_radius = visual_radius + 1.0
 		_disc_mesh.bottom_radius = visual_radius + 2.8
@@ -1181,10 +1332,19 @@ func build_stage(stage_id: String) -> void:
 		_floor_col_shape.radius = arena_radius + 1.5
 	if floor_mat != null:
 		floor_mat.set_shader_parameter("arena_radius", arena_radius)
+		floor_mat.set_shader_parameter("u_ring_scale", xy_scale)
+	if barrier_mat != null:
+		barrier_mat.set_shader_parameter("u_band_repeat", 24.0 * xy_scale)
+	if fill_light != null:
+		fill_light.omni_range = 36.0 * xy_scale
+	if sun_light != null:
+		sun_light.directional_shadow_max_distance = 130.0 if xy_scale <= 1.001 else 240.0
+	_update_boundary_collision(arena_radius)
 
 	var accent: Color = stage_info.get("accent", Color(0.42, 0.78, 1.0))
 	_stage_dim_mats.clear()
 	_apply_stage_palette(_stage_mode, accent)
+	_adapt_stadium_layout(xy_scale if arena_radius > 40.0 else 1.0)
 
 	if stage_root == null:
 		stage_root = Node3D.new()
@@ -1675,6 +1835,7 @@ func _build_floor() -> void:
 shader_type spatial;
 render_mode specular_schlick_ggx;
 uniform float arena_radius = 25.5;
+uniform float u_ring_scale = 1.0;
 uniform float u_time = 0.0;
 uniform float u_domain = 0.0;
 uniform int u_stage_mode = 0;
@@ -1722,10 +1883,10 @@ void fragment() {
 		base -= vec3(seam * 0.036);
 		float vein = 1.0 - smoothstep(0.0, 0.030, abs(fbm(p * 0.48 + 3.7) - 0.5));
 		vec3 jade_vein = vec3(0.20, 0.78, 0.64) * vein * 0.24;
-		float cr1 = 1.0 - smoothstep(0.0, 0.09, abs(r - 4.5));
-		float cr2 = 1.0 - smoothstep(0.0, 0.08, abs(r - 12.5));
-		float cr3 = 1.0 - smoothstep(0.0, 0.09, abs(r - 20.5));
-		float fret = (1.0 - smoothstep(0.0, 0.015, abs(sin(ang * 8.0)))) * smoothstep(4.6, 5.4, r) * (1.0 - smoothstep(20.0, 21.0, r)) * 0.36;
+		float cr1 = 1.0 - smoothstep(0.0, 0.09, abs(r - 4.5 * u_ring_scale));
+		float cr2 = 1.0 - smoothstep(0.0, 0.08, abs(r - 12.5 * u_ring_scale));
+		float cr3 = 1.0 - smoothstep(0.0, 0.09, abs(r - 20.5 * u_ring_scale));
+		float fret = (1.0 - smoothstep(0.0, 0.015, abs(sin(ang * 8.0)))) * smoothstep(4.6 * u_ring_scale, 5.4 * u_ring_scale, r) * (1.0 - smoothstep(20.0 * u_ring_scale, 21.0 * u_ring_scale, r)) * 0.36;
 		vec3 inlay = vec3(0.76, 0.84, 0.66) * (cr1 + cr2 * 0.75 + cr3 * 0.8 + fret);
 		edge_col = vec3(0.28, 0.90, 0.70);
 		albedo = base + jade_vein * 0.6 + inlay * 0.35;
@@ -1748,7 +1909,7 @@ void fragment() {
 		float hband = (1.0 - smoothstep(0.0, 0.55, abs(r - (arena_radius - 0.85))));
 		float chevron = step(0.5, fract((ang * 14.0 + r * 0.8) * 1.2));
 		vec3 hazard = vec3(0.88, 0.58, 0.14) * chevron * hband * 0.28;
-		float ring_c = (1.0 - smoothstep(0.0, 0.09, abs(r - 5.2))) + (1.0 - smoothstep(0.0, 0.08, abs(r - 13.8))) * 0.7;
+		float ring_c = (1.0 - smoothstep(0.0, 0.09, abs(r - 5.2 * u_ring_scale))) + (1.0 - smoothstep(0.0, 0.08, abs(r - 13.8 * u_ring_scale))) * 0.7;
 		edge_col = mix(vec3(0.66, 0.32, 1.0), vec3(0.24, 0.86, 1.0), 0.5 + 0.5 * sin(u_time * 1.5 + ang * 3.0));
 		albedo = base + vec3(0.025, 0.035, 0.06) * grid_line + hazard;
 		emission = pcb + vec3(0.32, 0.72, 1.0) * ring_c * 0.28 + edge_col * edge * 0.45;
@@ -1764,10 +1925,10 @@ void fragment() {
 		base -= vec3(seam * 0.032);
 		float crack = 1.0 - smoothstep(0.0, 0.028, abs(fbm(p * 0.62 + 2.1) - 0.5));
 		vec3 frost_vein = vec3(0.48, 0.88, 1.0) * crack * 0.28;
-		float sr1 = 1.0 - smoothstep(0.0, 0.09, abs(r - 4.8));
-		float sr2 = 1.0 - smoothstep(0.0, 0.08, abs(r - 12.8));
-		float sr3 = 1.0 - smoothstep(0.0, 0.09, abs(r - 20.6));
-		float blade = (1.0 - smoothstep(0.0, 0.014, abs(sin(ang * 4.0)))) * smoothstep(4.8, 5.6, r) * (1.0 - smoothstep(19.8, 20.8, r)) * 0.38;
+		float sr1 = 1.0 - smoothstep(0.0, 0.09, abs(r - 4.8 * u_ring_scale));
+		float sr2 = 1.0 - smoothstep(0.0, 0.08, abs(r - 12.8 * u_ring_scale));
+		float sr3 = 1.0 - smoothstep(0.0, 0.09, abs(r - 20.6 * u_ring_scale));
+		float blade = (1.0 - smoothstep(0.0, 0.014, abs(sin(ang * 4.0)))) * smoothstep(4.8 * u_ring_scale, 5.6 * u_ring_scale, r) * (1.0 - smoothstep(19.8 * u_ring_scale, 20.8 * u_ring_scale, r)) * 0.38;
 		vec3 inlay = vec3(0.76, 0.92, 1.0) * (sr1 + sr2 * 0.8 + sr3 * 0.85 + blade);
 		edge_col = vec3(0.50, 0.90, 1.0);
 		albedo = base + frost_vein * 0.55 + inlay * 0.34;
@@ -1799,13 +1960,13 @@ void fragment() {
 		base -= vec3(seam * 0.030);
 		float vein = 1.0 - smoothstep(0.0, 0.035, abs(fbm(p * 0.55 + 7.3) - 0.5));
 		vec3 lazuli = vec3(0.10, 0.34, 0.55) * vein * 0.32;
-		float ring1 = 1.0 - smoothstep(0.0, 0.10, abs(r - 4.0));
-		float ring2 = 1.0 - smoothstep(0.0, 0.09, abs(r - 11.0));
-		float ring3 = 1.0 - smoothstep(0.0, 0.09, abs(r - 18.0));
-		float ring4 = 1.0 - smoothstep(0.0, 0.10, abs(r - 24.5));
+		float ring1 = 1.0 - smoothstep(0.0, 0.10, abs(r - 4.0 * u_ring_scale));
+		float ring2 = 1.0 - smoothstep(0.0, 0.09, abs(r - 11.0 * u_ring_scale));
+		float ring3 = 1.0 - smoothstep(0.0, 0.09, abs(r - 18.0 * u_ring_scale));
+		float ring4 = 1.0 - smoothstep(0.0, 0.10, abs(r - 24.5 * u_ring_scale));
 		float rings = ring1 + ring2 * 0.85 + ring3 * 0.85 + ring4;
 		float spokes = (1.0 - smoothstep(0.0, 0.010, abs(sin(ang * 6.0))))
-					 * smoothstep(4.2, 5.0, r) * (1.0 - smoothstep(24.2, 24.9, r)) * 0.55;
+					 * smoothstep(4.2 * u_ring_scale, 5.0 * u_ring_scale, r) * (1.0 - smoothstep(24.2 * u_ring_scale, 24.9 * u_ring_scale, r)) * 0.55;
 		float star_mask = 1.0 - smoothstep(3.92, 4.05, r);
 		float star_r = 2.5 + 1.1 * abs(cos(ang * 4.0));
 		float star_edge = (1.0 - smoothstep(0.0, 0.10, abs(r - star_r))) * star_mask;
@@ -1839,7 +2000,7 @@ void fragment() {
 	vec3 wn = normalize(vec3(nx * 1.6, 1.0, nz * 1.6));
 	NORMAL = normalize((VIEW_MATRIX * vec4(wn, 0.0)).xyz);
 
-	ALBEDO = min(albedo, vec3(0.95));
+	ALBEDO = min(albedo, vec3(0.90));
 	METALLIC = metal;
 	ROUGHNESS = rough;
 	EMISSION = emission;
@@ -1886,16 +2047,17 @@ shader_type spatial;
 render_mode cull_disabled, blend_add, unshaded, depth_draw_never;
 uniform float u_time = 0.0;
 uniform vec3 u_accent = vec3(0.25, 0.68, 1.0);
+uniform float u_band_repeat = 24.0;
 uniform int u_stage_mode = 0;
 void fragment() {
 	float h = UV.y;
 	float fade = pow(1.0 - h, 2.2) * 0.52;
-	float band = 1.0 - smoothstep(0.0, 0.08, abs(fract(UV.x * 24.0) - 0.5));
+	float band = 1.0 - smoothstep(0.0, 0.08, abs(fract(UV.x * u_band_repeat) - 0.5));
 	float scan = 0.65 + 0.35 * sin(h * 26.0 - u_time * 3.0);
 	vec3 top_col = (u_stage_mode == 1) ? vec3(0.84, 0.94, 0.72) : ((u_stage_mode == 2) ? vec3(0.76, 0.32, 1.0) : ((u_stage_mode == 3) ? vec3(0.56, 0.84, 1.0) : vec3(0.82, 0.35, 1.0)));
 	if (u_stage_mode == 4) { top_col = vec3(0.92, 0.72, 0.34); }
 	vec3 col = mix(u_accent, top_col, h);
-	ALBEDO = col * (0.4 + 0.6 * band) * scan;
+	ALBEDO = min(col * (0.4 + 0.6 * band) * scan, vec3(0.90));
 	ALPHA = clamp(fade * (0.36 + 0.56 * band), 0.0, 0.42);
 }
 """
@@ -2440,6 +2602,8 @@ func _build_ambient_dust() -> void:
 	dust.preprocess = 12.0
 	dust.randomness = 0.8
 	var pm := ParticleProcessMaterial.new()
+	_ambient_dust_pm = pm
+	_ambient_dust = dust
 	pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
 	pm.emission_box_extents = Vector3(30.0, 2.0, 30.0)
 	pm.direction = Vector3(0.0, 1.0, 0.0)

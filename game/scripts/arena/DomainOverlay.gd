@@ -9,6 +9,8 @@ const SPARK_SECONDS := 0.50
 const TICK_SECONDS := 0.45
 const MERIDIANS := 12
 const NODE_RADIUS := 25.0
+const BASE_RADIUS := 25.5
+const LATITUDE_FRACTIONS := [0.22, 0.44, 0.64, 0.80]
 
 var arena_ref: ArenaBuilder = null
 var owner_fighter: Node = null
@@ -22,6 +24,8 @@ var duration_left: float = 0.0
 var total_duration: float = 6.0
 var active_char_id: String = "chatgpt"
 var challenger_char_id: String = ""
+var active_radius: float = 25.5
+var is_closed_barrier: bool = true
 
 var domain_title: String = ""
 var challenger_title: String = ""
@@ -34,10 +38,20 @@ var _ink: Color
 var _materials: Array[ShaderMaterial] = []
 var _floor_mat: ShaderMaterial
 var _mote_mat: ShaderMaterial
+var _floor_mesh: PlaneMesh
 var _curtain: MeshInstance3D
+var _curtain_mesh: QuadMesh
 var _canopy: Node3D
 var _expiry_ring: MeshInstance3D
 var _sparks: MultiMeshInstance3D
+var _motes: MultiMeshInstance3D
+var _pillars: MultiMeshInstance3D
+var _meridians: MultiMeshInstance3D
+var _lat_rings: MultiMeshInstance3D
+var _open_beam: MeshInstance3D
+var _halo_nodes: Array[MeshInstance3D] = []
+var _halo_base_radii: Array[float] = []
+var _halo_base_heights: Array[float] = []
 
 # 共享接缝函数，地面、天盘、经线和幕墙不会错位。
 const COMMON := """
@@ -47,6 +61,8 @@ uniform float u_time;
 uniform float u_expand;
 uniform float u_clash;
 uniform float u_split_x;
+uniform float u_radius = 25.5;
+uniform bool u_closed_barrier = true;
 uniform vec4 u_primary_a : source_color;
 uniform vec4 u_secondary_a : source_color;
 uniform vec4 u_primary_b : source_color;
@@ -55,7 +71,7 @@ varying vec3 world;
 
 float ripple(float z) {
 	// Match the curtain mesh pitch.
-	float cell = z*(192.0/51.0);
+	float cell = z*(192.0/(2.0*u_radius));
 	float tooth = 4.0*abs(fract(cell*0.5)-0.5)-1.0;
 	float bend = 4.0*abs(fract(cell/6.0)-0.5)-1.0;
 	return 0.17*bend + tooth*(0.085+0.035*sin(3.8*u_time+z));
@@ -247,10 +263,10 @@ void fragment() {
 	vec3 secondary = b ? u_secondary_b.rgb : u_secondary_a.rgb;
 	vec3 ink = b ? u_ink_b.rgb : u_ink_a.rgb;
 	int mode = b ? u_mode_b : u_mode_a;
-	float edge = 1.0-smoothstep(25.5-aa,25.5+aa,r);
+	float edge = 1.0-smoothstep(u_radius-aa,u_radius+aa,r);
 	if (edge <= 0.0) { discard; }
 	if (u_shatter >= 0.0) {
-		float wave = length(p-u_origin*(1.0-u_shatter))-25.5*u_shatter;
+		float wave = length(p-u_origin*(1.0-u_shatter))-u_radius*u_shatter;
 		float chip = fract(a*72.0/TAU);
 		float gap = 0.48 + 1.4*fract(floor(a*72.0/TAU)*0.618);
 		float shards = stroke(wave+gap,0.05,aa)*step(0.42,chip);
@@ -262,7 +278,7 @@ void fragment() {
 	} else {
 		vec2 radial = p-u_origin*(1.0-u_expand);
 		float distance_from_center = length(radial);
-		float front = distance_from_center-25.5*u_expand;
+		float front = distance_from_center-u_radius*u_expand;
 		float reveal = 1.0-smoothstep(-aa,aa,front);
 		float lead = stroke(front,0.09,aa)*(1.0-smoothstep(0.94,1.0,u_expand));
 		if (front > 0.09+aa) { discard; }
@@ -270,39 +286,64 @@ void fragment() {
 		float echo = 0.0;
 		if (u_expand < 1.0 && abs(front+1.55) < 0.45) {
 			float angle = atan(radial.y,radial.x+0.00001);
-			float marks = ticks(distance_from_center,angle,12.0,25.5*u_expand-1.55,0.32,aa);
+			float marks = ticks(distance_from_center,angle,12.0,u_radius*u_expand-1.55,0.32,aa);
 			echo = max(stroke(front+1.55,0.068,aa),marks)
 				*smoothstep(0.08,0.16,u_expand)*(1.0-smoothstep(0.86,1.0,u_expand));
 		}
+		// 阵图按当前领域半径等比缩放，17.5m 封闭结界内圈纹样不会被裁掉。
+		float unit = u_radius / 25.5;
+		float pattern_scale = 25.5 / u_radius;
+		vec2 fp = p * pattern_scale;
+		float fr = r * pattern_scale;
+		float faa = aa * pattern_scale;
 		vec2 lines;
 		if (mode == 0) {
-			lines = ledger(p,r,a,aa);
+			lines = ledger(fp,fr,a,faa);
 		} else if (mode == 1) {
-			lines = decree(p,r,a,aa);
+			lines = decree(fp,fr,a,faa);
 		} else if (mode == 2) {
-			lines = astrolabe(p,r,a,aa);
+			lines = astrolabe(fp,fr,a,faa);
 		} else {
-			lines = twins(p,r,a,aa);
+			lines = twins(fp,fr,a,faa);
 		}
 		// 十二定桩，先点亮节点，再接通径向线路和外圈刻度。
+		float anchor_r = u_radius - 0.5*unit;
+		float dial_inner = u_radius - 2.75*unit;
+		float trace_end = u_radius - 0.82*unit;
+		float edge_r = u_radius - 1.04*unit;
+		float tick_a = u_radius - 1.49*unit;
+		float tick_b = u_radius - 1.71*unit;
+		float needle_r = u_radius - 1.91*unit;
 		vec2 q = sector(r,a,12.0);
-		float anchor = node(q-vec2(25.0,0.0),0.32,aa);
-		float trace = stroke(segment(q,vec2(22.75,0.0),vec2(24.68,0.0)),0.059,aa);
-		float dial = stroke(min(abs(r-22.75),abs(r-24.46)),0.062,aa);
-		// 2, 10 and 30 degree divisions share the same outer edge.
-		float compass = a-0.045*u_time;
-		float scale_marks = ticks(r,compass,180.0,24.01,0.21,aa);
-		scale_marks = max(scale_marks,ticks(r,compass,36.0,23.79,0.43,aa));
-		vec2 major = sector(r,compass,12.0)-vec2(23.59,0.0);
-		float needle = abs(major.x)+3.1*abs(major.y);
-		scale_marks = max(scale_marks,1.0-smoothstep(0.63-aa,0.63+aa,needle));
+		float anchor = node(q-vec2(anchor_r,0.0),0.32*unit,aa);
+		float trace = stroke(segment(q,vec2(dial_inner,0.0),vec2(trace_end,0.0)),0.059,aa);
+		float dial = stroke(min(abs(r-dial_inner),abs(r-edge_r)),0.062,aa);
+		float scale_marks = 0.0;
+		if (u_closed_barrier) {
+			// 2, 10 and 30 degree divisions share the same outer edge.
+			float compass = a-0.045*u_time;
+			scale_marks = ticks(r,compass,180.0,tick_a,0.21,aa);
+			scale_marks = max(scale_marks,ticks(r,compass,36.0,tick_b,0.43,aa));
+			vec2 major = sector(r,compass,12.0)-vec2(needle_r,0.0);
+			float needle = abs(major.x)+3.1*abs(major.y);
+			scale_marks = max(scale_marks,1.0-smoothstep(0.63-aa,0.63+aa,needle));
+		} else {
+			// 开放式领域：宽阔的星图边界刻度环，提示无墙开放、可跑出圈。
+			float open_a = a-0.03*u_time;
+			float open_rim = max(stroke(r-(u_radius-0.42*unit),0.10,aa),stroke(r-(u_radius-1.34*unit),0.055,aa));
+			float open_ticks = ticks(r,open_a,72.0,u_radius-0.94*unit,0.38,aa);
+			open_ticks = max(open_ticks,ticks(r,open_a,24.0,u_radius-1.84*unit,0.54,aa));
+			vec2 open_major = sector(r,open_a,12.0)-vec2(u_radius-3.05*unit,0.0);
+			float open_star = stroke(star4(rotate2(open_major,PI*0.25),0.34*unit),0.052,aa);
+			scale_marks = max(max(open_rim,open_ticks),open_star);
+		}
 		// 先从经线交点沿两侧合拢，避免整条同心圆瞬时跳亮。
 		float sweep = smoothstep(0.0,0.32,-front-0.38*abs(q.y));
 		dial *= mix(sweep,1.0,smoothstep(0.96,1.0,u_expand));
 		lines.x = max(lines.x,max(dial,trace));
 		lines.y = max(lines.y,scale_marks);
 		if (u_expiry > 0.0) {
-			float rim = stroke(r-24.46,0.14,aa);
+			float rim = stroke(r-edge_r,0.14,aa);
 			lines.y = max(lines.y,rim*u_expiry);
 		}
 		float seam = 0.0;
@@ -312,7 +353,7 @@ void fragment() {
 		if (u_clash > 0.5 && abs(p.x-u_split_x) < 1.6) {
 			float d = abs(border(p));
 			// Positive pressure expands A (left). Lengthen its sparks as it advances.
-			float advantage = (b ? -1.0 : 1.0)*u_split_x/20.0;
+			float advantage = (b ? -1.0 : 1.0)*u_split_x/(0.7843137*u_radius);
 			float z = p.y + (b ? 0.86 : 0.0);
 			float pulse = 0.5+0.5*sin(5.4*u_time+floor(z/1.72)*2.4);
 			vec2 spark = vec2(d-0.54,mod(z,1.72)-0.86);
@@ -346,7 +387,6 @@ void fragment() {
 """
 
 const HALO := """
-uniform float u_radius;
 uniform float u_sides;
 uniform float u_speed;
 
@@ -386,12 +426,14 @@ void fragment() {
 	vec3 primary = b ? u_primary_b.rgb : u_primary_a.rgb;
 	vec3 secondary = b ? u_secondary_b.rgb : u_secondary_a.rgb;
 	float rise = smoothstep(0.56,1.0,u_expand);
+	float unit = u_radius / 25.0;
 	float h = world.y-0.09;
-	if (h < 0.0 || (!u_pillar && h > rise*25.1)) { discard; }
-	float cap = step(18.0*rise-0.62,h);
-	float joint = step(0.88,fract(h/3.0));
+	if (h < 0.0 || (!u_pillar && h > rise*(u_radius+0.1*unit))) { discard; }
+	float cap = step(18.0*unit*rise-0.62*unit,h);
+	float joint = step(0.88,fract(h/(3.0*unit)));
 	ALBEDO = min(mix(primary,secondary,u_pillar ? max(cap,joint) : 0.32),vec3(0.85));
-	ALPHA = u_pillar ? 0.78 : 0.38;
+	// 封闭结界经纬壁保持克制透明度：看得清边界，又不糊住角色面部。
+	ALPHA = u_pillar ? 0.58 : 0.30;
 }
 """
 
@@ -406,13 +448,13 @@ void fragment() {
 	float z = world.z;
 	float radius = length(world.xz);
 	float aa = clamp(0.38*length(fwidth(vec2(h,z))),0.015,0.09);
-	float edge = min(min(h,14.0-h),25.5-radius);
+	float edge = min(min(h,14.0-h),u_radius-radius);
 	float seam_bot = stroke(h,0.10,aa);
 	float seam_top = stroke(14.0-h,0.06,aa)*0.6;
 	float edge_rim = stroke(edge,0.055,aa)*0.7;
 	float thread = stroke(mod(z+2.0,4.0)-2.0,0.025,aa)*0.30*(1.0-smoothstep(0.0,14.0,h)*0.55);
 	float line = max(max(seam_bot,seam_top),max(edge_rim,thread));
-	ALBEDO = mix(vec3(0.04,0.05,0.08),vec3(0.95,0.85,0.58),line);
+	ALBEDO = min(mix(vec3(0.04,0.05,0.08),vec3(0.95,0.85,0.58),line),vec3(0.95));
 	ALPHA = clamp(mix(0.06,0.68,line)*step(0.0,edge),0.0,0.72);
 }
 """
@@ -421,7 +463,6 @@ void fragment() {
 const MOTES := """
 uniform int u_mode_a;
 uniform int u_mode_b;
-uniform float u_radius;
 varying flat int motif;
 varying vec3 tint;
 varying float visibility_gain;
@@ -477,6 +518,24 @@ void fragment() {
 }
 """
 
+# 开放式领域专属：中心阵眼强化光柱（清晰竖纹与环带，无泛光白雾）。
+const BEAM := """
+void fragment() {
+	float h = world.y;
+	float rise = smoothstep(0.0, 1.6, h);
+	float fall = 1.0 - smoothstep(10.5, 17.0, h);
+	float fade = rise * fall;
+	float a = atan(world.z, world.x + 0.00001);
+	float strands = 1.0 - smoothstep(0.10, 0.30, abs(fract(a * 3.0 / TAU + h * 0.028 - u_time * 0.14) - 0.5));
+	float bands = 1.0 - smoothstep(0.035, 0.095, abs(fract(h * 0.42 - u_time * 0.45) - 0.5));
+	float core = 1.0 - smoothstep(0.0, 1.35, length(world.xz));
+	float lines = max(strands * 0.55, bands * 0.50);
+	vec3 color = mix(u_primary_a.rgb, u_secondary_a.rgb, max(lines, core * 0.60));
+	ALBEDO = min(color, vec3(0.95));
+	ALPHA = (0.08 + 0.34 * lines + 0.16 * core) * fade * smoothstep(0.0, 0.35, u_expand);
+}
+"""
+
 func _build_motes() -> void:
 	var quad := QuadMesh.new()
 	quad.size = Vector2(0.22, 0.36)
@@ -487,21 +546,22 @@ func _build_motes() -> void:
 	for i in range(batch.instance_count):
 		batch.set_instance_transform(i, Transform3D.IDENTITY)
 	# Positions are generated in the vertex shader, outside the source quad.
-	batch.custom_aabb = AABB(Vector3(-NODE_RADIUS, 0.0, -NODE_RADIUS), Vector3(NODE_RADIUS * 2.0, 10.0, NODE_RADIUS * 2.0))
+	batch.custom_aabb = AABB(Vector3(-active_radius, 0.0, -active_radius), Vector3(active_radius * 2.0, 10.0, active_radius * 2.0))
 	_mote_mat = _material(_shader(MOTES, true))
-	_mote_mat.set_shader_parameter("u_radius", NODE_RADIUS)
-	var motes := MultiMeshInstance3D.new()
-	motes.name = "RisingMotes"
-	motes.multimesh = batch
-	motes.material_override = _mote_mat
-	motes.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_canopy.add_child(motes)
+	_mote_mat.set_shader_parameter("u_radius", active_radius)
+	_motes = MultiMeshInstance3D.new()
+	_motes.name = "RisingMotes"
+	_motes.multimesh = batch
+	_motes.material_override = _mote_mat
+	_motes.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_canopy.add_child(_motes)
 
 
 func _ready() -> void:
 	_floor_mat = _material(_shader(VERTEX_WORLD + DIAL + GROUND))
 	_floor_mat.render_priority = -10
-	_disc("Formation", 53.0, 0.09, _floor_mat, self)
+	var floor_disc := _disc("Formation", (active_radius + 1.0) * 2.0, 0.09, _floor_mat, self)
+	_floor_mesh = floor_disc.mesh as PlaneMesh
 	_canopy = Node3D.new()
 	_canopy.name = "Canopy"
 	add_child(_canopy)
@@ -512,6 +572,8 @@ func _ready() -> void:
 	_build_sparks()
 	_build_curtain()
 	_build_motes()
+	_build_open_beam()
+	_apply_radius()
 	visible = false
 	set_process(false)
 
@@ -532,7 +594,7 @@ func _material(shader: Shader) -> ShaderMaterial:
 	return mat
 
 
-func _disc(label: String, diameter: float, height: float, mat: ShaderMaterial, parent: Node3D) -> void:
+func _disc(label: String, diameter: float, height: float, mat: ShaderMaterial, parent: Node3D) -> MeshInstance3D:
 	var plane := PlaneMesh.new()
 	plane.size = Vector2.ONE * diameter
 	var disc := MeshInstance3D.new()
@@ -542,6 +604,7 @@ func _disc(label: String, diameter: float, height: float, mat: ShaderMaterial, p
 	disc.material_override = mat
 	disc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	parent.add_child(disc)
+	return disc
 
 
 func _halo(shader: Shader, radius: float, height: float, sides: int, speed: float) -> void:
@@ -549,7 +612,28 @@ func _halo(shader: Shader, radius: float, height: float, sides: int, speed: floa
 	mat.set_shader_parameter("u_radius", radius)
 	mat.set_shader_parameter("u_sides", float(sides))
 	mat.set_shader_parameter("u_speed", speed)
-	_disc("Halo%d" % sides, radius * 2.0, height, mat, _canopy)
+	var disc := _disc("Halo%d" % sides, radius * 2.0, height, mat, _canopy)
+	_halo_nodes.append(disc)
+	_halo_base_radii.append(radius)
+	_halo_base_heights.append(height)
+
+
+func _wire_batch(mesh: Mesh, count: int, shader: Shader, pillar: bool, label: String) -> MultiMeshInstance3D:
+	var batch := MultiMesh.new()
+	batch.transform_format = MultiMesh.TRANSFORM_3D
+	batch.mesh = mesh
+	batch.instance_count = count
+	for i in range(count):
+		batch.set_instance_transform(i, Transform3D.IDENTITY)
+	var mat := _material(shader)
+	mat.set_shader_parameter("u_pillar", pillar)
+	var geometry := MultiMeshInstance3D.new()
+	geometry.name = label
+	geometry.multimesh = batch
+	geometry.material_override = mat
+	geometry.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_canopy.add_child(geometry)
+	return geometry
 
 
 func _build_cage() -> void:
@@ -572,29 +656,81 @@ func _build_cage() -> void:
 	rim.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	_expiry_ring.material_override = rim
 	_canopy.add_child(_expiry_ring)
-	# 一次批绘阵柱，一次批绘经线。整圆立起后裁掉地下半圈。
-	for pillar in [true, false]:
-		var batch := MultiMesh.new()
-		batch.transform_format = MultiMesh.TRANSFORM_3D
-		batch.mesh = lance if pillar else arc
-		batch.instance_count = MERIDIANS
+	# 一次批绘阵柱、经线与封闭结界纬线环；开放式领域仅隐藏这组笼壁。
+	_pillars = _wire_batch(lance, MERIDIANS, shader, true, "Pillars")
+	_meridians = _wire_batch(arc, MERIDIANS, shader, false, "Meridians")
+	_lat_rings = _wire_batch(arc, LATITUDE_FRACTIONS.size(), shader, false, "LatitudeRings")
+
+
+func _cage_aabb() -> AABB:
+	var extent := active_radius + 1.0
+	return AABB(Vector3(-extent, 0.0, -extent), Vector3(extent * 2.0, active_radius + 2.0, extent * 2.0))
+
+
+func _update_cage_transforms() -> void:
+	var unit := active_radius / NODE_RADIUS
+	if _pillars != null:
+		var batch := _pillars.multimesh
 		for i in range(MERIDIANS):
 			var angle := TAU * i / MERIDIANS
-			var pose := Transform3D.IDENTITY
-			if pillar:
-				pose.origin = Vector3(NODE_RADIUS, 9.09, 0.0).rotated(Vector3.UP, angle)
-			else:
-				pose.basis = Basis(Vector3.UP, angle * 0.5) * Basis(Vector3.RIGHT, PI * 0.5)
-				pose.origin.y = 0.09
-			batch.set_instance_transform(i, pose)
-		var mat := _material(shader)
-		mat.set_shader_parameter("u_pillar", pillar)
-		var geometry := MultiMeshInstance3D.new()
-		geometry.name = "Pillars" if pillar else "Meridians"
-		geometry.multimesh = batch
-		geometry.material_override = mat
-		geometry.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		_canopy.add_child(geometry)
+			var basis := Basis.IDENTITY.scaled(Vector3.ONE * unit)
+			var origin := Vector3(active_radius, 9.0 * unit + 0.09, 0.0).rotated(Vector3.UP, angle)
+			batch.set_instance_transform(i, Transform3D(basis, origin))
+		batch.custom_aabb = _cage_aabb()
+	if _meridians != null:
+		var batch := _meridians.multimesh
+		for i in range(MERIDIANS):
+			var angle := TAU * i / MERIDIANS
+			var basis := (Basis(Vector3.UP, angle * 0.5) * Basis(Vector3.RIGHT, PI * 0.5)).scaled(Vector3.ONE * unit)
+			batch.set_instance_transform(i, Transform3D(basis, Vector3(0.0, 0.09, 0.0)))
+		batch.custom_aabb = _cage_aabb()
+	if _lat_rings != null:
+		var batch := _lat_rings.multimesh
+		for i in range(LATITUDE_FRACTIONS.size()):
+			var h: float = float(LATITUDE_FRACTIONS[i]) * active_radius
+			var ring_radius: float = sqrt(maxf(0.0, active_radius * active_radius - h * h))
+			var s: float = ring_radius / NODE_RADIUS
+			var basis := Basis.IDENTITY.scaled(Vector3(s, 1.0, s))
+			batch.set_instance_transform(i, Transform3D(basis, Vector3(0.0, h + 0.09, 0.0)))
+		batch.custom_aabb = _cage_aabb()
+
+
+func _apply_radius() -> void:
+	var factor := active_radius / BASE_RADIUS
+	for mat in _materials:
+		mat.set_shader_parameter("u_radius", active_radius)
+		mat.set_shader_parameter("u_closed_barrier", is_closed_barrier)
+	if _floor_mesh != null:
+		_floor_mesh.size = Vector2.ONE * (active_radius + 1.0) * 2.0
+	for i in range(_halo_nodes.size()):
+		var node := _halo_nodes[i]
+		var hr: float = _halo_base_radii[i] * factor
+		var plane := node.mesh as PlaneMesh
+		if plane != null:
+			plane.size = Vector2.ONE * hr * 2.0
+		node.position.y = _halo_base_heights[i] * factor
+		var mat := node.material_override as ShaderMaterial
+		if mat != null:
+			mat.set_shader_parameter("u_radius", hr)
+	if _expiry_ring != null:
+		_expiry_ring.scale = Vector3.ONE * (active_radius / NODE_RADIUS)
+	_update_cage_transforms()
+	if _curtain_mesh != null:
+		_curtain_mesh.size = Vector2(active_radius * 2.0, 14.0)
+	if _mote_mat != null:
+		_mote_mat.set_shader_parameter("u_radius", active_radius)
+	if _motes != null:
+		_motes.multimesh.custom_aabb = AABB(Vector3(-active_radius, 0.0, -active_radius), Vector3(active_radius * 2.0, 10.0, active_radius * 2.0))
+	# 封闭式结界：显示圆柱阵柱 + 半球经纬线阵壁；开放式领域：隐藏笼壁，仅留地面刻度环与中心光柱。
+	var show_cage := is_closed_barrier
+	if _pillars != null:
+		_pillars.visible = show_cage
+	if _meridians != null:
+		_meridians.visible = show_cage
+	if _lat_rings != null:
+		_lat_rings.visible = show_cage
+	if _open_beam != null:
+		_open_beam.visible = not is_closed_barrier
 
 
 func _build_sparks() -> void:
@@ -649,12 +785,12 @@ func _update_sparks() -> void:
 
 
 func _build_curtain() -> void:
-	var sheet := QuadMesh.new()
-	sheet.size = Vector2(51.0, 14.0)
-	sheet.subdivide_width = 191
+	_curtain_mesh = QuadMesh.new()
+	_curtain_mesh.size = Vector2(active_radius * 2.0, 14.0)
+	_curtain_mesh.subdivide_width = 191
 	_curtain = MeshInstance3D.new()
 	_curtain.name = "Territory"
-	_curtain.mesh = sheet
+	_curtain.mesh = _curtain_mesh
 	_curtain.position.y = 7.09
 	_curtain.rotation.y = PI * 0.5
 	_curtain.extra_cull_margin = 0.3
@@ -662,6 +798,24 @@ func _build_curtain() -> void:
 	_curtain.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_curtain.visible = false
 	_canopy.add_child(_curtain)
+
+
+func _build_open_beam() -> void:
+	var mesh := CylinderMesh.new()
+	mesh.top_radius = 0.65
+	mesh.bottom_radius = 1.45
+	mesh.height = 17.0
+	mesh.radial_segments = 24
+	mesh.rings = 1
+	mesh.cap_top = false
+	mesh.cap_bottom = false
+	_open_beam = MeshInstance3D.new()
+	_open_beam.name = "OpenEyeBeam"
+	_open_beam.mesh = mesh
+	_open_beam.position.y = 8.5
+	_open_beam.material_override = _material(_shader(VERTEX_WORLD + BEAM, true))
+	_open_beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_canopy.add_child(_open_beam)
 
 
 func _fighter_id(fighter: Node) -> String:
@@ -672,13 +826,19 @@ func _fighter_id(fighter: Node) -> String:
 	return "chatgpt"
 
 
-func activate(caster: Node, center: Vector3, duration: float = 6.0, char_id: String = "") -> void:
+func activate(caster: Node, center: Vector3, duration: float = 6.0, char_id: String = "", radius_override: float = -1.0, closed_barrier: bool = true) -> void:
 	owner_fighter = caster
 	challenger_fighter = null
 	active_char_id = char_id if not char_id.is_empty() else _fighter_id(caster)
 	challenger_char_id = ""
 	center_pos = Vector3(center.x, 0.0, center.z)
 	clash_active = false
+	if radius_override > 0.0:
+		active_radius = clampf(radius_override, 4.0, GameState.ARENA_RADIUS_GIANT)
+		is_closed_barrier = closed_barrier
+	else:
+		active_radius = GameState.get_domain_radius()
+		is_closed_barrier = closed_barrier and GameState.is_closed_domain()
 	expand = 0.0
 	_elapsed = 0.0
 	_begin(duration)
@@ -691,6 +851,9 @@ func start_clash(defender: Node, challenger: Node, duration: float = 5.0) -> voi
 	challenger_char_id = _fighter_id(challenger)
 	center_pos = Vector3.ZERO
 	clash_active = true
+	# 对顶时取标准较大半径（25.5m），双方阵图不穿模。
+	active_radius = GameState.DOMAIN_RADIUS_OPEN
+	is_closed_barrier = true
 	expand = 1.0
 	_begin(duration)
 
@@ -704,7 +867,7 @@ func _begin(duration: float) -> void:
 	_tick_time = 0.0
 	_shatter = -1.0
 	_sparks.visible = false
-	_expiry_ring.scale = Vector3.ONE
+	_expiry_ring.scale = Vector3.ONE * (active_radius / NODE_RADIUS)
 	var a := GameState.get_domain(active_char_id)
 	var b := GameState.get_domain(challenger_char_id) if clash_active else a
 	domain_title = a["title"]
@@ -725,8 +888,9 @@ func _begin(duration: float) -> void:
 		mat.set_shader_parameter("u_mode_b", b["mode"])
 	_floor_mat.set_shader_parameter("u_ink_a", a["ink"])
 	_floor_mat.set_shader_parameter("u_ink_b", b["ink"])
-	_floor_mat.set_shader_parameter("u_origin", Vector2(center_pos.x, center_pos.z).limit_length(GameState.ARENA_RADIUS))
+	_floor_mat.set_shader_parameter("u_origin", Vector2(center_pos.x, center_pos.z).limit_length(GameState.get_active_arena_radius()))
 	_floor_mat.set_shader_parameter("u_shatter", -1.0)
+	_apply_radius()
 	_curtain.visible = clash_active
 	_canopy.visible = true
 	visible = true
@@ -764,14 +928,15 @@ func cancel_all() -> void:
 
 
 func _update_visuals() -> void:
-	var split_x := lerpf(-20.0, 20.0, clampf(clash_balance * 0.5 + 0.5, 0.0, 1.0))
+	var split_limit := 20.0 * (active_radius / BASE_RADIUS)
+	var split_x := lerpf(-split_limit, split_limit, clampf(clash_balance * 0.5 + 0.5, 0.0, 1.0))
 	_curtain.position.x = split_x
 	var pulse := 0.0
 	_expiry_ring.visible = not clash_active and duration_left > 0.0 and duration_left <= EXPIRY_SECONDS
 	var closing := EXPIRY_SECONDS - duration_left
 	if not clash_active and duration_left <= EXPIRY_SECONDS:
 		var radius_scale := lerpf(1.0, 0.91, smoothstep(0.0, EXPIRY_SECONDS, closing))
-		_expiry_ring.scale = Vector3(radius_scale, 1.0, radius_scale)
+		_expiry_ring.scale = Vector3.ONE * (active_radius / NODE_RADIUS) * radius_scale
 	if _expiry_ring.visible:
 		pulse = (0.55 + 0.25 * sin(_elapsed * 18.0)) * smoothstep(0.0, 0.12, closing)
 		var rim := _expiry_ring.material_override as StandardMaterial3D

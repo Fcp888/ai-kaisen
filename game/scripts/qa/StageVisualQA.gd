@@ -331,14 +331,79 @@ func _run() -> void:
 	if not await _capture("v095_match_history_modal.png"):
 		return
 
+	# 15) v0.11.0 超大场地（4.5×）+ 开放领域：拉高俯瞰，直观展现领域仅占超大场地约 1/4。
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.OPEN
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.GIANT
+	var giant := await _swap_to_arena("star_temple", GameState.MatchFormat.DUEL_1V1, "whale", "chatgpt")
+	if giant == null or _failed:
+		return
+	if giant.arena_builder.arena_radius <= 40.0:
+		_fail("GIANT 超大场未按超大半径构建: %.2f" % giant.arena_builder.arena_radius)
+		return
+	_stage_domain_showcase(giant, "chatgpt")
+	obs_cam = Camera3D.new()
+	obs_cam.fov = 58.0
+	obs_cam.near = 0.1
+	obs_cam.far = 520.0
+	giant.add_child(obs_cam)
+	obs_cam.global_position = Vector3(0.0, 118.0, 82.0)
+	obs_cam.look_at(Vector3(0.0, 0.0, 0.0), Vector3.UP)
+	obs_cam.current = true
+	await get_tree().create_timer(0.75).timeout
+	if _failed:
+		return
+	if not await _capture("v0110_giant_arena_domain.png"):
+		return
+
+	# 16) 标准场 + 封闭结界：清晰展示半球/圆柱经纬阵壁线条。
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.STANDARD
+	var closed := await _swap_to_arena("star_temple", GameState.MatchFormat.DUEL_1V1, "whale", "chatgpt")
+	if closed == null or _failed:
+		return
+	_stage_domain_showcase(closed, "chatgpt")
+	obs_cam = Camera3D.new()
+	obs_cam.fov = 62.0
+	obs_cam.near = 0.1
+	obs_cam.far = 220.0
+	closed.add_child(obs_cam)
+	obs_cam.global_position = Vector3(13.5, 9.6, 27.0)
+	obs_cam.look_at(Vector3(0.0, 5.0, 0.0), Vector3.UP)
+	obs_cam.current = true
+	await get_tree().create_timer(0.75).timeout
+	if _failed:
+		return
+	if not await _capture("v0110_closed_barrier.png"):
+		return
+
 	await _free_cur_scene()
 	NetworkManager.close_connection()
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.STANDARD
 	GameState.mode = GameState.GameMode.VS_AI
 	GameState.match_format = GameState.MatchFormat.DUEL_1V1
 	GameState.selected_stage_id = "star_temple"
 	_finished = true
 	print("[STAGE_VQA] DONE")
 	get_tree().quit(0)
+
+## 为 v0.11.0 领域对比截图摆放双方并直接展开领域（绕过过场横幅，沿用 GameState 当前领域模式）。
+func _stage_domain_showcase(arena: ArenaMain, char_id: String) -> void:
+	if arena == null or arena.domain_overlay == null or arena.fighters.size() < 2:
+		_fail("领域对比截图缺少可用战斗场景")
+		return
+	if arena.p2_ai != null and is_instance_valid(arena.p2_ai):
+		arena.p2_ai.set_physics_process(false)
+	var f1 := arena.fighters[0]
+	var f2 := arena.fighters[1]
+	f1.global_position = Vector3(-6.0, 0.2, 1.5)
+	f2.global_position = Vector3(6.0, 0.2, -1.5)
+	for f in arena.fighters:
+		f.velocity = Vector3.ZERO
+	f1.opponent = f2
+	f2.opponent = f1
+	f1.set_lock_on(true, false)
+	arena.domain_overlay.activate(f1, Vector3.ZERO, 60.0, char_id)
 
 func _open_sample_history(home: MainMenu) -> bool:
 	var samples := [

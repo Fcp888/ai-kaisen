@@ -437,14 +437,51 @@ func _match_running() -> bool:
 		return bool(arena.call("is_match_running"))
 	return true
 
+func _arena_radius() -> float:
+	# 优先取实际构建舞台半径（超大场约 53m），再回退 GameState 动态半径接口与常量。
+	if fighter != null and is_instance_valid(fighter) and is_instance_valid(fighter.arena_ref):
+		var arena: Node = fighter.arena_ref
+		if arena.has_method("get_arena_radius"):
+			var helper_r := float(arena.call("get_arena_radius"))
+			if helper_r > 0.0:
+				return helper_r
+		var builder: Variant = arena.get("arena_builder")
+		if builder != null and is_instance_valid(builder):
+			var built_r := float(builder.get("arena_radius"))
+			if built_r > 0.0:
+				return built_r
+	if GameState.has_method("get_active_arena_radius"):
+		return maxf(1.0, float(GameState.call("get_active_arena_radius")))
+	return float(GameState.ARENA_RADIUS)
+
 func _cornered() -> bool:
 	var p: Vector3 = fighter.global_position
-	return Vector2(p.x, p.z).length() > GameState.ARENA_RADIUS - 3.4
+	return Vector2(p.x, p.z).length() > _arena_radius() - 3.4
 
 func _center_dir() -> Vector3:
+	# 朝当前所在场地中心（原点）的方向；超大场与标准场通用。
 	var p: Vector3 = fighter.global_position
 	var c: Vector3 = Vector3(-p.x, 0.0, -p.z)
 	return c.normalized() if c.length_squared() > 0.01 else Vector3.ZERO
+
+func _steer_off_wall(dir: Vector3) -> Vector3:
+	# 寻路/走位避墙：靠近外圈且移动方向朝墙外时，混入切向 + 向内分量，保证贴墙移动顺滑不顶死。
+	var flat_dir := Vector3(dir.x, 0.0, dir.z)
+	if flat_dir.length_squared() < 0.0001:
+		return dir
+	flat_dir = flat_dir.normalized()
+	var p := fighter.global_position
+	var radial := Vector2(p.x, p.z)
+	var dist_r := radial.length()
+	var limit_r := _arena_radius() - 3.4
+	if dist_r > maxf(1.0, limit_r - 3.5) and dist_r > 0.01:
+		var out_dir := Vector3(radial.x / dist_r, 0.0, radial.y / dist_r)
+		var outward_amt := flat_dir.dot(out_dir)
+		if outward_amt > 0.0 or dist_r > limit_r:
+			var tangent := Vector3(-out_dir.z, 0.0, out_dir.x) * (strafe_dir if strafe_dir != 0.0 else 1.0)
+			flat_dir = (flat_dir - out_dir * maxf(0.0, outward_amt) + tangent * 0.45 - out_dir * 0.55).normalized()
+			return flat_dir
+	return flat_dir
 
 func _spawn_dust() -> void:
 	var arena: Node = fighter.arena_ref
@@ -456,6 +493,73 @@ func _play(aname: String, blend: float, speed_s: float) -> void:
 
 # ═══════════════════════ 领域感知（阵法对顶）═══════════════════════
 ## 对手当前是否是领域主（领域展开中且领域主不是我）
+## 敌方开放领域是否无壁可自由撤离；若无法确认 closed 状态则保守按封闭处理，不盲目外撤撞壁。
+func _enemy_domain_is_open() -> bool:
+	if _clash_active() or not _opponent_domain_active():
+		return false
+	if fighter != null and is_instance_valid(fighter) and is_instance_valid(fighter.arena_ref):
+		var arena: Node = fighter.arena_ref
+		if arena.has_method("is_domain_closed_barrier"):
+			return not bool(arena.call("is_domain_closed_barrier"))
+		var ov: Variant = arena.get("domain_overlay")
+		if ov != null and is_instance_valid(ov):
+			var flag: Variant = ov.get("is_closed_barrier")
+			if flag != null:
+				return not bool(flag)
+	if GameState.has_method("is_closed_domain"):
+		return not bool(GameState.call("is_closed_domain"))
+	return false
+
+func _enemy_domain_radius() -> float:
+	if fighter != null and is_instance_valid(fighter) and is_instance_valid(fighter.arena_ref):
+		var arena: Node = fighter.arena_ref
+		if arena.has_method("get_active_domain_radius"):
+			return maxf(4.0, float(arena.call("get_active_domain_radius")))
+		var ov: Variant = arena.get("domain_overlay")
+		if ov != null and is_instance_valid(ov):
+			var r_v: Variant = ov.get("active_radius")
+			if r_v != null and float(r_v) > 0.0:
+				return float(r_v)
+	if GameState.has_method("get_domain_radius"):
+		return maxf(4.0, float(GameState.call("get_domain_radius", 1)))
+	return 25.5
+
+func _domain_center_world() -> Vector3:
+	if fighter != null and is_instance_valid(fighter) and is_instance_valid(fighter.arena_ref):
+		var arena: Node = fighter.arena_ref
+		if arena.has_method("get_active_domain_center"):
+			return arena.call("get_active_domain_center")
+		var ov: Variant = arena.get("domain_overlay")
+		if ov is Node3D and is_instance_valid(ov):
+			return (ov as Node3D).global_position
+	return Vector3.ZERO
+
+## 高阶 AI（tier >= 3）：开放领域下血量处于劣势且无力对顶（ult 不足或 F 未就绪）时，朝领域圈外适度撤离。
+func _open_domain_evac_dir() -> Vector3:
+	if difficulty < 3 or not _enemy_domain_is_open():
+		return Vector3.ZERO
+	# 能马上开 F 对顶时不逃（交由 _decide 的对顶逻辑处理）。
+	if _f_cd_ready() and fighter.ult >= 100.0 and fighter.silence_timer <= 0.0 and fighter.hitstun_timer <= 0.0:
+		return Vector3.ZERO
+	var hp_ratio := fighter.hp / maxf(fighter.max_hp, 1.0)
+	var op_ratio := _op.hp / maxf(_op.max_hp, 1.0) if (_op != null and is_instance_valid(_op)) else hp_ratio
+	if hp_ratio >= op_ratio - 0.05 and hp_ratio >= 0.42:
+		return Vector3.ZERO
+	var center := _domain_center_world()
+	var d_r := _enemy_domain_radius()
+	var rel := Vector3(fighter.global_position.x - center.x, 0.0, fighter.global_position.z - center.z)
+	var dist_c := rel.length()
+	var out_dir := rel.normalized() if dist_c > 0.2 else (-_dir)
+	# 已经在圈外安全区（d_r + 2.5m 外）就转为正常游走，不再一味外逃。
+	if dist_c >= d_r + 2.5:
+		return Vector3.ZERO
+	# 若外撤会撞场地外墙，混入切向分量沿圈切线滑出，保证丝滑不顶死。
+	out_dir = _steer_off_wall(out_dir)
+	var probe := Vector2(fighter.global_position.x + out_dir.x * 8.0, fighter.global_position.z + out_dir.z * 8.0)
+	if probe.length() > _arena_radius() - 2.5:
+		out_dir = _steer_off_wall(out_dir)
+	return (out_dir * 0.82 + _side * strafe_dir * 0.38).normalized()
+
 func _opponent_domain_active() -> bool:
 	var arena: Node = fighter.arena_ref
 	if arena != null and is_instance_valid(arena):
@@ -749,7 +853,7 @@ func _try_pad_escape(delta: float, recovered: bool) -> bool:
 			return false
 		var pos := fighter.global_position
 		var low_recovery := recovered and fighter.hp < fighter.max_hp * 0.35
-		if not low_recovery and Vector2(pos.x, pos.z).length() <= builder.arena_radius - 3.5:
+		if not low_recovery and Vector2(pos.x, pos.z).length() <= _arena_radius() - 3.5:
 			return false
 		if _clash_active() or _opponent_domain_active() or _opponent_execute():
 			return false
@@ -1093,6 +1197,7 @@ func _apply_movement(delta: float, busy: bool) -> void:
 	var anim: String = "Idle"
 
 	var enemy_domain: String = _enemy_domain_id()
+	var evac_dir: Vector3 = _open_domain_evac_dir()
 
 	var executing: bool = _opponent_execute()
 	var spacing := (difficulty >= 3 and enemy_domain != "" and fighter.domain_buff_id == ""
@@ -1111,6 +1216,12 @@ func _apply_movement(delta: float, busy: bool) -> void:
 		pause_timer = 0.0
 		want = (_dir + _side * strafe_dir * 0.12).normalized() * spd
 		accel = 24.0
+		anim = "Run"
+	elif evac_dir.length_squared() > 0.001:
+		# 开放领域（无结界壁）：tier>=3 且血量劣势、无力对顶时主动撤出领域圈外规避持续 debuff。
+		want = evac_dir * spd * 0.95
+		accel = 14.0
+		move_mode = "retreat"
 		anim = "Run"
 	elif not spacing and _domain_kite_timer > 0.0 and enemy_domain != "" and not _clash_active() and move_mode != "slide" and combo_left <= 0:
 		var retreat := _center_dir() if _cornered() else -_dir
@@ -1202,6 +1313,8 @@ func _apply_movement(delta: float, busy: bool) -> void:
 		if _dist_flat < FACE_HUG:
 			want = (-_dir + _side * strafe_dir * 0.8).normalized() * spd * 0.9
 
+	if want.length_squared() > 0.01 and not _clash_active():
+		want = _steer_off_wall(want) * want.length()
 	fighter.velocity.x = lerpf(fighter.velocity.x, want.x, minf(1.0, delta * accel))
 	fighter.velocity.z = lerpf(fighter.velocity.z, want.z, minf(1.0, delta * accel))
 	if fighter.is_on_floor():

@@ -498,14 +498,27 @@ def check_stage_and_ai() -> int:
         else:
             print(f"         OK  {wav.name}")
 
-    scene = GAME_DIR / "scenes/UiSystemsQA.tscn"
-    if not scene.exists():
-        print("  [SKIP] UiSystemsQA.tscn 尚未加入工程")
-    elif not scene.is_file() or not scene.read_text(encoding="utf-8").lstrip().startswith("[gd_scene"):
-        print("  [ERROR] UiSystemsQA.tscn 不是有效的 Godot 场景文件")
-        errors += 1
-    else:
-        print("         OK  scenes/UiSystemsQA.tscn")
+    for qa_name in ("scenes/UiSystemsQA.tscn", "scenes/DomainModesQA.tscn"):
+        scene = GAME_DIR / qa_name
+        if not scene.exists():
+            print(f"  [SKIP] {qa_name} 尚未加入工程")
+        elif not scene.is_file() or not scene.read_text(encoding="utf-8").lstrip().startswith("[gd_scene"):
+            print(f"  [ERROR] {qa_name} 不是有效的 Godot 场景文件")
+            errors += 1
+        else:
+            print(f"         OK  {qa_name}")
+
+    props_path = GAME_DIR / "scripts/arena/StageProps.gd"
+    if props_path.is_file():
+        props_text = props_path.read_text(encoding="utf-8")
+        if re.search(r"^\s*collision_mask\s*=\s*1\s*$", props_text, flags=re.MULTILINE):
+            print("  [ERROR] StageProps.gd 存在 collision_mask = 1（角色在 layer 2，会导致晶石/风柱无法触发！）")
+            errors += 1
+        elif props_text.count("collision_mask = 3") < 2:
+            print("  [ERROR] StageProps.gd 中 UpdraftPad / EnergyPickup 缺少 collision_mask = 3")
+            errors += 1
+        else:
+            print("         OK  StageProps.gd Area3D collision_mask = 3（覆盖角色 layer 2）")
     return errors
 
 

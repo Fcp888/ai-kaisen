@@ -246,6 +246,8 @@ class EnergyPickup extends Area3D:
 	var _core: StandardMaterial3D
 	var _halo: StandardMaterial3D
 	var _shaft: StandardMaterial3D
+	var _pickup_ring: Node3D = null
+	var _pickup_ring_mat: StandardMaterial3D = null
 	var _dim_factor := 1.0
 	var _arena: Node
 
@@ -283,18 +285,39 @@ class EnergyPickup extends Area3D:
 		# 浮动仅作用于外观，拾取范围固定。
 		_float_root = Node3D.new()
 		add_child(_float_root)
-		_shell = StageProps._material(Color(col, 0.68), 0.35, 0.14, 0.85)
+		_shell = StageProps._material(Color(col, 0.62), 0.35, 0.14, 1.05)
 		_orb = StageProps._part(_float_root, gem, _shell, Vector3.ZERO)
 		_orb.scale.y = 1.35
-		_core = StageProps._material(col.lightened(0.65), 0.0, 0.2, 1.25)
+		_core = StageProps._material(col.lightened(0.78), 0.0, 0.2, 1.65)
 		StageProps._part(_float_root, StageProps._sphere(0.16), _core, Vector3.ZERO)
+		# 顶部下指浮标菱锥，与主体同步上下浮动，强化“悬浮可拾取”提示
+		StageProps._part(_float_root, StageProps._cylinder(0.14, 0.0, 0.28, 4), _core, Vector3.UP * 0.80)
 		_halo = StageProps._material(Color(col, 0.62), 0.1, 0.22, 0.85)
 		var orbit := StageProps._ring(0.58, 0.6)
 		for direction in [-1.0, 1.0]:
 			StageProps._part(_float_root, orbit, _halo, Vector3.ZERO).rotation = Vector3(0.52 * direction, 0, 0.29)
-		_shaft = StageProps._material(Color(col, 0.18), 0.0, 0.6, 0.8)
+		_shaft = StageProps._material(Color(col, 0.24), 0.0, 0.6, 0.8)
 		_shaft.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-		StageProps._part(self, StageProps._cylinder(0.025, 0.19, 3.6, 8), _shaft, Vector3.UP * 1.02)
+		StageProps._part(self, StageProps._cylinder(0.03, 0.21, 3.6, 8), _shaft, Vector3.UP * 1.02)
+		# 脚下同色呼吸拾取光环（贴地 y=0.05，透明淡出，跟随领域压暗）
+		var ground_local_y: float = maxf(0.05 - position.y, -0.98)
+		_pickup_ring = Node3D.new()
+		_pickup_ring.name = "PickupHalo"
+		_pickup_ring.position = Vector3(0.0, ground_local_y, 0.0)
+		add_child(_pickup_ring)
+		var ring_col := Color(minf(col.r, 0.88), minf(col.g, 0.88), minf(col.b, 0.88), 0.42)
+		_pickup_ring_mat = StageProps._material(ring_col, 0.0, 1.0, 0.0)
+		_pickup_ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		_pickup_ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		_pickup_ring_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		var outer_band := StageProps._ring(0.56, 0.86)
+		outer_band.rings = 40
+		outer_band.ring_segments = 6
+		StageProps._part(_pickup_ring, outer_band, _pickup_ring_mat, Vector3.ZERO).scale = Vector3(1.0, 0.28, 1.0)
+		var inner_band := StageProps._ring(0.45, 0.50)
+		inner_band.rings = 36
+		inner_band.ring_segments = 4
+		StageProps._part(_pickup_ring, inner_band, _pickup_ring_mat, Vector3.ZERO).scale = Vector3(1.0, 0.42, 1.0)
 		set_domain_dim(float(_arena.get("_domain_blend")) if _arena else 0.0)
 		body_entered.connect(_on_body_entered)
 
@@ -305,7 +328,7 @@ class EnergyPickup extends Area3D:
 			return
 		if not _orb:
 			return
-		_float_root.position.y = sin(_age * 4.6) * 0.15 + sin(_age * 9.2) * 0.025
+		_float_root.position.y = sin(_age * 4.4) * 0.21 + sin(_age * 8.8) * 0.03
 		_float_root.rotation.y = _age * 2.2
 		_orb.rotation.x = sin(_age * 1.9) * 0.35
 		# ArenaBuilder 只向初始物件广播领域变化，掉落物需跟随当前混合值。
@@ -314,20 +337,36 @@ class EnergyPickup extends Area3D:
 			if not is_equal_approx(_dim_factor, lerpf(1.0, 0.12, blend)):
 				set_domain_dim(blend)
 		_update_shaft()
+		_update_halo()
 
 	func set_domain_dim(b: float) -> void:
 		_dim_factor = lerpf(1.0, 0.12, clampf(b, 0.0, 1.0))
 		if not _shaft:
 			return
-		_shell.emission_energy_multiplier = 0.85 * _dim_factor
-		_core.emission_energy_multiplier = 1.25 * _dim_factor
-		_halo.emission_energy_multiplier = 0.85 * _dim_factor
+		_shell.emission_energy_multiplier = 1.05 * _dim_factor
+		_core.emission_energy_multiplier = 1.65 * _dim_factor
+		_halo.emission_energy_multiplier = 0.95 * _dim_factor
 		_halo.albedo_color.a = 0.62 * _dim_factor
 		_update_shaft()
+		_update_halo()
+
+	func _life_fade() -> float:
+		return clampf((22.0 - _age) / 2.0, 0.0, 1.0)
 
 	func _update_shaft() -> void:
-		_shaft.albedo_color.a = (0.18 + 0.045 * sin(_age * 6.4)) * _dim_factor
-		_shaft.emission_energy_multiplier = 0.8 * _dim_factor
+		if not _shaft:
+			return
+		var fade := _dim_factor * _life_fade()
+		_shaft.albedo_color.a = (0.22 + 0.06 * sin(_age * 5.2)) * fade
+		_shaft.emission_energy_multiplier = 0.85 * fade
+
+	func _update_halo() -> void:
+		if not _pickup_ring_mat or not _pickup_ring:
+			return
+		var breath := 0.5 + 0.5 * sin(_age * 2.4)
+		_pickup_ring_mat.albedo_color.a = (0.24 + 0.28 * breath) * _dim_factor * _life_fade()
+		var s := 0.94 + 0.12 * breath
+		_pickup_ring.scale = Vector3(s, 1.0, s)
 
 	func _physics_process(_delta: float) -> void:
 		if is_queued_for_deletion():
@@ -426,6 +465,7 @@ class DestructibleProp extends StaticBody3D:
 			_frost = kind == "frost" or (kind == "crystal_pillar" and arena != null and arena.get("current_stage_id") == "frost_citadel")
 			_bamboo = kind == "bamboo" or (kind == "crystal_pillar" and arena != null and arena.get("current_stage_id") == "bamboo_valley")
 			_build_crystal(radius, height)
+		_build_breakable_frame(radius, height, kind == "cooling_core")
 		var rim := StageProps._ring(radius * 1.08, radius * 1.13)
 		rim.rings = 32
 		rim.ring_segments = 5
@@ -510,6 +550,72 @@ class DestructibleProp extends StaticBody3D:
 		dome.is_hemisphere = true
 		dome.height = height * 0.04
 		StageProps._part(_visual, dome, _accent, Vector3.UP * height * 0.96)
+
+	# 可击碎机关/掩体识别件：外圈深色金属底座环（让出 y=0.04 地面提示圈）+ 横向护箍 + 交叉斜向护箍与裂纹亮缝
+	func _build_breakable_frame(radius: float, height: float, is_core: bool) -> void:
+		var dark_metal := StageProps._material(Color(0.10, 0.11, 0.14), 0.78, 0.38)
+		var trim_metal := StageProps._material(Color(0.24, 0.26, 0.31), 0.86, 0.30)
+		var warn_mat := StageProps._material(Color(0.72, 0.52, 0.18), 0.42, 0.52, 0.12)
+
+		var collar := StageProps._ring(radius * 1.15, radius * 1.26)
+		collar.rings = 32
+		collar.ring_segments = 8
+		StageProps._part(_visual, collar, dark_metal, Vector3.UP * 0.07).scale.y = 1.15
+		var cleat_mesh := StageProps._box(Vector3(radius * 0.13, 0.13, radius * 0.14))
+		var stud_mesh := StageProps._box(Vector3(radius * 0.065, 0.025, radius * 0.085))
+		for i in range(8):
+			var ang := TAU * float(i) / 8.0 + PI / 8.0
+			var base_pos := Vector3(0, 0.075, radius * 1.21).rotated(Vector3.UP, ang)
+			StageProps._part(_visual, cleat_mesh, trim_metal, base_pos).rotation.y = ang
+			StageProps._part(_visual, stud_mesh, warn_mat, Vector3(0, 0.148, radius * 1.21).rotated(Vector3.UP, ang)).rotation.y = ang
+
+		var y_lo: float = height * (0.32 if is_core else 0.34)
+		var y_hi: float = height * (0.68 if is_core else 0.70)
+		var rb: float = radius * (1.06 if is_core else 0.66)
+		var rt: float = radius * (1.02 if is_core else 0.52)
+		var hoop_lo := StageProps._ring(radius * (0.94 if is_core else 0.54), radius * (1.14 if is_core else 0.70))
+		hoop_lo.rings = 24
+		hoop_lo.ring_segments = 6
+		StageProps._part(_visual, hoop_lo, dark_metal, Vector3.UP * y_lo).scale.y = 0.65
+		var hoop_hi := StageProps._ring(radius * (0.90 if is_core else 0.40), radius * (1.10 if is_core else 0.56))
+		hoop_hi.rings = 24
+		hoop_hi.ring_segments = 6
+		StageProps._part(_visual, hoop_hi, dark_metal, Vector3.UP * y_hi).scale.y = 0.65
+
+		var strap_w: float = radius * 0.125
+		var strap_d: float = radius * 0.085
+		var crack_d: float = strap_d * 0.5 + 0.012
+		var crack_offset := Vector3(0, 0, crack_d)
+		for side in range(4):
+			var holder := Node3D.new()
+			holder.rotation.y = side * TAU / 4.0
+			_visual.add_child(holder)
+			var a1 := Vector3(-radius * 0.32, y_lo, rb)
+			var b1 := Vector3(radius * 0.22, y_hi, rt)
+			var a2 := Vector3(radius * 0.32, y_lo, rb)
+			var b2 := Vector3(-radius * 0.22, y_hi, rt)
+			_strap_between(holder, a1, b1, strap_w, strap_d, trim_metal)
+			_strap_between(holder, a2, b2, strap_w, strap_d, dark_metal)
+			_strap_between(holder, a1 + crack_offset, b1 + crack_offset, strap_w * 0.26, 0.018, _accent)
+			_strap_between(holder, a2 + crack_offset, b2 + crack_offset, strap_w * 0.26, 0.018, _accent)
+
+	func _strap_between(parent: Node3D, a: Vector3, b: Vector3, width: float, depth: float, mat: Material) -> void:
+		var dir := b - a
+		var length := dir.length()
+		if length < 0.01:
+			return
+		var y_axis := dir / length
+		var ref := Vector3.FORWARD if absf(y_axis.dot(Vector3.FORWARD)) < 0.95 else Vector3.RIGHT
+		var x_axis := ref.cross(y_axis).normalized()
+		var z_axis := x_axis.cross(y_axis).normalized()
+		var part := MeshInstance3D.new()
+		part.mesh = StageProps._box(Vector3(width, length, depth))
+		part.material_override = mat
+		if mat is StandardMaterial3D and (mat as StandardMaterial3D).transparency != BaseMaterial3D.TRANSPARENCY_DISABLED:
+			part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		parent.add_child(part)
+		part.basis = Basis(x_axis, y_axis, z_axis)
+		part.position = (a + b) * 0.5
 
 	func set_domain_dim(b: float) -> void:
 		_domain_dim = clampf(b, 0.0, 1.0)

@@ -99,7 +99,7 @@ func _build_ui() -> void:
 	vb.add_child(note)
 
 	var reset_hint := Label.new()
-	reset_hint.text = "训练场：F2 / Backspace 重置站位 · F3 切换站位（不占用笔记本预设技能 3 的 R 键）"
+	reset_hint.text = "快捷：F2 / Backspace 重置站位 · F3 切换站位 · M 一键静音（不占用笔记本技能 3 的 R 键）"
 	reset_hint.add_theme_font_size_override("font_size", 13)
 	reset_hint.add_theme_color_override("font_color", Color(0.72, 0.79, 0.86))
 	vb.add_child(reset_hint)
