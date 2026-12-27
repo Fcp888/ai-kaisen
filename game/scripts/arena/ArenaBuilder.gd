@@ -41,6 +41,7 @@ var _rim_mesh: TorusMesh
 var _cyber_skyline: Node3D = null
 var _skyline_dim_mats: Array[StandardMaterial3D] = []
 var _ring_mats: Array[StandardMaterial3D] = []
+var _star_orbit_mat: ShaderMaterial
 var _arch_gems: Array[MeshInstance3D] = []
 
 var pillars: Array[Node3D] = []
@@ -1235,6 +1236,27 @@ func _ensure_cyber_skyline() -> void:
 		_cyber_skyline.add_child(holder)
 	add_child(_cyber_skyline)
 
+func _get_star_orbit_material() -> ShaderMaterial:
+	if current_stage_id != "star_temple":
+		return null
+	if _star_orbit_mat != null:
+		return _star_orbit_mat
+	const STAR_SHADER := "res://assets/vfx_shaders/star_shader.gdshader"
+	const STAR_NOISE := "res://assets/vfx_shaders/face_noise_direction.png"
+	if not ResourceLoader.exists(STAR_SHADER) or not ResourceLoader.exists(STAR_NOISE):
+		return null
+	var shader := load(STAR_SHADER) as Shader
+	var noise := load(STAR_NOISE) as Texture2D
+	if shader == null or noise == null:
+		return null
+	_star_orbit_mat = ShaderMaterial.new()
+	_star_orbit_mat.shader = shader
+	_star_orbit_mat.set_shader_parameter("albedo", Color(0.07, 0.05, 0.14))
+	_star_orbit_mat.set_shader_parameter("noise_direction_sampler", noise)
+	_star_orbit_mat.set_shader_parameter("shimmer_glow_intensity", 1.25)
+	return _star_orbit_mat
+
+
 func _apply_stage_palette(stage_mode: int, accent: Color) -> void:
 	match stage_mode:
 		1:
@@ -1286,8 +1308,12 @@ func _apply_stage_palette(stage_mode: int, accent: Color) -> void:
 	if barrier_mat != null:
 		barrier_mat.set_shader_parameter("u_accent", Vector3(accent.r, accent.g, accent.b))
 		barrier_mat.set_shader_parameter("u_stage_mode", stage_mode)
+	var orbit_mat: Material = _get_star_orbit_material()
 	for i in range(_ring_mats.size()):
 		var rm: StandardMaterial3D = _ring_mats[i]
+		# 保留首条灯带，双层星轨共用 GDQuest4 星光，切场时恢复原材质。
+		if i > 0:
+			ring_ornaments[i].material_override = orbit_mat if orbit_mat != null else rm
 		var rc: Color = accent if i % 2 == 0 else (Color(0.95, 0.88, 0.62) if stage_mode == 1 else (Color(0.28, 0.86, 1.0) if stage_mode in [2, 3] else Color(0.85, 0.45, 1.0)))
 		rm.albedo_color = rc
 		rm.emission = rc
@@ -2513,23 +2539,25 @@ func _build_giant_ground_guides() -> void:
 	root.name = "GroundGuideRings"
 	stage_root.add_child(root)
 
-	# 1) 封闭结界 r=17.5m 与开放领域 r=25.5m 参考刻线（暗金 alpha=0.20 <= 0.22，绝不抢戏）。
+	# 1) 封闭结界和中外环加刻度，保留开放领域的无刻度参考线。
 	var dark_gold := Color(0.60, 0.47, 0.22, 1.0)
 	var ref_mat := _make_ground_guide_material(dark_gold, 0.20)
-	var ref_radii: Array[float] = [17.5, 25.5]
-	var ref_names: Array[String] = ["ClosedDomainRefRing", "OpenDomainRefRing"]
+	var ref_radii: Array[float] = [17.5, 25.5, 35.0]
+	var ref_names: Array[String] = ["ClosedDomainRefRing", "OpenDomainRefRing", "MidOuterRefRing"]
 	for idx in range(ref_radii.size()):
 		var rr: float = ref_radii[idx]
 		var st := SurfaceTool.new()
 		st.begin(Mesh.PRIMITIVE_TRIANGLES)
-		_flat_ring_strip(st, rr - 0.05, rr + 0.05, 144 if idx == 0 else 160)
-		var mi := MeshInstance3D.new()
-		mi.name = ref_names[idx]
-		mi.mesh = st.commit()
-		mi.material_override = ref_mat
-		mi.position = Vector3(0.0, 0.025, 0.0)
-		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		root.add_child(mi)
+		_flat_ring_strip(st, rr - 0.05, rr + 0.05, 192 if idx == 0 else 288)
+		if rr != 25.5:
+			var ticks_per_sector := 4 if idx == 0 else 8
+			var ticks := 12 * ticks_per_sector
+			for k in range(ticks):
+				var major := k % ticks_per_sector == 0
+				var angle := TAU * float(k) / float(ticks)
+				_flat_tick_quad(st, angle, rr + 0.10, rr + (0.78 if major else 0.40), 0.065 if major else 0.04)
+		# 地面 y=0，DomainOverlay 圆盘 y=0.09，刻度与环带留缝且共用网格。
+		_add_guide_part(root, st.commit(), ref_mat, Vector3(0.0, 0.025, 0.0), ref_names[idx])
 
 	# 2) 风柱地面导引细环 + 四向短刻度（超大场中外圈风柱更易定位；贴地视觉无碰撞，领域压暗同步生效）。
 	for idx in range(jump_pads.size()):

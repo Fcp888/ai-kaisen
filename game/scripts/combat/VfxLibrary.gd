@@ -16,7 +16,28 @@ const SCENES := {
 	"loot": "res://addons/emberset/effects/loot/loot_beam_rare.tscn",
 	"campfire": "res://addons/emberset/effects/fire/campfire.tscn",
 }
+const COMBAT_CORE := ["lightning", "impact", "azure", "steel", "gold"]
 static var _scene_cache: Dictionary = {}
+
+
+## 在战斗加载阶段调用。仅缓存场景资源，重复调用不会创建节点或计时器。
+static func preload_combat_core() -> void:
+	for key in COMBAT_CORE:
+		_load_scene(key)
+
+
+## 只返回计数快照，避免 QA 持有资源引用影响清理。
+static func get_cache_stats() -> Dictionary:
+	var core_cached := 0
+	for key in COMBAT_CORE:
+		if _scene_cache.has(SCENES[key]):
+			core_cached += 1
+	return {
+		"cached_count": _scene_cache.size(),
+		"total_count": SCENES.size(),
+		"core_cached": core_cached,
+		"core_total": COMBAT_CORE.size(),
+	}
 
 
 # Call from ArenaMain._exit_tree().
@@ -55,8 +76,8 @@ static func _attach_and_auto_free(parent: Node, inst: Node3D, max_life: float) -
 	return inst
 
 
-static func _spawn(key: String, parent: Node, pos: Vector3, yaw: float, factor: float, life: float) -> Node3D:
-	if not _live(parent):
+static func _load_scene(key: String) -> PackedScene:
+	if not SCENES.has(key):
 		return null
 	var path: String = SCENES[key]
 	var scene := _scene_cache.get(path) as PackedScene
@@ -67,6 +88,15 @@ static func _spawn(key: String, parent: Node, pos: Vector3, yaw: float, factor: 
 		if scene == null:
 			return null
 		_scene_cache[path] = scene
+	return scene
+
+
+static func _spawn(key: String, parent: Node, pos: Vector3, yaw: float, factor: float, life: float) -> Node3D:
+	if not _live(parent):
+		return null
+	var scene := _load_scene(key)
+	if scene == null:
+		return null
 	var root := scene.instantiate()
 	if not root is Node3D:
 		if is_instance_valid(root):

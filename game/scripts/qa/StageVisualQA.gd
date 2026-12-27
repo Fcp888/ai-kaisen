@@ -7,12 +7,16 @@ var obs_cam: Camera3D = null
 var _failed: bool = false
 var _finished: bool = false
 var _elapsed_total: float = 0.0
+var _initial_scale: int
+var _initial_barrier: int
 
 const HistoryQA = preload("res://scripts/qa/UiSystemsQA.gd")
 const History = preload("res://scripts/autoload/MatchHistory.gd")
 const TIMEOUT_SEC: float = 120.0
 
 func _ready() -> void:
+	_initial_scale = GameState.arena_scale_mode
+	_initial_barrier = GameState.domain_barrier_mode
 	process_mode = Node.PROCESS_MODE_ALWAYS  # 暂停截图期间保持看门狗运行
 	out_dir = ProjectSettings.globalize_path("res://../assets/qa/").simplify_path()
 	if not out_dir.ends_with("/"):
@@ -36,10 +40,18 @@ func _fail(msg: String) -> void:
 	if _failed or _finished:
 		return
 	_failed = true
+	_restore_stage_modes()
 	get_tree().paused = false
 	Engine.time_scale = 1.0
 	print("[STAGE_VQA] ERROR: ", msg)
 	get_tree().quit(1)
+
+func _restore_stage_modes() -> void:
+	var arena := cur_scene as ArenaMain
+	if is_instance_valid(arena) and is_instance_valid(arena.domain_overlay) and arena.domain_overlay.is_active:
+		arena.domain_overlay.cancel_all()
+	GameState.arena_scale_mode = _initial_scale
+	GameState.domain_barrier_mode = _initial_barrier
 
 func _free_cur_scene() -> void:
 	if obs_cam != null and is_instance_valid(obs_cam):
@@ -430,19 +442,107 @@ func _run() -> void:
 	if dc.is_playing_cutin() or dc.visible:
 		_fail("领域切入关闭后未干净复位")
 		return
-	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
-	GameState.arena_scale_mode = GameState.ArenaScaleMode.STANDARD
+	if not await _capture_offcenter_domain():
+		return
+	if not await _capture_star_vfx():
+		return
 
 	await _free_cur_scene()
 	NetworkManager.close_connection()
-	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
-	GameState.arena_scale_mode = GameState.ArenaScaleMode.STANDARD
+	_restore_stage_modes()
 	GameState.mode = GameState.GameMode.VS_AI
 	GameState.match_format = GameState.MatchFormat.DUEL_1V1
 	GameState.selected_stage_id = "star_temple"
 	_finished = true
 	print("[STAGE_VQA] DONE")
 	get_tree().quit(0)
+
+# 19) 用真实领域驱动 HUD 的雷达快照，右上角布局只用于本次取景。
+func _capture_offcenter_domain() -> bool:
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.GIANT
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	var arena := await _swap_to_arena("star_temple", GameState.MatchFormat.DUEL_1V1, "chatgpt", "whale")
+	if arena == null or _failed:
+		return false
+	var guides := arena.arena_builder.stage_root.get_node_or_null("GroundGuideRings")
+	if guides == null or not guides.has_node("ClosedDomainRefRing") or not guides.has_node("MidOuterRefRing"):
+		_fail("GIANT 缺少 17.5m / 35m 刻度环")
+		return false
+	var center := Vector3(28, 0, 12)
+	arena.p1.set_physics_process(false)
+	arena.p1.global_position = center
+	arena.p1.velocity = Vector3.ZERO
+	arena.domain_overlay.activate(arena.p1, center, 60.0, arena.p1.char_id)
+	obs_cam = Camera3D.new()
+	obs_cam.fov = 54.0
+	arena.add_child(obs_cam)
+	obs_cam.global_position = Vector3(-21, 72, 65)
+	obs_cam.look_at(Vector3(5, 0, 6), Vector3.UP)
+	obs_cam.current = true
+	await get_tree().create_timer(0.75).timeout
+	if _failed:
+		return false
+	var radar := arena.hud._minimap
+	if not is_instance_valid(radar) or not radar.is_visible_in_tree() or not radar.domain_active \
+			or not radar.domain_closed or not radar.domain_center.is_equal_approx(center) \
+			or not is_equal_approx(radar.domain_radius, GameState.DOMAIN_RADIUS_CLOSED):
+		_fail("雷达未同步偏心封闭领域")
+		return false
+	radar.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT, Control.PRESET_MODE_KEEP_SIZE)
+	radar.position += Vector2(-36, 128)
+	var ok := await _capture("v0151_giant_offcenter_domain.png")
+	arena.domain_overlay.cancel_all()
+	return ok
+
+# 20) 从场边低机位仰拍双层星轨，先开门再让白龙娘释放 E（技能 2）。
+func _capture_star_vfx() -> bool:
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.STANDARD
+	var arena := await _swap_to_arena("star_temple", GameState.MatchFormat.DUEL_1V1, "chatgpt", "whale")
+	if arena == null or _failed:
+		return false
+	var rings := arena.arena_builder.ring_ornaments
+	if rings.size() < 3 or not rings[1].material_override is ShaderMaterial or rings[2].material_override != rings[1].material_override:
+		_fail("星庙双层幻彩星轨材质未加载")
+		return false
+	if is_instance_valid(arena.p2_ai):
+		arena.p2_ai.set_physics_process(false)
+	arena.p1.global_position = Vector3(2, 0, -13)
+	arena.p2.global_position = Vector3(-5, 0, -13)
+	arena.p1.opponent = arena.p2
+	arena.p1.set_lock_on(true, false)
+	obs_cam = Camera3D.new()
+	obs_cam.fov = 58.0
+	arena.add_child(obs_cam)
+	obs_cam.global_position = Vector3(0, 0.65, -20)
+	obs_cam.look_at(Vector3(0, 2.45, -13), Vector3.UP)
+	obs_cam.current = true
+	var portal := ArenaMain.VfxLib.spawn_arcane_portal(arena, Vector3(-1.8, 0, -12), PI, 1.3)
+	if portal == null:
+		_fail("紫白漩涡门未生成")
+		return false
+	await get_tree().create_timer(0.45).timeout
+	if _failed:
+		return false
+	if not arena.p1.try_skill("E"):
+		_fail("白龙娘 E 施放失败")
+		return false
+	# 仅在出招期间允许完整特效，不调用设置保存接口。
+	var low_perf := arena._is_low_perf()
+	if low_perf:
+		arena.settings_panel.perf_mode_enabled = false
+	for tick in range(30):
+		await get_tree().physics_frame
+		if arena.p1.cast_fired or _failed:
+			break
+	if low_perf:
+		arena.settings_panel.perf_mode_enabled = true
+	if _failed:
+		return false
+	if not arena.p1.cast_fired or not arena.has_node("LightningStrike"):
+		_fail("白龙娘 E 未触发闪电")
+		return false
+	await get_tree().create_timer(0.06).timeout
+	return await _capture("v0151_star_temple_iridescent_and_vfx.png")
 
 ## 为 v0.11.0 领域对比截图摆放双方并直接展开领域（绕过过场横幅，沿用 GameState 当前领域模式）。
 func _stage_domain_showcase(arena: ArenaMain, char_id: String) -> void:

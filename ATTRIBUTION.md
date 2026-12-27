@@ -70,9 +70,16 @@
 
 **商用前需替换这两张 PNG**，并检查导出包中是否仍包含原图或其导入产物。两张贴图遵循 [CC BY-NC-SA 4.0（署名、非商业性使用、相同方式共享）](https://creativecommons.org/licenses/by-nc-sa/4.0/)。分享时须保留 GDQuest 署名、来源和许可链接，标明修改情况，分发改编贴图时按相同许可共享。许可及免责条款见[法律文本](https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode)。两个 Shader 的 MIT 条款见第 8 节。
 
-## 7. 待接入的人形动作
+## 7. 运行时与预览用人形动作
 
-待审预览器列出 20 个动作，其中 17 个采用 CC0 1.0，3 个采用 CC BY 4.0。另一个演示项目还预览了 Quaternius 免费版中的 `Spell_Simple_Enter`。这些动作均为本轮待接入素材，第 2 节的 KinemIQ 动作参考单独列出。
+**v0.15.1 运行时动作**　`game/assets/animations_cc0/` 内 8 条动作均采用 [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/)。骨骼映射与来源记录见同目录的 `mapping.json`。`Cc0AnimLoader.gd` 在运行时挂载动作，未改动现用 4 个角色 `.glb` 文件。
+
+| 原作者与动作库 | 直接用于战斗（5 条） | 已挂载备用（3 条） |
+|---|---|---|
+| Quaternius · [Universal Animation Library（UAL）](https://quaternius.com/packs/universalanimationlibrary.html) 与 [UAL 2](https://quaternius.com/packs/universalanimationlibrary2.html) | `Spell_Simple_Enter`（Q/5）、`ual-ninja-jump-start`（起跳）、`Jump_Land`（落地） | `Spell_Simple_Shoot`、`Sword_Attack`、`Jump_Start` |
+| Kay Lousberg · [KayKit Character Animations](https://kaylousberg.itch.io/kaykit-character-animations) | `kay-ranged-magic-raise`（F 开领域）、`kay-dodge-forward`（前闪避） | — |
+
+**预览素材**　待审预览器列出 20 个动作，其中 17 个采用 CC0 1.0，3 个采用 CC BY 4.0。另一个演示项目还预览了 Quaternius 免费版中的 `Spell_Simple_Enter`。实际挂载范围见上表，第 2 节的 KinemIQ 动作参考单独列出。
 
 | 原作者与动作库 | 预览动作 | 整理来源 | 许可 |
 |---|---|---|---|

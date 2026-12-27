@@ -157,6 +157,7 @@ var lan_status_label: Label = null
 var lan_start_btn: Button = null
 
 # 舞台铭牌
+var stage_plaque: PanelContainer
 var stage_name_label: Label = null
 var stage_tag_label: Label = null
 var stage_anim_label: Label = null
@@ -198,7 +199,7 @@ func _ready() -> void:
 		var touch_cb := Callable(self, "_on_touch_mode_changed")
 		if not GameState.is_connected("touch_mode_changed", touch_cb):
 			GameState.connect("touch_mode_changed", touch_cb)
-	_refresh_input_mode_capsules()
+	_on_touch_mode_changed()
 	_refresh_preview(GameState.local_char_id, true)
 	_switch_page(Page.HOME, false)
 
@@ -268,7 +269,7 @@ func show_page(page_name: String) -> void:
 
 # 供 QA 与玩家按钮手动触发下一段展示动作
 func trigger_showcase_clip(clip_name: String = "") -> void:
-	if preview_ap == null:
+	if not _showcase_ready():
 		return
 	var target := clip_name
 	if target == "":
@@ -278,8 +279,11 @@ func trigger_showcase_clip(clip_name: String = "") -> void:
 		target = "Idle"
 	_play_showcase(target)
 
+func _showcase_ready() -> bool:
+	return is_instance_valid(preview_ap) and preview_ap.is_inside_tree() and not preview_ap.is_queued_for_deletion()
+
 func _play_showcase(clip_name: String) -> void:
-	if preview_ap == null or not preview_ap.has_animation(clip_name):
+	if not _showcase_ready() or not preview_ap.has_animation(clip_name):
 		return
 	var anim := preview_ap.get_animation(clip_name)
 	if anim != null:
@@ -295,7 +299,7 @@ func _play_showcase(clip_name: String) -> void:
 		showcase_clip_left = maxf(0.85, anim.length + 0.12)
 	else:
 		showcase_clip_left = 1.6
-	if stage_anim_label != null:
+	if is_instance_valid(stage_anim_label):
 		stage_anim_label.text = "动作：%s" % str(SHOWCASE_NAMES.get(clip_name, clip_name))
 
 # ====================== 3D 展示台 ======================
@@ -439,7 +443,9 @@ func _tint_showcase(tint: Color) -> void:
 		accent_tween.tween_property(_gold_ring_mesh, "scale", Vector3.ONE, 0.28).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 
 func _refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
-	if preview_node != null:
+	if not is_instance_valid(turntable) or not turntable.is_inside_tree():
+		return
+	if is_instance_valid(preview_node):
 		preview_node.queue_free()
 	preview_node = Node3D.new()
 	turntable.add_child(preview_node)
@@ -453,12 +459,13 @@ func _refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
 
 	var path: String = info["model"]
 	if ResourceLoader.exists(path):
-		var sc: PackedScene = load(path)
-		var inst := sc.instantiate()
-		preview_node.add_child(inst)
-		preview_ap = _find_ap(inst)
-		if preview_ap != null:
-			_play_showcase("Idle" if quiet_idle else "Victory")
+		var sc := load(path) as PackedScene
+		var inst := sc.instantiate() if sc != null and sc.can_instantiate() else null
+		if inst != null:
+			preview_node.add_child(inst)
+			preview_ap = _find_ap(inst)
+		if _showcase_ready():
+			_play_showcase("Idle" if quiet_idle or not preview_ap.has_animation("Victory") else "Victory")
 	showcase_idx = 0
 	if quiet_idle:
 		showcase_idle_left = 3.6
@@ -513,7 +520,7 @@ func _process(delta: float) -> void:
 				turntable.rotation.y += delta * 0.28
 
 	# 展示动作自动轮播（Idle 停留几秒 -> 播放一段专属技能/连段/致意动作 -> 融合回 Idle）
-	if preview_ap != null and not (keybind_panel != null and keybind_panel.visible):
+	if _showcase_ready() and not (is_instance_valid(keybind_panel) and keybind_panel.visible):
 		if showcase_active_clip == "Idle":
 			showcase_idle_left -= delta
 			if showcase_idle_left <= 0.0:
@@ -524,6 +531,10 @@ func _process(delta: float) -> void:
 				_play_showcase("Idle")
 
 func _can_start_stage_drag(pos: Vector2) -> bool:
+	# 窄屏上展示区与滚动面板可能共用横坐标，优先让按钮和滚动区接收手势。
+	for panel in [page_home, page_roster, page_lan, top_bar, stage_plaque]:
+		if is_instance_valid(panel) and panel.visible and panel.get_global_rect().has_point(pos):
+			return false
 	var vp := get_viewport()
 	var vp_w := vp.get_visible_rect().size.x if vp != null else 1280.0
 	if vp_w <= 0.0:
@@ -704,9 +715,22 @@ func _open_input_mode_settings() -> void:
 
 func _on_touch_mode_changed(_active: bool = false) -> void:
 	_refresh_input_mode_capsules()
+	# 两页已有纵向滚动区，触控时扩展热区，切回键鼠时恢复原高度。
+	var touch := _is_touch_input_active()
+	for page in [page_roster, page_lan]:
+		if not is_instance_valid(page):
+			continue
+		for node in page.find_children("*", "Button", true, false):
+			var btn := node as Button
+			if not btn.has_meta("desktop_height"):
+				btn.set_meta("desktop_height", btn.custom_minimum_size.y)
+			var height := float(btn.get_meta("desktop_height"))
+			btn.custom_minimum_size.y = maxf(40.0, height) if touch else height
 	if is_instance_valid(guide_close):
+		guide_close.custom_minimum_size.y = 44 if touch else 0
 		guide_close.text = _modal_close_text()
 	if is_instance_valid(history_close):
+		history_close.custom_minimum_size.y = 44 if touch else 34
 		history_close.text = _modal_close_text()
 
 func _modal_close_text() -> String:
@@ -760,7 +784,7 @@ func _build_top_bar(root: Control) -> void:
 	bgm_btn = Button.new()
 	bgm_btn.name = "BgmToggleButton"
 	bgm_btn.text = "♪ BGM 开"
-	bgm_btn.custom_minimum_size = Vector2(108, 34)
+	bgm_btn.custom_minimum_size = Vector2(108, 40)
 	bgm_btn.add_theme_font_size_override("font_size", 13)
 	_style_button(bgm_btn, Color(0.05, 0.07, 0.14, 0.82), Color(0.14, 0.12, 0.08, 0.92), Color(0.88, 0.72, 0.34, 0.55), Color(1.0, 0.84, 0.38, 0.95), 6)
 	bgm_btn.pressed.connect(func():
@@ -788,7 +812,7 @@ func _build_top_bar(root: Control) -> void:
 	guide_btn = Button.new()
 	guide_btn.name = "GuideButton"
 	guide_btn.text = "操作说明"
-	guide_btn.custom_minimum_size = Vector2(88, 34)
+	guide_btn.custom_minimum_size = Vector2(88, 40)
 	guide_btn.add_theme_font_size_override("font_size", 14)
 	guide_btn.add_theme_color_override("font_color", Color("#aeeaff"))
 	_style_button(guide_btn, Color("#102039"), Color("#173a56"), Color("#417491"), Color("#86dcff"), 6)
@@ -1187,8 +1211,9 @@ func _on_glow_changed(enabled: bool) -> void:
 
 func _build_stage_plaque(root: Control) -> void:
 	var plaque := PanelContainer.new()
+	stage_plaque = plaque
 	plaque.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
-	plaque.offset_left = -430; plaque.offset_right = -36; plaque.offset_top = -124; plaque.offset_bottom = -28
+	plaque.offset_left = -430; plaque.offset_right = -36; plaque.offset_top = -140; plaque.offset_bottom = -28
 	plaque.add_theme_stylebox_override("panel", _style_box(Color(0.04, 0.05, 0.12, 0.72), Color(0.92, 0.76, 0.34, 0.45), 1, 10))
 	root.add_child(plaque)
 
@@ -1219,7 +1244,7 @@ func _build_stage_plaque(root: Control) -> void:
 	top_r.add_child(stage_name_label)
 	var pose_btn := Button.new()
 	pose_btn.text = "切换动作"
-	pose_btn.custom_minimum_size = Vector2(88, 30)
+	pose_btn.custom_minimum_size = Vector2(88, 40)
 	pose_btn.add_theme_font_size_override("font_size", 13)
 	pose_btn.add_theme_color_override("font_color", Color(1.0, 0.90, 0.56))
 	_style_button(pose_btn, Color(0.14, 0.11, 0.04, 0.86), Color(0.26, 0.20, 0.06, 0.96), Color(0.95, 0.78, 0.34, 0.65), Color(1.0, 0.88, 0.45, 1.0), 6)
@@ -1304,7 +1329,7 @@ func _build_page_home(root: Control) -> void:
 	var gap := Control.new(); gap.custom_minimum_size = Vector2(0, 14); vb.add_child(gap)
 
 	# 4 张精品斜切风格导航卡片
-	vb.add_child(_make_nav_card("单人对战", "选择角色 / 挑战对手与三档难度 AI", Color(0.95, 0.78, 0.34), true, func():
+	vb.add_child(_make_nav_card("单人对战", "选择角色 / 挑战对手与七档难度 AI", Color(0.95, 0.78, 0.34), true, func():
 		roster_mode = GameState.GameMode.VS_AI
 		_refresh_roster_mode_ui()
 		_switch_page(Page.ROSTER)
@@ -1327,7 +1352,7 @@ func _build_page_home(root: Control) -> void:
 	vb.add_child(home_tool_row)
 	var quit_btn := Button.new()
 	quit_btn.text = "退出游戏"
-	quit_btn.custom_minimum_size = Vector2(126, 36)
+	quit_btn.custom_minimum_size = Vector2(126, 40)
 	quit_btn.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	quit_btn.add_theme_font_size_override("font_size", 14)
 	quit_btn.add_theme_color_override("font_color", Color(0.80, 0.84, 0.92))
@@ -1362,7 +1387,7 @@ func _build_page_home(root: Control) -> void:
 	chb.add_child(home_cur_label)
 	var quick_btn := Button.new()
 	quick_btn.text = "速战"
-	quick_btn.custom_minimum_size = Vector2(72, 34)
+	quick_btn.custom_minimum_size = Vector2(72, 40)
 	quick_btn.add_theme_font_size_override("font_size", 14)
 	quick_btn.add_theme_color_override("font_color", Color(0.10, 0.07, 0.01))
 	_style_button(quick_btn, Color(0.95, 0.78, 0.32, 0.95), Color(1.0, 0.88, 0.46, 1.0), Color(1.0, 0.92, 0.62, 0.9), Color(1.0, 0.98, 0.85, 1.0), 6)
@@ -1457,8 +1482,8 @@ func _build_domain_scale_switches(row_height: int = 28) -> HBoxContainer:
 	row.add_child(d_lbl)
 
 	var domain_specs := [
-		{"value": 0, "text": "封闭结界", "btn_name": "DomainClosedBtn", "tip": "半径约 17.5m，参考《咒术回战》封闭结界，维持期间敌方无法逃出结界壁！"},
-		{"value": 1, "text": "开放领域", "btn_name": "DomainOpenBtn", "tip": "半径约 25.5m，无结界壁，敌方可在领域内外自由进出！"},
+		{"value": 0, "text": "封闭结界", "btn_name": "DomainClosedBtn", "tip": "半径约 17.5m，困住圈内敌方，圈外敌方不会被拉入。"},
+		{"value": 1, "text": "开放领域", "btn_name": "DomainOpenBtn", "tip": "半径约 25.5m，无结界壁，双方可自由出入。"},
 	]
 	for spec in domain_specs:
 		var btn := Button.new()
@@ -1480,14 +1505,14 @@ func _build_domain_scale_switches(row_height: int = 28) -> HBoxContainer:
 	row.add_child(group_gap)
 
 	var s_lbl := Label.new()
-	s_lbl.text = "规模"
+	s_lbl.text = "场地面积"
 	s_lbl.add_theme_font_size_override("font_size", 12)
 	s_lbl.add_theme_color_override("font_color", Color("#e6c77a"))
 	row.add_child(s_lbl)
 
 	var scale_specs := [
-		{"value": 0, "text": "标准 1×", "btn_name": "ScaleStandardBtn", "tip": "标准 1× 场地：半径约 25m，领域大小与场地比例保持默认基准。"},
-		{"value": 1, "text": "超大 4.5×", "btn_name": "ScaleLargeBtn", "tip": "半径扩至约 53m（4.5 倍面积），领域大小不变，在超大场中仅占约 1/4–1/5！"},
+		{"value": 0, "text": "标准 1×", "btn_name": "ScaleStandardBtn", "tip": "标准 1×：场地半径 25.5m。领域以施法者展开时的位置为中心。"},
+		{"value": 1, "text": "超大 4.5×", "btn_name": "ScaleLargeBtn", "tip": "超大 4.5×：场地半径 53m，面积约为标准场的 4.5 倍，领域半径不变。"},
 	]
 	for s_spec in scale_specs:
 		var sbtn := Button.new()
@@ -1530,25 +1555,11 @@ func _domain_scale_combo_info() -> Dictionary:
 	var d_name := "封闭结界" if d_mode == 0 else "开放领域"
 	var d_radius := GameState.get_domain_radius(d_mode)
 	var s_name := "标准 1×" if s_mode == 0 else "超大 4.5×"
-	var meaning := ""
-	var tip := ""
-	var tint := Color("#f0d286")
-	if d_mode == 0 and s_mode == 0:
-		meaning = "常规范围 · 结界困敌"
-		tip = "封闭结界 17.5m 落在约 25m 标准场内，结界壁封锁外逃，适合正面对拼。"
-		tint = Color("#f0d286")
-	elif d_mode == 0 and s_mode == 1:
-		meaning = "约占 1/9 场地 · 结界困敌"
-		tip = "封闭结界 17.5m 在半径约 53m 的超大场中仅占约 1/9 面积，圈内困敌，圈外拉扯空间大。"
-		tint = Color("#f0d286")
-	elif d_mode == 1 and s_mode == 0:
-		meaning = "覆盖全场 · 可自由进出"
-		tip = "开放领域 25.5m 基本覆盖标准全场，无结界壁，双方均可自由进出。"
-		tint = Color("#93e5c5")
-	else:
-		meaning = "领域约占 1/4 场地 · 可自由逃出！"
-		tip = "开放领域 25.5m 在约 53m 超大场中仅占约 1/4 面积，无结界壁，敌人容易逃出领域！"
-		tint = Color("#ffbe7d")
+	var meaning := "困住圈内敌方" if d_mode == 0 else "双方可自由出入"
+	var tip := "领域固定在施法点，场地变大时领域半径不变。"
+	var tint := Color("#f0d286") if d_mode == 0 else Color("#93e5c5")
+	if s_mode == 1:
+		tip += "领域面积约为超大场的 1/9。" if d_mode == 0 else "领域面积约为超大场的 1/4。"
 	return {
 		"head": "%s %.1fm · %s" % [d_name, d_radius, s_name],
 		"meaning": meaning,
@@ -1558,14 +1569,14 @@ func _domain_scale_combo_info() -> Dictionary:
 
 func _update_domain_scale_hint() -> void:
 	var info := _domain_scale_combo_info()
-	var full_line := "%s → %s" % [info["head"], info["meaning"]]
+	var full_line := "%s · %s · 领域以施法者为中心展开" % [info["head"], info["meaning"]]
 	for group in [domain_mode_btns, arena_scale_btns]:
 		for b in group:
 			if is_instance_valid(b) and b.has_meta("base_tip"):
 				b.tooltip_text = "%s\n当前组合：%s → %s\n%s" % [str(b.get_meta("base_tip")), info["head"], info["meaning"], info["tip"]]
 	if roster_stage_desc_label != null:
 		var tag := str(STAGE_SHORT_TAGS.get(GameState.selected_stage_id, ""))
-		roster_stage_desc_label.text = (tag + " │ " if tag != "" else "") + full_line
+		roster_stage_desc_label.text = full_line + (" │ " + tag if tag != "" else "")
 		var stage_desc := str(roster_stage_desc_label.get_meta("stage_desc", ""))
 		roster_stage_desc_label.tooltip_text = (stage_desc + "\n" if stage_desc != "" else "") + full_line + "\n" + str(info["tip"])
 		roster_stage_desc_label.add_theme_color_override("font_color", info["tint"])
@@ -1651,7 +1662,7 @@ func _build_page_roster(root: Control) -> void:
 	var crow := HBoxContainer.new()
 	crow.add_theme_constant_override("separation", 10)
 	for cid in GameState.CHAR_ORDER:
-		var card := _make_portrait_card(cid, 126, 88 if compact else 110, true, func():
+		var card := _make_portrait_card(cid, 120, 88 if compact else 110, true, func():
 			AudioManager.play("ui_click")
 			GameState.local_char_id = cid
 			NetworkManager.send_char_choice(cid)
@@ -2383,7 +2394,7 @@ func _card_rest_border_color(cid: String) -> Color:
 	return info["accent"] if cid == GameState.local_char_id else Color(0.32, 0.40, 0.56, 0.50)
 
 func _animate_card_hover(btn: Button, cid: String, hovered: bool) -> void:
-	if btn == null or not is_instance_valid(btn):
+	if not is_instance_valid(btn) or not btn.is_inside_tree():
 		return
 	if btn.has_meta("hover_tw"):
 		var prev_tw: Tween = btn.get_meta("hover_tw") as Tween
@@ -2404,7 +2415,7 @@ func _animate_card_hover(btn: Button, cid: String, hovered: bool) -> void:
 	if hovered and h != null and n != null:
 		h.border_color = n.border_color
 
-	var tw := create_tween().set_parallel(true).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	var tw := btn.create_tween().set_parallel(true).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
 	tw.tween_property(btn, "scale", target_scale, 0.10)
 	for st in [n, h, p]:
 		if st is StyleBoxFlat:
@@ -2475,6 +2486,13 @@ func _make_stat_bar(title_txt: String, fill_col: Color) -> Dictionary:
 
 # ====================== 页面切换与状态刷新 ======================
 func _switch_page(target: Page, animate: bool = true) -> void:
+	if not is_inside_tree():
+		return
+	_cancel_stage_drag()
+	# 快速返回或无动画切页时先归位，避免累积 24px 偏移或残留半透明。
+	if active_panel_tween != null and active_panel_tween.is_valid():
+		active_panel_tween.custom_step(1.0)
+	active_panel_tween = null
 	current_page = target
 	var is_home := target == Page.HOME
 	var is_roster := target == Page.ROSTER
@@ -2503,8 +2521,6 @@ func _switch_page(target: Page, animate: bool = true) -> void:
 		NetworkManager.refresh_discovery()
 	if animate:
 		var active_ctrl: Control = page_home if is_home else (page_roster if is_roster else page_lan)
-		if active_panel_tween != null and active_panel_tween.is_valid():
-			active_panel_tween.kill()
 		active_ctrl.modulate.a = 0.0
 		var end_x := active_ctrl.position.x
 		active_ctrl.position.x = end_x - 24.0

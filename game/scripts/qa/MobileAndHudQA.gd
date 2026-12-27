@@ -16,6 +16,64 @@ func _expect(cond: bool, msg: String) -> void:
 		push_error("[MOBILE_HUD_QA] FAIL  " + msg)
 		print("[MOBILE_HUD_QA] FAIL  ", msg)
 
+func _check_e_tooltips(hud: HUD) -> void:
+	var disc := hud.skill_cards.get("E", {}).get("disc") as HUD.SkillDisc
+	var fighter := hud._local_fighter
+	_expect(disc != null and fighter != null, "PC 模式 E 槽已绑定本地角色")
+	if disc == null or fighter == null:
+		return
+	# 同帧切换并还原，避免战斗逻辑读到临时角色。
+	var original_id := fighter.char_id
+	var labels := {"whale": "鲸潮破阵", "claude": "赤印封禁", "chatgpt": "白翼音爆", "gemini": "星穹新星"}
+	var key := hud._format_disc_keys("skill_e", 1)
+	for id: String in labels:
+		fighter.char_id = id
+		hud._refresh_keybind_labels()
+		var label := str(CombatFeelConfig.get_skill_profile(id, "E").get("label", ""))
+		_expect(label == labels[id] and disc.tooltip_text.contains(label)
+			and disc.key_text == key and disc.tooltip_text.contains(key),
+			"%s 的 E 槽提示包含当前键位和「%s」" % [id, labels[id]])
+		_expect(is_equal_approx(disc.diameter, 68.0) and disc.size.is_equal_approx(Vector2(68, 68))
+			and disc.get_combined_minimum_size().is_equal_approx(Vector2(68, 68)),
+			"%s 的 E 圆盘直径、实际尺寸和最小尺寸保持 68px" % id)
+	fighter.char_id = original_id
+	hud._refresh_keybind_labels()
+
+func _check_giant_radar(arena: ArenaMain) -> void:
+	var hud := arena.hud
+	var radar := hud._minimap
+	_expect(radar != null, "HUD 已创建战术雷达")
+	if radar == null:
+		return
+	# 暂停 ArenaMain 每 50ms 的快照同步，HUD 仍正常绘制。
+	var was_processing := arena.is_processing()
+	arena.set_process(false)
+	var draws: Array[bool] = []
+	var on_draw := func(): draws.append(true)
+	radar.draw.connect(on_draw)
+	var center := Vector3(28, 0, 12)
+	var snapshots := [
+		{"active": true, "center": center, "radius": 17.5, "closed": true},
+		{"active": true, "center": center, "radius": 17.5, "closed": false},
+		{"active": true, "center": Vector3(44, 0, 12), "radius": 17.5, "closed": false},
+		{"active": false},
+	]
+	var stages := ["封闭偏心圈", "切换开放圈", "开放圈与场界相交", "领域结束"]
+	for i in range(snapshots.size()):
+		var info: Dictionary = snapshots[i]
+		draws.clear()
+		hud.update_minimap(GameState.ARENA_RADIUS_GIANT, [arena.p1, arena.p2], arena.p1, info, [])
+		await get_tree().process_frame
+		_expect(radar.is_visible_in_tree() and not draws.is_empty()
+			and is_equal_approx(radar.arena_r, GameState.ARENA_RADIUS_GIANT),
+			"GIANT %s时雷达可见并触发绘制" % stages[i])
+		_expect(radar.domain_active == info.active and radar.domain_closed == info.get("closed", true)
+			and radar.domain_center == info.get("center", Vector3.ZERO)
+			and is_equal_approx(radar.domain_radius, info.get("radius", 0.0)),
+			"GIANT %s后领域开关、封闭状态、圆心与半径同步" % stages[i])
+	radar.draw.disconnect(on_draw)
+	arena.set_process(was_processing)
+
 func _run() -> void:
 	await get_tree().process_frame
 
@@ -418,6 +476,7 @@ func _run() -> void:
 				restore_pc_ok = false
 				break
 	_expect(restore_pc_ok, "真手游去 PC 键帽：关闭触控后 settings_btn [Esc] 与全部 PC 键帽完整还原")
+	_check_e_tooltips(arena.hud)
 	var mute_btn: Button = arena.hud._touch_mute_btn
 	var mute_ok := mute_btn != null and not mute_btn.visible
 	GameState.set_touch_control_mode(GameState.TouchControlMode.ALWAYS_ON)
@@ -581,6 +640,7 @@ func _run() -> void:
 	p3.free()
 	p4.free()
 	_expect(suffix_ok, "四人侧卡显示 [封]，封禁解除后恢复原始标题")
+	await _check_giant_radar(arena)
 
 	# 4.3 结算评级勋章（v0.11.5）：高战绩胜利 S+ 与低战绩败北 B 落章，结算卡与触控抑制联动
 	arena.p1.hp = arena.p1.max_hp

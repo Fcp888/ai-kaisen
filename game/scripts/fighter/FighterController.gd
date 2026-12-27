@@ -53,6 +53,7 @@ var shield_timer: float = 0.0
 var _shield_feedback_cd: float = 0.0
 var deep_think_timer: float = 0.0
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
 var _body_collider: CollisionShape3D
 var _surge_pending := false
 var dodge_dir: Vector3 = Vector3.ZERO
@@ -217,6 +218,7 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 			anim_player = _find_anim_player(inst)
 			if anim_player != null:
 				_configure_loop_anims()
+				Cc0Anims.install_on(anim_player)
 				_play_anim("Idle", 0.05)
 
 	var ring: MeshInstance3D = MeshInstance3D.new()
@@ -415,6 +417,10 @@ func _play_anim(aname: String, blend: float = 0.12, speed_s: float = 1.0) -> voi
 	if anim_player == null:
 		return
 	var target: String = aname
+	if aname == "Jump_Rise" and anim_player.has_animation("cc0/cc0_ninja_jump"):
+		target = "cc0/cc0_ninja_jump"
+	elif aname == "Jump_Land" and anim_player.has_animation("cc0/cc0_jump_land"):
+		target = "cc0/cc0_jump_land"
 	if not anim_player.has_animation(target):
 		for k in anim_player.get_animation_list():
 			var key: String = str(k)
@@ -986,9 +992,12 @@ func _attack_duration(step: int) -> float:
 			return 0.86
 
 func _dodge_clip_for_dir(dir: Vector3) -> String:
+	var forward_clip := "Dodge"
+	if anim_player != null and anim_player.has_animation("cc0/cc0_dodge_fwd"):
+		forward_clip = "cc0/cc0_dodge_fwd"
 	var flat_dir: Vector3 = _unit_or(Vector3(dir.x, 0.0, dir.z), Vector3.ZERO)
 	if flat_dir.length_squared() < 0.01:
-		return "Dodge"
+		return forward_clip
 	var fwd: Vector3 = -global_transform.basis.z
 	var right: Vector3 = global_transform.basis.x
 	var f_dot: float = flat_dir.dot(fwd)
@@ -999,7 +1008,7 @@ func _dodge_clip_for_dir(dir: Vector3) -> String:
 		return "Dodge_Left"
 	if r_dot > 0.55 and anim_player != null and anim_player.has_animation("Dodge_Right"):
 		return "Dodge_Right"
-	return "Dodge"
+	return forward_clip
 
 func _attack_clip(step: int) -> String:
 	var custom := "Melee_%d" % clampi(step, 1, 4)
@@ -1075,7 +1084,11 @@ func _begin_attack_active() -> void:
 		arena_ref.spawn_slash_arc(global_position + Vector3(0, 1.05, 0) + fwd * 1.15, rotation.y, _character_accent(), attack_step >= 3)
 
 func _skill_clip(slot: String) -> String:
+	if slot == "Q" and anim_player != null and anim_player.has_animation("cc0/cc0_spell_enter"):
+		return "cc0/cc0_spell_enter"
 	if slot == "F":
+		if anim_player != null and anim_player.has_animation("cc0/cc0_domain_raise"):
+			return "cc0/cc0_domain_raise"
 		if anim_player != null and anim_player.has_animation("Domain_Custom"):
 			return "Domain_Custom"
 		return "Domain_Pose"

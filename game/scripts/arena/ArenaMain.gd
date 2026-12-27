@@ -3,6 +3,7 @@ class_name ArenaMain
 ## 主战斗场景：1:30 大圆形角斗场 + 双方角色 + 电影感镜头 + 全套特效/星雨/领域/局域网结算
 
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
+const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
 
 var _stage_fireflies: Node3D
 var _firefly_stage := ""
@@ -174,6 +175,8 @@ func _ready() -> void:
 	settings_panel.shake_toggle.toggled.connect(_on_shake_changed)
 	_on_glow_changed(settings_panel.glow_enabled)
 	_sync_stage_fireflies()
+	if DisplayServer.get_name() != "headless" and not _is_low_perf():
+		VfxLib.preload_combat_core()
 	# 常规非训练局与训练首次进入：亮青 READY（0.65s）弹性横幅 -> intro 结束时金辉 FIGHT!。
 	# 训练中途重置位置不再弹 READY/FIGHT!；QA 手动切 fighting 并清空 banner_label 后无任何回调重弹。
 	hud.show_banner("READY", Color(0.35, 0.88, 1.0), 0.65)
@@ -2379,6 +2382,7 @@ func _exit_tree() -> void:
 	_on_shake_changed(false)
 	Projectile.clear_visual_cache()
 	VfxLib.clear_cache()
+	Cc0Anims.clear_cache()
 	if is_instance_valid(NetworkManager):
 		if NetworkManager.peer_disconnected_game.is_connected(_on_peer_left):
 			NetworkManager.peer_disconnected_game.disconnect(_on_peer_left)

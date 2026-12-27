@@ -1,6 +1,12 @@
 extends Node
 
 const CombatFeelConfig = preload("res://scripts/combat/CombatFeelConfig.gd")
+const VfxLibrary = preload("res://scripts/combat/VfxLibrary.gd")
+const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
+const CC0_CLIPS := [
+	&"cc0_spell_enter", &"cc0_spell_shoot", &"cc0_sword", &"cc0_jump_start",
+	&"cc0_jump_land", &"cc0_dodge_fwd", &"cc0_domain_raise", &"cc0_ninja_jump",
+]
 const STEP := 1.0 / 60.0
 var checks := 0
 var failures := 0
@@ -24,6 +30,8 @@ func _check(ok: bool, label: String) -> void:
 
 func _run() -> void:
 	_combat_feel()
+	_dynamic_character_profile()
+	_combat_vfx_cache()
 	_scores()
 	NetworkManager.close_connection()
 	GameState.mode = GameState.GameMode.TRAINING
@@ -61,6 +69,7 @@ func _run() -> void:
 		_heavy_clash_feedback()
 		_clash("giant_whale", "giant_whale", false, false)
 		_clash("orb", "orb", false, false, true)
+		_cc0_animations()
 	_cutin_touch_and_teardown()
 	arena.queue_free()
 	await get_tree().process_frame
@@ -69,6 +78,27 @@ func _run() -> void:
 	await get_tree().create_timer(0.5, true, false, true).timeout
 	print("COMBAT_MECHANICS_QA=%s (checks=%d failures=%d)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
 	get_tree().quit(0 if failures == 0 else 1)
+
+func _cc0_animations() -> void:
+	var anim_player := player.anim_player
+	_check(is_instance_valid(anim_player), "player AnimationPlayer")
+	if not is_instance_valid(anim_player):
+		return
+	var installed := anim_player.has_animation_library(&"cc0")
+	var added := Cc0Anims.install_on(anim_player)
+	_check(added == (0 if installed else CC0_CLIPS.size()), "cc0 initial install count")
+	_check(Cc0Anims.install_on(anim_player) == 0, "cc0 repeat install adds nothing")
+	_check(anim_player.has_animation_library(&"cc0"), "cc0 library installed")
+	if not anim_player.has_animation_library(&"cc0"):
+		return
+	var library := anim_player.get_animation_library(&"cc0")
+	for key in CC0_CLIPS:
+		_check(library.has_animation(key), "%s exists" % key)
+		if not library.has_animation(key):
+			continue
+		var clip := library.get_animation(key)
+		_check(clip.length > 0.2, "%s duration > 0.2s" % key)
+		_check(clip.get_track_count() > 0, "%s has tracks" % key)
 
 func _combat_feel() -> void:
 	var first := CombatFeelConfig.get_melee_profile(1)
@@ -129,6 +159,43 @@ func _check_copy(profile: Dictionary, other: Dictionary, source: Dictionary,
 		valid = not profile.has(field) and source == original and other == original
 		profile[field] = original[field]
 	_check(valid, label + " independent profile copy")
+
+func _dynamic_character_profile() -> void:
+	var cid := "demo_test_hero"
+	var palette := {"primary": Color("#19b584"), "core": Color("#fff2ce"), "rim": Color("#a3ff42")}
+	var overrides := {"label": "翠光斩", "hit_hitstop": 0.075, "cast_ring_count": 3}
+	var expected: Dictionary = CombatFeelConfig.SKILL_PROFILES["default_ranged"].duplicate()
+	expected.merge(overrides, true)
+	expected["cast_color"] = palette["primary"]
+	expected["core_color"] = palette["core"]
+	CombatFeelConfig.register_character_profile(cid, palette, {"E": overrides})
+
+	var colors := CombatFeelConfig.get_accent_pair(cid)
+	_check(colors == palette, "dynamic character accents")
+	_check(not colors.is_read_only() and colors.erase("primary")
+		and CombatFeelConfig.get_accent_pair(cid) == palette, "dynamic accents independent copy")
+	for slot in ["E", "6", "KP_6"]:
+		var skill := CombatFeelConfig.get_skill_profile(cid, slot)
+		_check(skill == expected, "dynamic E profile via " + slot)
+		_check(not skill.is_read_only() and skill.erase("label")
+			and CombatFeelConfig.get_skill_profile(cid, slot) == expected, "dynamic E independent copy via " + slot)
+
+	CombatFeelConfig.unregister_character_profile(cid)
+	_check(CombatFeelConfig.get_accent_pair(cid) == CombatFeelConfig.ACCENTS["default"],
+		"unregister restores default accents")
+	_check(CombatFeelConfig.get_skill_profile(cid, "E") == CombatFeelConfig.SKILL_PROFILES["default_ranged"],
+		"unregister restores default skill")
+
+func _combat_vfx_cache() -> void:
+	VfxLibrary.clear_cache()
+	VfxLibrary.preload_combat_core()
+	var stats := VfxLibrary.get_cache_stats()
+	_check(stats.get("cached_count", 0) > 0, "VFX preload caches scenes")
+	_check(stats.get("core_cached", 0) > 0, "VFX preload caches combat core")
+	VfxLibrary.clear_cache()
+	stats = VfxLibrary.get_cache_stats()
+	_check(stats.get("cached_count", -1) == 0, "VFX scene cache cleared")
+	_check(stats.get("core_cached", -1) == 0, "VFX combat core cache cleared")
 
 func _scores() -> void:
 	GameState.set_best_of(3)

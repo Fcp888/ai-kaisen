@@ -2,7 +2,7 @@
 
 基于 **Godot 4.4.1** 与 **Blender 4.5.9 LTS** 制作的 3D 格斗游戏。支持离线对战和最多 4 人的局域网 ENet 联机，可选 1v1、2v2 或 4 人混战。
 
-> **v0.15.0 规划 · Waves C26–C49**
+> **v0.15.1 · Waves C53–C64**
 >
 > 本页说明开发中的改动。已发布安装包见 [GitHub Releases](https://github.com/Fcp888/ai-kaisen/releases)。Android 实机运行、触觉震动和跨设备 WiFi 联机仍待真机验证。
 
@@ -10,7 +10,17 @@
 - **6 首专属 BGM** 均可无缝循环，大厅和每张舞台各有一首。
 - **7 档 AI** 可选新手、标准、困难、炼狱、宗师、魔王和镜影自学习。魔王有属性加成，镜影根据以往对局习惯调整打法。
 
-## v0.15.0 本轮改动
+## v0.15.1 本轮改动
+
+- **AI（C53）**　`FighterAI.gd` 按偏心封闭结界的实际范围和捕获名单判断是否被困。超大场追击时，AI 会在 `24–48m` 间穿插预判 Q，开大前检查目标距离。
+- **舞台（C54）**　4.5× 超大场新增半径 `17.5m / 35m` 的同心距离刻度环，不带碰撞体。星海神殿采用 GDQuest4 幻彩星轨 Shader。
+- **雷达与技能（C55）**　圆形小地图按实际圆心和半径显示偏心领域。封闭结界用实线，开放领域用脉冲虚线，圈外玩家的本机标记带橙色警示环。技能 `6`（`E` 的配置别名）悬停显示技能名，就绪时短闪 `0.24s`。
+- **战斗动作（C56–C59）**　`Cc0AnimLoader.gd` 运行时挂载 8 条已审查的 CC0 动作，保留现用 4 个角色 `.glb` 原文件。5 条直接用于战斗，分别是 `Q/5` 施法起手（`Spell_Simple_Enter`）、`F` 开领域、`Dodge` 前闪避（动画约 `0.38s`）、忍者起跳和落地。
+- **工程检查与预热（C61–C64）**　`check_project_health.py` 扩展扫描至 `addons/` 和 `assets/vfx_shaders/`，共检查 22 个 Shader 文件、213 处 `smoothstep`，反序 0 处。`CombatFeelConfig` 支持动态注册和注销角色反馈配置，`VfxLibrary` 预热核心战斗特效。
+
+**回归实测**　`CombatMechanicsQA 166+`、`MobileAndHudQA 93/93`、`DomainModesQA 67/67`、`AllCharsCombatQA 12/12`、`UiSystemsQA 132/132`、`ResponsiveLayoutQA 35/35`、`StageParkourTest PASS`、`LAN4 4/4`。
+
+## v0.15.0 改动（C26–C49）
 
 - **触控与组队（C26–C30）**　在【设置】里可单独开关「触觉震动」，重启后保留选择。2v2 中 AI 与队友相距不足 1.5 米时会尝试向侧面散开。房主有多张网卡时，大厅和邀请口令优先选用常见 WiFi 私网地址。
 - **移动端稳定性（C31–C41）**　补充触控、键位、攀岩、领域过场和战绩读取等场景的异常处理与回归检查。
@@ -119,6 +129,7 @@ New-Item -ItemType Directory -Force -Path .\build | Out-Null
 - **本项目原创代码与脚本**：[MIT License](LICENSE)。
 - **3D 角色模型**（`whale-adult`、`claude-adult`、`chatgpt-adult`、`gemini`）：**Manny / [ningfangtianwai-pixel](https://github.com/ningfangtianwai-pixel)**，[AI Girls 3D](https://github.com/ningfangtianwai-pixel/ai-girls-3d)（[CC BY 4.0](assets/LICENSE_CC_BY_4.0.txt)），完整署名与修改说明见 [ATTRIBUTION.md](ATTRIBUTION.md) 与 [assets/ATTRIBUTION.md](assets/ATTRIBUTION.md)。
 - **动作库参考**：[Kinemiq/free-game-animations](https://github.com/Kinemiq/free-game-animations)（CC0 1.0）。
-- **特效与待接入动作**　5 组 3D 特效插件和 GDQuest 的两个 Shader 采用 MIT。配套贴图 `face_noise_direction.png` 与 `caustic_texture.png` 采用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)，**商用前需替换**。插件、贴图及待接入动作的作者和许可见 [ATTRIBUTION.md](ATTRIBUTION.md) 第 5–8 节。
+- **战斗动作**　Quaternius UAL 与 Kay Lousberg 的 KayKit Character Animations（CC0-1.0）。
+- **特效与素材许可**　5 组 3D 特效插件和 GDQuest 的两个 Shader 采用 MIT。配套贴图 `face_noise_direction.png` 与 `caustic_texture.png` 采用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)，**商用前需替换**。插件、贴图及动作的作者和许可见 [ATTRIBUTION.md](ATTRIBUTION.md) 第 5–8 节。
 - **引擎与工具**：Godot 4.4.1（MIT）；Blender 4.5.9 LTS（GPL）。
 - **品牌声明**：角色名称仅用于同人创作主题识别，不代表各 AI 品牌官方出品或背书。

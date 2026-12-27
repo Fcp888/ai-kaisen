@@ -4,6 +4,8 @@ class_name HUD
 ## 技能CD/准星/连击/状态警示/局域网Ping/结算弹窗/领域对顶拉锯条/领域状态徽章/低光污染全屏氛围暗角/
 ## 圆形战术雷达小地图（超大场 4.5× / 4P 混战 / 2v2 自动显示）
 
+const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+
 signal rematch_requested()
 signal return_lobby_requested()
 signal rematch_pressed()
@@ -793,6 +795,7 @@ class SkillDisc:
 	var key_label: Label = null
 
 	var skill_name: String = ""
+	var ready_name: String = ""
 	var key_text: String = ""
 	var base_cd: float = 3.0
 	var cd_value: float = 0.0
@@ -942,7 +945,9 @@ class SkillDisc:
 			mode = "cd"
 			cd_txt = _cd_text(cd_value)
 
-		var sig := "%s|%s|%s|%s|%s|%d" % [mode, cd_txt, pct_txt, skill_name, key_text, int(mp_enough)]
+		var flashing := ready_left > 0.0 and mp_enough and not ready_name.is_empty()
+		var display_name := ready_name if flashing else skill_name
+		var sig := "%s|%s|%s|%s|%s|%d|%d" % [mode, cd_txt, pct_txt, display_name, key_text, int(mp_enough), int(flashing)]
 		if sig == _label_sig:
 			return
 		_label_sig = sig
@@ -961,10 +966,12 @@ class SkillDisc:
 				sub.visible = false
 			"ready":
 				title.visible = true
-				title.text = skill_name
-				title.add_theme_font_size_override("font_size", 14 if skill_name.length() > 3 else 15)
+				title.text = display_name
+				title.add_theme_font_size_override("font_size", 14 if display_name.length() > 3 else 15)
 				var ncol := accent.lightened(0.55).lerp(Color(1.0, 1.0, 1.0), 0.30)
-				if not mp_enough:
+				if flashing:
+					ncol = Color("#FFE693")
+				elif not mp_enough:
 					ncol = Color("#94ADCC")
 				title.add_theme_color_override("font_color", ncol)
 				title.add_theme_constant_override("outline_size", 2)
@@ -1307,6 +1314,47 @@ class MinimapRadar:
 			off = off.normalized() * limit
 		return CENTER + off
 
+	func _draw_domain(dc: Vector2, dr: float) -> void:
+		var dist := dc.distance_to(CENTER)
+		if dist >= MAP_R + dr:
+			return
+		var pulse := 0.5 + 0.5 * sin(anim_time * 4.0)
+		var fill := Color(domain_color, 0.16 if domain_closed else 0.07 + 0.05 * pulse)
+		var start := 0.0
+		var span := TAU_F
+		if dist + dr <= MAP_R:
+			draw_circle(dc, dr, fill, true, -1.0, true)
+		elif dist + MAP_R <= dr:
+			# 领域边界完全在场外，整张地图都在圈内。
+			draw_circle(CENTER, MAP_R, fill, true, -1.0, true)
+			return
+		else:
+			# 两圆相交：沿领域弧和场地弧围出交集，仅描领域弧。
+			var axis := (CENTER - dc).angle()
+			var chord := (dist * dist + dr * dr - MAP_R * MAP_R) / (2.0 * dist)
+			var half_arc := acos(clampf(chord / dr, -1.0, 1.0))
+			var map_half := acos(clampf((dist - chord) / MAP_R, -1.0, 1.0))
+			start = axis - half_arc
+			span = 2.0 * half_arc
+			var lens := PackedVector2Array()
+			var steps := maxi(2, ceili(span * 12.0))
+			var map_steps := maxi(2, ceili(map_half * 24.0))
+			for i in range(steps):
+				lens.append(dc + Vector2.from_angle(start + span * i / steps) * dr)
+			for i in range(map_steps):
+				lens.append(CENTER + Vector2.from_angle(axis + PI - map_half + 2.0 * map_half * i / map_steps) * MAP_R)
+			if half_arc > 0.001 and map_half > 0.001:
+				draw_colored_polygon(lens, fill)
+		var bright := domain_color.lerp(Color.WHITE, 0.30)
+		if domain_closed:
+			draw_arc(dc, dr, start, start + span, 76, Color(bright, 0.98), 2.8, true)
+		else:
+			var count := maxi(1, roundi(span * dr / 7.0))
+			var step := span / count
+			for i in range(count):
+				var a := start + step * i
+				draw_arc(dc, dr, a, a + step * 0.62, 6, Color(bright, 0.52 + 0.30 * pulse), 1.6, true)
+
 	func _draw() -> void:
 		var c := CENTER
 		# 1) 暗蓝半透明毛玻璃圆盘：深色托底 + 半透底盘 + 中心柔光 + 顶部玻璃高光
@@ -1336,28 +1384,9 @@ class MinimapRadar:
 			draw_line(c + d2 * (MAP_R - 1.8), c + d2 * (MAP_R + 1.8), Color(0.72, 0.86, 1.0, 0.34), 1.0, true)
 		draw_circle(c, 1.1, Color(0.70, 0.86, 1.0, 0.34), true, -1.0, true)
 
-		# 4) 领域范围圈：严格按 radius / arena_r 等比映射；封闭结界=实线粗环，开放领域=虚线细环
+		# 4) 领域与角色共用世界坐标投影，只裁剪可见范围。
 		if domain_active and domain_radius > 0.0:
-			var dr := clampf(domain_radius / maxf(arena_r, 1.0), 0.0, 1.0) * MAP_R
-			if dr >= 1.5:
-				var dc := _map_world(domain_center.x, domain_center.z, -1.0)
-				var off := dc - c
-				var max_off := maxf(0.0, MAP_R - dr)
-				if off.length_squared() > max_off * max_off:
-					dc = c + off.normalized() * max_off
-				var col := domain_color
-				var bright := col.lerp(Color(1.0, 1.0, 1.0), 0.18)
-				draw_circle(dc, dr, Color(col.r, col.g, col.b, 0.15), true, -1.0, true)
-				if domain_closed:
-					draw_arc(dc, dr, 0.0, TAU_F, 72, Color(bright.r, bright.g, bright.b, 0.96), 2.8, true)
-					if dr > 7.0:
-						draw_arc(dc, dr - 3.2, 0.0, TAU_F, 64, Color(bright.r, bright.g, bright.b, 0.34), 1.0, true)
-				else:
-					var dashes := 18
-					var step := TAU_F / float(dashes)
-					for d in range(dashes):
-						var a0 := step * float(d)
-						draw_arc(dc, dr, a0, a0 + step * 0.58, 5, Color(bright.r, bright.g, bright.b, 0.94), 1.6, true)
+			_draw_domain(_map_world(domain_center.x, domain_center.z, -1.0), domain_radius * MAP_R / arena_r)
 
 		# 5) 可拾取晶石：黄(+能量) / 绿(+生命) / 蓝(+法力) 小亮圆点，带轻微呼吸闪烁
 		for i in range(pickup_dots.size()):
@@ -1384,7 +1413,10 @@ class MinimapRadar:
 			draw_circle(p, 2.7, col, true, -1.0, true)
 			draw_circle(p + Vector2(-0.6, -0.7), 0.8, Color(1.0, 1.0, 1.0, 0.55), true, -1.0, true)
 		if not local_dot.is_empty():
-			var lp := _map_world(float(local_dot.get("x", 0.0)), float(local_dot.get("z", 0.0)), MAP_R - 3.2)
+			var pos := Vector2(float(local_dot.get("x", 0.0)), float(local_dot.get("z", 0.0)))
+			var lp := _map_world(pos.x, pos.y, MAP_R - 3.2)
+			if domain_active and domain_radius > 0.0 and pos.distance_to(Vector2(domain_center.x, domain_center.z)) > domain_radius:
+				draw_arc(lp, 7.2, 0.0, TAU_F, 32, Color(1.0, 0.56, 0.16, 0.95), 1.8, true)
 			var yaw := float(local_dot.get("yaw", 0.0))
 			var fwd := Vector2(-sin(yaw), -cos(yaw))
 			var side := Vector2(-fwd.y, fwd.x)
@@ -3299,6 +3331,13 @@ func _refresh_keybind_labels() -> void:
 		card["full_name"] = full_name
 		if disc != null:
 			disc.skill_name = "领域" if slot == "F" else _format_skill_name(full_name)
+			if slot == "E":
+				var label := full_name
+				if not char_info.is_empty():
+					label = str(Feel.get_skill_profile(_bound_char_id, "E").get("label", full_name))
+				disc.ready_name = _format_skill_name(label)
+				disc.tooltip_text = "%s · %s" % [key_txt, label]
+				disc.mouse_filter = Control.MOUSE_FILTER_IGNORE if _touch_mode_enabled else Control.MOUSE_FILTER_PASS
 			disc.base_cd = maxf(cd_max, 0.5) if is_finite(cd_max) else 0.5
 			disc.cd_total = maxf(disc.base_cd, disc.cd_value)
 			disc.sync_now()

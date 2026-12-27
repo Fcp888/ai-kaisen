@@ -154,6 +154,49 @@ const PROJECTILE_PROFILES := {
 }
 
 
+## 运行时扩展与内置常量分开。只收扁平值，避免静态表持有节点、资源或外部容器。
+static var _characters: Dictionary = {}
+
+
+## accent 必填 primary/core/rim 三色。skills 按 Q/E/R 提供差异字段，其余继承远击与角色配色。
+## 同名扩展整份替换，校验失败保留旧版。内置角色和特殊键不可覆盖。
+static func register_character_profile(char_id: String, accent: Dictionary, skills: Dictionary) -> void:
+	var id := char_id.strip_edges().to_lower()
+	if id.is_empty() or ACCENTS.has(id) or id in ["domain_burst", "default_ranged"]:
+		push_warning("角色 ID 为空或已保留：" + id)
+		return
+	var palette: Dictionary = {}
+	for field in ACCENTS["default"]:
+		if not accent.get(field) is Color:
+			push_warning("角色缺少有效配色：%s.%s" % [id, field])
+			return
+		palette[field] = accent[field]
+	var profiles: Dictionary = {}
+	for slot in skills:
+		if slot not in ["Q", "E", "R"] or not skills[slot] is Dictionary:
+			push_warning("技能应按 Q/E/R 提供字典：" + id)
+			return
+		var profile: Dictionary = SKILL_PROFILES["default_ranged"].duplicate()
+		profile["cast_color"] = palette["primary"]
+		profile["core_color"] = palette["core"]
+		var overrides: Dictionary = skills[slot]
+		for field in overrides:
+			var value: Variant = overrides[field]
+			if not profile.has(field) or typeof(value) != typeof(profile[field]):
+				push_warning("技能字段或类型无效：%s.%s.%s" % [id, slot, field])
+				return
+			if (value is float and not is_finite(value)) or (value is int and value < 0):
+				push_warning("技能数值无效：%s.%s.%s" % [id, slot, field])
+				return
+			profile[field] = value
+		profiles[slot] = profile
+	_characters[id] = {"accent": palette, "skills": profiles}
+
+
+static func unregister_character_profile(char_id: String) -> void:
+	_characters.erase(char_id.strip_edges().to_lower())
+
+
 static func get_melee_profile(step: int) -> Dictionary:
 	return MELEE_PROFILES[clampi(step, 1, 4)].duplicate()
 
@@ -166,6 +209,8 @@ static func get_skill_profile(char_id: String, slot: String) -> Dictionary:
 	var key := id + "_" + action
 	if action == "DOMAIN_BURST" or id == "domain_burst":
 		key = "domain_burst"
+	elif _characters.has(id) and _characters[id]["skills"].has(action):
+		return _characters[id]["skills"][action].duplicate()
 	var profile: Dictionary = SKILL_PROFILES.get(key, SKILL_PROFILES["default_ranged"]).duplicate()
 	if key == "domain_burst" or not SKILL_PROFILES.has(key):
 		var palette := get_accent_pair(id)
@@ -179,7 +224,10 @@ static func get_projectile_profile(kind: String) -> Dictionary:
 
 
 static func get_accent_pair(char_id: String) -> Dictionary:
-	return ACCENTS.get(char_id.strip_edges().to_lower(), ACCENTS["default"]).duplicate()
+	var id := char_id.strip_edges().to_lower()
+	if _characters.has(id):
+		return _characters[id]["accent"].duplicate()
+	return ACCENTS.get(id, ACCENTS["default"]).duplicate()
 
 
 static func safe_hit_dir(from_pos: Vector3, to_pos: Vector3, fallback: Vector3 = Vector3.FORWARD) -> Vector3:

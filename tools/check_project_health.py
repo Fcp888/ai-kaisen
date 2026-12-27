@@ -37,6 +37,7 @@ REQUIRED_LICENSE_FILES = (
 
 ASSET_MANIFEST_SPECS = (
     ("模型 GLB", "game/assets/models", "*.glb"),
+    ("CC0 动画 GLB", "game/assets/animations_cc0", "*.glb"),
     ("音频 WAV", "game/assets/audio", "*.wav"),
     ("立绘 PNG", "game/assets/portraits", "*.png"),
 )
@@ -299,20 +300,28 @@ def check_shader_smoothstep() -> int:
     print("[2/6] RTX 5060 Vulkan 着色器红线 (smoothstep edge0 > edge1)")
     print("=" * 76)
     gd_files = iter_project_files(GAME_DIR, (".gd",))
+    shader_files = (
+        iter_project_files(GAME_DIR / "addons", (".gdshader",))
+        + iter_project_files(GAME_DIR / "assets/vfx_shaders", (".gdshader",))
+    )
 
     errors: List[str] = []
     shader_block_count = 0
     smoothstep_calls = 0
     literal_bounds_calls = 0
 
-    for path in gd_files:
+    for path in gd_files + shader_files:
         text = path.read_text(encoding="utf-8", errors="replace")
-        for lit in extract_gd_strings(text):
-            is_shader_block = ("shader_type" in lit.raw) or (lit.is_multiline and bool(GLSL_HINT_RE.search(lit.raw)))
-            if not is_shader_block:
-                continue
-            shader_block_count += 1
-            clean_code = mask_glsl_comments(lit.raw)
+        if path.suffix == ".gdshader":
+            blocks = [(0, text)]
+        else:
+            blocks = [
+                (lit.content_start, lit.raw) for lit in extract_gd_strings(text)
+                if "shader_type" in lit.raw or (lit.is_multiline and GLSL_HINT_RE.search(lit.raw))
+            ]
+            shader_block_count += len(blocks)
+        for offset, code in blocks:
+            clean_code = mask_glsl_comments(code)
 
             for m in SMOOTHSTEP_RE.finditer(clean_code):
                 smoothstep_calls += 1
@@ -327,16 +336,18 @@ def check_shader_smoothstep() -> int:
                 a_val = float(a_str)
                 b_val = float(b_str)
                 if a_val > b_val:
-                    line_no = text.count("\n", 0, lit.content_start + m.start()) + 1
-                    line_end = text.find("\n", lit.content_start + m.start())
-                    src_line = text[lit.content_start + m.start(): line_end if line_end != -1 else len(text)].strip()
+                    start = offset + m.start()
+                    line_no = text.count("\n", 0, start) + 1
+                    line_end = text.find("\n", start)
+                    src_line = text[start: line_end if line_end != -1 else len(text)].strip()
                     errors.append(
                         f"  [ERROR] {rel_posix(path)}:{line_no} smoothstep 边界反序: "
                         f"a={a_str} ({a_val:g}) > b={b_str} ({b_val:g}) | {src_line[:90]}"
                     )
 
     status = "OK" if not errors else "ERROR"
-    print(f"  [{status}] 扫描 {len(gd_files)} 个 .gd，识别内嵌着色器/片段 {shader_block_count} 块；"
+    print(f"  [{status}] 扫描 {len(gd_files)} 个 .gd 和 {len(shader_files)} 个 .gdshader，"
+          f"识别内嵌着色器/片段 {shader_block_count} 块；"
           f"共 {smoothstep_calls} 处 smoothstep（其中 {literal_bounds_calls} 处边界均为数字字面量），"
           f"反序 {len(errors)} 处。")
     for line in errors:
@@ -372,7 +383,7 @@ def check_license_files() -> int:
 
 def check_asset_manifest() -> int:
     print("=" * 76)
-    print("[4/6] 音频与模型清单 (Asset Manifest — 信息统计，不计 ERROR)")
+    print("[4/6] 资产与插件清单 (Asset Manifest — 信息统计，不计 ERROR)")
     print("=" * 76)
     for label, rel_dir, pattern in ASSET_MANIFEST_SPECS:
         directory = PROJECT_ROOT / rel_dir
@@ -387,6 +398,12 @@ def check_asset_manifest() -> int:
                 print(f"         - {f.name:<32} {f_mb:7.2f} MB")
             else:
                 print(f"         - {f.name:<32} {f.stat().st_size / 1024:7.1f} KB")
+    addons = GAME_DIR / "addons"
+    plugins = sorted(p.name for p in addons.glob("*") if p.is_dir() and not p.name.startswith("."))
+    dir_note = "" if addons.is_dir() else "  [WARN: 目录不存在]"
+    print(f"  插件 (game/addons/): {len(plugins)} 个{dir_note}")
+    for name in plugins:
+        print(f"         - {name}")
     print()
     return 0
 
@@ -429,10 +446,23 @@ def check_code_hygiene() -> int:
 
 def check_stage_and_ai() -> int:
     print("=" * 76)
-    print("[6/6] v0.9.5 五张舞台、六首 BGM、镜影 AI、历史战绩与 UI 回归场景")
+    print("[6/6] v0.15.x 关键模块与工具、舞台、BGM、镜影 AI、历史战绩与 UI 回归场景")
     print("=" * 76)
     errors = 0
     scripts = GAME_DIR / "scripts"
+    for rel in (
+        "game/scripts/combat/CombatFeelConfig.gd",
+        "game/scripts/combat/VfxLibrary.gd",
+        "game/scripts/combat/Cc0AnimLoader.gd",
+        "tools/prune_github_releases.py",
+        "tools/retarget_cc0_anims.py",
+    ):
+        if not (PROJECT_ROOT / rel).is_file():
+            print(f"  [ERROR] 缺少关键模块或工具: {rel}")
+            errors += 1
+        else:
+            print(f"         OK  {rel}")
+
     checks = {
         "arena/StageCatalog.gd": (
             (r'\bSTAGE_ORDER\b[^\n]*\[[^\]]*"frost_citadel"', "舞台顺序"),

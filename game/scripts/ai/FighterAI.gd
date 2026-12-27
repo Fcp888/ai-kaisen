@@ -167,6 +167,7 @@ var _pad_ready_at := 0.0
 var _pad_until := 0.0
 var _evac_dodge_at := 0.0           # 开放领域逃逸闪避冷却时间点（_clock 计时）
 var _giant_dash_at := 0.0           # 超大场远距离冲刺拉近冷却时间点
+var _giant_q_at := 0.0
 var _jump_at := 0.0                 # 立体追击主动跳跃冷却时间点
 var _stuck_pos := Vector3.ZERO      # 卡墙检测：上次采样位置
 var _stuck_timer := 0.0             # 卡墙检测：采样计时
@@ -249,6 +250,7 @@ func reset_timers() -> void:
 	_pad_until = 0.0
 	_evac_dodge_at = 0.0
 	_giant_dash_at = 0.0
+	_giant_q_at = 0.0
 	_jump_at = 0.0
 	_stuck_pos = Vector3.ZERO
 	_stuck_timer = 0.0
@@ -389,7 +391,7 @@ func _physics_process(delta: float) -> void:
 
 	# 低血量时抢在常规思考和续段之前对顶，仍尊重受控、施法和闪避状态。
 	if difficulty >= 2 and not busy and fighter.hp < fighter.max_hp * 0.78 and fighter.ult >= 100.0:
-		if _opponent_domain_active() and not _clash_active() and _can_cast("F") and _cast("F"):
+		if _domain_affects_me(fighter.arena_ref) and _can_cast("F") and _cast("F"):
 			_ult_wait = 0.0
 			combo_left = 0
 			return
@@ -593,7 +595,7 @@ func _enemy_domain_radius() -> float:
 			if r_v != null and float(r_v) > 0.0:
 				return float(r_v)
 	if GameState.has_method("get_domain_radius"):
-		return maxf(4.0, float(GameState.call("get_domain_radius", 1)))
+		return maxf(4.0, float(GameState.call("get_domain_radius")))
 	return 25.5
 
 func _domain_center_world() -> Vector3:
@@ -609,7 +611,7 @@ func _domain_center_world() -> Vector3:
 ## 高阶 AI（tier >= 3）：敌方开放领域（not is_closed_barrier）且自身未开大时，沿领域圆外侧最短可行方向撤离。
 ## 已出圈 1m 缓冲带即返回 ZERO 恢复正常交战；若 F 可立即对顶或领域覆盖全图几何上无处可出，均返回 ZERO。
 func _open_domain_evac_dir() -> Vector3:
-	if difficulty < 3 or not _enemy_domain_is_open():
+	if difficulty < 3 or not _enemy_domain_is_open() or not _domain_affects_me(fighter.arena_ref):
 		return Vector3.ZERO
 	if fighter.domain_buff_id != "" or (fighter.state_name == "cast" and fighter.cast_slot == "F"):
 		return Vector3.ZERO
@@ -621,8 +623,6 @@ func _open_domain_evac_dir() -> Vector3:
 	var p := fighter.global_position
 	var rel := Vector2(p.x - center.x, p.z - center.z)
 	var dist_c := rel.length()
-	if dist_c >= d_r + 1.0:
-		return Vector3.ZERO
 	var target_r := d_r + 1.25
 	var max_r := maxf(2.0, _arena_radius() - 1.15)
 	var u0 := rel / dist_c if dist_c > 0.05 else Vector2(-_dir.x, -_dir.z).normalized()
@@ -657,9 +657,14 @@ func _ray_exit_circle_t(rel: Vector2, u: Vector2, target_r: float) -> float:
 		return -1.0
 	return -wu + sqrt(disc)
 
-## 敌方封闭结界（有实体结界壁、非对顶中）是否展开
+## 实体墙只限制展开瞬间被捕获且仍在圈内的敌人。
 func _enemy_closed_barrier_active() -> bool:
-	return _opponent_domain_active() and not _clash_active() and not _enemy_domain_is_open()
+	var arena: Node = fighter.arena_ref
+	if not _domain_affects_me(arena) or _enemy_domain_is_open():
+		return false
+	# ArenaMain 未公开被困查询，旧场景没有名单时沿用圈内判定。
+	var trapped: Variant = arena.get("_domain_trapped_ids") if is_instance_valid(arena) else null
+	return not (trapped is Dictionary) or trapped.has(fighter.get_instance_id())
 
 func _dist_to_domain_center() -> float:
 	if fighter == null or not is_instance_valid(fighter):
@@ -671,6 +676,10 @@ func _dist_to_domain_center() -> float:
 func _domain_affects_me(arena: Node) -> bool:
 	if arena != null and is_instance_valid(arena) and arena.has_method("is_domain_debuff_active_on"):
 		return bool(arena.call("is_domain_debuff_active_on", fighter))
+	if _clash_active() or not _opponent_domain_active():
+		return false
+	if is_instance_valid(arena) and arena.has_method("is_position_in_domain"):
+		return bool(arena.call("is_position_in_domain", fighter.global_position, false))
 	return _dist_to_domain_center() <= _enemy_domain_radius()
 
 ## 封闭结界内避墙转向：剥离指向结界壁的外径向分量，越靠近内壁越混入向内分量，绝不顶着结界墙空跑。
@@ -681,8 +690,6 @@ func _avoid_closed_wall(dir: Vector3) -> Vector3:
 	var p := fighter.global_position
 	var rel := Vector3(p.x - center.x, 0.0, p.z - center.z)
 	var dist_c := Vector2(rel.x, rel.z).length()
-	if dist_c > _enemy_domain_radius() + 0.2:
-		return dir
 	var u := Vector3(dir.x, 0.0, dir.z).normalized()
 	var radial := Vector3(rel.x, 0.0, rel.z) / dist_c if dist_c > 0.05 else Vector3.ZERO
 	var wall_safe := maxf(3.0, _enemy_domain_radius() - 1.8)
@@ -706,24 +713,21 @@ func _opponent_domain_active() -> bool:
 	var arena: Node = fighter.arena_ref
 	if arena != null and is_instance_valid(arena):
 		if arena.has_method("is_domain_active") and arena.has_method("get_domain_owner"):
-			if bool(arena.call("is_domain_active")):
-				var owner: Variant = arena.call("get_domain_owner")
-				if owner != null and owner != fighter:
-					return true
+			if not bool(arena.call("is_domain_active")):
+				return false
+			var owner := arena.call("get_domain_owner") as FighterController
+			return is_instance_valid(owner) and owner != fighter and not GameState.are_allies(owner.team_id, fighter.team_id, GameState.match_format)
 	# 兜底：自己身上挂着领域 debuff，说明正身处敌方领域内
 	return String(fighter.get("domain_debuff_id")) != ""
 
 ## 返回当前对「我」生效的敌方领域属主 char_id（whale/claude/chatgpt/gemini）；已逃出开放领域圈外或领域未波及我时返回 ""
 func _enemy_domain_id() -> String:
 	var arena: Node = fighter.arena_ref
-	if arena != null and is_instance_valid(arena):
-		if arena.has_method("is_domain_active") and arena.has_method("get_domain_owner"):
-			if bool(arena.call("is_domain_active")):
-				var owner: Variant = arena.call("get_domain_owner")
-				if owner != null and owner != fighter:
-					var fc: FighterController = owner as FighterController
-					if fc != null and _domain_affects_me(arena):
-						return fc.char_id
+	if not _domain_affects_me(arena):
+		return ""
+	if is_instance_valid(arena) and arena.has_method("get_domain_owner"):
+		var owner := arena.call("get_domain_owner") as FighterController
+		return owner.char_id if is_instance_valid(owner) and owner != fighter else ""
 	# 兜底：debuff id 即施术者 char_id（domain_debuff_id 由 ArenaMain 按圈内范围实时刷新）
 	var debuff: String = String(fighter.get("domain_debuff_id"))
 	if debuff in [STYLE_WHALE, STYLE_CLAUDE, STYLE_CHATGPT, STYLE_GEMINI]:
@@ -739,6 +743,8 @@ func _clash_active() -> bool:
 
 # ═══════════════════════ 技能可用性与释放 ═══════════════════════
 func _can_cast(slot: String) -> bool:
+	if slot == "F" and _dist_flat > minf(GameState.get_domain_radius(), float(ULT_RANGE.get(style, 18.0))):
+		return false
 	if fighter.silence_timer > 0.0 or fighter.hitstun_timer > 0.0:
 		return false
 	if float(fighter.cooldowns.get(slot, 0.0)) > 0.0:
@@ -978,7 +984,7 @@ func _start_backslide() -> void:
 		slide_timer = 0.0
 		move_mode = "approach"
 		return
-	if _enemy_closed_barrier_active() and _dist_to_domain_center() <= _enemy_domain_radius() + 0.2:
+	if _enemy_closed_barrier_active():
 		# 封闭结界内无退路：绝不往结界墙后撤撞墙，改为近身反打起手或直接压回战斗距离。
 		slide_timer = 0.0
 		move_mode = "approach"
@@ -1189,7 +1195,7 @@ func _think_execute() -> void:
 func _decide() -> void:
 	# —— 领域对抗 · 阵法对顶（最高优先）：对手开领域且自己 F 就绪时按难度掷骰对顶 ——
 	var clashing := difficulty >= 2 and _clash_active()
-	if not clashing and _opponent_domain_active():
+	if not clashing and _domain_affects_me(fighter.arena_ref):
 		if not _domain_roll_done:
 			if difficulty >= 2 and (fighter.ult < 100.0 or not _can_cast("F")):
 				_domain_kite_timer = 0.32
@@ -1208,7 +1214,7 @@ func _decide() -> void:
 
 	if not clashing and _try_ultimate():
 		return
-	if _opponent_execute():
+	if _opponent_execute() and not _giant_far_engage():
 		_think_execute()
 		return
 	if _try_detonate_cooling_core():
@@ -1266,7 +1272,7 @@ func _try_ultimate() -> bool:
 	if _opponent_domain_active():
 		_ult_wait = 0.0
 		return false
-	if _expect_domain() or _dist_flat > float(ULT_RANGE.get(style, 18.0)):
+	if _expect_domain():
 		return false
 	var locked: bool = _opponent_locked()
 	if locked or style == STYLE_CHATGPT or style == STYLE_GEMINI or _ult_wait >= ULT_PATIENCE[difficulty]:
@@ -1383,7 +1389,7 @@ func _think_gemini() -> void:
 func _giant_far_engage() -> bool:
 	return _arena_radius() > 40.0 and _dist_flat > 24.0
 
-## 超大场远距接敌：清空发呆停顿，优先拉近距离或顺路吃晶石；只抓对手硬直惩罚或白龙翼赶路突进，不远程站桩放空弹。
+## 超大场追击时穿插预判 Q，优先用位移拉近距离。
 func _think_giant_far() -> void:
 	pause_timer = 0.0
 	if _dist_flat > 8.0:
@@ -1395,13 +1401,15 @@ func _think_giant_far() -> void:
 	if style == STYLE_CHATGPT and difficulty >= 1 and _can_cast("E") and randf() < 0.75 * rate:
 		if _cast("E", _aim_flat()):
 			return
-	# 对手被硬控/过载站桩时抓一发惩罚，其余时间把蓝和技能留给贴近后的有效交火。
-	if _opponent_locked() and difficulty >= 1:
+	var locked := _opponent_locked()
+	if locked and difficulty >= 1:
 		if style != STYLE_CHATGPT and _can_cast("E") and _dist_flat <= float(E_RANGE_MAX.get(style, 20.0)) * 1.15:
 			if _cast("E", _aim_at_opponent(float(E_SPEED.get(style, 24.0)))):
 				return
-		if _can_cast("Q") and _dist_flat < 32.0 and randf() < 0.75 * rate:
-			_cast("Q", _aim_at_opponent(float(Q_SPEED.get(style, 30.0))))
+	if _dist_flat <= 48.0 and _clock >= _giant_q_at and _can_cast("Q"):
+		if randf() < (0.75 if locked else 0.22) * rate:
+			if _cast("Q", _aim_at_opponent(float(Q_SPEED.get(style, 30.0)))):
+				_giant_q_at = _clock + 2.8
 
 ## 通用：近身起体术连段，否则交给距离带走位
 func _think_melee_and_space() -> void:
@@ -1455,7 +1463,7 @@ func _apply_movement(delta: float, busy: bool) -> void:
 
 	var enemy_domain: String = _enemy_domain_id()
 	var evac_dir: Vector3 = _open_domain_evac_dir()
-	var closed_inside: bool = _enemy_closed_barrier_active() and _dist_to_domain_center() <= _enemy_domain_radius() + 0.3
+	var closed_inside: bool = _enemy_closed_barrier_active()
 
 	var executing: bool = _opponent_execute()
 	var spacing := (difficulty >= 3 and enemy_domain != "" and fighter.domain_buff_id == ""
