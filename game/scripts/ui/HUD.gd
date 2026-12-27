@@ -1576,6 +1576,7 @@ func _apply_touch_mode(enabled: bool) -> void:
 
 ## 真手游模式零 PC 键帽穿帮：右上角按钮去掉键盘快捷键后缀并略微加宽/加高最小点击区；退出触控立即还原 PC 文案
 func _apply_touch_top_buttons(enabled: bool) -> void:
+	_refresh_training_spot_text()
 	if _training_reset_btn != null:
 		_training_reset_btn.text = "重置站位" if enabled else "重置站位 [F2]"
 	if settings_btn != null:
@@ -1899,7 +1900,12 @@ func clear_training_frames() -> void:
 
 func set_training_spot(index: int) -> void:
 	_spot_index = index
-	_spot_button.text = "站位: %s [F3]" % TRAINING_SPOTS[index]
+	_refresh_training_spot_text()
+
+func _refresh_training_spot_text() -> void:
+	if _spot_button != null:
+		var format_text := "站位: %s" if _touch_mode_enabled else "站位: %s [F3]"
+		_spot_button.text = format_text % TRAINING_SPOTS[_spot_index]
 
 func cycle_training_spot() -> void:
 	training_toggle_changed.emit("spot", (_spot_index + 1) % TRAINING_SPOTS.size())

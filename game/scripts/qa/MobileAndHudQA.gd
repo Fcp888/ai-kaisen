@@ -46,6 +46,13 @@ func _run() -> void:
 	var tbtn := sp.find_child("TouchModeButton", true, false) as Button
 	var tsbtn := sp.find_child("TouchScaleButton", true, false) as Button
 	_expect(tbtn != null, "SettingsPanel 包含 TouchModeButton")
+	GameState.set_touch_control_mode(GameState.TouchControlMode.ALWAYS_ON)
+	var touch_footer: String = sp._footer_label.text
+	GameState.set_touch_control_mode(GameState.TouchControlMode.ALWAYS_OFF)
+	var pc_footer: String = sp._footer_label.text
+	_expect(touch_footer == SettingsPanel.FOOTER_TEXT_TOUCH and not touch_footer.contains("F1") and not touch_footer.contains("Esc")
+		and pc_footer == SettingsPanel.FOOTER_TEXT_PC and pc_footer.contains("F1") and pc_footer.contains("Esc"),
+		"设置页脚随外部触控切换显示操作说明或恢复 F1 / Esc")
 	if tbtn != null:
 		GameState.set_touch_control_mode(GameState.TouchControlMode.AUTO)
 		sp.open_panel()
@@ -221,10 +228,16 @@ func _run() -> void:
 
 	# 4.1 真手游去 PC 键帽穿帮与退出还原（v0.11.5）
 	var touch_reset_clean := arena.hud._training_reset_btn.text == "重置站位"
+	var initial_spot: String = arena.hud._spot_button.text
+	arena.hud.cycle_training_spot()
+	var next_spot: String = arena.hud._spot_button.text
 	GameState.set_touch_control_mode(GameState.TouchControlMode.ALWAYS_OFF)
 	await get_tree().process_frame
 	await get_tree().process_frame
 	var hud_ref = arena.hud
+	_expect(initial_spot != next_spot and not initial_spot.contains("[F3]") and not next_spot.contains("[F3]")
+		and hud_ref._spot_button.text == next_spot + " [F3]",
+		"训练场触控切换站位前后均隐藏 F3，关闭触控后在当前站位恢复 F3")
 	_expect(touch_reset_clean and hud_ref._training_reset_btn.text == "重置站位 [F2]",
 		"训练场重置按钮在触控时隐藏 F2，关闭触控后恢复")
 	var adv_label: Label = hud_ref._frame_adv_label

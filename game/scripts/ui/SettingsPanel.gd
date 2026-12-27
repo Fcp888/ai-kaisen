@@ -14,6 +14,8 @@ const CFG_SECTION: String = "settings"
 const MIN_VOLUME_DB: float = -30.0
 const MAX_VOLUME_DB: float = 0.0
 const DEFAULT_BGM_VOLUME_DB: float = -10.0
+const FOOTER_TEXT_PC := "F1 帮助  ·  F2 训练重置  ·  F3 站位  ·  M 静音  ·  Esc 设置"
+const FOOTER_TEXT_TOUCH := "触控模式：左摇杆移动 · 右滑调视角 · 点右下圆盘出招（即时保存）"
 
 var bgm_enabled: bool = true
 var glow_enabled: bool = true
@@ -38,6 +40,7 @@ var volume_slider: HSlider = null
 var volume_value_label: Label = null
 var glow_toggle: CheckButton = null
 var touch_mode_btn: Button = null
+var _footer_label: Label = null
 var touch_opacity_btn: Button = null
 var touch_scale_btn: Button = null
 var touch_stick_mode_btn: Button = null
@@ -51,10 +54,14 @@ func _ready() -> void:
 	if get_viewport() != null and not get_viewport().size_changed.is_connected(_apply_safe_area):
 		get_viewport().size_changed.connect(_apply_safe_area)
 	load_settings()
+	if not GameState.touch_mode_changed.is_connected(_on_touch_mode_changed):
+		GameState.touch_mode_changed.connect(_on_touch_mode_changed)
 	if GameState.has_signal("touch_prefs_changed") and not GameState.is_connected("touch_prefs_changed", _on_touch_prefs_changed):
 		GameState.connect("touch_prefs_changed", _on_touch_prefs_changed)
 
 func _exit_tree() -> void:
+	if GameState.touch_mode_changed.is_connected(_on_touch_mode_changed):
+		GameState.touch_mode_changed.disconnect(_on_touch_mode_changed)
 	if GameState.touch_prefs_changed.is_connected(_on_touch_prefs_changed):
 		GameState.touch_prefs_changed.disconnect(_on_touch_prefs_changed)
 	var viewport := get_viewport()
@@ -119,9 +126,9 @@ func _build_ui() -> void:
 	_close_btn = _make_button(actions, "CloseButton", "关闭", close_panel, true)
 	_restart_btn = _make_button(actions, "RestartButton", "重新开局", _request_restart)
 	_menu_btn = _make_button(actions, "ReturnMenuButton", "返回大厅", _request_menu)
-	var footer := _label("F1 帮助  ·  F2 训练重置  ·  F3 站位  ·  M 静音  ·  Esc 设置", 12, Color(0.68, 0.78, 0.92, 0.82))
-	footer.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	vb.add_child(footer)
+	_footer_label = _label(FOOTER_TEXT_PC, 12, Color(0.68, 0.78, 0.92, 0.82))
+	_footer_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(_footer_label)
 	set_in_match_mode(in_match_mode, _lan_live)
 
 func _apply_safe_area() -> void:
@@ -355,7 +362,12 @@ func _on_touch_scale_pressed() -> void:
 func _on_touch_prefs_changed() -> void:
 	_sync_touch_mode_btn()
 
+func _on_touch_mode_changed(_active: bool) -> void:
+	_sync_touch_mode_btn()
+
 func _sync_touch_mode_btn() -> void:
+	if _footer_label != null:
+		_footer_label.text = FOOTER_TEXT_TOUCH if GameState.is_touch_controls_active() else FOOTER_TEXT_PC
 	if touch_mode_btn != null:
 		touch_mode_btn.text = GameState.get_touch_mode_label()
 	if touch_opacity_btn != null and GameState.has_method("get_touch_opacity_label"):
