@@ -1,6 +1,5 @@
 extends Node
-## v0.11.8 全端跨分辨率 & SafeArea UI 自动化布局巡检回归
-## 覆盖：1280x720 (标准16:9)、1600x720 (手机20:9全面屏)、1920x1080 (1080p) 以及模拟刘海安全区
+## 跨分辨率布局、手机触控、菜单退出与模拟刘海安全区回归
 
 var checks: int = 0
 var failures: int = 0
@@ -9,6 +8,7 @@ const RESOLUTIONS := [
 	Vector2i(1280, 720),
 	Vector2i(1600, 720),
 	Vector2i(1920, 1080),
+	Vector2i(2340, 1080),
 ]
 
 func _ready() -> void:
@@ -39,13 +39,38 @@ func _rect_inside_vp(rect: Rect2, vp_sz: Vector2, tol: float = 4.0) -> bool:
 		and rect.end.y <= vp_sz.y + tol
 	)
 
+func _check_stage_drag(menu: MainMenu, start_x: float, should_rotate: bool) -> void:
+	# 同帧完成手势，避免自动旋转和松手惯性影响读数。
+	var initial_yaw := menu.turntable.rotation.y
+	var touch := InputEventScreenTouch.new()
+	touch.index = 2
+	touch.position = Vector2(start_x, 380.0)
+	touch.pressed = true
+	menu._input(touch)
+	var expected_finger := touch.index if should_rotate else -1
+	var press_ok := menu._stage_touch_finger == expected_finger and menu.is_dragging_stage == should_rotate
+	var drag := InputEventScreenDrag.new()
+	drag.index = touch.index
+	drag.position = touch.position + Vector2(120.0, 0.0)
+	menu._input(drag)
+	var drag_ok := menu._stage_touch_finger == expected_finger and menu.is_dragging_stage == should_rotate
+	var yaw_delta := absf(angle_difference(initial_yaw, menu.turntable.rotation.y))
+	var rotation_ok := yaw_delta > 0.5 if should_rotate else is_zero_approx(yaw_delta)
+	touch.position = drag.position
+	touch.pressed = false
+	menu._input(touch)
+	var released := menu._stage_touch_finger == -1 and not menu.is_dragging_stage
+	_expect(press_ok and drag_ok and rotation_ok and released,
+		"MainMenu @ 1600x720 %s (x=%d, Δyaw=%.3f, released=%s)" % [
+			"右侧触控旋转" if should_rotate else "左侧不捕获触控", start_x, yaw_delta, released])
+
 func _run() -> void:
 	await get_tree().process_frame
 	var orig_touch_mode: int = int(GameState.touch_control_mode)
 
-	# 1. MainMenu 跨 3 种分辨率（首页 / 选人 / 联机）核心容器零越界
+	# 1. MainMenu 跨分辨率（首页 / 选人 / 联机）核心容器零越界
 	var mm_ps := load("res://scenes/MainMenu.tscn") as PackedScene
-	var menu := mm_ps.instantiate()
+	var menu := mm_ps.instantiate() as MainMenu
 	add_child(menu)
 	await get_tree().process_frame
 	for sz in RESOLUTIONS:
@@ -64,10 +89,29 @@ func _run() -> void:
 			var ok_vis := panel != null and panel.visible
 			var ok_bounds := ok_vis and _rect_inside_vp(panel.get_global_rect(), vp, 8.0)
 			_expect(ok_bounds, "MainMenu[%s] @ %dx%d 面板在视口内 (rect=%s)" % [page_name, sz.x, sz.y, panel.get_global_rect() if panel else Rect2()])
-	menu.queue_free()
+	await _set_res(Vector2i(1600, 720))
+	menu.show_page("home")
+	_check_stage_drag(menu, 1120.0, true)
+	_check_stage_drag(menu, 240.0, false)
+
+	# show_page 不开动画，显式启动两个 Tween，保留引用验证 kill 生效。
+	menu._tint_showcase(Color.WHITE)
+	menu._switch_page(MainMenu.Page.ROSTER)
+	var accent := menu.accent_tween
+	var panel_tween := menu.active_panel_tween
+	var armed := accent != null and accent.is_running() and panel_tween != null and panel_tween.is_running() \
+		and NetworkManager.rooms_updated.is_connected(menu._on_rooms_updated)
+	remove_child(menu)
+	_expect(armed and not accent.is_running() and not panel_tween.is_running()
+		and menu.accent_tween == null and menu.active_panel_tween == null
+		and not NetworkManager.rooms_updated.is_connected(menu._on_rooms_updated),
+		"MainMenu 移出场景树后两个 Tween 均已停止并置空，rooms_updated 已断开")
+	accent = null
+	panel_tween = null
+	menu.free()
 	await get_tree().process_frame
 
-	# 2. SettingsPanel 与 KeybindPanel 跨 3 种分辨率居中零溢出
+	# 2. SettingsPanel 与 KeybindPanel 跨分辨率居中零溢出
 	var sp := SettingsPanel.new()
 	add_child(sp)
 	var kp := KeybindPanel.new()

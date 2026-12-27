@@ -68,6 +68,7 @@ var cam_cur_pos: Vector3 = Vector3(-0.22, 1.32, 3.22)
 var cam_cur_look: Vector3 = Vector3(0.45, 0.96, 0.0)
 
 var is_dragging_stage: bool = false
+var _stage_touch_finger: int = -1
 var drag_last_x: float = 0.0
 var drag_vel: float = 0.0
 var drag_idle_cooldown: float = 0.0
@@ -185,6 +186,8 @@ func _ready() -> void:
 	add_child(keybind_panel)
 	settings_panel = SettingsPanel.new()
 	add_child(settings_panel)
+	keybind_panel.visibility_changed.connect(_cancel_stage_drag)
+	settings_panel.visibility_changed.connect(_cancel_stage_drag)
 	settings_panel.glow_changed.connect(_on_glow_changed)
 	settings_panel.bgm_mute_changed.connect(func(_m): _refresh_bgm_button())
 	_on_glow_changed(settings_panel.glow_enabled)
@@ -204,8 +207,41 @@ func _ready() -> void:
 	NetworkManager.connection_failed_game.connect(_on_conn_failed)
 	NetworkManager.start_match_signal.connect(_on_start_match_rpc)
 	NetworkManager.remote_char_selected.connect(_on_remote_char_selected)
-	NetworkManager.match_config_changed.connect(func(_s, _f): _refresh_stage_fmt_btns())
-	NetworkManager.lobby_updated.connect(func(_peers, _stage_id, _fmt): _refresh_lan_lobby())
+	NetworkManager.match_config_changed.connect(_on_match_config_changed)
+	NetworkManager.lobby_updated.connect(_on_lobby_updated)
+
+func _on_match_config_changed(_stage_id: String, _fmt: int) -> void:
+	_refresh_stage_fmt_btns()
+
+func _on_lobby_updated(_peers: Dictionary, _stage_id: String, _fmt: int) -> void:
+	_refresh_lan_lobby()
+
+func _disconnect_if_connected(source: Signal, callback: Callable) -> void:
+	if source.is_connected(callback):
+		source.disconnect(callback)
+
+func _exit_tree() -> void:
+	_cancel_stage_drag()
+	if accent_tween != null and accent_tween.is_valid():
+		accent_tween.kill()
+	accent_tween = null
+	if active_panel_tween != null and active_panel_tween.is_valid():
+		active_panel_tween.kill()
+	active_panel_tween = null
+
+	var vp := get_viewport()
+	if vp != null:
+		_disconnect_if_connected(vp.size_changed, _apply_safe_area)
+	_disconnect_if_connected(KeybindManager.bindings_changed, _refresh_roster_skills)
+	_disconnect_if_connected(GameState.touch_mode_changed, _on_touch_mode_changed)
+	_disconnect_if_connected(NetworkManager.rooms_updated, _on_rooms_updated)
+	_disconnect_if_connected(NetworkManager.peer_connected_game, _on_peer_connected)
+	_disconnect_if_connected(NetworkManager.peer_disconnected_game, _on_peer_disconnected)
+	_disconnect_if_connected(NetworkManager.connection_failed_game, _on_conn_failed)
+	_disconnect_if_connected(NetworkManager.start_match_signal, _on_start_match_rpc)
+	_disconnect_if_connected(NetworkManager.remote_char_selected, _on_remote_char_selected)
+	_disconnect_if_connected(NetworkManager.match_config_changed, _on_match_config_changed)
+	_disconnect_if_connected(NetworkManager.lobby_updated, _on_lobby_updated)
 
 # 供 QA 与外部脚本切换页面：home / roster / training / lan
 func show_page(page_name: String) -> void:
@@ -480,18 +516,41 @@ func _process(delta: float) -> void:
 			if showcase_clip_left <= 0.0:
 				_play_showcase("Idle")
 
+func _can_start_stage_drag(pos: Vector2) -> bool:
+	var vp := get_viewport()
+	var vp_w := vp.get_visible_rect().size.x if vp != null else 1280.0
+	if vp_w <= 0.0:
+		vp_w = 1280.0
+	return pos.x >= maxf(540.0, vp_w * 0.44) and pos.y >= 72.0
+
+func _cancel_stage_drag() -> void:
+	is_dragging_stage = false
+	_stage_touch_finger = -1
+	drag_vel = 0.0
+
+func _update_stage_drag(x: float) -> void:
+	var dx := x - drag_last_x
+	drag_last_x = x
+	var delta_yaw := dx * 0.011
+	if turntable:
+		turntable.rotation.y += delta_yaw
+	drag_vel = clampf(delta_yaw * 40.0, -4.5, 4.5)
+
 func _input(event: InputEvent) -> void:
 	if history_overlay != null:
+		_cancel_stage_drag()
 		if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
 			_close_history()
 			get_viewport().set_input_as_handled()
 		return
 	if guide_overlay != null and guide_overlay.visible:
+		_cancel_stage_drag()
 		if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
 			_toggle_guide()
 			get_viewport().set_input_as_handled()
 		return
 	if (keybind_panel != null and keybind_panel.visible) or (settings_panel != null and settings_panel.visible):
+		_cancel_stage_drag()
 		return
 	if current_page == Page.ROSTER and event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode in [KEY_ENTER, KEY_KP_ENTER] and not roster_mode_cta.disabled:
@@ -507,23 +566,32 @@ func _input(event: InputEvent) -> void:
 			_switch_page(Page.HOME)
 			get_viewport().set_input_as_handled()
 			return
-	if event is InputEventMouseButton:
+	if event is InputEventScreenTouch:
+		var te := event as InputEventScreenTouch
+		if te.pressed and _stage_touch_finger == -1 and not is_dragging_stage and _can_start_stage_drag(te.position):
+			_stage_touch_finger = te.index
+			is_dragging_stage = true
+			drag_last_x = te.position.x
+			drag_vel = 0.0
+		elif not te.pressed and te.index == _stage_touch_finger:
+			_stage_touch_finger = -1
+			is_dragging_stage = false
+	elif event is InputEventScreenDrag:
+		var de := event as InputEventScreenDrag
+		if is_dragging_stage and de.index == _stage_touch_finger:
+			_update_stage_drag(de.position.x)
+			get_viewport().set_input_as_handled()
+	elif event is InputEventMouseButton and _stage_touch_finger == -1:
 		var mb := event as InputEventMouseButton
 		if mb.button_index == MOUSE_BUTTON_LEFT:
-			if mb.pressed and mb.position.x >= 620.0:
+			if mb.pressed and _can_start_stage_drag(mb.position):
 				is_dragging_stage = true
 				drag_last_x = mb.position.x
 				drag_vel = 0.0
 			elif not mb.pressed:
 				is_dragging_stage = false
-	elif event is InputEventMouseMotion and is_dragging_stage:
-		var mm := event as InputEventMouseMotion
-		var dx := mm.position.x - drag_last_x
-		drag_last_x = mm.position.x
-		var delta_yaw := dx * 0.011
-		if turntable:
-			turntable.rotation.y += delta_yaw
-		drag_vel = clampf(delta_yaw * 40.0, -4.5, 4.5)
+	elif event is InputEventMouseMotion and is_dragging_stage and _stage_touch_finger == -1:
+		_update_stage_drag(event.position.x)
 
 # ====================== UI 风格辅助 ======================
 func _style_box(bg: Color, border: Color, bw: int = 1, radius: int = 10, left_accent: int = 0) -> StyleBoxFlat:
@@ -622,7 +690,7 @@ func _make_input_mode_capsule(node_name: String) -> Button:
 
 func _open_input_mode_settings() -> void:
 	AudioManager.play("ui_click", -1.5)
-	is_dragging_stage = false
+	_cancel_stage_drag()
 	_refresh_input_mode_capsules()
 	if settings_panel != null and settings_panel.has_method("open_panel"):
 		settings_panel.open_panel()
@@ -738,7 +806,7 @@ func _close_history() -> void:
 func _open_history() -> void:
 	if history_overlay != null:
 		return
-	is_dragging_stage = false
+	_cancel_stage_drag()
 	AudioManager.play("ui_click", -1.5)
 	history_overlay = ColorRect.new()
 	history_overlay.name = "HistoryOverlay"
@@ -1003,7 +1071,7 @@ func _train_from_history(entry: Dictionary) -> void:
 
 func _toggle_guide() -> void:
 	AudioManager.play("ui_click", -1.5)
-	is_dragging_stage = false
+	_cancel_stage_drag()
 	guide_overlay.visible = not guide_overlay.visible
 	if guide_overlay.visible:
 		guide_close.grab_focus()
