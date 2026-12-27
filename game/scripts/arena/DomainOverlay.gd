@@ -5,6 +5,7 @@ class_name DomainOverlay
 const EXPAND_SECONDS := 0.42
 const EXPIRY_SECONDS := 1.2
 const SHATTER_SECONDS := 0.55
+const SPARK_SECONDS := 0.50
 const TICK_SECONDS := 0.45
 const MERIDIANS := 12
 const NODE_RADIUS := 25.0
@@ -36,6 +37,7 @@ var _mote_mat: ShaderMaterial
 var _curtain: MeshInstance3D
 var _canopy: Node3D
 var _expiry_ring: MeshInstance3D
+var _sparks: MultiMeshInstance3D
 
 # 共享接缝函数，地面、天盘、经线和幕墙不会错位。
 const COMMON := """
@@ -507,6 +509,7 @@ func _ready() -> void:
 	_halo(halo_shader, 22.0, 11.5, 8, 0.095)
 	_halo(halo_shader, 16.0, 18.0, 6, -0.135)
 	_build_cage()
+	_build_sparks()
 	_build_curtain()
 	_build_motes()
 	visible = false
@@ -594,6 +597,57 @@ func _build_cage() -> void:
 		_canopy.add_child(geometry)
 
 
+func _build_sparks() -> void:
+	var shader := Shader.new()
+	shader.code = """
+shader_type spatial;
+render_mode unshaded, blend_mix, depth_draw_never, cull_disabled, fog_disabled;
+uniform vec4 pigment : source_color;
+uniform float opacity;
+void fragment() {
+	vec2 p = abs(UV * 2.0 - 1.0);
+	float d = p.x + p.y;
+	float aa = clamp(fwidth(d) * 0.5, 0.01, 0.22);
+	float edge = smoothstep(0.68 - aa, 0.68 + aa, d);
+	ALBEDO = min(mix(pigment.rgb, vec3(0.95, 0.76, 0.32), edge), vec3(0.95));
+	ALPHA = opacity * (1.0 - smoothstep(1.0 - aa, 1.0 + aa, d));
+}
+"""
+	var mat := ShaderMaterial.new()
+	mat.shader = shader
+	var batch := MultiMesh.new()
+	batch.transform_format = MultiMesh.TRANSFORM_3D
+	batch.mesh = QuadMesh.new()
+	batch.instance_count = 16
+	_sparks = MultiMeshInstance3D.new()
+	_sparks.name = "PerimeterShards"
+	_sparks.multimesh = batch
+	_sparks.material_override = mat
+	_sparks.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_sparks.visible = false
+	add_child(_sparks)
+
+
+func _update_sparks() -> void:
+	var t := minf(_shatter * SHATTER_SECONDS / SPARK_SECONDS, 1.0)
+	_sparks.visible = t < 1.0
+	if not _sparks.visible:
+		return
+	var mat := _sparks.material_override as ShaderMaterial
+	mat.set_shader_parameter("opacity", 1.0 - smoothstep(0.12, 1.0, t))
+	var batch := _sparks.multimesh
+	var travel := t * (2.0 - t)
+	for i in batch.instance_count:
+		var radial := Vector3.RIGHT.rotated(Vector3.UP, TAU * i / batch.instance_count)
+		var bias := float((i * 7) % 16) / 15.0
+		var pos := _expiry_ring.position + radial * (NODE_RADIUS * _expiry_ring.scale.x + travel * (3.2 + bias * 2.0))
+		pos.y += lerpf(-0.65, 0.45, bias) + 0.4 * travel
+		var width := Vector3.UP.rotated(radial, 0.68 if i % 2 else -0.68)
+		var length := (1.65 + bias) * (1.0 - 0.6 * t)
+		var axes := Basis(radial * length, width * 0.19, radial.cross(width))
+		batch.set_instance_transform(i, Transform3D(axes, pos))
+
+
 func _build_curtain() -> void:
 	var sheet := QuadMesh.new()
 	sheet.size = Vector2(51.0, 14.0)
@@ -649,6 +703,8 @@ func _begin(duration: float) -> void:
 	clash_balance = 0.0
 	_tick_time = 0.0
 	_shatter = -1.0
+	_sparks.visible = false
+	_expiry_ring.scale = Vector3.ONE
 	var a := GameState.get_domain(active_char_id)
 	var b := GameState.get_domain(challenger_char_id) if clash_active else a
 	domain_title = a["title"]
@@ -712,10 +768,11 @@ func _update_visuals() -> void:
 	_curtain.position.x = split_x
 	var pulse := 0.0
 	_expiry_ring.visible = not clash_active and duration_left > 0.0 and duration_left <= EXPIRY_SECONDS
-	if _expiry_ring.visible:
-		var closing := EXPIRY_SECONDS - duration_left
+	var closing := EXPIRY_SECONDS - duration_left
+	if not clash_active and duration_left <= EXPIRY_SECONDS:
 		var radius_scale := lerpf(1.0, 0.91, smoothstep(0.0, EXPIRY_SECONDS, closing))
 		_expiry_ring.scale = Vector3(radius_scale, 1.0, radius_scale)
+	if _expiry_ring.visible:
 		pulse = (0.55 + 0.25 * sin(_elapsed * 18.0)) * smoothstep(0.0, 0.12, closing)
 		var rim := _expiry_ring.material_override as StandardMaterial3D
 		rim.albedo_color = Color(0.95, 0.85, 0.58, pulse)
@@ -736,6 +793,7 @@ func _process(delta: float) -> void:
 				cancel_all()
 			else:
 				_floor_mat.set_shader_parameter("u_shatter", _shatter)
+				_update_sparks()
 				if is_instance_valid(arena_ref):
 					var fade := 1.0 - smoothstep(0.0, 0.82, _shatter)
 					arena_ref.set_domain_blend(smoothstep(0.0, 0.85, expand) * fade, _accent, _ink)
@@ -773,6 +831,8 @@ func _finish() -> void:
 	clash_active = false
 	_canopy.visible = false
 	_shatter = 0.0
+	(_sparks.material_override as ShaderMaterial).set_shader_parameter("pigment", _accent)
+	_update_sparks()
 	_floor_mat.set_shader_parameter("u_shatter", _shatter)
 	AudioManager.play("impact_domain", 2.0, 0.04)
 	var arena := get_parent()

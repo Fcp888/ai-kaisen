@@ -23,6 +23,8 @@ var hp: float = 1100.0
 var max_mp: float = 100.0
 var mp: float = 100.0
 var ult: float = 35.0
+var _ult_was_full := false
+var _domain_ready_guard := 0.0
 var max_ult: float = 100.0
 
 var move_speed: float = 8.4
@@ -181,6 +183,8 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	hp = max_hp
 	mp = max_mp
 	ult = 100.0 if GameState.mode == GameState.GameMode.TRAINING else 35.0
+	_ult_was_full = ult >= max_ult
+	_domain_ready_guard = 0.0
 	move_speed = float(char_info["move_speed"])
 
 	if model_root != null and is_instance_valid(model_root):
@@ -268,6 +272,8 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	hp = max_hp
 	mp = max_mp
 	ult = 0.0
+	_ult_was_full = false
+	_domain_ready_guard = 0.0
 	for slot in cooldowns:
 		cooldowns[slot] = 0.0
 	state_name = "idle"
@@ -522,6 +528,7 @@ func _tick_timers(dt: float) -> void:
 		cooldown_rate *= 1.60
 	var training := is_local_player and GameState.mode == GameState.GameMode.TRAINING
 	var zero_cd: bool = training and GameState.training_zero_cd
+	var e_was_cooling := float(cooldowns["E"]) > 0.0
 	for key in cooldowns:
 		cooldowns[key] = 0.0 if zero_cd else maxf(0.0, float(cooldowns[key]) - dt * cooldown_rate)
 	if training and GameState.training_infinite_mp:
@@ -530,6 +537,18 @@ func _tick_timers(dt: float) -> void:
 	else:
 		var mp_regen: float = 26.0 if domain_buff_id == "whale" else 11.5
 		mp = minf(max_mp, mp + dt * mp_regen)
+
+	_domain_ready_guard = maxf(0.0, _domain_ready_guard - dt)
+	var ult_full := ult >= max_ult
+	if is_local_player and not is_ai and not zero_cd and not is_dead and hp > 0.0 and state_name not in ["ko", "victory"]:
+		if not (arena_ref is ArenaMain and arena_ref.match_state in ["ko", "over"]):
+			if e_was_cooling and float(cooldowns["E"]) <= 0.0:
+				AudioManager.play_skill_ready(false)
+			if ult_full and not _ult_was_full and _domain_ready_guard <= 0.0:
+				_domain_ready_guard = 2.0
+				AudioManager.play_skill_ready(true)
+	_ult_was_full = ult_full
+
 	mp_changed.emit(mp, max_mp)
 	ult_changed.emit(ult, max_ult)
 
@@ -1467,6 +1486,7 @@ func try_skill(slot: String) -> bool:
 	mp -= cost
 	if ult_req > 0.0:
 		ult = 0.0
+		_ult_was_full = false
 	else:
 		ult = minf(max_ult, ult + float(sdata.get("ult", 10.0)))
 	cooldowns[slot] = float(sdata.get("cd", 3.0))

@@ -108,5 +108,13 @@ static func get_career_summary() -> Dictionary:
 	stats.win_rate = 100.0 * stats.wins / stats.total if stats.total else 0.0
 	return stats
 
+static func format_share_summary() -> String:
+	var stats := get_career_summary()
+	if stats.total == 0:
+		return "AI拟人乱斗：暂无战绩，来开一局！"
+	return "AI拟人乱斗 v0.10.2 生涯战绩：%d 场 · 胜 %d（%.1f%%）· 最高连击 %d · 单局最高伤害 %s" % [
+		stats.total, stats.wins, stats.win_rate, stats.best_combo, String.num(stats.best_damage, 1)
+	]
+
 static func clear_history() -> Error:
 	return _save(_empty())

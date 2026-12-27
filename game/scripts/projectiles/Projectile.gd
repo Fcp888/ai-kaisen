@@ -77,21 +77,46 @@ func setup(params: Dictionary) -> void:
 	_accent = _primary.lerp(Color(0.94, 0.88, 0.82), 0.52)
 	match proj_type:
 		"giant_whale", "water", "whale", "vortex", "whirlpool":
-			_primary = Color(0.16, 0.68, 0.96)
-			_accent = Color(0.55, 0.92, 0.96)
+			_primary = Color(0.16, 0.68, 0.95)
+			_accent = Color(0.55, 0.92, 0.95)
 		"fengjin":
-			_primary = Color(0.96, 0.1, 0.16)
-			_accent = Color(0.96, 0.69, 0.18)
+			_primary = Color(0.95, 0.1, 0.16)
+			_accent = Color(0.95, 0.69, 0.18)
 		"gemini_star", "gemini_super_star":
-			_primary = Color(0.65, 0.32, 0.96)
-			_accent = Color(0.24, 0.88, 0.96)
+			_primary = Color(0.65, 0.32, 0.95)
+			_accent = Color(0.24, 0.88, 0.95)
 		"dragon", "chatgpt":
-			_accent = Color(0.96, 0.49, 0.13)
+			_accent = Color(0.95, 0.49, 0.13)
 	_build_visual()
 	_build_wake()
 	_orient_to_dir()
 	if proj_type in ["giant_whale", "fengjin", "gemini_super_star"]:
 		_build_ground_ring()
+		_build_speed_streaks()
+
+func _build_speed_streaks() -> void:
+	# 弹体局部 +Z 指向后方，独立于 visual_root 的自旋。
+	var flank := 3.7 if proj_type == "fengjin" else (2.95 if proj_type == "giant_whale" else 2.25)
+	var mesh := ImmediateMesh.new()
+	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in 3:
+		var side := -1.0 if i == 0 else 1.0
+		var head := Vector3(side * flank, 0.32 if i == 0 else -0.18, -0.45)
+		if i == 2:
+			head += Vector3(0.24, 0.54, 0.85)
+		var half_width := Vector3(0.045 * side, 0.055, 0.0)
+		var shoulder := head + Vector3.BACK * 0.65
+		var tail := head + Vector3.BACK * (flank * 2.1 - i * 0.65)
+		for point in [head, shoulder - half_width, shoulder + half_width, tail, shoulder + half_width, shoulder - half_width]:
+			mesh.surface_set_color(Color(1, 1, 1, 0.0 if point == tail or point == head else 1.0))
+			mesh.surface_add_vertex(point)
+	mesh.surface_end()
+	var tint := _primary.lerp(_accent, 0.62).clamp(Color.BLACK, Color(0.92, 0.92, 0.92))
+	var streaks := _piece(self, mesh, Color(tint, 0.32))
+	streaks.name = "SpeedStreaks"
+	var mat := streaks.material_override as StandardMaterial3D
+	mat.vertex_color_use_as_albedo = true
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 
 func _orient_to_dir() -> void:
 	if direction.length_squared() > 0.001:
@@ -129,7 +154,7 @@ func _make_arc_band(r_in: float, r_out: float, arc_deg: float, segments: int, co
 	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	mat.vertex_color_use_as_albedo = true
 	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	mat.albedo_color = Color(0.96, 0.96, 0.96, 1)
+	mat.albedo_color = Color(0.95, 0.95, 0.95, 1)
 	var mi := MeshInstance3D.new()
 	mi.mesh = am
 	mi.material_override = mat
@@ -150,7 +175,7 @@ void fragment() {
 	float r = length(UV * 2.0 - 1.0);
 	float aa = max(fwidth(r) * 0.5, 0.001);
 	float band = 1.0 - smoothstep(0.035 - aa, 0.035 + aa, abs(r - 0.92));
-	ALBEDO = min(mix(base_color.rgb, rim_color.rgb, smoothstep(0.92, 0.95, r)), vec3(0.96));
+	ALBEDO = min(mix(base_color.rgb, rim_color.rgb, smoothstep(0.92, 0.95, r)), vec3(0.95));
 	ALPHA = 0.36 * band * min(1.0, 0.035 / aa);
 }
 """
@@ -182,7 +207,7 @@ var _primary: Color
 var _prop_fx_ready := 0.0
 
 func _safe_color(c: Color) -> Color:
-	return Color(minf(c.r, 0.96), minf(c.g, 0.96), minf(c.b, 0.96), c.a)
+	return Color(minf(c.r, 0.95), minf(c.g, 0.95), minf(c.b, 0.95), c.a)
 
 func _piece(parent: Node3D, mesh: Mesh, color: Color, pos := Vector3.ZERO) -> MeshInstance3D:
 	var mat := StandardMaterial3D.new()
@@ -279,7 +304,7 @@ func _build_wake() -> void:
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	mat.vertex_color_use_as_albedo = true
-	mat.albedo_color = Color(0.96, 0.96, 0.96)
+	mat.albedo_color = Color(0.95, 0.95, 0.95)
 	batch.material_override = mat
 	_wake = MultiMesh.new()
 	_wake.transform_format = MultiMesh.TRANSFORM_3D
@@ -340,7 +365,7 @@ func _update_wake(delta: float) -> void:
 				spread = 1.95
 				col = _primary if i % 3 else _accent
 			elif proj_type.begins_with("gemini_"):
-				var pink := Color(0.96, 0.26, 0.7)
+				var pink := Color(0.95, 0.26, 0.7)
 				col = _primary.lerp(pink, t * 2.0) if t < 0.5 else pink.lerp(_accent, t * 2.0 - 1.0)
 				size *= 0.74 + 0.35 * sin(age * 27.0 + i)
 			var drift := global_basis * Vector3(cos(angle), sin(angle), 0.0)
@@ -387,7 +412,7 @@ void fragment() {
 	float flow2 = sin(UV.y * 11.0 - u_time * 6.0 + UV.x * 6.0) * 0.5 + 0.5;
 	vec3 col = mix(vec3(0.30, 0.85, 1.0), vec3(0.88, 0.98, 1.0), flow * 0.7 + flow2 * 0.3);
 	float a = (0.14 + flow * 0.22 + flow2 * 0.08) * (1.0 - UV.y * 0.45);
-	ALBEDO = col * 0.96;
+	ALBEDO = col * 0.95;
 	ALPHA = a;
 }
 """

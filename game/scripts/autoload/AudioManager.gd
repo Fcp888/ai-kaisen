@@ -80,6 +80,12 @@ func _set_ko_mix(value: float) -> void:
 		if _base_pitch.has(player):
 			player.pitch_scale = _base_pitch[player] * lerpf(1.0, 0.90, value)
 
+func play_skill_ready(is_domain: bool = false) -> void:
+	if is_domain:
+		_play_sound("pickup_orb", -4.5, 0.0, 0.67)
+	else:
+		_play_sound("pickup_orb", -7.5, 0.0, 1.50)
+
 func play_pickup(kind: String = "mp") -> void:
 	if kind == "hp":
 		_play_sound("pickup_orb", -2.0, 0.0, 1.32)
@@ -240,6 +246,12 @@ func set_bgm_muted(muted: bool) -> void:
 func toggle_bgm_mute() -> bool:
 	set_bgm_muted(not bgm_muted)
 	return bgm_muted
+
+func toggle_mute_all() -> bool:
+	var muted := not (bgm_muted and sfx_muted)
+	set_bgm_muted(muted)
+	set_sfx_muted(muted)
+	return muted
 
 func set_bgm_volume_db(db: float) -> void:
 	bgm_volume_db = db

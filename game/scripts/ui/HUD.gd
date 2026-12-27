@@ -12,6 +12,9 @@ signal training_toggle_changed(option_key: String, value: Variant)
 signal training_reset_pos_requested()
 
 var _combat: Control
+var _event_feed: Control
+var _event_rows: Array[Label] = []
+var _event_times: Array[int] = []
 var _stage_intro: Label
 var _ko_fade: Tween
 var _cutin_fade: Tween
@@ -726,6 +729,7 @@ func set_cutin_dim(active: bool) -> void:
 	if _cutin_dimmed == active:
 		return
 	_cutin_dimmed = active
+	_event_feed.visible = not active
 	if _cutin_fade:
 		_cutin_fade.kill()
 	_cutin_fade = create_tween().set_parallel().set_ignore_time_scale(true)
@@ -918,6 +922,14 @@ func _build_ui() -> void:
 	extra_cards_box.add_theme_constant_override("separation", 6)
 	extra_cards_box.visible = false
 	root.add_child(extra_cards_box)
+
+	_event_feed = Control.new()
+	_event_feed.name = "BattleEventFeed"
+	_event_feed.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_event_feed.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	_event_feed.offset_left = -264
+	_event_feed.offset_right = -36
+	root.add_child(_event_feed)
 
 	# 攀岩体力细条（满体力时自动隐藏；中下方低存在感贴底位置，不挡人物与左右操作区）
 	stamina_bar = _make_bar(Color(0.04, 0.06, 0.12, 0.62), Color(0.32, 0.94, 0.72), Vector2(200, 8))
@@ -1210,6 +1222,10 @@ func _build_ui() -> void:
 	result_panel.add_theme_stylebox_override("panel", rp_st)
 	result_panel.visible = false
 	add_child(result_panel)
+	result_panel.visibility_changed.connect(func():
+		if result_panel.visible:
+			_clear_events()
+	)
 
 	var rv := VBoxContainer.new()
 	rv.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -1471,6 +1487,7 @@ func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 	bind_all_fighters([fp1, fp2])
 
 func bind_all_fighters(roster: Array[FighterController]) -> void:
+	_clear_events()
 	if is_instance_valid(_local_fighter) and _local_fighter.combo_changed.is_connected(_on_combo_changed):
 		_local_fighter.combo_changed.disconnect(_on_combo_changed)
 	if is_instance_valid(_duel_target):
@@ -1729,6 +1746,8 @@ func _update_ghost_bar(fighter: FighterController, ghost: ProgressBar, ghost_val
 	return Vector2(ghost_val, delay_acc)
 
 func _process(delta: float) -> void:
+	if not _event_rows.is_empty():
+		_update_events()
 	ui_time += delta
 	if _goal > 1 and all_fighters.size() <= 2:
 		if _pop != Vector2.ZERO or _wins.x == _goal - 1 or _wins.y == _goal - 1:
@@ -1862,11 +1881,80 @@ func update_timer(sec: float) -> void:
 	var s := int(sec) % 60
 	timer_label.text = "%02d:%02d" % [m, s]
 
+func push_event(text: String, accent: Color = Color("#72dfff")) -> void:
+	if not is_node_ready() or result_panel.visible or text.strip_edges().is_empty():
+		return
+	if _event_rows.size() == 3:
+		_drop_event()
+	var pill := StyleBoxFlat.new()
+	pill.bg_color = Color(0.035, 0.055, 0.10, 0.84)
+	pill.set_corner_radius_all(11)
+	pill.corner_radius_top_left = 3
+	pill.corner_radius_bottom_left = 3
+	pill.border_width_left = 3
+	pill.border_color = accent
+	pill.content_margin_left = 11
+	pill.content_margin_right = 11
+	var row := Label.new()
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_theme_font_size_override("font_size", 12)
+	row.add_theme_stylebox_override("normal", pill)
+	row.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	row.text = text.strip_edges().replace("\n", " ").replace("\r", " ")
+	_event_feed.add_child(row)
+	var width := minf(row.get_minimum_size().x, _event_feed.size.x)
+	row.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	row.clip_text = true
+	row.size = Vector2(width, 24)
+	_event_rows.append(row)
+	_event_times.append(Time.get_ticks_msec())
+	_update_events()
+
+func _drop_event() -> void:
+	var row: Label = _event_rows.pop_front()
+	_event_times.pop_front()
+	row.hide()
+	row.queue_free()
+
+func _clear_events() -> void:
+	while not _event_rows.is_empty():
+		_drop_event()
+
+func _exit_tree() -> void:
+	_clear_events()
+
+func _update_events() -> void:
+	# 用同一时钟驱动入场和过期，避免慢动作拉长提示或留下定时器。
+	var now := Time.get_ticks_msec()
+	while not _event_times.is_empty() and now - _event_times[0] >= 3400:
+		_drop_event()
+	_event_feed.position.y = extra_cards_box.get_rect().end.y + 8 if extra_cards_box.visible else 118.0
+	var y := 0.0
+	for i in _event_rows.size():
+		var row := _event_rows[i]
+		var age := now - _event_times[i]
+		var enter := smoothstep(0.0, 150.0, float(age))
+		row.modulate.a = minf(enter, (3400 - age) / 150.0)
+		row.position = Vector2(_event_feed.size.x - row.size.x + 12 * (1.0 - enter), y)
+		y += row.size.y + 4.0
+	_event_feed.size.y = maxf(0.0, y - 4.0)
+
 func show_banner(txt: String, col: Color, dur: float) -> void:
 	var caption := txt.strip_edges().to_upper()
 	var is_round := caption.begins_with("ROUND ") or caption == "FINAL ROUND" or (caption.begins_with("第") and caption.contains("回合"))
 	if is_round:
+		_clear_events()
 		set_cinematic_ko(false)
+	elif txt.begins_with("阵法对顶"):
+		push_event("双方领域对顶！", col)
+	elif txt.begins_with("领域展开") and get_parent() is ArenaMain:
+		var caster := (get_parent() as ArenaMain).get_domain_owner() as FighterController
+		if is_instance_valid(caster):
+			push_event("%s 展开「%s」" % [GameState.get_char(caster.char_id)["short"], GameState.get_domain(caster.char_id)["name"]], col)
+		else:
+			push_event(txt, col)
+	elif txt.ends_with("退场！"):
+		push_event(txt, col)
 	banner_label.text = txt
 	banner_label.add_theme_color_override("font_color", Color("#ffda78") if is_round else col)
 	_banner_tween = _pop_banner(banner_label, _banner_tween)

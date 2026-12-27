@@ -319,6 +319,13 @@ func _unhandled_input(event: InputEvent) -> void:
 			return
 	if KeybindManager.is_rebind_open or settings_panel.visible:
 		return
+	if event is InputEventKey and event.pressed and not event.echo and (event.keycode == KEY_M or event.physical_keycode == KEY_M):
+		if AudioManager.has_method("toggle_mute_all"):
+			var muted: bool = AudioManager.toggle_mute_all()
+			if hud != null and hud.has_method("push_event"):
+				hud.push_event("已静音全部音频 [M]" if muted else "已恢复音频 [M]", Color("#f5b942") if muted else Color("#2ed5a8"))
+			get_viewport().set_input_as_handled()
+			return
 	if event is InputEventMouseMotion and Input.is_key_pressed(KEY_ALT):
 		cam_user_yaw -= event.relative.x * 0.0055
 		cam_user_pitch = clampf(cam_user_pitch - event.relative.y * 0.004, -0.55, 0.25)
@@ -708,6 +715,8 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 		domain_overlay.start_clash(domain_overlay.owner_fighter, caster, 5.0)
 		clash_tick_timer = 0.0
 		hud.show_banner("阵法对顶 · 双领域展开！", Color(1.0, 0.90, 0.45), 1.6)
+		if hud != null and hud.has_method("push_event"):
+			hud.push_event("双方领域对顶！", Color("#f5c249"))
 		add_screen_shake(0.55)
 		trigger_fov_punch(-4.5)
 		if hud.has_method("set_screen_fx"):
@@ -725,6 +734,8 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 	gemini_node_timer = 0.0
 	claude_pulse_timer = 0.0
 	hud.show_banner(str(d_info.get("title", "领域展开！")), d_col, 1.6)
+	if hud != null and hud.has_method("push_event"):
+		hud.push_event("%s 展开「%s」" % [GameState.get_char(cid)["short"], str(d_info.get("name", "领域"))], d_col)
 	add_screen_shake(0.45)
 	trigger_fov_punch(-4.5)
 	if hud.has_method("set_screen_fx"):
@@ -1133,7 +1144,10 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 				alive_teams.append(f.team_id)
 	var finished := (alive_teams.size() <= 1) if GameState.match_format == GameState.MatchFormat.TEAM_2V2 else (alive.size() <= 1)
 	if not finished:
-		hud.show_banner("%s 退场！" % GameState.get_char(loser.char_id)["short"], Color(1.0, 0.45, 0.40), 1.1)
+		var loser_name := str(GameState.get_char(loser.char_id)["short"])
+		hud.show_banner("%s 退场！" % loser_name, Color(1.0, 0.45, 0.40), 1.1)
+		if hud != null and hud.has_method("push_event"):
+			hud.push_event("%s 退场！" % loser_name, Color("#ff6b61"))
 		return
 	settings_panel.close_panel()
 	if alive.is_empty():
@@ -1141,6 +1155,8 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 		_show_match_result("平局", "", "平")
 		return
 	_winner = alive[0]
+	if hud != null and hud.has_method("push_event"):
+		hud.push_event("%s 击倒 %s！" % [GameState.get_char(_winner.char_id)["short"], GameState.get_char(loser.char_id)["short"]], Color("#ff6b61"))
 	if _winner.team_id == p1.team_id:
 		GameState.round_wins_p1 += 1
 	else:

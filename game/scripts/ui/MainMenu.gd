@@ -4,6 +4,20 @@ class_name MainMenu
 
 enum Page { HOME, ROSTER, LAN }
 
+const FIGHTER_PLAYSTYLES := {
+	"whale": "控场 · 强拉扯",
+	"claude": "封技 · 反打型",
+	"chatgpt": "突进 · 高韧性",
+	"gemini": "高速 · 爆发型",
+}
+const STAGE_BGM_MOODS := {
+	"star_temple": "星海回响",
+	"sky_islands": "云海仙笛",
+	"cyber_tower": "算力脉冲",
+	"frost_citadel": "寒阁霜鸣",
+	"bamboo_valley": "青竹晚风",
+}
+
 const ROSTER_DIFF_NAMES: Array[String] = ["新手", "标准", "困难", "炼狱", "宗师", "魔王", "镜影"]
 const ROSTER_DIFF_DESCS: Array[String] = [
 	"新手：慢反应、少闪避，适合练手（公平操作）",
@@ -443,6 +457,14 @@ func _input(event: InputEvent) -> void:
 		return
 	if (keybind_panel != null and keybind_panel.visible) or (settings_panel != null and settings_panel.visible):
 		return
+	if current_page == Page.ROSTER and event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode in [KEY_ENTER, KEY_KP_ENTER] and not roster_mode_cta.disabled:
+			var focus := get_viewport().gui_get_focus_owner()
+			if focus is LineEdit or focus is TextEdit or focus is Button:
+				return
+			get_viewport().set_input_as_handled()
+			_start_roster_match()
+			return
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
 		if current_page != Page.HOME:
 			AudioManager.play("ui_click", -2.0)
@@ -583,14 +605,15 @@ func _build_top_bar(root: Control) -> void:
 	history_btn = _history_button(top_bar, "战绩", 66, _open_history)
 	history_btn.name = "HistoryButton"
 
-func _history_button(parent: Control, caption: String, width: int, callback: Callable, radius: int = 6) -> Button:
+func _history_button(parent: Control, caption: String, width: int, callback: Callable = Callable(), radius: int = 6) -> Button:
 	var btn := Button.new()
 	btn.text = caption
 	btn.custom_minimum_size = Vector2(width, 34)
 	btn.add_theme_font_size_override("font_size", 14)
 	btn.add_theme_color_override("font_color", Color("#ffdf98"))
 	_style_button(btn, Color("#241f1c"), Color("#443421"), Color("#907043"), Color("#ffda80"), radius)
-	btn.pressed.connect(callback)
+	if callback.is_valid():
+		btn.pressed.connect(callback)
 	parent.add_child(btn)
 	return btn
 
@@ -693,14 +716,20 @@ func _open_history() -> void:
 	var refresh := func(selected: BaseButton):
 		var mode := (selected as Button).text
 		var count := 0
+		var wins := 0
+		var damage := 0.0
 		for i in entries.size():
 			var tag := str(entries[i].format_label)
 			var matches := mode == "全部" or mode == tag or (mode == "4人" and tag == "4P")
 			rows.get_child(i).visible = matches and count < 10
 			if matches:
 				count += 1
+				wins += int(entries[i].result == "胜")
+				damage += float(entries[i].damage_dealt)
 		empty.visible = count == 0
-		hint.text = "最近对局  ·  本地保留 20 场  ·  匹配 %d 场，展示 %d 场" % [count, mini(count, 10)]
+		hint.text = "最近对局  ·  本地保留 20 场  ·  匹配 %d 场 · 展示 %d 场" % [count, mini(count, 10)]
+		if count > 0:
+			hint.text += " · 筛选胜率 %d%% · 均伤 %d" % [roundi(100.0 * wins / count), roundi(damage / count)]
 		scroll.scroll_vertical = 0
 		rows.create_tween().tween_property(rows, "modulate:a", 1.0, 0.12).from(0.65)
 	group.pressed.connect(refresh)
@@ -712,10 +741,26 @@ func _open_history() -> void:
 	body.add_child(footer)
 	var notice := _guide_label(footer, "", 14, gold)
 	notice.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var copy := _history_button(footer, "复制战绩", 112)
+	copy.disabled = DisplayServer.get_name() == "headless" or not DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD)
+	var copy_timer := Timer.new()
+	copy_timer.one_shot = true
+	copy.add_child(copy_timer)
+	copy_timer.timeout.connect(func(): copy.text = "复制战绩")
+	copy.pressed.connect(func():
+		if copy.disabled:
+			return
+		var summary_text := HistoryStore.format_share_summary()
+		DisplayServer.clipboard_set(summary_text)
+		copy.text = "已复制 ✓" if DisplayServer.clipboard_get() == summary_text else "复制失败"
+		copy_timer.start(1.6)
+	)
 	var clear := _history_button(footer, "清空战绩", 112, _request_clear_history.bind(notice))
 	clear.disabled = stats.total == 0
 	var controls: Array[Button] = [close]
 	controls.append_array(pills)
+	if not copy.disabled:
+		controls.append(copy)
 	if not clear.disabled:
 		controls.append(clear)
 	for i in controls.size():
@@ -977,7 +1022,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.10.2"
+	sub.text = "AI 咒术回战 · v0.10.5"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -1104,9 +1149,11 @@ func _make_nav_card(title_txt: String, desc_txt: String, accent: Color, primary:
 
 # -------------------- PAGE 1: 独立选人 · 技能 · 难度 --------------------
 # 五字场地名按 12 px 排版，左右各留 6 px，两页共用同一行宽下限。
-func _make_stage_button(stage_name: String, height: int) -> Button:
+func _make_stage_button(sid: String, height: int) -> Button:
 	var btn := Button.new()
-	btn.text = stage_name
+	var stage: Dictionary = GameState.STAGE_META.get(sid, {})
+	btn.text = stage.get("name", sid)
+	btn.tooltip_text = "%s · %s\n♪ 专属配乐：%s" % [btn.text, stage.get("tag", ""), STAGE_BGM_MOODS.get(sid, "")]
 	btn.custom_minimum_size = Vector2(72, height)
 	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	btn.add_theme_font_size_override("font_size", 12)
@@ -1128,6 +1175,14 @@ func _randomize_roster(pair: bool) -> void:
 	GameState.selected_stage_id = _pick_other(GameState.get_stage_order(), GameState.selected_stage_id)
 	NetworkManager.set_match_config(GameState.selected_stage_id, int(GameState.match_format))
 	_refresh_stage_fmt_btns()
+
+func _start_roster_match() -> void:
+	AudioManager.play("ui_click")
+	GameState.mode = roster_mode
+	if roster_mode == GameState.GameMode.TRAINING or GameState.match_format == GameState.MatchFormat.FFA_4P:
+		GameState.set_best_of(1)
+	GameState.reset_round_scores()
+	get_tree().change_scene_to_file("res://scenes/Arena.tscn")
 
 func _build_page_roster(root: Control) -> void:
 	# 标准布局最小高度 669，加上顶部 80 和底部 28。
@@ -1199,10 +1254,14 @@ func _build_page_roster(root: Control) -> void:
 	roster_hero_name = Label.new()
 	roster_hero_name.add_theme_font_size_override("font_size", 19)
 	roster_hero_name.add_theme_color_override("font_color", Color(0.96, 0.98, 1.0))
-	roster_hero_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	roster_hero_name.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	name_r.add_child(roster_hero_name)
 	roster_hero_tag = Label.new()
-	roster_hero_tag.add_theme_font_size_override("font_size", 13)
+	roster_hero_tag.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	roster_hero_tag.mouse_filter = Control.MOUSE_FILTER_PASS
+	roster_hero_tag.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	roster_hero_tag.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	roster_hero_tag.add_theme_font_size_override("font_size", 12 if compact else 13)
 	roster_hero_tag.add_theme_color_override("font_color", Color(0.55, 0.88, 1.0))
 	name_r.add_child(roster_hero_tag)
 	roster_hero_record = Label.new()
@@ -1344,8 +1403,7 @@ func _build_page_roster(root: Control) -> void:
 	st_lbl.add_theme_color_override("font_color", Color(0.85, 0.90, 0.96))
 	stage_row.add_child(st_lbl)
 	for sid in GameState.get_stage_order():
-		var sinfo: Dictionary = GameState.STAGE_META.get(sid, {"name": sid, "accent": Color.CYAN})
-		var sb := _make_stage_button(str(sinfo["name"]), 32)
+		var sb := _make_stage_button(sid, 32)
 		var s_id: String = sid
 		sb.pressed.connect(func():
 			AudioManager.play("ui_click", -2.0)
@@ -1419,14 +1477,7 @@ func _build_page_roster(root: Control) -> void:
 	roster_mode_cta.add_theme_font_size_override("font_size", 18)
 	roster_mode_cta.add_theme_color_override("font_color", Color(0.08, 0.06, 0.02))
 	_style_button(roster_mode_cta, Color(0.95, 0.78, 0.32, 0.96), Color(1.0, 0.88, 0.48, 1.0), Color(1.0, 0.92, 0.62, 0.95), Color(1.0, 0.98, 0.85, 1.0), 8)
-	roster_mode_cta.pressed.connect(func():
-		AudioManager.play("ui_click")
-		GameState.mode = roster_mode
-		if roster_mode == GameState.GameMode.TRAINING or GameState.match_format == GameState.MatchFormat.FFA_4P:
-			GameState.set_best_of(1)
-		GameState.reset_round_scores()
-		get_tree().change_scene_to_file("res://scenes/Arena.tscn")
-	)
+	roster_mode_cta.pressed.connect(_start_roster_match)
 	act_row.add_child(roster_mode_cta)
 	var kb_btn := Button.new()
 	kb_btn.text = "键位"
@@ -1639,8 +1690,7 @@ func _build_page_lan(root: Control) -> void:
 	var lcfg_row := HBoxContainer.new()
 	lcfg_row.add_theme_constant_override("separation", 4)
 	for sid in GameState.get_stage_order():
-		var sinfo2: Dictionary = GameState.STAGE_META.get(sid, {"name": sid})
-		var lsb := _make_stage_button(str(sinfo2["name"]), 30)
+		var lsb := _make_stage_button(sid, 30)
 		var s_id2: String = sid
 		lsb.pressed.connect(func():
 			AudioManager.play("ui_click", -2.0)
@@ -2031,7 +2081,8 @@ func _refresh_roster_info() -> void:
 		return
 	var info := GameState.get_char(GameState.local_char_id)
 	roster_hero_name.text = str(info["name"])
-	roster_hero_tag.text = str(info["tag"])
+	roster_hero_tag.text = "%s  |  %s" % [FIGHTER_PLAYSTYLES.get(GameState.local_char_id, ""), info["tag"]]
+	roster_hero_tag.tooltip_text = roster_hero_tag.text
 	var played := 0
 	var wins := 0
 	for entry in HistoryStore.load_entries():

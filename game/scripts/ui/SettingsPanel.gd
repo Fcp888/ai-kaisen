@@ -17,6 +17,7 @@ const DEFAULT_BGM_VOLUME_DB: float = -10.0
 
 var bgm_enabled: bool = true
 var glow_enabled: bool = true
+var perf_mode_enabled: bool = false
 
 var in_match_mode: bool = false
 var _lan_live: bool = false
@@ -28,6 +29,7 @@ var sfx_toggle: CheckButton
 var sfx_slider: HSlider
 var sfx_value_label: Label
 var shake_toggle: CheckButton
+var perf_mode_toggle: CheckButton
 
 var backdrop: ColorRect = null
 var bgm_toggle: CheckButton = null
@@ -88,6 +90,7 @@ func _build_ui() -> void:
 	sfx_value_label = _make_readout(sfx_slider)
 	glow_toggle = _make_toggle(vb, "辉光特效开关", "GlowToggle", _on_glow_toggled)
 	shake_toggle = _make_toggle(vb, "镜头震动", "ShakeToggle", _on_shake_toggled)
+	perf_mode_toggle = _make_toggle(vb, "流畅画质（核显推荐）", "PerfModeToggle", _on_perf_mode_toggled)
 
 	var actions := HBoxContainer.new()
 	actions.alignment = BoxContainer.ALIGNMENT_END
@@ -149,6 +152,7 @@ func _close_with_sound(kind: String) -> void:
 func load_settings() -> void:
 	bgm_enabled = not AudioManager.bgm_muted
 	glow_enabled = true
+	perf_mode_enabled = false
 	var volume_db := clampf(AudioManager.bgm_volume_db, MIN_VOLUME_DB, MAX_VOLUME_DB)
 
 	var cfg := ConfigFile.new()
@@ -161,6 +165,7 @@ func load_settings() -> void:
 			volume_db = clampf(float(cfg.get_value(CFG_SECTION, "bgm_volume_db")), MIN_VOLUME_DB, MAX_VOLUME_DB)
 		if cfg.has_section_key(CFG_SECTION, "glow_enabled"):
 			glow_enabled = bool(cfg.get_value(CFG_SECTION, "glow_enabled"))
+		perf_mode_enabled = bool(cfg.get_value(CFG_SECTION, "perf_mode_enabled", false))
 
 		AudioManager.set_sfx_muted(bool(cfg.get_value(CFG_SECTION, "sfx_muted", AudioManager.sfx_muted)))
 		AudioManager.set_sfx_volume_db(float(cfg.get_value(CFG_SECTION, "sfx_volume_db", AudioManager.sfx_volume_db)))
@@ -168,6 +173,7 @@ func load_settings() -> void:
 
 	AudioManager.set_bgm_muted(not bgm_enabled)
 	AudioManager.set_bgm_volume_db(volume_db)
+	_apply_perf_mode()
 	_sync_controls()
 
 func save_settings() -> void:
@@ -178,6 +184,7 @@ func save_settings() -> void:
 	cfg.set_value(CFG_SECTION, "bgm_muted", AudioManager.bgm_muted)
 	cfg.set_value(CFG_SECTION, "bgm_volume_db", clampf(AudioManager.bgm_volume_db, MIN_VOLUME_DB, MAX_VOLUME_DB))
 	cfg.set_value(CFG_SECTION, "glow_enabled", glow_enabled)
+	cfg.set_value(CFG_SECTION, "perf_mode_enabled", perf_mode_enabled)
 	cfg.set_value(CFG_SECTION, "sfx_muted", AudioManager.sfx_muted)
 	cfg.set_value(CFG_SECTION, "sfx_volume_db", AudioManager.sfx_volume_db)
 	cfg.set_value(CFG_SECTION, "camera_shake_enabled", AudioManager.camera_shake_enabled)
@@ -186,6 +193,8 @@ func save_settings() -> void:
 func restore_defaults() -> void:
 	bgm_enabled = true
 	glow_enabled = true
+	perf_mode_enabled = false
+	_apply_perf_mode()
 	AudioManager.set_sfx_muted(false)
 	AudioManager.set_sfx_volume_db(0.0)
 	AudioManager.camera_shake_enabled = true
@@ -218,6 +227,7 @@ func _sync_controls() -> void:
 	_sync_toggle(sfx_toggle, not AudioManager.sfx_muted)
 	_sync_toggle(glow_toggle, glow_enabled)
 	_sync_toggle(shake_toggle, AudioManager.camera_shake_enabled)
+	_sync_toggle(perf_mode_toggle, perf_mode_enabled)
 	sfx_slider.set_value_no_signal(AudioManager.sfx_volume_db)
 	_update_volume_label(sfx_slider, sfx_value_label)
 
@@ -246,6 +256,28 @@ func _on_shake_toggled(enabled: bool) -> void:
 	_sync_toggle(shake_toggle, enabled)
 	_play_ui("confirm")
 	save_settings()
+
+func _on_perf_mode_toggled(enabled: bool) -> void:
+	perf_mode_enabled = enabled
+	_apply_perf_mode()
+	_sync_toggle(perf_mode_toggle, enabled)
+	_play_ui("confirm")
+	save_settings()
+
+func _apply_perf_mode() -> void:
+	if DisplayServer.get_name() == "headless" or not is_inside_tree():
+		return
+	var viewport := get_viewport()
+	viewport.scaling_3d_scale = 0.78 if perf_mode_enabled else 1.0
+	# 主菜单和对战共用根视口，切换场景后仍按项目原画质恢复。
+	var msaa := int(ProjectSettings.get_setting_with_override("rendering/anti_aliasing/quality/msaa_3d"))
+	viewport.msaa_3d = Viewport.MSAA_DISABLED if perf_mode_enabled else msaa as Viewport.MSAA
+	const FILTER := "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality"
+	if ProjectSettings.has_setting(FILTER):
+		var quality := int(ProjectSettings.get_setting_with_override(FILTER))
+		if perf_mode_enabled:
+			quality = maxi(0, quality - 1)
+		RenderingServer.directional_soft_shadow_filter_set_quality(quality as RenderingServer.ShadowQuality)
 
 func _on_bgm_toggled(button_pressed: bool) -> void:
 	bgm_enabled = button_pressed
@@ -340,8 +372,8 @@ func _make_row(parent: Control) -> HBoxContainer:
 	var mg := MarginContainer.new()
 	mg.add_theme_constant_override("margin_left", 14)
 	mg.add_theme_constant_override("margin_right", 14)
-	mg.add_theme_constant_override("margin_top", 8)
-	mg.add_theme_constant_override("margin_bottom", 8)
+	mg.add_theme_constant_override("margin_top", 5)
+	mg.add_theme_constant_override("margin_bottom", 5)
 	card.add_child(mg)
 	var hb := HBoxContainer.new()
 	hb.add_theme_constant_override("separation", 12)

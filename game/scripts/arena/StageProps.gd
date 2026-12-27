@@ -87,6 +87,8 @@ static func _sphere(radius: float) -> SphereMesh:
 class UpdraftPad extends Area3D:
 	signal pad_launched(body: Node3D, pad_pos: Vector3)
 
+	const SURGE_TIME := 0.18
+	var _surge_left := 0.0
 	var launch_velocity: float = 16.5
 	var pad_radius: float = 1.65
 	var pad_color: Color = Color(0.32, 0.88, 1.0)
@@ -126,8 +128,12 @@ class UpdraftPad extends Area3D:
 			StageProps._part(self, vane, steel, Vector3.UP * 0.094).rotation.y = PI * 0.25 + blade * PI * 0.5
 		StageProps._part(self, StageProps._cylinder(radius * 0.1, radius * 0.14, 0.04, 12), steel, Vector3.UP * 0.11)
 		var hoop := StageProps._ring(radius * 0.80, radius * 0.835)
+		hoop.rings = 32
+		hoop.ring_segments = 5
+		var tint := col.clamp(Color.TRANSPARENT, Color(0.92, 0.92, 0.92))
 		for level in range(3):
-			var ring_mat := StageProps._material(Color(col, 0.42), 0.0, 0.42, 0.5)
+			var ring_mat := StageProps._material(Color(tint, 0.42), 0.0, 1.0)
+			ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 			_rings.append(StageProps._part(self, hoop, ring_mat, Vector3.ZERO))
 		_wind = Node3D.new()
 		add_child(_wind)
@@ -176,6 +182,7 @@ class UpdraftPad extends Area3D:
 
 	func _update_rings() -> void:
 		var factor := lerpf(1.0, 0.12, _domain_dim)
+		var boost := 0.35 * _surge_left / SURGE_TIME
 		for index in range(_rings.size()):
 			var phase := fposmod(_t * 1.35 + float(index) / _rings.size(), 1.0)
 			var ring := _rings[index]
@@ -183,11 +190,11 @@ class UpdraftPad extends Area3D:
 			var width := lerpf(0.75, 1.08, phase)
 			ring.scale = Vector3(width, 1.0, width)
 			var mat := ring.material_override as StandardMaterial3D
-			mat.albedo_color.a = (1.0 - phase) * 0.42 * factor
-			mat.emission_energy_multiplier = 0.5 * factor
+			mat.albedo_color.a = minf(0.92, (1.0 - phase) * 0.42 + boost) * factor
 
 	func _process(delta: float) -> void:
 		_t += delta
+		_surge_left = maxf(0.0, _surge_left - delta)
 		if _wind:
 			_wind.rotation.y = _t * 0.85
 		_update_rings()
@@ -213,6 +220,10 @@ class UpdraftPad extends Area3D:
 		if cb.get("jumps_left") != null:
 			cb.set("jumps_left", 2)
 		AudioManager.play("jump_pad", -1.5)
+		_surge_left = SURGE_TIME
+		_update_rings()
+		var tint := Color(pad_color, 0.82 * lerpf(1.0, 0.12, _domain_dim)).clamp(Color.TRANSPARENT, Color(0.92, 0.92, 0.92))
+		StageProps.spawn_ring(get_parent(), global_position + Vector3.UP * 0.15, tint, pad_radius, pad_radius * 1.65, 0.26, Vector3.ZERO, 2.25)
 		pad_launched.emit(body, global_position)
 		return true
 
@@ -364,6 +375,10 @@ class DestructibleProp extends StaticBody3D:
 	var _base_color: Color
 	var _accent_color: Color
 	var _drop: EnergyPickup
+	var _ground_ring: MeshInstance3D
+	var _ground_mat: StandardMaterial3D
+	var _ground_fade: Tween
+	var _ground_opacity := 1.0
 
 	func setup(pos: Vector3, radius: float, height: float, init_hp: float, kind: String, drop: String) -> void:
 		position = pos
@@ -395,6 +410,14 @@ class DestructibleProp extends StaticBody3D:
 			_frost = kind == "frost" or (kind == "crystal_pillar" and arena != null and arena.get("current_stage_id") == "frost_citadel")
 			_bamboo = kind == "bamboo" or (kind == "crystal_pillar" and arena != null and arena.get("current_stage_id") == "bamboo_valley")
 			_build_crystal(radius, height)
+		var rim := StageProps._ring(radius * 1.08, radius * 1.13)
+		rim.rings = 32
+		rim.ring_segments = 5
+		var tint := _accent.albedo_color.clamp(Color.TRANSPARENT, Color(0.92, 0.92, 0.92))
+		_ground_mat = StageProps._material(Color(tint, 0.46), 0.0, 1.0)
+		_ground_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		# 独立于受击摇摆和破碎时立即隐藏的主体。
+		_ground_ring = StageProps._part(self, rim, _ground_mat, Vector3.UP * 0.04)
 		_update_glow()
 		_base_color = _mat.albedo_color
 		_accent_color = _accent.albedo_color
@@ -410,6 +433,10 @@ class DestructibleProp extends StaticBody3D:
 		position = _base_pos
 		_visual.rotation = Vector3.ZERO
 		_visual.show()
+		if _ground_fade and _ground_fade.is_valid():
+			_ground_fade.kill()
+		_ground_opacity = 1.0
+		_ground_ring.show()
 		_mat.albedo_color = _base_color
 		_accent.albedo_color = _accent_color
 		_update_glow()
@@ -472,9 +499,14 @@ class DestructibleProp extends StaticBody3D:
 		_domain_dim = clampf(b, 0.0, 1.0)
 		_update_glow()
 
+	func _set_ground_opacity(value: float) -> void:
+		_ground_opacity = value
+		_ground_mat.albedo_color.a = 0.46 * value * lerpf(1.0, 0.12, _domain_dim)
+
 	func _update_glow() -> void:
 		if not _mat:
 			return
+		_set_ground_opacity(_ground_opacity)
 		var factor := lerpf(1.0, 0.12, _domain_dim)
 		var wave := 0.5 + 0.5 * sin(_pulse)
 		if hp < max_hp * 0.6:
@@ -541,6 +573,9 @@ class DestructibleProp extends StaticBody3D:
 				_col_shape.set_deferred("disabled", true)
 			if _visual:
 				_visual.visible = false
+			_ground_fade = _ground_ring.create_tween()
+			_ground_fade.tween_method(_set_ground_opacity, 1.0, 0.0, 0.18)
+			_ground_fade.tween_callback(_ground_ring.hide)
 			AudioManager.play("pillar_break", -1.0)
 			var parent := get_parent()
 			if parent != null and parent.is_inside_tree() and not parent.is_queued_for_deletion():
