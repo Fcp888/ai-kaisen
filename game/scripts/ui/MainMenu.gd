@@ -17,6 +17,14 @@ const STAGE_BGM_MOODS := {
 	"frost_citadel": "寒阁霜鸣",
 	"bamboo_valley": "青竹晚风",
 }
+const STAGE_SHORT_TAGS := {
+	"star_temple": "星晶掩体 · 星轨弹跳阵",
+	"sky_islands": "高空浮桥 · 4风柱",
+	"cyber_tower": "散热核心爆炸 · 重力跃迁台",
+	"frost_citadel": "双层冰桥 · 寒风跃迁阵",
+	"bamboo_valley": "竹谷栈桥 · 5座攀爬高台",
+}
+const LAN_SCAN_DOTS: Array[String] = [".", "..", "..."]
 
 const ROSTER_DIFF_NAMES: Array[String] = ["新手", "标准", "困难", "炼狱", "宗师", "魔王", "镜影"]
 const ROSTER_DIFF_DESCS: Array[String] = [
@@ -111,6 +119,7 @@ var roster_bo_btns: Dictionary = {}
 var domain_mode_btns: Array[Button] = []
 var arena_scale_btns: Array[Button] = []
 var roster_stage_desc_label: Label = null
+var lan_domain_scale_hint: Label = null
 var lan_stage_btns: Dictionary = {}
 var lan_fmt_btns: Dictionary = {}
 var roster_hero_name: Label = null
@@ -131,6 +140,7 @@ var lan_room_input: LineEdit = null
 var lan_ip_input: LineEdit = null
 var lan_rooms_box: VBoxContainer = null
 var lan_empty_label: Label = null
+var _lan_scan_step: int = -1
 var lan_matchup_label: Label = null
 var lan_slots_grid: GridContainer = null
 var lan_slot_cards: Array[PanelContainer] = []
@@ -414,6 +424,7 @@ func _process(delta: float) -> void:
 	menu_time += delta
 	if menu_sky_mat:
 		menu_sky_mat.set_shader_parameter("u_time", menu_time)
+	_update_lan_scan_dots()
 
 	# 镜头平滑切换 + 呼吸微动
 	var breathe := Vector3(sin(menu_time * 0.55) * 0.04, cos(menu_time * 0.42) * 0.025, 0.0)
@@ -1203,6 +1214,7 @@ func _build_domain_scale_switches(row_height: int = 28) -> HBoxContainer:
 		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		btn.add_theme_font_size_override("font_size", 12)
 		btn.set_meta("mode_value", int(spec["value"]))
+		btn.set_meta("base_tip", str(spec["tip"]))
 		btn.pressed.connect(_set_domain_barrier_mode.bind(int(spec["value"])))
 		row.add_child(btn)
 		domain_mode_btns.append(btn)
@@ -1231,6 +1243,7 @@ func _build_domain_scale_switches(row_height: int = 28) -> HBoxContainer:
 		sbtn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		sbtn.add_theme_font_size_override("font_size", 12)
 		sbtn.set_meta("mode_value", int(s_spec["value"]))
+		sbtn.set_meta("base_tip", str(s_spec["tip"]))
 		sbtn.pressed.connect(_set_arena_scale_mode.bind(int(s_spec["value"])))
 		row.add_child(sbtn)
 		arena_scale_btns.append(sbtn)
@@ -1254,6 +1267,57 @@ func _refresh_domain_scale_btns() -> void:
 	for b2 in arena_scale_btns:
 		if is_instance_valid(b2):
 			_style_domain_capsule(b2, int(b2.get_meta("mode_value", 0)) == s_mode)
+	_update_domain_scale_hint()
+
+func _domain_scale_combo_info() -> Dictionary:
+	var d_mode := _get_domain_barrier_mode()
+	var s_mode := _get_arena_scale_mode()
+	var d_name := "封闭结界" if d_mode == 0 else "开放领域"
+	var d_radius := GameState.get_domain_radius(d_mode)
+	var s_name := "标准 1×" if s_mode == 0 else "超大 4.5×"
+	var meaning := ""
+	var tip := ""
+	var tint := Color("#f0d286")
+	if d_mode == 0 and s_mode == 0:
+		meaning = "常规范围 · 结界困敌"
+		tip = "封闭结界 17.5m 落在约 25m 标准场内，结界壁封锁外逃，适合正面对拼。"
+		tint = Color("#f0d286")
+	elif d_mode == 0 and s_mode == 1:
+		meaning = "约占 1/9 场地 · 结界困敌"
+		tip = "封闭结界 17.5m 在半径约 53m 的超大场中仅占约 1/9 面积，圈内困敌，圈外拉扯空间大。"
+		tint = Color("#f0d286")
+	elif d_mode == 1 and s_mode == 0:
+		meaning = "覆盖全场 · 可自由进出"
+		tip = "开放领域 25.5m 基本覆盖标准全场，无结界壁，双方均可自由进出。"
+		tint = Color("#93e5c5")
+	else:
+		meaning = "领域约占 1/4 场地 · 可自由逃出！"
+		tip = "开放领域 25.5m 在约 53m 超大场中仅占约 1/4 面积，无结界壁，敌人容易逃出领域！"
+		tint = Color("#ffbe7d")
+	return {
+		"head": "%s %.1fm · %s" % [d_name, d_radius, s_name],
+		"meaning": meaning,
+		"tip": tip,
+		"tint": tint,
+	}
+
+func _update_domain_scale_hint() -> void:
+	var info := _domain_scale_combo_info()
+	var full_line := "%s → %s" % [info["head"], info["meaning"]]
+	for group in [domain_mode_btns, arena_scale_btns]:
+		for b in group:
+			if is_instance_valid(b) and b.has_meta("base_tip"):
+				b.tooltip_text = "%s\n当前组合：%s → %s\n%s" % [str(b.get_meta("base_tip")), info["head"], info["meaning"], info["tip"]]
+	if roster_stage_desc_label != null:
+		var tag := str(STAGE_SHORT_TAGS.get(GameState.selected_stage_id, ""))
+		roster_stage_desc_label.text = (tag + " │ " if tag != "" else "") + full_line
+		var stage_desc := str(roster_stage_desc_label.get_meta("stage_desc", ""))
+		roster_stage_desc_label.tooltip_text = (stage_desc + "\n" if stage_desc != "" else "") + full_line + "\n" + str(info["tip"])
+		roster_stage_desc_label.add_theme_color_override("font_color", info["tint"])
+	if lan_domain_scale_hint != null:
+		lan_domain_scale_hint.text = full_line
+		lan_domain_scale_hint.tooltip_text = str(info["tip"])
+		lan_domain_scale_hint.add_theme_color_override("font_color", info["tint"])
 
 func _pick_other(ids: Array, current: String) -> String:
 	var choices := ids.duplicate()
@@ -1751,10 +1815,7 @@ func _build_page_lan(root: Control) -> void:
 	lan_rooms_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	lan_rooms_box.add_theme_constant_override("separation", 6)
 	scroll.add_child(lan_rooms_box)
-	lan_empty_label = Label.new()
-	lan_empty_label.text = "正在扫描同 WiFi / 热点下的房间…\n（暂未发现时，可让房主报出 IP 在下方直连）"
-	lan_empty_label.add_theme_font_size_override("font_size", 13)
-	lan_empty_label.add_theme_color_override("font_color", Color(0.58, 0.68, 0.80))
+	lan_empty_label = _make_lan_empty_label()
 	lan_rooms_box.add_child(lan_empty_label)
 	vb.add_child(list_panel)
 
@@ -1824,6 +1885,16 @@ func _build_page_lan(root: Control) -> void:
 
 	var lan_domain_scale_row := _build_domain_scale_switches(26 if compact else 28)
 	vb.add_child(lan_domain_scale_row)
+
+	lan_domain_scale_hint = Label.new()
+	lan_domain_scale_hint.name = "DomainScaleHintLabel"
+	lan_domain_scale_hint.add_theme_font_size_override("font_size", 11)
+	lan_domain_scale_hint.add_theme_color_override("font_color", Color("#f0d286"))
+	lan_domain_scale_hint.autowrap_mode = TextServer.AUTOWRAP_OFF
+	lan_domain_scale_hint.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	lan_domain_scale_hint.mouse_filter = Control.MOUSE_FILTER_PASS
+	vb.add_child(lan_domain_scale_hint)
+	_refresh_domain_scale_btns()
 
 	# 对阵状态、4 槽位大厅预览与开始按钮
 	var status_card := PanelContainer.new()
@@ -1991,8 +2062,51 @@ func _make_portrait_card(cid: String, w: int, h: int, show_tag: bool, on_click: 
 		tg.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		fvb.add_child(tg)
 	btn.add_child(fvb)
+
+	btn.pivot_offset = Vector2(w, h) * 0.5
+	btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	btn.resized.connect(func():
+		if is_instance_valid(btn):
+			btn.pivot_offset = btn.size * 0.5
+	)
+	btn.mouse_entered.connect(_animate_card_hover.bind(btn, cid, true))
+	btn.mouse_exited.connect(_animate_card_hover.bind(btn, cid, false))
+
 	btn.pressed.connect(on_click)
 	return btn
+
+func _card_rest_border_color(cid: String) -> Color:
+	var info := GameState.get_char(cid)
+	return info["accent"] if cid == GameState.local_char_id else Color(0.32, 0.40, 0.56, 0.50)
+
+func _animate_card_hover(btn: Button, cid: String, hovered: bool) -> void:
+	if btn == null or not is_instance_valid(btn):
+		return
+	if btn.has_meta("hover_tw"):
+		var prev_tw: Tween = btn.get_meta("hover_tw") as Tween
+		if prev_tw != null and prev_tw.is_valid():
+			prev_tw.kill()
+
+	btn.pivot_offset = btn.size * 0.5
+	var target_scale := Vector2(1.035, 1.035) if hovered else Vector2.ONE
+	var target_col := _card_rest_border_color(cid)
+	if hovered:
+		var accent: Color = GameState.get_char(cid)["accent"]
+		target_col = accent.lightened(0.22)
+		target_col.a = 1.0
+
+	var n := btn.get_theme_stylebox("normal") as StyleBoxFlat
+	var h := btn.get_theme_stylebox("hover") as StyleBoxFlat
+	var p := btn.get_theme_stylebox("pressed") as StyleBoxFlat
+	if hovered and h != null and n != null:
+		h.border_color = n.border_color
+
+	var tw := create_tween().set_parallel(true).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	tw.tween_property(btn, "scale", target_scale, 0.10)
+	for st in [n, h, p]:
+		if st is StyleBoxFlat:
+			tw.tween_property(st, "border_color", target_col, 0.10)
+	btn.set_meta("hover_tw", tw)
 
 func _make_mini_avatar_btn(cid: String, on_click: Callable) -> Button:
 	var info := GameState.get_char(cid)
@@ -2281,15 +2395,8 @@ func _refresh_stage_fmt_btns() -> void:
 				btn2.add_theme_color_override("font_color", Color(0.84, 0.90, 0.96))
 	if roster_stage_desc_label != null:
 		var st_desc_info: Dictionary = StageCatalog.get_stage(GameState.selected_stage_id)
-		var stage_tags := {
-			"star_temple": "星晶掩体 · 星轨弹跳阵",
-			"sky_islands": "高空浮桥 · 4风柱",
-			"cyber_tower": "散热核心爆炸 · 重力跃迁台",
-			"frost_citadel": "双层冰桥 · 寒风跃迁阵",
-			"bamboo_valley": "竹谷栈桥 · 5座攀爬高台",
-		}
-		roster_stage_desc_label.tooltip_text = str(st_desc_info.get("desc", ""))
-		roster_stage_desc_label.text = stage_tags.get(st_desc_info.id, roster_stage_desc_label.tooltip_text)
+		roster_stage_desc_label.set_meta("stage_desc", str(st_desc_info.get("desc", "")))
+		roster_stage_desc_label.text = str(STAGE_SHORT_TAGS.get(st_desc_info.id, st_desc_info.get("desc", "")))
 	_refresh_domain_scale_btns()
 	_refresh_lan_lobby()
 
@@ -2446,15 +2553,42 @@ func _join_room(ip: String, port: int = GameState.DEFAULT_PORT) -> void:
 	var err := NetworkManager.join_host(ip, port)
 	lan_status_label.text = "正在连接 %s …" % ip if err == OK else NetworkManager.last_error_msg
 
+func _make_lan_empty_label() -> Label:
+	var lbl := Label.new()
+	lbl.text = "正在扫描同 WiFi / 热点下的房间 .\n（暂未发现时，可让房主报出 IP 在下方直连）"
+	lbl.add_theme_font_size_override("font_size", 13)
+	lbl.add_theme_color_override("font_color", Color(0.58, 0.68, 0.80))
+	lbl.autowrap_mode = TextServer.AUTOWRAP_OFF
+	lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	return lbl
+
+func _update_lan_scan_dots() -> void:
+	if lan_empty_label == null or not is_instance_valid(lan_empty_label) or not lan_empty_label.is_visible_in_tree():
+		return
+	var step := int(floor(menu_time / 0.38)) % LAN_SCAN_DOTS.size()
+	if step != _lan_scan_step:
+		_lan_scan_step = step
+		lan_empty_label.text = "正在扫描同 WiFi / 热点下的房间 %s\n（暂未发现时，可让房主报出 IP 在下方直连）" % LAN_SCAN_DOTS[step]
+	lan_empty_label.modulate.a = lerpf(0.78, 1.0, 0.5 + 0.5 * sin(menu_time * 3.2))
+
 func _on_rooms_updated(rooms: Array) -> void:
+	if lan_rooms_box == null:
+		return
 	for c in lan_rooms_box.get_children():
+		if c == lan_empty_label and rooms.is_empty():
+			continue
+		if c == lan_empty_label:
+			lan_empty_label = null
+		lan_rooms_box.remove_child(c)
 		c.queue_free()
 	if rooms.is_empty():
-		lan_empty_label = Label.new()
-		lan_empty_label.text = "正在扫描同 WiFi / 热点下的房间…\n（暂未发现时，可让房主报出 IP 在下方直连）"
-		lan_empty_label.add_theme_font_size_override("font_size", 13)
-		lan_empty_label.add_theme_color_override("font_color", Color(0.58, 0.68, 0.80))
-		lan_rooms_box.add_child(lan_empty_label)
+		if lan_empty_label == null or not is_instance_valid(lan_empty_label):
+			lan_empty_label = _make_lan_empty_label()
+		if lan_empty_label.get_parent() != lan_rooms_box:
+			lan_rooms_box.add_child(lan_empty_label)
+		lan_rooms_box.move_child(lan_empty_label, 0)
+		_lan_scan_step = -1
+		_update_lan_scan_dots()
 		return
 	for r in rooms:
 		var b := Button.new()

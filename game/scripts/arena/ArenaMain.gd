@@ -65,6 +65,7 @@ var _ko_started := 0
 var _bgm_ducked := false
 var _last_cutin_dim := false
 var _next_lan_badge_ms := 0
+var _next_minimap_ms: int = 0
 var _winner: FighterController
 var _orbit_angle := 0.0
 var _combo_age := 0.0
@@ -359,6 +360,28 @@ func _process(delta: float) -> void:
 			_next_lan_badge_ms = now + 500
 			if hud != null and hud.has_method("set_lan_status_badge"):
 				hud.call("set_lan_status_badge", NetworkManager.get_status_badge_text())
+	# 战术雷达小地图：50ms（0.05s）节流同步；has_method + call 保护，兼容 HUD 并行接口。
+	var now_ms := Time.get_ticks_msec()
+	if now_ms >= _next_minimap_ms:
+		_next_minimap_ms = now_ms + 50
+		if hud != null and hud.has_method("update_minimap"):
+			var arena_r := get_arena_radius()
+			var has_domain := domain_overlay != null and is_instance_valid(domain_overlay)
+			var dom_col := Color(0.35, 0.88, 1.0)
+			if has_domain:
+				var dom_cid := domain_overlay.active_char_id
+				if dom_cid == "" and domain_overlay.owner_fighter != null and is_instance_valid(domain_overlay.owner_fighter):
+					dom_cid = str(domain_overlay.owner_fighter.get("char_id"))
+				if dom_cid != "":
+					dom_col = GameState.get_domain(dom_cid).get("primary", dom_col)
+			var domain_info := {
+				"active": has_domain and domain_overlay.is_active,
+				"center": domain_overlay.global_position if has_domain else Vector3.ZERO,
+				"radius": float(domain_overlay.active_radius) if has_domain else 25.5,
+				"closed": bool(domain_overlay.is_closed_barrier) if has_domain else true,
+				"color": dom_col,
+			}
+			hud.call("update_minimap", arena_r, fighters, get_local_fighter(), domain_info, get_tree().get_nodes_in_group("pickup"))
 	if match_state == "ko":
 		_tick_ko()
 		if match_state == "over":
@@ -494,38 +517,103 @@ func _tick_training(delta: float) -> void:
 		hud.update_training_stats(_current_combo_dmg / maxf(1.0, _combo_age), _current_combo_dmg, _max_combo_dmg)
 
 func _apply_training_spot(spawns: Array[Vector3]) -> void:
-	if _training_spot == 0 or spawns.size() < 2:
+	if spawns.size() < 2 or arena_builder == null or not is_instance_valid(arena_builder):
 		return
+	var arena_r := get_arena_radius()
 	if _training_spot == 2:
 		for platform in arena_builder.stage_info.get("platforms", []):
 			var box: Vector3 = platform["size"]
 			var center: Vector3 = platform["pos"]
 			if box.x < 7.0 or box.z < 3.0 or center.y + box.y * 0.5 <= 0.5:
 				continue
-			# 靠近台沿，给台心的风垫留出空间。
+			# 靠近台沿，给台心的风垫留出空间；超大场台体放大后仍需避开台顶晶石与风垫。
 			var edge := center + Vector3(0, box.y * 0.5 + 0.15, 1.2 - box.z * 0.5)
-			spawns[0] = edge + Vector3.LEFT * 2.5
-			spawns[1] = edge + Vector3.RIGHT * 2.5
-			return
-	# 场界只是坐标限位。优先选外圈可攀墙，让木桩背靠墙面（半径随实际场地 arena_radius 动态适配）。
-	var arena_r := get_arena_radius()
+			var half_span := minf(3.0, box.x * 0.25)
+			var mid_top := Vector3(center.x, edge.y, center.z)
+			var p0 := edge + Vector3.LEFT * 2.5
+			var p1 := edge + Vector3.RIGHT * 2.5
+			if _is_training_point_clear(p0, arena_r) and _is_training_point_clear(p1, arena_r):
+				spawns[0] = p0
+				spawns[1] = p1
+				return
+			p0 = mid_top + Vector3.LEFT * half_span
+			p1 = mid_top + Vector3.RIGHT * half_span
+			if _is_training_point_clear(p0, arena_r) and _is_training_point_clear(p1, arena_r):
+				spawns[0] = p0
+				spawns[1] = p1
+				return
+		_apply_training_midfield(spawns, arena_r)
+		return
+	if _training_spot == 1:
+		# 边墙直接跟随实际场地半径 arena_r 贴外墙：木桩背靠外墙（距墙 1.2m），玩家在其靠场内 2.5m 处。
+		# 内缩同时避开外墙碰撞内表面（约 arena_r + 0.2）与坐标限位（arena_r - 0.85），并校验不压平台/晶柱/风垫。
+		var dum_r := maxf(2.0, arena_r - 1.2)
+		var pl_r := maxf(1.0, dum_r - 2.5)
+		for step in range(16):
+			var ang := -PI * 0.5 + float(step) * (TAU / 16.0)
+			var outward := Vector3(cos(ang), 0.0, sin(ang))
+			var p0 := outward * pl_r + Vector3.UP * 0.15
+			var p1 := outward * dum_r + Vector3.UP * 0.15
+			if _is_training_point_clear(p0, arena_r) and _is_training_point_clear(p1, arena_r):
+				spawns[0] = p0
+				spawns[1] = p1
+				return
+	_apply_training_midfield(spawns, arena_r)
+
+func _apply_training_midfield(spawns: Array[Vector3], arena_r: float) -> void:
+	# 超大场 spawns 已被 ArenaBuilder 按 k 平面外扩：先还原标准场中场间距，避开超大场中心放大台体后再搜索安全点。
+	var base_r := maxf(1.0, float(arena_builder.stage_info.get("arena_radius", arena_r)))
+	var k := maxf(0.05, arena_r / base_r)
+	var s0 := Vector3(spawns[0].x / k, spawns[0].y, spawns[0].z / k)
+	var s1 := Vector3(spawns[1].x / k, spawns[1].y, spawns[1].z / k)
+	if _is_training_point_clear(s0, arena_r) and _is_training_point_clear(s1, arena_r):
+		spawns[0] = s0
+		spawns[1] = s1
+		return
+	var dir0 := Vector3(s0.x, 0.0, s0.z)
+	dir0 = dir0.normalized() if dir0.length_squared() > 0.01 else Vector3.RIGHT
+	for step in range(16):
+		var dir := dir0.rotated(Vector3.UP, float(step) * (PI / 8.0))
+		for half_d in [7.5, 9.5, 11.5, 13.5, 15.5]:
+			var p0 := dir * float(half_d) + Vector3.UP * 0.15
+			var p1 := -dir * float(half_d) + Vector3.UP * 0.15
+			if _is_training_point_clear(p0, arena_r) and _is_training_point_clear(p1, arena_r):
+				spawns[0] = p0
+				spawns[1] = p1
+				return
+
+func _is_training_point_clear(p: Vector3, arena_r: float) -> bool:
+	# 胶囊半径 0.45m，水平额外留 0.6m 余量；场界点保持在坐标限位与外墙碰撞面内侧。
+	if Vector2(p.x, p.z).length() > maxf(1.0, arena_r - 1.1):
+		return false
+	var clearance := 0.6
 	for platform in arena_builder.stage_info.get("platforms", []):
 		var center: Vector3 = platform["pos"]
 		var box: Vector3 = platform["size"]
-		if not platform.get("climbable", true) or absf(center.x) > 0.1 or center.z >= 0:
+		var top := center.y + box.y * 0.5
+		var bottom := center.y - box.y * 0.5
+		if p.y >= top - 0.05 or p.y + 1.9 <= bottom:
 			continue
-		var wall := center.z - box.z * 0.5
-		if -wall < arena_r * 0.6 or -wall + 4.1 > arena_r:
+		var dx := maxf(0.0, absf(p.x - center.x) - box.x * 0.5)
+		var dz := maxf(0.0, absf(p.z - center.z) - box.z * 0.5)
+		if dx * dx + dz * dz < clearance * clearance:
+			return false
+	for d in arena_builder.stage_info.get("destructibles", []):
+		var dpos: Vector3 = d["pos"]
+		var dheight := float(d.get("height", 3.5))
+		if p.y + 1.8 <= dpos.y or p.y >= dpos.y + dheight + 0.2:
 			continue
-		spawns[0] = Vector3(0, 0.15, wall - 3.2)
-		spawns[1] = Vector3(0, 0.15, wall - 0.7)
-		return
-	# 无合适墙面时沿外圈切线排开。
-	var outward := Vector3(1, 0, -1).normalized()
-	var rim := outward * maxf(1.0, arena_r - 1.5) + Vector3.UP * 0.15
-	var tangent := outward.cross(Vector3.UP) * 1.8
-	spawns[0] = rim - tangent
-	spawns[1] = rim + tangent
+		var dr := float(d.get("radius", 1.0)) + clearance
+		if Vector2(p.x - dpos.x, p.z - dpos.z).length_squared() < dr * dr:
+			return false
+	for jp in arena_builder.stage_info.get("jump_pads", []):
+		var jpos: Vector3 = jp["pos"]
+		if absf(p.y - jpos.y) > 1.5:
+			continue
+		var jr := float(jp.get("radius", 1.6)) + 0.5
+		if Vector2(p.x - jpos.x, p.z - jpos.z).length_squared() < jr * jr:
+			return false
+	return true
 
 func _reset_training() -> void:
 	if match_state not in ["intro", "fighting"]:

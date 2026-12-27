@@ -1,7 +1,8 @@
 extends CanvasLayer
 class_name HUD
 ## 动漫格斗风 HUD（专业打磨版）：双血条（延迟残影掉血）/蓝条/大招能量/双手人体工学键位徽章/
-## 技能CD/准星/连击/状态警示/局域网Ping/结算弹窗/领域对顶拉锯条/领域状态徽章/低光污染全屏氛围暗角
+## 技能CD/准星/连击/状态警示/局域网Ping/结算弹窗/领域对顶拉锯条/领域状态徽章/低光污染全屏氛围暗角/
+## 圆形战术雷达小地图（超大场 4.5× / 4P 混战 / 2v2 自动显示）
 
 signal rematch_requested()
 signal return_lobby_requested()
@@ -539,10 +540,172 @@ class SkillDisc:
 			chosen_pill = pill_gold_style
 		draw_style_box(chosen_pill, pr)
 
+## 圆形战术雷达小地图：124×124 暗蓝半透明毛玻璃圆盘 + 细金边（MOUSE_FILTER_IGNORE）。
+## 仅超大场（arena_r > 40m）或 4P / 2v2 多人模式自动显示，提供场地边界、领域占比、晶石与敌我方位的一眼态势。
+class MinimapRadar:
+	extends Control
+
+	const DIAMETER := 124.0
+	const CENTER := Vector2(62.0, 62.0)
+	const OUTER_R := 59.5
+	const MAP_R := 50.0
+	const TAU_F := 6.28318530718
+	const PICKUP_COLORS := {
+		"hp": Color(0.34, 0.98, 0.58),
+		"ult": Color(1.0, 0.86, 0.32),
+		"mp": Color(0.26, 0.64, 1.0),
+	}
+	const LOCAL_COLOR := Color(0.42, 0.98, 1.0)
+	const ALLY_COLOR := Color(0.24, 0.94, 0.55)
+	const ENEMY_COLOR := Color(1.0, 0.45, 0.42)
+
+	var arena_r: float = 25.5
+	var domain_active: bool = false
+	var domain_center: Vector3 = Vector3.ZERO
+	var domain_radius: float = 0.0
+	var domain_closed: bool = true
+	var domain_color: Color = Color(1.0, 0.86, 0.48)
+	var fighter_dots: Array[Dictionary] = []
+	var pickup_dots: Array[Dictionary] = []
+	var anim_time: float = 0.0
+
+	func _init() -> void:
+		name = "TacticalMinimap"
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		custom_minimum_size = Vector2(DIAMETER, DIAMETER)
+		size = Vector2(DIAMETER, DIAMETER)
+		visible = false
+
+	func set_snapshot(p_arena_r: float, p_domain: Dictionary, p_fighters: Array[Dictionary], p_pickups: Array[Dictionary]) -> void:
+		arena_r = maxf(p_arena_r, 1.0)
+		domain_active = bool(p_domain.get("active", false))
+		var c_v: Variant = p_domain.get("center", Vector3.ZERO)
+		domain_center = c_v if c_v is Vector3 else Vector3.ZERO
+		var r_v: Variant = p_domain.get("radius", 0.0)
+		domain_radius = maxf(float(r_v), 0.0) if r_v != null else 0.0
+		domain_closed = bool(p_domain.get("closed", true))
+		var col_v: Variant = p_domain.get("color", null)
+		if col_v is Color and (col_v as Color).a > 0.01 and ((col_v as Color).r + (col_v as Color).g + (col_v as Color).b) > 0.12:
+			domain_color = col_v
+		else:
+			domain_color = Color(1.0, 0.86, 0.48)
+		fighter_dots = p_fighters
+		pickup_dots = p_pickups
+		queue_redraw()
+
+	func clear_snapshot() -> void:
+		domain_active = false
+		fighter_dots.clear()
+		pickup_dots.clear()
+		queue_redraw()
+
+	func _map_world(x: float, z: float, limit: float = MAP_R) -> Vector2:
+		var off := Vector2(x, z) * (MAP_R / maxf(arena_r, 1.0))
+		if limit >= 0.0 and off.length_squared() > limit * limit:
+			off = off.normalized() * limit
+		return CENTER + off
+
+	func _draw() -> void:
+		var c := CENTER
+		# 1) 暗蓝半透明毛玻璃圆盘：深色托底 + 半透底盘 + 中心柔光 + 顶部玻璃高光
+		draw_circle(c, OUTER_R + 1.8, Color(0.008, 0.014, 0.028, 0.72), true, -1.0, true)
+		draw_circle(c, OUTER_R, Color(0.030, 0.054, 0.104, 0.80), true, -1.0, true)
+		draw_circle(c + Vector2(0.0, -1.5), OUTER_R - 5.5, Color(0.080, 0.140, 0.240, 0.26), true, -1.0, true)
+		draw_arc(c, OUTER_R - 2.6, deg_to_rad(-150.0), deg_to_rad(-54.0), 28, Color(0.72, 0.88, 1.0, 0.16), 2.0, true)
+
+		# 2) 细金边：外圈主线 + 内侧发丝线
+		draw_arc(c, OUTER_R, 0.0, TAU_F, 96, Color(0.90, 0.76, 0.38, 0.96), 1.7, true)
+		draw_arc(c, OUTER_R - 3.4, 0.0, TAU_F, 96, Color(0.90, 0.76, 0.38, 0.22), 1.0, true)
+
+		# 3) 十字微刻度（淡十字基准线 + 四向十字刻度 + 斜向微刻度）与场地外圈边界
+		var cross_col := Color(0.62, 0.80, 1.0, 0.12)
+		draw_line(c + Vector2(-MAP_R, 0.0), c + Vector2(MAP_R, 0.0), cross_col, 1.0, true)
+		draw_line(c + Vector2(0.0, -MAP_R), c + Vector2(0.0, MAP_R), cross_col, 1.0, true)
+		draw_arc(c, MAP_R, 0.0, TAU_F, 72, Color(0.56, 0.78, 1.0, 0.62), 1.3, true)
+		for i in range(4):
+			var a := float(i) * PI * 0.5 - PI * 0.5
+			var dir := Vector2(cos(a), sin(a))
+			var tangent := dir.orthogonal()
+			draw_line(c + dir * (MAP_R - 3.4), c + dir * (MAP_R + 2.6), Color(0.98, 0.88, 0.58, 0.92), 1.7, true)
+			draw_line(c + dir * (MAP_R + 4.1) - tangent * 1.9, c + dir * (MAP_R + 4.1) + tangent * 1.9, Color(0.98, 0.88, 0.58, 0.72), 1.3, true)
+		for i in range(4):
+			var a2 := float(i) * PI * 0.5 - PI * 0.25
+			var d2 := Vector2(cos(a2), sin(a2))
+			draw_line(c + d2 * (MAP_R - 1.8), c + d2 * (MAP_R + 1.8), Color(0.72, 0.86, 1.0, 0.34), 1.0, true)
+		draw_circle(c, 1.1, Color(0.70, 0.86, 1.0, 0.34), true, -1.0, true)
+
+		# 4) 领域范围圈：严格按 radius / arena_r 等比映射；封闭结界=实线粗环，开放领域=虚线细环
+		if domain_active and domain_radius > 0.0:
+			var dr := clampf(domain_radius / maxf(arena_r, 1.0), 0.0, 1.0) * MAP_R
+			if dr >= 1.5:
+				var dc := _map_world(domain_center.x, domain_center.z, -1.0)
+				var off := dc - c
+				var max_off := maxf(0.0, MAP_R - dr)
+				if off.length_squared() > max_off * max_off:
+					dc = c + off.normalized() * max_off
+				var col := domain_color
+				var bright := col.lerp(Color(1.0, 1.0, 1.0), 0.18)
+				draw_circle(dc, dr, Color(col.r, col.g, col.b, 0.15), true, -1.0, true)
+				if domain_closed:
+					draw_arc(dc, dr, 0.0, TAU_F, 72, Color(bright.r, bright.g, bright.b, 0.96), 2.8, true)
+					if dr > 7.0:
+						draw_arc(dc, dr - 3.2, 0.0, TAU_F, 64, Color(bright.r, bright.g, bright.b, 0.34), 1.0, true)
+				else:
+					var dashes := 18
+					var step := TAU_F / float(dashes)
+					for d in range(dashes):
+						var a0 := step * float(d)
+						draw_arc(dc, dr, a0, a0 + step * 0.58, 5, Color(bright.r, bright.g, bright.b, 0.94), 1.6, true)
+
+		# 5) 可拾取晶石：黄(+能量) / 绿(+生命) / 蓝(+法力) 小亮圆点，带轻微呼吸闪烁
+		for i in range(pickup_dots.size()):
+			var g: Dictionary = pickup_dots[i]
+			var gp := _map_world(float(g.get("x", 0.0)), float(g.get("z", 0.0)), MAP_R - 1.2)
+			var gk := str(g.get("kind", "mp"))
+			var gcol: Color = PICKUP_COLORS.get(gk, PICKUP_COLORS["mp"])
+			var tw := 0.5 + 0.5 * sin(anim_time * 4.4 + float(i) * 1.9)
+			draw_circle(gp, 3.4 + 0.5 * tw, Color(gcol.r, gcol.g, gcol.b, 0.18 + 0.14 * tw), true, -1.0, true)
+			draw_circle(gp, 2.9, Color(0.012, 0.02, 0.04, 0.88), true, -1.0, true)
+			draw_circle(gp, 1.95 + 0.2 * tw, gcol, true, -1.0, true)
+			draw_circle(gp, 0.75, Color(1.0, 1.0, 1.0, 0.85), true, -1.0, true)
+
+		# 6) 角色点位：敌方珊瑚红 / 友军翠绿圆点，本机玩家最后叠画（亮青圆点 + 朝向小三角 + 定位呼吸环）
+		var local_dot: Dictionary = {}
+		for d in fighter_dots:
+			var kind := int(d.get("kind", 2))
+			if kind == 0:
+				local_dot = d
+				continue
+			var p := _map_world(float(d.get("x", 0.0)), float(d.get("z", 0.0)), MAP_R - 1.4)
+			var col: Color = ALLY_COLOR if kind == 1 else ENEMY_COLOR
+			draw_circle(p, 3.9, Color(0.01, 0.016, 0.03, 0.90), true, -1.0, true)
+			draw_circle(p, 2.7, col, true, -1.0, true)
+			draw_circle(p + Vector2(-0.6, -0.7), 0.8, Color(1.0, 1.0, 1.0, 0.55), true, -1.0, true)
+		if not local_dot.is_empty():
+			var lp := _map_world(float(local_dot.get("x", 0.0)), float(local_dot.get("z", 0.0)), MAP_R - 3.2)
+			var yaw := float(local_dot.get("yaw", 0.0))
+			var fwd := Vector2(-sin(yaw), -cos(yaw))
+			var side := Vector2(-fwd.y, fwd.x)
+			var pulse := 0.5 + 0.5 * sin(anim_time * 3.6)
+			draw_arc(lp, 5.2 + 1.4 * pulse, 0.0, TAU_F, 24, Color(LOCAL_COLOR.r, LOCAL_COLOR.g, LOCAL_COLOR.b, 0.42 - 0.28 * pulse), 1.3, true)
+			var tip := lp + fwd * 9.4
+			var b1 := lp + fwd * 3.2 + side * 3.3
+			var b2 := lp + fwd * 3.2 - side * 3.3
+			var o_tip := lp + fwd * 10.9
+			var o_b1 := lp + fwd * 2.4 + side * 4.6
+			var o_b2 := lp + fwd * 2.4 - side * 4.6
+			draw_colored_polygon(PackedVector2Array([o_tip, o_b1, o_b2]), Color(0.01, 0.016, 0.03, 0.92))
+			draw_colored_polygon(PackedVector2Array([tip, b1, b2]), LOCAL_COLOR)
+			draw_circle(lp, 4.2, Color(0.01, 0.016, 0.03, 0.92), true, -1.0, true)
+			draw_circle(lp, 2.9, LOCAL_COLOR, true, -1.0, true)
+			draw_circle(lp, 1.2, Color(1.0, 1.0, 1.0, 0.92), true, -1.0, true)
+
 var p1: FighterController = null
 var p2: FighterController = null
 var all_fighters: Array[FighterController] = []
 var _local_fighter: FighterController
+var _minimap: MinimapRadar = null
+var _minimap_should_show: bool = false
 var _plate_layer: Control
 var _plates: Array[OverheadPlate] = []
 var _stage_caption := ""
@@ -731,6 +894,7 @@ func set_cutin_dim(active: bool) -> void:
 		return
 	_cutin_dimmed = active
 	_event_feed.visible = not active
+	_refresh_minimap_visibility()
 	if _cutin_fade:
 		_cutin_fade.kill()
 	_cutin_fade = create_tween().set_parallel().set_ignore_time_scale(true)
@@ -1168,6 +1332,17 @@ func _build_ui() -> void:
 	)
 	root.add_child(keybind_btn)
 
+	# ── 左下角：圆形战术雷达小地图（仅超大场 4.5× / 4P 混战 / 2v2 自动显示） ──
+	# 位于锁敌徽章正上方（left=36, bottom=-120），避开底部操作提示条、左侧训练场面板与右下圆形技能轮盘。
+	_minimap = MinimapRadar.new()
+	_minimap.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	_minimap.offset_left = 36.0
+	_minimap.offset_right = 36.0 + MinimapRadar.DIAMETER
+	_minimap.offset_top = -120.0 - MinimapRadar.DIAMETER
+	_minimap.offset_bottom = -120.0
+	_minimap.visible = false
+	root.add_child(_minimap)
+
 	# ── 右下角：火影 / 异人之下风「普攻大圆盘 + 扇形卫星圆盘 + 上方领域盘」 ──
 	# 以普攻圆心为扇形圆心，Q/E/R 沿 -175° / -132° / -90°（半径 140px）扇形展开；
 	# E 位于 -132°，领域盘 F 位于 E 的外上方（-112°，半径 228px），形成「招牌大招在上方、下放技 E」层次。
@@ -1226,6 +1401,7 @@ func _build_ui() -> void:
 	result_panel.visibility_changed.connect(func():
 		if result_panel.visible:
 			_clear_events()
+		_refresh_minimap_visibility()
 	)
 
 	var rv := VBoxContainer.new()
@@ -1502,6 +1678,10 @@ func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 
 func bind_all_fighters(roster: Array[FighterController]) -> void:
 	_clear_events()
+	_minimap_should_show = false
+	if _minimap != null:
+		_minimap.clear_snapshot()
+	_refresh_minimap_visibility()
 	if is_instance_valid(_local_fighter) and _local_fighter.combo_changed.is_connected(_on_combo_changed):
 		_local_fighter.combo_changed.disconnect(_on_combo_changed)
 	if is_instance_valid(_duel_target):
@@ -1763,6 +1943,9 @@ func _process(delta: float) -> void:
 	if not _event_rows.is_empty():
 		_update_events()
 	ui_time += delta
+	if _minimap != null and _minimap.visible:
+		_minimap.anim_time = ui_time
+		_minimap.queue_redraw()
 	if _goal > 1 and all_fighters.size() <= 2:
 		if _pop != Vector2.ZERO or _wins.x == _goal - 1 or _wins.y == _goal - 1:
 			_pop = (_pop - Vector2.ONE * delta).max(Vector2.ZERO)
@@ -2051,6 +2234,7 @@ func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	result_panel.offset_top = -half_height
 	result_panel.offset_bottom = half_height
 	result_panel.visible = true
+	_refresh_minimap_visibility()
 	_result_tween = _pop_banner(result_title, _result_tween)
 
 func set_lock_mode(is_locked: bool) -> void:
@@ -2382,3 +2566,123 @@ func _draw_enemy_marker(pos: Vector2, dir: Vector2, ink: Color, meters: int) -> 
 	var caption := "%dm" % meters
 	_edges.draw_string_outline(font, origin, caption, HORIZONTAL_ALIGNMENT_CENTER, 60, 15, 4, Color.BLACK)
 	_edges.draw_string(font, origin, caption, HORIZONTAL_ALIGNMENT_CENTER, 60, 15, ink.lightened(0.35))
+
+# ====================== 圆形战术雷达小地图 ======================
+
+## 更新圆形战术雷达（超大场 arena_r > 40m / 4P 混战 / 2v2 自动显示；标准 1v1 自动隐藏不挡视野）。
+## domain_info: {"active": bool, "center": Vector3, "radius": float, "closed": bool, "color": Color}
+## pickups: EnergyPickup 节点数组（读取 kind 与位置），也兼容 {"kind": String, "position": Vector3} 字典。
+func update_minimap(arena_r: float, fighters: Array, local_f: Node, domain_info: Dictionary, pickups: Array) -> void:
+	if _minimap == null:
+		return
+	var safe_r: float = maxf(arena_r, 1.0)
+
+	# 解析本机玩家（优先调用方传入，其次 HUD 绑定的本地角色，最后按 is_local_player 兜底）
+	var me: Object = null
+	if local_f != null and is_instance_valid(local_f):
+		me = local_f
+	elif is_instance_valid(_local_fighter):
+		me = _local_fighter
+	if me == null and fighters != null:
+		for f in fighters:
+			if f is Object and is_instance_valid(f) and bool(f.get("is_local_player")):
+				me = f
+				break
+
+	# 角色点位：0=本机（亮青+朝向三角），1=友军（翠绿），2=敌方（珊瑚红）
+	var dots: Array[Dictionary] = []
+	var roster_count := 0
+	if fighters != null:
+		for f in fighters:
+			if not (f is Object) or not is_instance_valid(f):
+				continue
+			var fpos := Vector3.ZERO
+			var fyaw := 0.0
+			if f is Node3D:
+				var n3 := f as Node3D
+				if n3.is_inside_tree():
+					fpos = n3.global_position
+					fyaw = n3.global_rotation.y
+				else:
+					fpos = n3.position
+					fyaw = n3.rotation.y
+			else:
+				var pv: Variant = f.get("global_position")
+				if not (pv is Vector3):
+					pv = f.get("position")
+				if not (pv is Vector3):
+					continue
+				fpos = pv
+				var yv: Variant = f.get("yaw")
+				if yv != null:
+					fyaw = float(yv)
+			roster_count += 1
+			if bool(f.get("is_dead")):
+				continue
+			var hp_v: Variant = f.get("hp")
+			if hp_v != null and float(hp_v) <= 0.0:
+				continue
+			var kind := 2
+			if me != null and f == me:
+				kind = 0
+			elif me != null:
+				var mt: Variant = me.get("team_id")
+				var ft: Variant = f.get("team_id")
+				if mt != null and ft != null and GameState.are_allies(int(mt), int(ft), GameState.match_format):
+					kind = 1
+			dots.append({"x": fpos.x, "z": fpos.z, "kind": kind, "yaw": fyaw})
+
+	# 晶石点位：EnergyPickup（group "pickup"）或字典
+	var gems: Array[Dictionary] = []
+	if pickups != null:
+		for p in pickups:
+			if p == null or (p is Object and not is_instance_valid(p)):
+				continue
+			var ppos: Variant = null
+			var pkind := "mp"
+			if p is Node3D:
+				var pn := p as Node3D
+				ppos = pn.global_position if pn.is_inside_tree() else pn.position
+				var kv: Variant = pn.get("kind")
+				if kv != null:
+					pkind = str(kv)
+			elif p is Dictionary:
+				ppos = p.get("position", p.get("pos", p.get("global_position", null)))
+				pkind = str(p.get("kind", "mp"))
+			elif p is Object:
+				ppos = p.get("global_position")
+				if not (ppos is Vector3):
+					ppos = p.get("position")
+				var kv2: Variant = p.get("kind")
+				if kv2 != null:
+					pkind = str(kv2)
+			if not (ppos is Vector3):
+				continue
+			var pp: Vector3 = ppos
+			gems.append({"x": pp.x, "z": pp.z, "kind": pkind})
+
+	# 领域信息（active / center / radius / closed / color）
+	var dom := {"active": false, "center": Vector3.ZERO, "radius": 0.0, "closed": true, "color": Color(1.0, 0.86, 0.48)}
+	if not domain_info.is_empty():
+		dom["active"] = bool(domain_info.get("active", false))
+		var c_v: Variant = domain_info.get("center", Vector3.ZERO)
+		if c_v is Vector3:
+			dom["center"] = c_v
+		var r_v: Variant = domain_info.get("radius", 0.0)
+		dom["radius"] = maxf(float(r_v), 0.0) if r_v != null else 0.0
+		dom["closed"] = bool(domain_info.get("closed", true))
+		var col_v: Variant = domain_info.get("color", null)
+		if col_v is Color:
+			dom["color"] = col_v
+
+	_minimap.set_snapshot(safe_r, dom, dots, gems)
+	# 默认显示条件：超大场（半径 > 40m）或 4P 混战 / 2v2 多人模式；标准 1v1 保持隐藏
+	_minimap_should_show = arena_r > 40.0 or roster_count > 2 or GameState.match_format == GameState.MatchFormat.TEAM_2V2
+	_refresh_minimap_visibility()
+
+## 雷达可见性：仅在满足显示条件且未被领域切入特写 / 结算卡遮挡时显示
+func _refresh_minimap_visibility() -> void:
+	if _minimap == null:
+		return
+	var blocked: bool = _cutin_dimmed or (result_panel != null and result_panel.visible)
+	_minimap.visible = _minimap_should_show and not blocked
