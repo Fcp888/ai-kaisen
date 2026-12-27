@@ -23,6 +23,7 @@ func _run() -> void:
 	var orig_mode: int = int(GameState.touch_control_mode)
 	var orig_opacity: int = int(GameState.touch_opacity_level)
 	var orig_floating: bool = bool(GameState.touch_floating_stick)
+	var orig_scale: int = int(GameState.touch_scale_level)
 	var mode_events: Array = []
 	var cb := func(active: bool): mode_events.append(active)
 	if GameState.has_signal("touch_mode_changed"):
@@ -43,6 +44,7 @@ func _run() -> void:
 	add_child(sp)
 	await get_tree().process_frame
 	var tbtn := sp.find_child("TouchModeButton", true, false) as Button
+	var tsbtn := sp.find_child("TouchScaleButton", true, false) as Button
 	_expect(tbtn != null, "SettingsPanel 包含 TouchModeButton")
 	if tbtn != null:
 		GameState.set_touch_control_mode(GameState.TouchControlMode.AUTO)
@@ -51,8 +53,17 @@ func _run() -> void:
 		_expect(int(GameState.touch_control_mode) == int(GameState.TouchControlMode.ALWAYS_ON), "SettingsPanel 点击循环 AUTO -> ALWAYS_ON")
 		tbtn.pressed.emit()
 		_expect(int(GameState.touch_control_mode) == int(GameState.TouchControlMode.ALWAYS_OFF), "SettingsPanel 点击循环 ALWAYS_ON -> ALWAYS_OFF")
+		var scale_btn_ok := tsbtn != null
+		if tsbtn != null:
+			GameState.set_touch_prefs(GameState.touch_opacity_level, GameState.touch_floating_stick, 1)
+			tsbtn.pressed.emit()
+			var s2_ok := int(GameState.touch_scale_level) == 2 and GameState.get_touch_scale_label() == "按键 大"
+			tsbtn.pressed.emit()
+			var s0_ok := int(GameState.touch_scale_level) == 0 and GameState.get_touch_scale_label() == "按键 小"
+			scale_btn_ok = s2_ok and s0_ok
+		_expect(scale_btn_ok, "SettingsPanel TouchScaleButton 循环 标准 -> 大 -> 小 并更新按钮标签")
 		sp.restore_defaults()
-		_expect(int(GameState.touch_control_mode) == int(GameState.TouchControlMode.AUTO), "SettingsPanel restore_defaults 复位为 AUTO")
+		_expect(int(GameState.touch_control_mode) == int(GameState.TouchControlMode.AUTO) and int(GameState.touch_scale_level) == 1, "SettingsPanel restore_defaults 复位为 AUTO 且触控缩放为标准")
 		sp.close_panel()
 	sp.queue_free()
 	await get_tree().process_frame
@@ -145,8 +156,14 @@ func _run() -> void:
 	for _i in range(30):
 		mtc._process(0.05)
 	var returned_home: bool = mtc._get_active_stick_center().distance_to(mtc.get_stick_center()) < 0.05
-	GameState.set_touch_prefs(orig_opacity, orig_floating)
-	var prefs_restored: bool = int(GameState.touch_opacity_level) == orig_opacity and bool(GameState.touch_floating_stick) == orig_floating and bool(mtc._floating_stick_enabled) == orig_floating and is_equal_approx(mtc.modulate.a, float(GameState.get_touch_opacity_alpha()))
+	var scale_factors: Array[float] = [0.85, 1.0, 1.15]
+	var scale_sync_ok := true
+	for slv in range(3):
+		GameState.set_touch_prefs(orig_opacity, false, slv)
+		scale_sync_ok = scale_sync_ok and is_equal_approx(mtc._touch_scale, scale_factors[slv]) and is_equal_approx(mtc._stick_radius(), MobileTouchControls.STICK_RADIUS * scale_factors[slv])
+	_expect(scale_sync_ok, "触控缩放 3 档（85%/100%/115%）实时同步摇杆与副按键尺寸")
+	GameState.set_touch_prefs(orig_opacity, orig_floating, orig_scale)
+	var prefs_restored: bool = int(GameState.touch_opacity_level) == orig_opacity and bool(GameState.touch_floating_stick) == orig_floating and int(GameState.touch_scale_level) == orig_scale and bool(mtc._floating_stick_enabled) == orig_floating and is_equal_approx(mtc.modulate.a, float(GameState.get_touch_opacity_alpha()))
 	_expect(drag_ok and zero_up and returned_home and prefs_restored, "浮动摇杆拖动输出有效方向、抬手立即归零并回位固定底盘，测后偏好复位")
 	mtc.queue_free()
 	await get_tree().process_frame
@@ -380,7 +397,7 @@ func _run() -> void:
 	arena.queue_free()
 	await get_tree().process_frame
 	# 恢复原始模式与触控偏好，并二次兜底还原 user://settings.cfg
-	GameState.set_touch_prefs(orig_opacity, orig_floating)
+	GameState.set_touch_prefs(orig_opacity, orig_floating, orig_scale)
 	GameState.set_touch_control_mode(orig_mode)
 	if had_cfg:
 		var wf_final := FileAccess.open(SettingsPanel.SAVE_PATH, FileAccess.WRITE)

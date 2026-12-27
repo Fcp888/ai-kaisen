@@ -39,6 +39,7 @@ var volume_value_label: Label = null
 var glow_toggle: CheckButton = null
 var touch_mode_btn: Button = null
 var touch_opacity_btn: Button = null
+var touch_scale_btn: Button = null
 var touch_stick_mode_btn: Button = null
 
 func _ready() -> void:
@@ -52,6 +53,13 @@ func _ready() -> void:
 	load_settings()
 	if GameState.has_signal("touch_prefs_changed") and not GameState.is_connected("touch_prefs_changed", _on_touch_prefs_changed):
 		GameState.connect("touch_prefs_changed", _on_touch_prefs_changed)
+
+func _exit_tree() -> void:
+	if GameState.touch_prefs_changed.is_connected(_on_touch_prefs_changed):
+		GameState.touch_prefs_changed.disconnect(_on_touch_prefs_changed)
+	var viewport := get_viewport()
+	if viewport != null and viewport.size_changed.is_connected(_apply_safe_area):
+		viewport.size_changed.disconnect(_apply_safe_area)
 
 func _build_ui() -> void:
 	backdrop = ColorRect.new()
@@ -186,6 +194,7 @@ func load_settings() -> void:
 	var has_saved_touch_mode := false
 	var touch_mode := int(GameState.touch_control_mode)
 	var touch_opacity_lvl := 1
+	var touch_scale_lvl := 1
 	var touch_floating := false
 	var volume_db := clampf(AudioManager.bgm_volume_db, MIN_VOLUME_DB, MAX_VOLUME_DB)
 
@@ -204,6 +213,7 @@ func load_settings() -> void:
 			has_saved_touch_mode = true
 			touch_mode = int(cfg.get_value(CFG_SECTION, "touch_control_mode", GameState.TouchControlMode.AUTO))
 		touch_opacity_lvl = int(cfg.get_value(CFG_SECTION, "touch_opacity_level", 1))
+		touch_scale_lvl = int(cfg.get_value(CFG_SECTION, "touch_scale_level", 1))
 		touch_floating = bool(cfg.get_value(CFG_SECTION, "touch_floating_stick", false))
 
 		AudioManager.set_sfx_muted(bool(cfg.get_value(CFG_SECTION, "sfx_muted", AudioManager.sfx_muted)))
@@ -215,7 +225,7 @@ func load_settings() -> void:
 	if has_saved_touch_mode:
 		GameState.set_touch_control_mode(touch_mode)
 	if GameState.has_method("set_touch_prefs"):
-		GameState.set_touch_prefs(touch_opacity_lvl, touch_floating)
+		GameState.set_touch_prefs(touch_opacity_lvl, touch_floating, touch_scale_lvl)
 	_apply_perf_mode()
 	_sync_controls()
 
@@ -230,6 +240,7 @@ func save_settings() -> void:
 	cfg.set_value(CFG_SECTION, "perf_mode_enabled", perf_mode_enabled)
 	cfg.set_value(CFG_SECTION, "touch_control_mode", int(GameState.touch_control_mode))
 	cfg.set_value(CFG_SECTION, "touch_opacity_level", int(GameState.touch_opacity_level))
+	cfg.set_value(CFG_SECTION, "touch_scale_level", GameState.touch_scale_level)
 	cfg.set_value(CFG_SECTION, "touch_floating_stick", bool(GameState.touch_floating_stick))
 	cfg.set_value(CFG_SECTION, "sfx_muted", AudioManager.sfx_muted)
 	cfg.set_value(CFG_SECTION, "sfx_volume_db", AudioManager.sfx_volume_db)
@@ -242,7 +253,7 @@ func restore_defaults() -> void:
 	perf_mode_enabled = false
 	GameState.set_touch_control_mode(GameState.TouchControlMode.AUTO)
 	if GameState.has_method("set_touch_prefs"):
-		GameState.set_touch_prefs(1, false)
+		GameState.set_touch_prefs(1, false, 1)
 	_apply_perf_mode()
 	AudioManager.set_sfx_muted(false)
 	AudioManager.set_sfx_volume_db(0.0)
@@ -334,6 +345,13 @@ func _on_touch_stick_mode_pressed() -> void:
 	_play_ui("confirm")
 	save_settings()
 
+func _on_touch_scale_pressed() -> void:
+	var next_scale := (GameState.touch_scale_level + 1) % 3
+	GameState.set_touch_prefs(GameState.touch_opacity_level, GameState.touch_floating_stick, next_scale)
+	_sync_touch_mode_btn()
+	_play_ui("click")
+	save_settings()
+
 func _on_touch_prefs_changed() -> void:
 	_sync_touch_mode_btn()
 
@@ -342,6 +360,8 @@ func _sync_touch_mode_btn() -> void:
 		touch_mode_btn.text = GameState.get_touch_mode_label()
 	if touch_opacity_btn != null and GameState.has_method("get_touch_opacity_label"):
 		touch_opacity_btn.text = GameState.get_touch_opacity_label()
+	if touch_scale_btn != null:
+		touch_scale_btn.text = GameState.get_touch_scale_label()
 	if touch_stick_mode_btn != null:
 		touch_stick_mode_btn.text = "浮动" if GameState.touch_floating_stick else "固定"
 		touch_stick_mode_btn.tooltip_text = "当前：随手浮现（左下半屏按哪儿底盘落哪儿，抬手回位）；点击切换固定" if GameState.touch_floating_stick else "当前：固定底盘（肌肉记忆稳）；点击切换随手浮现"
@@ -408,12 +428,14 @@ func _make_touch_mode_button(parent: Control) -> Button:
 	var title := _label("手机触控按键", 16, Color(0.95, 0.97, 1.0), true)
 	title.custom_minimum_size.x = 96
 	row.add_child(title)
-	touch_mode_btn = _make_touch_sub_button(row, "TouchModeButton", Vector2(170, 32), 14, "点击循环切换：自动 → 始终开启 → 始终关闭")
+	touch_mode_btn = _make_touch_sub_button(row, "TouchModeButton", Vector2(150, 32), 14, "点击循环切换：自动 → 始终开启 → 始终关闭")
 	touch_mode_btn.pressed.connect(_on_touch_mode_pressed)
 	touch_opacity_btn = _make_touch_sub_button(row, "TouchOpacityButton", Vector2(92, 32), 13, "触控按键不透明度：100% 清晰 → 80% 均衡 → 58% 轻透")
 	touch_opacity_btn.pressed.connect(_on_touch_opacity_pressed)
-	touch_stick_mode_btn = _make_touch_sub_button(row, "TouchStickModeButton", Vector2(64, 32), 13, "摇杆模式：固定底盘 ↔ 随手浮现")
+	touch_stick_mode_btn = _make_touch_sub_button(row, "TouchStickModeButton", Vector2(52, 32), 13, "摇杆模式：固定底盘 ↔ 随手浮现")
 	touch_stick_mode_btn.pressed.connect(_on_touch_stick_mode_pressed)
+	touch_scale_btn = _make_touch_sub_button(row, "TouchScaleButton", Vector2(80, 32), 13, "摇杆与副按键大小：小 85% → 标准 100% → 大 115%")
+	touch_scale_btn.pressed.connect(_on_touch_scale_pressed)
 	return touch_mode_btn
 
 func _make_touch_sub_button(parent: Control, id: String, min_size: Vector2, font_size: int, tip: String) -> Button:

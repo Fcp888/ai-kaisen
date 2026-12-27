@@ -38,6 +38,7 @@ var domain_barrier_mode: int = DomainBarrierMode.CLOSED
 var arena_scale_mode: int = ArenaScaleMode.STANDARD
 var touch_control_mode: TouchControlMode = TouchControlMode.AUTO
 var touch_opacity_level: int = 1  # 0=100% 清晰 1=80% 均衡（默认） 2=58% 轻透
+var touch_scale_level: int = 1  # 0=紧凑 85%  1=标准 100%  2=大号 115%
 var touch_floating_stick: bool = false  # false=固定底盘（默认） true=左下半屏随手浮现、抬手回位
 var selected_stage_id: String = "star_temple"
 var slot_chars: Array[String] = ["whale", "chatgpt", "claude", "gemini"]
@@ -210,10 +211,30 @@ func get_touch_mode_label() -> String:
 		_:
 			return "自动（手机开启）"
 
-func set_touch_prefs(opacity_lvl: int, floating: bool) -> void:
+func set_touch_prefs(opacity_lvl: int, floating: bool, scale_lvl: int = -1) -> void:
 	touch_opacity_level = clampi(opacity_lvl, 0, 2)
 	touch_floating_stick = floating
+	if scale_lvl >= 0:
+		touch_scale_level = clampi(scale_lvl, 0, 2)
 	touch_prefs_changed.emit()
+
+func get_touch_scale_factor() -> float:
+	match touch_scale_level:
+		0:
+			return 0.85
+		2:
+			return 1.15
+		_:
+			return 1.0
+
+func get_touch_scale_label() -> String:
+	match touch_scale_level:
+		0:
+			return "按键 小"
+		2:
+			return "按键 大"
+		_:
+			return "按键 标准"
 
 func get_touch_opacity_alpha() -> float:
 	match clampi(touch_opacity_level, 0, 2):

@@ -32,7 +32,8 @@ var _ult_ready: bool = false
 var _ult_critical: bool = false
 var _ult_pulse_time: float = 0.0
 
-# 手感偏好：透明度与浮动摇杆（固定模式下始终使用 get_stick_center()，逻辑与原版一致）
+# 手感偏好：尺寸、透明度与浮动摇杆（固定模式下始终使用 get_stick_center()，逻辑与原版一致）
+var _touch_scale: float = 1.0
 var _floating_stick_enabled: bool = false
 var _dynamic_stick_center: Vector2 = Vector2.ZERO
 
@@ -52,6 +53,10 @@ func _ready() -> void:
 	_sync_touch_prefs()
 	if GameState.has_signal("touch_prefs_changed") and not GameState.is_connected("touch_prefs_changed", _on_touch_prefs_changed):
 		GameState.connect("touch_prefs_changed", _on_touch_prefs_changed)
+
+func _exit_tree() -> void:
+	if GameState.touch_prefs_changed.is_connected(_on_touch_prefs_changed):
+		GameState.touch_prefs_changed.disconnect(_on_touch_prefs_changed)
 
 func set_controls_active(active: bool) -> void:
 	if active:
@@ -119,8 +124,17 @@ func reset_touches() -> void:
 		move_vector_changed.emit(Vector2.ZERO)
 	queue_redraw()
 
+func _stick_radius() -> float:
+	return STICK_RADIUS * _touch_scale
+
+func _stick_hit_radius() -> float:
+	return STICK_HIT_RADIUS * _touch_scale
+
+func _stick_knob_radius() -> float:
+	return STICK_KNOB_RADIUS * _touch_scale
+
 func get_stick_center() -> Vector2:
-	return Vector2(128.0, maxf(size.y - 126.0, 220.0))
+	return Vector2(128.0 * _touch_scale, maxf(size.y - 126.0 * _touch_scale, 220.0))
 
 func _on_touch_prefs_changed() -> void:
 	_sync_touch_prefs()
@@ -130,6 +144,10 @@ func _sync_touch_prefs() -> void:
 		modulate.a = float(GameState.call("get_touch_opacity_alpha"))
 	var floating_val: Variant = GameState.get("touch_floating_stick")
 	_floating_stick_enabled = bool(floating_val) if floating_val != null else false
+	var next_scale := GameState.get_touch_scale_factor()
+	if next_scale != _touch_scale:
+		_touch_scale = next_scale
+		_rebuild_aux_layout()
 	if not _floating_stick_enabled or _stick_finger == -1:
 		_dynamic_stick_center = get_stick_center()
 	queue_redraw()
@@ -140,7 +158,7 @@ func _get_active_stick_center() -> Vector2:
 func _clamp_dynamic_stick_center(pos: Vector2) -> Vector2:
 	var w := size.x if size.x > 10.0 else 1280.0
 	var h := size.y if size.y > 10.0 else 720.0
-	var pad := STICK_RADIUS + 16.0
+	var pad := _stick_radius() + 16.0 * _touch_scale
 	var min_x := pad
 	var max_x := maxf(min_x, minf(w * 0.5, w - pad))
 	var min_y := maxf(116.0 + pad, h * 0.5)
@@ -151,37 +169,42 @@ func get_stick_vector() -> Vector2:
 	return _stick_vec
 
 func _rebuild_aux_layout() -> void:
+	if _floating_stick_enabled and _stick_finger != -1:
+		_dynamic_stick_center = _clamp_dynamic_stick_center(_dynamic_stick_center)
 	_aux_buttons.clear()
 	var w := size.x if size.x > 10.0 else 1280.0
 	var h := size.y if size.y > 10.0 else 720.0
 	# 贴合 HUD 右下角普攻/Q/E/R/F 扇形外缘排布，保证黄金呼吸间距、零贴边、拇指自然可达
+	# 大号为闪、锁之间留出热区间距。跳键在非标准档上移，避开 R 的额外 10px 热区。
+	var growth := maxf(_touch_scale - 1.0, 0.0) * 40.0
+	var jump_lift := 0.0 if _touch_scale == 1.0 else 4.0 + growth * 2.0
 	_aux_buttons.append({
 		"action": "dodge",
 		"label": "闪",
-		"center": Vector2(w - 310.0, h - 68.0),
-		"radius": 30.0,
+		"center": Vector2(w - 310.0 - growth, h - 68.0),
+		"radius": 30.0 * _touch_scale,
 		"accent": Color(0.32, 0.92, 0.88),
 	})
 	_aux_buttons.append({
 		"action": "jump",
 		"label": "跳",
-		"center": Vector2(w - 58.0, h - 300.0),
-		"radius": 30.0,
+		"center": Vector2(w - 58.0, h - 300.0 - jump_lift),
+		"radius": 30.0 * _touch_scale,
 		"accent": Color(0.56, 0.86, 1.0),
 	})
 	_aux_buttons.append({
 		"action": "lock_toggle",
 		"label": "锁",
-		"center": Vector2(w - 308.0, h - 146.0),
-		"radius": 25.0,
+		"center": Vector2(w - 308.0 - growth, h - 146.0 - growth),
+		"radius": 25.0 * _touch_scale,
 		"accent": Color(1.0, 0.84, 0.36),
 	})
 	if _show_cycle_target:
 		_aux_buttons.append({
 			"action": "cycle_target",
 			"label": "切",
-			"center": Vector2(w - 280.0, h - 220.0),
-			"radius": 24.0,
+			"center": Vector2(w - 280.0 - growth, h - 220.0 - growth),
+			"radius": 24.0 * _touch_scale,
 			"accent": Color(0.76, 0.64, 1.0),
 		})
 
@@ -285,7 +308,7 @@ func _handle_pointer_down(finger_id: int, pos: Vector2, is_mouse: bool = false) 
 		return false
 	# 1) 左下虚拟摇杆热区
 	var stick_c := get_stick_center()
-	var in_stick_zone := (pos.distance_to(stick_c) <= STICK_HIT_RADIUS or (pos.x < size.x * 0.34 and pos.y > size.y * 0.56))
+	var in_stick_zone := (pos.distance_to(stick_c) <= _stick_hit_radius() or (pos.x < size.x * 0.34 and pos.y > size.y * 0.56))
 	if _floating_stick_enabled:
 		in_stick_zone = pos.x < size.x * 0.5 and pos.y >= size.y * 0.5
 	if _stick_finger == -1 and in_stick_zone:
@@ -343,7 +366,7 @@ func _handle_pointer_up(finger_id: int) -> bool:
 func _update_stick_from_pos(pos: Vector2) -> void:
 	var offset := pos - _get_active_stick_center()
 	var dist := offset.length()
-	var norm := clampf(dist / STICK_RADIUS, 0.0, 1.0)
+	var norm := clampf(dist / _stick_radius(), 0.0, 1.0)
 	var next_vec := Vector2.ZERO
 	if norm > STICK_DEADZONE:
 		var scaled := (norm - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)
@@ -365,26 +388,28 @@ func _draw() -> void:
 
 	# 1) 左下虚拟摇杆底盘 + 方向高亮弧 + 拇指球
 	var sc := _get_active_stick_center()
+	var stick_radius := _stick_radius()
+	var knob_radius := _stick_knob_radius()
 	var active_stick := _stick_finger != -1
-	draw_circle(sc, STICK_RADIUS + 4.0, Color(0.015, 0.024, 0.048, 0.72), true, -1.0, true)
-	draw_circle(sc, STICK_RADIUS, Color(0.045, 0.075, 0.145, 0.62), true, -1.0, true)
+	draw_circle(sc, stick_radius + 4.0 * _touch_scale, Color(0.015, 0.024, 0.048, 0.72), true, -1.0, true)
+	draw_circle(sc, stick_radius, Color(0.045, 0.075, 0.145, 0.62), true, -1.0, true)
 	var rim_col := Color(0.45, 0.92, 1.0, 0.92) if active_stick else Color(0.88, 0.74, 0.38, 0.68)
-	draw_arc(sc, STICK_RADIUS, 0.0, TAU, 64, rim_col, 2.0, true)
-	draw_arc(sc, STICK_RADIUS * 0.48, 0.0, TAU, 48, Color(0.88, 0.74, 0.38, 0.24), 1.0, true)
+	draw_arc(sc, stick_radius, 0.0, TAU, 64, rim_col, 2.0, true)
+	draw_arc(sc, stick_radius * 0.48, 0.0, TAU, 48, Color(0.88, 0.74, 0.38, 0.24), 1.0, true)
 	# 四向细刻度
 	for i in range(4):
 		var a := float(i) * PI * 0.5
 		var dir := Vector2(cos(a), sin(a))
-		draw_line(sc + dir * (STICK_RADIUS - 10.0), sc + dir * (STICK_RADIUS - 2.0), Color(0.95, 0.86, 0.58, 0.42), 1.4, true)
+		draw_line(sc + dir * (stick_radius - 10.0 * _touch_scale), sc + dir * (stick_radius - 2.0 * _touch_scale), Color(0.95, 0.86, 0.58, 0.42), 1.4, true)
 	# 推杆方向高亮弧
 	if _stick_vec.length() > 0.05:
 		var ang := _stick_vec.angle()
-		draw_arc(sc, STICK_RADIUS + 1.5, ang - 0.55, ang + 0.55, 24, Color(0.32, 0.95, 1.0, 0.95), 3.4, true)
-	var knob_pos := sc + _stick_vec * (STICK_RADIUS - STICK_KNOB_RADIUS * 0.55)
-	draw_circle(knob_pos, STICK_KNOB_RADIUS + 3.0, Color(0.01, 0.018, 0.036, 0.88), true, -1.0, true)
-	draw_circle(knob_pos, STICK_KNOB_RADIUS, Color(0.18, 0.44, 0.64, 0.88) if active_stick else Color(0.12, 0.19, 0.31, 0.84), true, -1.0, true)
-	draw_arc(knob_pos, STICK_KNOB_RADIUS, 0.0, TAU, 40, Color(0.96, 0.86, 0.52, 0.92), 2.0, true)
-	draw_circle(knob_pos, 6.0, Color(0.75, 0.98, 1.0, 0.90 if active_stick else 0.55), true, -1.0, true)
+		draw_arc(sc, stick_radius + 1.5 * _touch_scale, ang - 0.55, ang + 0.55, 24, Color(0.32, 0.95, 1.0, 0.95), 3.4, true)
+	var knob_pos := sc + _stick_vec * (stick_radius - knob_radius * 0.55)
+	draw_circle(knob_pos, knob_radius + 3.0 * _touch_scale, Color(0.01, 0.018, 0.036, 0.88), true, -1.0, true)
+	draw_circle(knob_pos, knob_radius, Color(0.18, 0.44, 0.64, 0.88) if active_stick else Color(0.12, 0.19, 0.31, 0.84), true, -1.0, true)
+	draw_arc(knob_pos, knob_radius, 0.0, TAU, 40, Color(0.96, 0.86, 0.52, 0.92), 2.0, true)
+	draw_circle(knob_pos, 6.0 * _touch_scale, Color(0.75, 0.98, 1.0, 0.90 if active_stick else 0.55), true, -1.0, true)
 
 	# 2) 右下技能盘按压反馈涟漪（叠加在 HUD SkillDisc 外缘，不遮字）
 	for act_key in _skill_hit_circles:
@@ -439,6 +464,6 @@ func _draw() -> void:
 		draw_arc(c, draw_r, 0.0, TAU, 40, acc, 2.2 if held else 1.8, true)
 		if pulse > 0.01:
 			draw_arc(c, draw_r + 3.0 + (1.0 - pulse) * 10.0, 0.0, TAU, 36, Color(acc.r, acc.g, acc.b, 0.78 * pulse), 2.0, true)
-		var fs := 17 if r >= 28.0 else 15
+		var fs := roundi((17.0 if r >= 28.0 * _touch_scale else 15.0) * _touch_scale)
 		draw_string_outline(font, Vector2(c.x - draw_r, c.y + fs * 0.36), txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, 3, Color(0.01, 0.02, 0.05, 0.95))
 		draw_string(font, Vector2(c.x - draw_r, c.y + fs * 0.36), txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, acc.lightened(0.45))
