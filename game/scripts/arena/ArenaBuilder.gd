@@ -237,6 +237,108 @@ class AtmosphereDecor extends Node3D:
 		mesh.material = tint
 		particles.draw_pass_1 = mesh
 		add_child(particles)
+		_build_micro_atmosphere(mode)
+
+	# 每场一批。局部 X 沿圆周，Z 朝外，顶点动画不逐帧回写实例。
+	func _build_micro_atmosphere(mode: int) -> void:
+		var batch := MultiMesh.new()
+		batch.transform_format = MultiMesh.TRANSFORM_3D
+		batch.use_custom_data = true
+		var shader := Shader.new()
+		var rim := GameState.ARENA_RADIUS
+		match mode:
+			0:
+				var fleck := BoxMesh.new()
+				fleck.size = Vector3(0.19, 0.046, 0.048)
+				batch.mesh = fleck
+				batch.instance_count = 28
+				shader.code = """
+shader_type spatial;
+render_mode unshaded, depth_draw_never;
+varying float glow;
+void vertex() {
+	float phase = INSTANCE_CUSTOM.x + TIME * 0.23;
+	VERTEX.x += 1.15 * sin(phase * 0.5);
+	VERTEX.y += 0.42 * sin(phase);
+	VERTEX.z += 0.38 * cos(phase);
+	glow = 0.50 + 0.18 * cos(phase);
+}
+void fragment() {
+	ALBEDO = vec3(0.85, 0.47, 0.12);
+	EMISSION = vec3(0.16, 0.075, 0.01);
+	ALPHA = glow;
+}
+"""
+			1:
+				# 桥下的云尾伸出台沿，避免整片被实心场盘遮挡。
+				var cloud := PlaneMesh.new()
+				cloud.size = Vector2(16.0, 24.0)
+				cloud.subdivide_width = 3
+				cloud.subdivide_depth = 1
+				batch.mesh = cloud
+				batch.instance_count = 12
+				shader.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled, depth_draw_never;
+varying float phase;
+void vertex() {
+	phase = INSTANCE_CUSTOM.x + TIME * 0.12;
+	VERTEX.x += 2.0 * sin(phase);
+	VERTEX.y += 0.26 * sin(phase + VERTEX.x * 0.5) - 0.025 * VERTEX.z;
+}
+void fragment() {
+	vec2 p = UV * 2.0 - 1.0;
+	p.y += 0.10 * sin(6.0 * p.x + phase);
+	float veil = 1.0 - smoothstep(0.12, 0.81, dot(p, p));
+	ALBEDO = vec3(0.62, 0.87, 0.80);
+	ALPHA = (0.13 + 0.03 * sin(phase)) * veil;
+}
+"""
+			2:
+				var dash := BoxMesh.new()
+				dash.size = Vector3(1.08, 0.085, 0.10)
+				batch.mesh = dash
+				batch.instance_count = 96
+				shader.code = """
+shader_type spatial;
+render_mode unshaded;
+varying vec3 guide;
+varying float pulse;
+void vertex() {
+	guide = mix(vec3(0.03, 0.78, 0.90), vec3(0.90, 0.08, 0.62), INSTANCE_CUSTOM.y);
+	pulse = 0.32 + 0.16 * sin(INSTANCE_CUSTOM.x - TIME * 2.1);
+}
+void fragment() {
+	ALBEDO = guide * 0.52;
+	EMISSION = guide * pulse;
+}
+"""
+		for i in range(batch.instance_count):
+			var angle := TAU * (i + 0.5) / batch.instance_count
+			var phase := angle * 4.0
+			var r := rim
+			var y := 0.49
+			if mode == 0:
+				phase = angle * 3.0
+				r += 2.75 + 0.28 * cos(phase)
+				y = 2.3 + 0.95 * sin(phase)
+			elif mode == 1:
+				phase = angle * 5.0
+				r += 2.5
+				y = -1.8 + 0.42 * cos(angle * 6.0 + PI * 0.5)
+			var pos := Vector3(cos(angle) * r, y, sin(angle) * r)
+			batch.set_instance_transform(i, Transform3D(Basis(Vector3.UP, PI * 0.5 - angle), pos))
+			batch.set_instance_custom_data(i, Color(phase, float(i % 8 >= 4), 0.0, 1.0))
+
+		var layer := MultiMeshInstance3D.new()
+		layer.name = ["StarRibbon", "BridgeClouds", "RailGuides"][mode]
+		layer.multimesh = batch
+		layer.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		layer.extra_cull_margin = 2.5 if mode != 2 else 0.0
+		var mat := ShaderMaterial.new()
+		mat.shader = shader
+		layer.material_override = mat
+		add_child(layer)
 
 	func _build_lanterns(radius: float) -> void:
 		rings = StandardMaterial3D.new()

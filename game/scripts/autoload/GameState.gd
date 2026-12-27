@@ -71,11 +71,11 @@ const CHARACTERS := {
 			"collapse_dmg": 115.0,
 			"effect_tag": "按量计费 · 动即扣血蓝",
 		},
-		"max_hp": 1050.0,
+		"max_hp": 1070.0,
 		"move_speed": 8.4,
 		"skills": {
-			"Q": {"name": "思维水弹", "cd": 2.4, "cost": 16, "ult": 14, "desc": "瞄准射出三连高速蓝水弹"},
-			"E": {"name": "巨鲸冲击", "cd": 8.9, "cost": 28, "ult": 18, "desc": "释放发光游动蓝鲸撞飞敌方"},
+			"Q": {"name": "思维水弹", "cd": 2.4, "cost": 16, "ult": 17, "desc": "瞄准射出三连高速蓝水弹"},
+			"E": {"name": "巨鲸冲击", "cd": 8.9, "cost": 28, "ult": 22, "desc": "释放发光游动蓝鲸撞飞敌方"},
 			"R": {"name": "深海漩涡", "cd": 10.5, "cost": 30, "ult": 20, "desc": "在目标脚下召唤水漩涡拉扯并伤害"},
 			"F": {"name": "按量计费", "cd": 16.0, "cost": 0, "ult_req": 100, "desc": "【领域】展开算盘刻度大阵：对手移动/出招实时扣血扣蓝，自身回蓝增伤！"},
 		}
@@ -158,8 +158,8 @@ const CHARACTERS := {
 			"collapse_dmg": 115.0,
 			"effect_tag": "多模态星穹 · 星阵落击",
 		},
-		"max_hp": 1020.0,
-		"move_speed": 9.3,
+		"max_hp": 995.0,
+		"move_speed": 9.1,
 		"skills": {
 			"Q": {"name": "紫星连射", "cd": 2.0, "cost": 14, "ult": 14, "desc": "连续发射 5 颗紫蓝渐变发光四角星攻击"},
 			"E": {"name": "超新星群", "cd": 8.5, "cost": 28, "ult": 18, "desc": "倾泻 7 颗蓝紫渐变四角星齐射"},

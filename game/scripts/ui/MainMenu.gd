@@ -99,6 +99,7 @@ var lan_stage_btns: Dictionary = {}
 var lan_fmt_btns: Dictionary = {}
 var roster_hero_name: Label = null
 var roster_hero_tag: Label = null
+var roster_hero_record: Label = null
 var roster_hp_bar: ProgressBar = null
 var roster_spd_bar: ProgressBar = null
 var roster_hp_val: Label = null
@@ -976,7 +977,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.10.0"
+	sub.text = "AI 咒术回战 · v0.10.2"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -1204,6 +1205,16 @@ func _build_page_roster(root: Control) -> void:
 	roster_hero_tag.add_theme_font_size_override("font_size", 13)
 	roster_hero_tag.add_theme_color_override("font_color", Color(0.55, 0.88, 1.0))
 	name_r.add_child(roster_hero_tag)
+	roster_hero_record = Label.new()
+	var pill := _style_box(Color("#30291f"), Color("#80683e"), 1, 10)
+	pill.content_margin_left = 8
+	pill.content_margin_right = 8
+	roster_hero_record.add_theme_stylebox_override("normal", pill)
+	roster_hero_record.add_theme_font_size_override("font_size", 11)
+	roster_hero_record.add_theme_color_override("font_color", Color("#e1c486"))
+	roster_hero_record.mouse_filter = Control.MOUSE_FILTER_PASS
+	roster_hero_record.tooltip_text = "统计最近 %d 场记录中该角色的出战表现，平局计入场次。" % HistoryStore.LIMIT
+	name_r.add_child(roster_hero_record)
 	ivb.add_child(name_r)
 
 	var stats_r := HBoxContainer.new()
@@ -1394,7 +1405,7 @@ func _build_page_roster(root: Control) -> void:
 	roster_stage_desc_label.add_theme_color_override("font_color", Color(0.62, 0.76, 0.90, 0.88))
 	roster_stage_desc_label.autowrap_mode = TextServer.AUTOWRAP_OFF
 	roster_stage_desc_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	roster_stage_desc_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	roster_stage_desc_label.mouse_filter = Control.MOUSE_FILTER_PASS
 	vb.add_child(roster_stage_desc_label)
 
 	var sp := Control.new(); sp.size_flags_vertical = Control.SIZE_EXPAND_FILL; vb.add_child(sp)
@@ -1481,11 +1492,13 @@ func _build_page_lan(root: Control) -> void:
 	var ipr := HBoxContainer.new()
 	ipr.add_theme_constant_override("separation", 10)
 	lan_ip_label = Label.new()
-	lan_ip_label.text = "本机 IP：%s   端口：%d" % [", ".join(GameState.get_lan_ips()), GameState.DEFAULT_PORT]
+	var lan_ips := GameState.get_lan_ips()
+	var full_ip_tip := "本机 IP：%s   端口：%d" % [", ".join(lan_ips), GameState.DEFAULT_PORT]
+	lan_ip_label.text = ("IP：%s:%d" % [lan_ips[0], GameState.DEFAULT_PORT]) + ("" if lan_ips.size() <= 1 else "（+%d）" % (lan_ips.size() - 1))
 	lan_ip_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	lan_ip_label.tooltip_text = lan_ip_label.text
+	lan_ip_label.tooltip_text = full_ip_tip
 	lan_ip_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	lan_ip_label.add_theme_font_size_override("font_size", 14)
+	lan_ip_label.add_theme_font_size_override("font_size", 13)
 	lan_ip_label.add_theme_color_override("font_color", Color(0.76, 0.98, 0.86))
 	ipr.add_child(lan_ip_label)
 	var copy_btn := Button.new()
@@ -1503,6 +1516,28 @@ func _build_page_lan(root: Control) -> void:
 		copy_btn.text = "复制 IP"
 	)
 	ipr.add_child(copy_btn)
+	var invite_btn := Button.new()
+	invite_btn.text = "复制邀请"
+	invite_btn.custom_minimum_size = Vector2(100, 30)
+	invite_btn.add_theme_font_size_override("font_size", 12)
+	_style_button(invite_btn, Color("382a16"), Color("594222"), Color("967338"), Color("e6bd69"), 6)
+	ipr.add_child(invite_btn)
+	invite_btn.disabled = DisplayServer.get_name() == "headless" or not DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD)
+	var invite_timer := Timer.new()
+	invite_timer.one_shot = true
+	invite_btn.add_child(invite_timer)
+	invite_timer.timeout.connect(func(): invite_btn.text = "复制邀请")
+	invite_btn.pressed.connect(func():
+		var ips := GameState.get_lan_ips()
+		if invite_btn.disabled or ips.is_empty():
+			return
+		var stage := StageCatalog.get_stage(GameState.selected_stage_id)
+		var format_btn: Button = lan_fmt_btns[GameState.match_format]
+		var invite := "AI拟人乱斗 v0.10.2 · 房间 %s · %s · IP: %s（打开游戏→局域网联机直连）" % [stage.name, format_btn.text, ips[0]]
+		DisplayServer.clipboard_set(invite)
+		invite_btn.text = "已复制邀请 ✓" if DisplayServer.clipboard_get() == invite else "复制失败"
+		invite_timer.start(1.6)
+	)
 	ipmg.add_child(ipr)
 	vb.add_child(ip_card)
 
@@ -1980,7 +2015,10 @@ func _refresh_diff_btns() -> void:
 			btn.add_theme_color_override("font_color", unsel_col)
 	if roster_diff_hint != null:
 		var cur: int = clampi(GameState.ai_difficulty, 0, ROSTER_DIFF_DESCS.size() - 1)
-		roster_diff_hint.text = PlayerHabitTracker.get_summary_text() if cur == 6 else ROSTER_DIFF_DESCS[cur]
+		if cur == 6:
+			roster_diff_hint.text = "%s  │  %s" % [PlayerHabitTracker.get_summary_text(), PlayerHabitTracker.get_counter_tip()]
+		else:
+			roster_diff_hint.text = ROSTER_DIFF_DESCS[cur]
 		if cur == 5:
 			roster_diff_hint.add_theme_color_override("font_color", Color(1.0, 0.74, 0.48, 0.96))
 		elif cur == 6:
@@ -1994,6 +2032,13 @@ func _refresh_roster_info() -> void:
 	var info := GameState.get_char(GameState.local_char_id)
 	roster_hero_name.text = str(info["name"])
 	roster_hero_tag.text = str(info["tag"])
+	var played := 0
+	var wins := 0
+	for entry in HistoryStore.load_entries():
+		if _history_char_id(entry.player_char, "") == GameState.local_char_id:
+			played += 1
+			wins += int(entry.result == "胜")
+	roster_hero_record.text = "战绩 %d 场 · 胜率 %d%%" % [played, roundi(100.0 * wins / played)] if played else "暂未出战"
 	var hp := float(info["max_hp"])
 	var spd := float(info["move_speed"])
 	roster_hp_bar.max_value = 1250.0; roster_hp_bar.value = hp
@@ -2079,7 +2124,15 @@ func _refresh_stage_fmt_btns() -> void:
 				btn2.add_theme_color_override("font_color", Color(0.84, 0.90, 0.96))
 	if roster_stage_desc_label != null:
 		var st_desc_info: Dictionary = StageCatalog.get_stage(GameState.selected_stage_id)
-		roster_stage_desc_label.text = str(st_desc_info.get("desc", ""))
+		var stage_tags := {
+			"star_temple": "星晶掩体 · 星轨弹跳阵",
+			"sky_islands": "高空浮桥 · 4风柱",
+			"cyber_tower": "散热核心爆炸 · 重力跃迁台",
+			"frost_citadel": "双层冰桥 · 寒风跃迁阵",
+			"bamboo_valley": "竹谷栈桥 · 5座攀爬高台",
+		}
+		roster_stage_desc_label.tooltip_text = str(st_desc_info.get("desc", ""))
+		roster_stage_desc_label.text = stage_tags.get(st_desc_info.id, roster_stage_desc_label.tooltip_text)
 	_refresh_lan_lobby()
 
 func _refresh_lan_cards() -> void:

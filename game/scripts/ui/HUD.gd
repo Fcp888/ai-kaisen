@@ -12,6 +12,7 @@ signal training_toggle_changed(option_key: String, value: Variant)
 signal training_reset_pos_requested()
 
 var _combat: Control
+var _stage_intro: Label
 var _ko_fade: Tween
 var _cutin_fade: Tween
 var _cutin_dimmed := false
@@ -26,6 +27,8 @@ var _spot_index := 0
 var _meter: TrainingMeter
 var _lab: PanelContainer
 var _lab_values: Array[Label] = []
+var _training_peak_dps: float = 0.0
+var _dps_heading: Label
 var _dummy_mode := 0
 const DUMMY_NAMES := ["站立", "闪避", "切磋"]
 const VICTORY_QUOTES := {
@@ -44,7 +47,12 @@ var _tip_body: Label
 var _help_keys: Label
 var _skill_rows := {}
 var _hover_slot := ""
+const COMBO_RANK_COLORS := {
+	"B": Color("#38BDF8"), "A": Color("#2ED5A8"),
+	"S": Color("#FBBF24"), "SS": Color("#FB7185"),
+}
 var _combo_tween: Tween
+var _combo_rank: Label
 var _edges: Control
 var _urgency := 0.0
 
@@ -200,6 +208,7 @@ class SkillDisc:
 	var cd_total: float = 3.0
 	var ult_ratio: float = 0.0
 	var ult_full: bool = false
+	var critical_ult := false
 	var silenced: bool = false
 	var mp_enough: bool = true
 	var attack_flash: float = 0.0
@@ -474,6 +483,8 @@ class SkillDisc:
 					draw_arc(c, r + 2.5, 0.0, TAU_F, 128, Color(1.0, 0.85, 0.40, 0.98), 3.2, true)
 					var pulse := 0.5 - 0.5 * cos(anim_time * TAU_F / 1.6)
 					var ring_gold := Color(1.0, 0.79, 0.28, 0.85 - 0.55 * pulse)
+					if critical_ult:
+						ring_gold = ring_gold.lerp(Color(1.0, 0.15, 0.12, ring_gold.a), 0.65 - 0.4 * pulse)
 					draw_arc(c, r + 6.0 + 3.0 * pulse, 0.0, TAU_F, 128, ring_gold, 1.8, true)
 					var spin := fposmod(anim_time * 34.0, 360.0)
 					for k in range(4):
@@ -815,6 +826,10 @@ func _build_training(root: Control) -> void:
 		stats.add_child(column)
 		var heading := Label.new()
 		heading.text = caption
+		if caption == "DPS":
+			_dps_heading = heading
+			column.custom_minimum_size.x = 112
+			heading.clip_text = true
 		heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		heading.add_theme_font_size_override("font_size", 13)
 		heading.add_theme_color_override("font_color", Color("#afe4ff"))
@@ -864,9 +879,16 @@ func _build_training(root: Control) -> void:
 
 func set_training_visible(active: bool) -> void:
 	_lab.visible = active
+	if active and is_instance_valid(_stage_intro):
+		_stage_intro.hide()
 	combo_label.offset_top = -48 if active else -120
 
 func update_training_stats(dps: float, combo_dmg: float, max_combo_dmg: float) -> void:
+	if dps == 0.0 and combo_dmg == 0.0 and max_combo_dmg == 0.0:
+		_training_peak_dps = 0.0
+	else:
+		_training_peak_dps = maxf(_training_peak_dps, dps)
+	_dps_heading.text = "DPS  峰值 %.1f" % _training_peak_dps
 	_lab_values[0].text = "%.1f" % dps
 	_lab_values[1].text = str(roundi(combo_dmg))
 	_lab_values[2].text = str(roundi(max_combo_dmg))
@@ -1025,6 +1047,12 @@ func _build_ui() -> void:
 	combo_label.add_theme_color_override("font_color", Color(1.0, 0.84, 0.22))
 	combo_label.text = ""
 	root.add_child(combo_label)
+	_combo_rank = Label.new()
+	_combo_rank.add_theme_font_size_override("font_size", 34)
+	_combo_rank.add_theme_constant_override("outline_size", 4)
+	_combo_rank.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_combo_rank.hide()
+	combo_label.add_child(_combo_rank)
 
 	# 屏幕中央大字横幅（FIGHT! / 领域展开 / K.O.!）
 	banner_label = Label.new()
@@ -1331,6 +1359,38 @@ void fragment() {
 	fx_rect.visible = false
 	add_child(fx_rect)
 
+func show_stage_intro(stage_name: String, subtitle: String) -> void:
+	if _lab.visible:
+		return
+	if is_instance_valid(_stage_intro):
+		_stage_intro.hide()
+		_stage_intro.queue_free()
+	_stage_intro = Label.new()
+	_stage_intro.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_stage_intro.text = stage_name + "    │    " + subtitle
+	_stage_intro.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_stage_intro.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_stage_intro.custom_minimum_size = Vector2(360, 38)
+	_stage_intro.add_theme_font_size_override("font_size", 18)
+	_stage_intro.add_theme_color_override("font_color", Color("ffdf94"))
+	var ribbon := StyleBoxFlat.new()
+	ribbon.bg_color = Color("17130eef")
+	ribbon.border_color = Color("c69949")
+	ribbon.border_width_top = 1
+	ribbon.border_width_bottom = 1
+	ribbon.content_margin_left = 24
+	ribbon.content_margin_right = 24
+	_stage_intro.add_theme_stylebox_override("normal", ribbon)
+	_combat.add_child(_stage_intro)
+	_stage_intro.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP, Control.PRESET_MODE_MINSIZE, 104)
+	_stage_intro.modulate.a = 0.0
+	var intro := _stage_intro.create_tween()
+	intro.tween_property(_stage_intro, "modulate:a", 1.0, 0.22)
+	intro.tween_interval(1.2)
+	intro.tween_property(_stage_intro, "modulate:a", 0.0, 0.35)
+	intro.tween_callback(_stage_intro.queue_free)
+
+
 func set_stage_label(stage_name: String, fmt_label: String) -> void:
 	_stage_caption = "%s · %s" % [stage_name, fmt_label]
 	_refresh_stage_caption()
@@ -1384,6 +1444,17 @@ func _on_combo_changed(count: int) -> void:
 	if _combo_tween:
 		_combo_tween.kill()
 	combo_label.scale = Vector2.ONE
+	_combo_rank.visible = count >= 3
+	if _combo_rank.visible:
+		var rank := "B" if count < 5 else "A" if count < 8 else "S" if count < 12 else "SS"
+		_combo_rank.text = rank
+		_combo_rank.add_theme_color_override("font_color", COMBO_RANK_COLORS[rank])
+		_combo_rank.add_theme_color_override("font_outline_color", Color("#FDE047") if rank == "SS" else Color("#251724"))
+		var text_size := combo_label.get_minimum_size()
+		_combo_rank.position = Vector2(text_size.x + 12, 0)
+		_combo_rank.size = Vector2(0, text_size.y)
+	else:
+		_combo_rank.text = ""
 	if count < 2:
 		return
 	var ink := Color.WHITE if count < 5 else Color("#ffcf69")
@@ -1733,6 +1804,7 @@ func _process(delta: float) -> void:
 					ult_req = 100.0
 				disc.ult_ratio = clampf(me.ult / maxf(me.max_ult, 1.0), 0.0, 1.0)
 				disc.ult_full = (me.ult >= ult_req)
+				disc.critical_ult = me.hp > 0.0 and me.hp < me.max_hp * 0.28 and me.ult >= 100.0
 			disc.anim_time = ui_time
 			disc.tick_visuals()
 	else:

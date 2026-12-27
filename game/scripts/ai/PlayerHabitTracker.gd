@@ -6,6 +6,7 @@ const PATH := "user://ai_profile.json"
 const TEMP := PATH + ".tmp"
 const EMPTY := {
 	"dodge_left_count": 0, "dodge_right_count": 0, "dodge_back_count": 0,
+	"engage_close_count": 0, "engage_mid_count": 0, "engage_long_count": 0,
 	"combo_len_hist": [0, 0, 0, 0],
 	"opening_skill_hist": {"Q": 0, "E": 0, "R": 0, "melee": 0},
 	"domain_hp_sum": 0.0, "domain_count": 0, "matches_learned": 0,
@@ -55,6 +56,35 @@ static func load_profile() -> Dictionary:
 	else:
 		data.domain_count = 0
 	return data
+
+## 返回领先距离段相对次高段的优势，正值拉距，负值压进。中距或并列保持原位。
+static func spacing_bias(data: Dictionary) -> float:
+	var close: int = data.engage_close_count
+	var mid: int = data.engage_mid_count
+	var far: int = data.engage_long_count
+	var lead := maxi(close, far) - maxi(mid, mini(close, far))
+	if data.matches_learned < 1 or lead <= 0:
+		return 0.0
+	return signf(close - far) * lead / (close + mid + far + 2.0)
+
+static func get_counter_tip() -> String:
+	var data := load_profile()
+	if data.matches_learned < 1:
+		return "样本不足：再打 1–2 局即可生成针对策略"
+	var dodges := [data.dodge_left_count, data.dodge_right_count, data.dodge_back_count]
+	var peak: int = dodges.max()
+	if peak >= 3 and peak * 2 > data.dodge_left_count + data.dodge_right_count + data.dodge_back_count:
+		return "倾向：高频%s闪 · 镜影将提前封位" % ["左", "右", "后"][dodges.find(peak)]
+	var bias := spacing_bias(data)
+	if bias > 0.0:
+		return "倾向：爱贴身压制 · 镜影将拉开半步打反手"
+	if bias < 0.0:
+		return "倾向：偏爱远程牵制 · 镜影将压近抢先手"
+	if data.engage_mid_count > maxi(data.engage_close_count, data.engage_long_count):
+		return "倾向：偏爱中距试探 · 镜影将游走等你出手"
+	if peak > 0 and dodges.count(peak) == 1:
+		return "倾向：闪避偏%s · 镜影将预判落点" % ["左", "右", "后"][dodges.find(peak)]
+	return "暂无明显倾向 · 镜影将见招拆招"
 
 static func get_summary_text() -> String:
 	var data := load_profile()
@@ -141,7 +171,19 @@ func _physics_process(_delta: float) -> void:
 	_previous = state
 
 func _open(slot: String) -> void:
-	if not _opened and _data.opening_skill_hist.has(slot):
+	if not _data.opening_skill_hist.has(slot):
+		return
+	# 每段普攻和 Q/E/R 起手各采一次，避免赶路和长施法重复计权。
+	if is_instance_valid(_player.opponent) and not _player.opponent.is_dead:
+		var offset := _player.opponent.global_position - _player.global_position
+		var distance := Vector2(offset.x, offset.z).length()
+		if distance < 6.0:
+			_data.engage_close_count += 1
+		elif distance <= 15.0:
+			_data.engage_mid_count += 1
+		else:
+			_data.engage_long_count += 1
+	if not _opened:
 		_data.opening_skill_hist[slot] += 1
 		_opened = true
 

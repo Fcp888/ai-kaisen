@@ -17,7 +17,10 @@ var _mouse_before_settings := Input.MOUSE_MODE_VISIBLE
 
 var shake_amount: float = 0.0
 var hitstop_timer: float = 0.0
-var fov_punch: float = 0.0
+const FOV_RELEASE_MS := 180
+var _fov_punch := 0.0
+var _fov_peak := 0.0
+var _fov_release_at := 0
 var base_fov: float = 60.0
 var match_state: String = "intro"  # intro, fighting, ko, over
 var intro_timer: float = 1.6
@@ -75,7 +78,7 @@ func _ready() -> void:
 	add_child(domain_overlay)
 
 	camera = Camera3D.new()
-	camera.fov = 60.0
+	camera.fov = base_fov
 	camera.far = 220.0
 	add_child(camera)
 
@@ -121,9 +124,11 @@ func _ready() -> void:
 	settings_panel.return_menu_requested.connect(_return_to_menu)
 	settings_panel.closed.connect(_on_settings_closed)
 	settings_panel.glow_changed.connect(_on_glow_changed)
+	settings_panel.shake_toggle.toggled.connect(_on_shake_changed)
 	_on_glow_changed(settings_panel.glow_enabled)
 	var ready_text := "第 1 回合" if _to_win > 1 else "READY!"
 	hud.show_banner(ready_text, Color(0.35, 0.88, 1.0), 1.0)
+	_show_round_intro(1)
 	AudioManager.play("buff", -2.0)
 
 	NetworkManager.peer_disconnected_game.connect(_on_peer_left)
@@ -328,6 +333,7 @@ func _set_cutin_dim(playing: bool) -> void:
 		hud.call("set_cutin_dim", playing)
 
 func _process(delta: float) -> void:
+	_update_fov()
 	_set_cutin_dim(match_state == "fighting" and domain_cutin != null and domain_cutin.is_playing_cutin())
 	if NetworkManager.is_hosting or NetworkManager.is_client_connected:
 		var now := Time.get_ticks_msec()
@@ -651,8 +657,6 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 	safe_pos.y = maxf(safe_pos.y, 1.35)
 	camera.global_position = safe_pos
 	camera.look_at(cam_current_look + shake_off * 0.35, Vector3.UP)
-	fov_punch = lerpf(fov_punch, 0.0, minf(1.0, delta * 6.5))
-	camera.fov = base_fov + fov_punch
 	if lock_reticle.visible:
 		lock_reticle.global_position = foe.global_position + Vector3(0, 1.15, 0)
 		lock_reticle.look_at(camera.global_position, Vector3.UP)
@@ -667,7 +671,11 @@ class SignatureProjectile extends Projectile:
 	func _on_hit(target: Node) -> void:
 		var before: float = target.hp
 		super._on_hit(target)
-		if target.hp < before and arena_ref.match_state == "fighting" and GameState.mode != GameState.GameMode.TRAINING:
+		if target.hp >= before or arena_ref.match_state != "fighting":
+			return
+		if proj_type in ["giant_whale", "fengjin", "gemini_super_star"]:
+			arena_ref.trigger_fov_punch(-3.2)
+		if GameState.mode != GameState.GameMode.TRAINING:
 			arena_ref.trigger_hitstop(0.07)
 
 func spawn_projectile(params: Dictionary) -> Projectile:
@@ -701,7 +709,7 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 		clash_tick_timer = 0.0
 		hud.show_banner("阵法对顶 · 双领域展开！", Color(1.0, 0.90, 0.45), 1.6)
 		add_screen_shake(0.55)
-		trigger_fov_punch(8.0)
+		trigger_fov_punch(-4.5)
 		if hud.has_method("set_screen_fx"):
 			hud.set_screen_fx("ult_flash", 0.55)
 		spawn_shockwave(Vector3(0, 0.25, 0), Color(1.0, 0.92, 0.65), 24.0)
@@ -718,7 +726,7 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 	claude_pulse_timer = 0.0
 	hud.show_banner(str(d_info.get("title", "领域展开！")), d_col, 1.6)
 	add_screen_shake(0.45)
-	trigger_fov_punch(7.5)
+	trigger_fov_punch(-4.5)
 	if hud.has_method("set_screen_fx"):
 		hud.set_screen_fx("ult_flash", 0.48)
 	spawn_shockwave(center + Vector3(0, 0.22, 0), d_col, 22.0)
@@ -1032,8 +1040,33 @@ func add_screen_shake(v: float) -> void:
 func trigger_hitstop(dur: float) -> void:
 	hitstop_timer = maxf(hitstop_timer, dur)
 
+func _on_shake_changed(enabled: bool) -> void:
+	# 设置面板打开时战斗可能已暂停，立即撤销镜头效果。
+	if not enabled:
+		shake_amount = 0.0
+		_fov_peak = 0.0
+		_fov_punch = 0.0
+		camera.fov = base_fov
+
 func trigger_fov_punch(delta_fov: float) -> void:
-	fov_punch = clampf(delta_fov, -12.0, 14.0)
+	if not AudioManager.camera_shake_enabled:
+		_on_shake_changed(false)
+		return
+	# 忽略旧的出招拉远请求，只在命中或领域展开时推近。
+	if delta_fov >= 0.0:
+		return
+	_fov_peak = delta_fov
+	_fov_release_at = Time.get_ticks_msec()
+	_update_fov()
+
+func _update_fov() -> void:
+	if not AudioManager.camera_shake_enabled:
+		_on_shake_changed(false)
+		return
+	# 用真实时间消除顿帧影响，KO 慢放结束后再回弹。
+	var elapsed := Time.get_ticks_msec() - _fov_release_at
+	_fov_punch = _fov_peak * (1.0 - smoothstep(0.0, float(FOV_RELEASE_MS), float(elapsed)))
+	camera.fov = clampf(base_fov + _fov_punch, base_fov - 6.0, base_fov + 2.0)
 
 func spawn_dust_ring(pos: Vector3, color: Color = Color(0.76, 0.82, 0.92), max_r: float = 2.8) -> void:
 	var m := MeshInstance3D.new()
@@ -1121,7 +1154,8 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 	AudioManager.set_ko_slowmo(true)
 	_duck_bgm(true)
 	add_screen_shake(0.45)
-	trigger_fov_punch(-10.0)
+	trigger_fov_punch(-5.5)
+	_fov_release_at = _ko_started + 1100
 	if hud.has_method("set_cinematic_ko"):
 		hud.set_cinematic_ko(true)
 	for f in alive:
@@ -1153,6 +1187,16 @@ func _restore_normal_speed() -> void:
 	Engine.time_scale = 1.0
 	AudioManager.set_ko_slowmo(false)
 
+func _show_round_intro(number: int) -> void:
+	if GameState.mode == GameState.GameMode.TRAINING:
+		return
+	var stage: Dictionary = GameState.STAGE_META.get(arena_builder.current_stage_id, {})
+	var subtitle := _format_label + " · " + ("第一局" if number == 1 else "第 %d 局" % number)
+	if _to_win > 1 and maxi(GameState.round_wins_p1, GameState.round_wins_p2) == _to_win - 1:
+		subtitle = "赛点局 · 一决胜负"
+	hud.show_stage_intro(stage.get("name", arena_builder.current_stage_id), subtitle)
+
+
 func _reset_field() -> void:
 	_clear_attacks()
 	_update_domain_gameplay(0.0)
@@ -1161,7 +1205,9 @@ func _reset_field() -> void:
 	claude_pulse_timer = 0.0
 	hitstop_timer = 0.0
 	shake_amount = 0.0
-	fov_punch = 0.0
+	if GameState.mode == GameState.GameMode.TRAINING:
+		_fov_peak = 0.0
+		_update_fov()
 	_restore_normal_speed()
 	arena_builder.build_stage(arena_builder.current_stage_id)
 	for prop in arena_builder.get_destructibles():
@@ -1200,6 +1246,7 @@ func _tick_ko() -> void:
 		if number == 2 * _to_win - 1:
 			banner += " · 决胜！"
 		hud.show_banner(banner, Color(1.0, 0.86, 0.25), 1.4)
+		_show_round_intro(number)
 		return
 	match_state = "over"
 	var winner := _winner
@@ -1228,7 +1275,6 @@ func _orbit_winner(delta: float) -> void:
 	cam_current_pos = cam_current_pos.lerp(focus + offset, blend)
 	camera.global_position = _clear_camera_path(focus, cam_current_pos)
 	camera.look_at(cam_current_look, Vector3.UP)
-	camera.fov = lerpf(camera.fov, 43.0, blend)
 
 func _queue_match_history(me: FighterController, result: String) -> void:
 	if _history_queued or result.is_empty() or match_state != "over":

@@ -113,6 +113,7 @@ var difficulty: int = 1  # 0 新手 / 1 标准 / 2 困难 / 3 炼狱 / 4 宗师 
 var _dodge_bias := Vector2.ZERO
 var _finisher := 0
 var _domain_hp := -1.0
+var _spacing_offset := 0.0
 var style: String = STYLE_CHATGPT
 
 # —— 节奏 ——
@@ -1141,6 +1142,9 @@ func _apply_movement(delta: float, busy: bool) -> void:
 	else:
 		var bmin: float = float(BAND_MIN.get(style, 4.0))
 		var bmax: float = float(BAND_MAX.get(style, 8.0))
+		if _spacing_offset != 0.0 and _mirroring_player() and enemy_domain == "" and fighter.domain_buff_id == "":
+			bmin += _spacing_offset
+			bmax += _spacing_offset
 		# 对顶期间（clash）：地狱难度放弃距离带，直接抢攻推线压制
 		if _clash_active() and difficulty >= 2:
 			want = (_dir + _side * strafe_dir * 0.15).normalized() * spd
@@ -1306,9 +1310,11 @@ func _load_local_profile() -> void:
 	_dodge_bias = Vector2.ZERO
 	_finisher = 0
 	_domain_hp = -1.0
+	_spacing_offset = 0.0
 	if difficulty != DIFF_MIRROR or GameState.mode != GameState.GameMode.VS_AI:
 		return
 	var data := Habits.load_profile()
+	_spacing_offset = clampf(Habits.spacing_bias(data), -1.0, 1.0) * 0.8
 	# 两个中性样本抑制首局过拟合。收尾样本不足或并列时保留宗师节奏。
 	var total: float = data.dodge_left_count + data.dodge_right_count + data.dodge_back_count
 	_dodge_bias = Vector2(data.dodge_left_count - data.dodge_right_count, data.dodge_back_count) / (total + 2.0)
