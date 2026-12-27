@@ -62,6 +62,12 @@ const COMBO_RANK_COLORS := {
 	"S": Color("#FBBF24"), "SS": Color("#FB7185"),
 }
 var _combo_tween: Tween
+var _combo_dmg_tween: Tween = null
+var _combo_damage: float = 0.0
+var _combo_damage_base: float = 0.0
+var _combo_dmg_count: int = 0
+var _combo_dmg_prop_count: int = 0
+var _combo_dmg_bounce_count: int = 0
 var _combo_rank: Label
 var _edges: Control
 var _urgency := 0.0
@@ -1210,6 +1216,7 @@ var _spectator_hint: Label = null
 var ping_label: Label
 var _lan_status := ""
 var combo_label: Label
+var _combo_dmg_label: Label = null
 var banner_label: Label
 var banner_timer: float = 0.0
 var _banner_tween: Tween
@@ -1706,6 +1713,7 @@ func set_training_visible(active: bool) -> void:
 	if active and is_instance_valid(_stage_intro):
 		_stage_intro.hide()
 	combo_label.offset_top = -48 if active else -120
+	_layout_combo_dmg_label()
 
 func update_training_stats(dps: float, combo_dmg: float, max_combo_dmg: float) -> void:
 	if dps == 0.0 and combo_dmg == 0.0 and max_combo_dmg == 0.0:
@@ -1918,6 +1926,18 @@ func _build_ui() -> void:
 	_combo_rank.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_combo_rank.hide()
 	combo_label.add_child(_combo_rank)
+	_combo_dmg_label = Label.new()
+	_combo_dmg_label.name = "ComboDamageLabel"
+	_combo_dmg_label.set_anchors_preset(Control.PRESET_CENTER_LEFT)
+	_combo_dmg_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_combo_dmg_label.add_theme_font_size_override("font_size", 16)
+	_combo_dmg_label.add_theme_color_override("font_color", Color("#ffc857"))
+	_combo_dmg_label.add_theme_color_override("font_outline_color", Color("#251724"))
+	_combo_dmg_label.add_theme_constant_override("outline_size", 4)
+	_combo_dmg_label.text = ""
+	_combo_dmg_label.visible = false
+	root.add_child(_combo_dmg_label)
+	_layout_combo_dmg_label()
 
 	# 屏幕中央大字横幅（FIGHT! / 领域展开 / K.O.!）
 	banner_label = Label.new()
@@ -2344,6 +2364,9 @@ func _track_duel_hp(current: float, _maximum: float) -> void:
 	_last_hp = current
 
 func _on_combo_changed(count: int) -> void:
+	if is_instance_valid(_local_fighter):
+		_combo_dmg_prop_count = int(_local_fighter.combo_count)
+	_sync_combo_damage(count)
 	_peak_combo = maxi(_peak_combo, count)
 	combo_label.text = ("%d COMBO!" % count) if count >= 2 else ""
 	if count >= 1:
@@ -2373,6 +2396,62 @@ func _on_combo_changed(count: int) -> void:
 	_combo_tween = create_tween().set_ignore_time_scale(true)
 	_combo_tween.tween_property(combo_label, "scale", Vector2.ONE * peak, 0.075).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
 	_combo_tween.tween_property(combo_label, "scale", Vector2.ONE, 0.32).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+
+func _layout_combo_dmg_label() -> void:
+	if _combo_dmg_label == null or not is_instance_valid(_combo_dmg_label) or combo_label == null:
+		return
+	_combo_dmg_label.offset_left = combo_label.offset_left
+	_combo_dmg_label.offset_top = combo_label.offset_top + combo_label.get_minimum_size().y - 2.0
+	_combo_dmg_label.offset_right = _combo_dmg_label.offset_left + 220.0
+	_combo_dmg_label.offset_bottom = _combo_dmg_label.offset_top + 22.0
+
+func _reset_combo_damage_state() -> void:
+	var total := 0.0
+	if is_instance_valid(_local_fighter):
+		total = _local_fighter.total_damage_dealt
+		_combo_dmg_prop_count = int(_local_fighter.combo_count)
+	else:
+		_combo_dmg_prop_count = 0
+	_combo_damage = 0.0
+	_combo_damage_base = total
+	_combo_dmg_count = 0
+	_combo_dmg_bounce_count = 0
+	_sync_combo_damage(0)
+
+## 连段伤害副栏：以本段首次命中前的 total_damage_dealt 为基线，自动涵盖普攻、技能与领域持续伤害。
+func _sync_combo_damage(count: int) -> void:
+	if _combo_dmg_label == null or not is_instance_valid(_combo_dmg_label):
+		return
+	var me := _local_fighter
+	var has_me := me != null and is_instance_valid(me)
+	var cur_total := me.total_damage_dealt if has_me else 0.0
+	var prev_count := _combo_dmg_count
+	_combo_dmg_count = count
+	if count < 2 or not has_me:
+		if count < 1 or prev_count >= 2 or not has_me:
+			_combo_damage_base = cur_total
+		_combo_damage = 0.0
+		_combo_dmg_bounce_count = count
+		if _combo_dmg_tween:
+			_combo_dmg_tween.kill()
+			_combo_dmg_tween = null
+		_combo_dmg_label.scale = Vector2.ONE
+		_combo_dmg_label.text = ""
+		_combo_dmg_label.visible = false
+		return
+
+	_combo_damage = maxf(0.0, cur_total - _combo_damage_base)
+	_layout_combo_dmg_label()
+	_combo_dmg_label.text = "连段伤害 %d" % maxi(0, roundi(_combo_damage))
+	_combo_dmg_label.visible = true
+	if count > _combo_dmg_bounce_count:
+		_combo_dmg_bounce_count = count
+		if _combo_dmg_tween:
+			_combo_dmg_tween.kill()
+		_combo_dmg_label.pivot_offset = Vector2(0.0, _combo_dmg_label.get_minimum_size().y * 0.5)
+		_combo_dmg_label.scale = Vector2.ONE * 1.15
+		_combo_dmg_tween = create_tween().set_ignore_time_scale(true)
+		_combo_dmg_tween.tween_property(_combo_dmg_label, "scale", Vector2.ONE, 0.18).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 
 func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 	bind_all_fighters([fp1, fp2])
@@ -2414,6 +2493,7 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 		p1 = null
 		p2 = null
 		_local_fighter = null
+		_reset_combo_damage_state()
 		return
 
 	# 联机槽位以房主为准。只调整 HUD 副本，让本地玩家的蓝条和技能始终对应。
@@ -2427,6 +2507,7 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 		all_fighters[0] = _local_fighter
 	p1 = all_fighters[0]
 	p2 = all_fighters[1]
+	_reset_combo_damage_state()
 	p1_ghost_val = -1.0; p2_ghost_val = -1.0
 	p1_ghost_delay = 0.0; p2_ghost_delay = 0.0
 	if p1_hp is CombatHealthBar:
@@ -2462,6 +2543,7 @@ func _add_extra_card(f: FighterController) -> void:
 	extra_fighters.append(f)
 	var color := _fighter_color(f)
 	var card := PanelContainer.new()
+	card.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var st := StyleBoxFlat.new()
 	st.bg_color = Color(0.04, 0.06, 0.13, 0.89)
 	st.border_color = color
@@ -2470,16 +2552,60 @@ func _add_extra_card(f: FighterController) -> void:
 	st.content_margin_top = 4; st.content_margin_bottom = 4
 	card.add_theme_stylebox_override("panel", st)
 	var vb := VBoxContainer.new()
+	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vb.add_theme_constant_override("separation", 2)
+	var base_title := _fighter_title(f)
+	var is_ko: bool = f.is_dead or f.hp <= 0.0
 	var lb := Label.new()
-	lb.text = _fighter_title(f)
+	lb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	lb.text = base_title + (" [KO]" if is_ko else "")
 	lb.add_theme_font_size_override("font_size", 12)
 	lb.add_theme_color_override("font_color", color.lightened(0.5))
-	var bar := _make_bar(Color(0.08, 0.10, 0.16, 0.8), color, Vector2(0, 8))
-	vb.add_child(lb); vb.add_child(bar)
+
+	# 槽底、白色延迟残影、主血条三层叠放：槽底常显，主血条背景透明避免遮住残影。
+	var wrap := Control.new()
+	wrap.custom_minimum_size = Vector2(0, 8)
+	wrap.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	wrap.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var trough := ColorRect.new()
+	trough.color = Color(0.045, 0.06, 0.10, 1.0)
+	trough.set_anchors_preset(Control.PRESET_FULL_RECT)
+	trough.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	wrap.add_child(trough)
+
+	var bar := _make_bar(Color(0, 0, 0, 0), color, Vector2(0, 8))
+	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	bar.max_value = maxf(f.max_hp, 1.0)
+	bar.value = clampf(f.hp, 0.0, bar.max_value)
+	var bar_bg := bar.get_theme_stylebox("background") as StyleBoxFlat
+	if bar_bg != null:
+		bar_bg.border_color = Color(1.0, 1.0, 1.0, 0.24)
+		bar_bg.set_corner_radius_all(2)
+	var bar_fill := bar.get_theme_stylebox("fill") as StyleBoxFlat
+	if bar_fill != null:
+		bar_fill.set_corner_radius_all(2)
+
+	var ghost := _make_ghost_bar(Color(1.0, 1.0, 1.0, 0.96))
+	ghost.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	ghost.custom_minimum_size = Vector2(0, 8)
+	ghost.max_value = bar.max_value
+	ghost.value = bar.value
+	ghost.visible = false
+	var ghost_fill := ghost.get_theme_stylebox("fill") as StyleBoxFlat
+	if ghost_fill != null:
+		ghost_fill.bg_color = Color(1.0, 1.0, 1.0, 0.96)
+		ghost_fill.set_corner_radius_all(2)
+	ghost.set_anchors_preset(Control.PRESET_FULL_RECT)
+	bar.set_anchors_preset(Control.PRESET_FULL_RECT)
+	wrap.add_child(ghost)
+	wrap.add_child(bar)
+
+	card.modulate = Color(0.58, 0.62, 0.68, 0.72) if is_ko else Color.WHITE
+	vb.add_child(lb)
+	vb.add_child(wrap)
 	card.add_child(vb)
 	extra_cards_box.add_child(card)
-	extra_bars.append({"fighter": f, "bar": bar, "label": lb, "style": st, "color": color})
+	extra_bars.append({"fighter": f, "bar": bar, "ghost": ghost, "ghost_bar": ghost, "label": lb, "card": card, "title": base_title, "style": st, "color": color, "ghost_val": bar.value, "ghost_delay": 0.0, "ghost_last_hp": bar.value})
 
 func _update_plates() -> void:
 	var cam := get_viewport().get_camera_3d()
@@ -2761,10 +2887,52 @@ func _process(delta: float) -> void:
 		var ef: FighterController = eb["fighter"]
 		var ebar: ProgressBar = eb["bar"]
 		if ef != null and is_instance_valid(ef):
-			ebar.max_value = ef.max_hp
-			ebar.value = ef.hp
-			var targeted := _is_locked_ui and is_instance_valid(me) and me.opponent == ef and not ef.is_dead
+			var mx := maxf(ef.max_hp, 1.0)
+			ebar.max_value = mx
+			ebar.value = clampf(ef.hp, 0.0, mx)
+			var eghost: ProgressBar = eb.get("ghost") as ProgressBar
+			if eghost != null and is_instance_valid(eghost):
+				var hp := ebar.value
+				var prev_hp := float(eb.get("ghost_last_hp", hp))
+				var ghost_val := float(eb.get("ghost_val", hp))
+				var ghost_delay := float(eb.get("ghost_delay", 0.0))
+				if hp > prev_hp + 0.001:
+					# 任何回血/重置立即追上（即使残影仍高于新血量）
+					ghost_val = hp
+					ghost_delay = 0.0
+				elif hp < prev_hp - 0.001:
+					ghost_val = maxf(ghost_val, prev_hp)
+					ghost_delay = OverheadPlate.GHOST_HANG
+				ghost_delay = maxf(0.0, ghost_delay - delta)
+				if ghost_delay <= 0.0 and ghost_val > hp + 0.01:
+					ghost_val = move_toward(ghost_val, hp, maxf(mx * 1.6, 40.0) * delta)
+				ghost_val = clampf(maxf(ghost_val, hp), 0.0, mx)
+				eghost.max_value = mx
+				eghost.value = ghost_val
+				eghost.visible = ghost_val > hp + 0.01
+				eb["ghost_val"] = ghost_val
+				eb["ghost_delay"] = ghost_delay
+				eb["ghost_last_hp"] = hp
+			var is_ko: bool = ef.is_dead or ef.hp <= 0.0
+			var card: Control = eb.get("card") as Control
+			if card != null and is_instance_valid(card):
+				card.modulate = Color(0.58, 0.62, 0.68, 0.72) if is_ko else Color.WHITE
+			var lb: Label = eb["label"] as Label
+			if lb != null:
+				var base_title := str(eb.get("title", _fighter_title(ef)))
+				lb.text = base_title + (" [KO]" if is_ko else "")
+			var targeted := _is_locked_ui and is_instance_valid(me) and me.opponent == ef and not is_ko
 			eb["style"].border_color = LOCK_COLOR if targeted else eb["color"]
+	if me != null and is_instance_valid(me):
+		var prop_count := int(me.combo_count)
+		if prop_count != _combo_dmg_prop_count:
+			_combo_dmg_prop_count = prop_count
+			_sync_combo_damage(prop_count)
+		else:
+			_sync_combo_damage(_combo_dmg_count)
+	else:
+		_combo_dmg_prop_count = 0
+		_sync_combo_damage(0)
 	if me and is_instance_valid(me):
 		if me.char_id != _bound_char_id:
 			_refresh_keybind_labels()

@@ -1313,7 +1313,7 @@ func _update_procedural_body_lean(dt: float) -> void:
 		target_roll += 0.13 * left
 		target_pitch += 0.07 * left
 	if flash_timer > 0.0:
-		target_stretch -= 0.09
+		target_stretch -= 0.09 * clampf(flash_timer / 0.05, 0.0, 1.0)
 	# 面对面战斗视线偏向：仅锁定模式下，上身倾向微微追踪对手；自由朝向模式下保持纯粹手动朝向
 	if lock_on and state_name in ["idle", "run", "jump", "dodge"] and opponent != null and is_instance_valid(opponent):
 		var to_op_g: Vector3 = opponent.global_position - global_position
@@ -1331,7 +1331,9 @@ func _update_procedural_body_lean(dt: float) -> void:
 	result = _spring_step(spring_y, spring_y_vel, target_y, 20.0, damping, dt)
 	spring_y = clampf(result.x, -0.32, 0.42)
 	spring_y_vel = result.y
-	result = _spring_step(spring_stretch, spring_stretch_vel, target_stretch, 22.0, damping, dt)
+	var stretch_freq: float = 27.0 if (flash_timer > 0.0 or hitstun_timer > 0.0) else 22.0
+	var stretch_damp: float = 0.82 if (flash_timer > 0.0 or hitstun_timer > 0.0) else damping
+	result = _spring_step(spring_stretch, spring_stretch_vel, target_stretch, stretch_freq, stretch_damp, dt)
 	spring_stretch = clampf(result.x, -0.24, 0.22)
 	spring_stretch_vel = result.y
 	result = _spring_step(spring_yaw, spring_yaw_vel, target_yaw, 18.0, 0.62, dt)
@@ -1500,6 +1502,8 @@ func _resolve_melee_hit() -> void:
 		combo_decay = 3.2
 		combo_changed.emit(combo_count)
 		AudioManager.play("hit_heavy" if attack_step >= 3 else "hit_light", 1.0)
+		# 本地玩家差异化震动：轻击 10ms，重击/第4段终结 24ms
+		_vibrate_mobile(24 if attack_step >= 3 else 10)
 		if arena_ref != null:
 			arena_ref.add_screen_shake(0.35 if attack_step == 4 else 0.14)
 			if attack_step >= 3:
@@ -1555,6 +1559,7 @@ func _activate_domain() -> void:
 	invuln_timer = 1.1
 	_play_anim(_skill_clip("F"), 0.05, 1.0)
 	AudioManager.play("skill_domain", 4.0)
+	_vibrate_mobile(40)
 	if arena_ref != null and arena_ref.has_method("activate_domain"):
 		arena_ref.activate_domain(self, global_position)
 
@@ -1779,6 +1784,11 @@ func _on_perfect_dodge(_attacker: Node) -> void:
 		elif arena_ref.has_method("spawn_status_popup"):
 			arena_ref.spawn_status_popup(global_position, "极限闪避!", gold)
 	AudioManager.play_perfect_dodge()
+	_vibrate_mobile(20)
+
+func _vibrate_mobile(ms: int) -> void:
+	if is_local_player and not is_ai and (OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")):
+		Input.vibrate_handheld(ms)
 
 func _flash_body(duration: float, tint: Color, energy: float) -> void:
 	flash_timer = duration
@@ -1790,6 +1800,26 @@ func _flash_body(duration: float, tint: Color, energy: float) -> void:
 	_hit_light.light_color = tint
 	_hit_light.light_energy = energy
 	_hit_light.visible = true
+
+# 沿击飞反方向在击中点迸出方向性火花：只复用 arena_ref.spawn_fx_burst，不新增网格资产。
+func _spawn_directional_hit_sparks(impulse: Vector3, heavy: bool) -> void:
+	if not is_instance_valid(arena_ref) or not arena_ref.has_method("spawn_fx_burst"):
+		return
+	var spray_dir := Vector3(-impulse.x, 0.0, -impulse.z)
+	if spray_dir.length_squared() < 0.0001:
+		spray_dir = Vector3(-global_transform.basis.z.x, 0.0, -global_transform.basis.z.z)
+	spray_dir = spray_dir.normalized() if spray_dir.length_squared() > 0.0001 else Vector3.FORWARD
+	var side := spray_dir.cross(Vector3.UP).normalized()
+	var hit_point := global_position + Vector3(0, 1.05, 0)
+	var fx_list: Variant = arena_ref.get("fx_particles")
+	var fx_start: int = fx_list.size() if fx_list is Array else -1
+	# 沿主轴错位排布小尺寸短寿命火簇形成定向带；若场地暴露 fx_particles 则赋予定向初速使火花真正沿轴飞出
+	arena_ref.spawn_fx_burst(hit_point, Color(1.0, 0.92, 0.68) if heavy else Color(1.0, 0.96, 0.80), 7 if heavy else 4, 0.13 if heavy else 0.10, 0.20 if heavy else 0.15)
+	arena_ref.spawn_fx_burst(hit_point + spray_dir * (0.32 if heavy else 0.22), _character_accent().lightened(0.38), 5 if heavy else 3, 0.10 if heavy else 0.08, 0.18 if heavy else 0.13)
+	if fx_start >= 0 and fx_list is Array and fx_list.size() > fx_start:
+		for i in range(fx_start, fx_list.size()):
+			if fx_list[i] is Dictionary:
+				fx_list[i]["vel"] = spray_dir * randf_range(9.0, 15.0 if heavy else 11.0) + side * randf_range(-2.4, 2.4) + Vector3.UP * randf_range(0.6, 3.2)
 
 func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, silence_dur: float = 0.0) -> void:
 	if is_dead:
@@ -1817,7 +1847,11 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 	# 弹体只传递施法者和原始伤害，使用领域落星的同一常量区分普通星弹。
 	elif attacker is FighterController and attacker.char_id == "gemini" and is_equal_approx(amount, ArenaMain.GEMINI_DOMAIN_STAR_DAMAGE):
 		show_combat_status("星阵落击!", Color("#c28aff"))
-	_flash_body(0.14, Color(1.0, 0.85, 0.74), 1.35 if heavy else 0.8)
+	# 重击闪光窗口更短促、亮度更集中，避免长时间挂闪显得肉
+	_flash_body(0.09 if heavy else 0.13, Color(1.0, 0.88, 0.70) if heavy else Color(1.0, 0.85, 0.74), 1.9 if heavy else 0.85)
+	_spawn_directional_hit_sparks(impulse, heavy)
+	if heavy:
+		_vibrate_mobile(18)
 	if arena_ref != null and arena_ref.has_method("spawn_damage_text"):
 		arena_ref.spawn_damage_text(global_position + Vector3(0, 2.05, 0), int(round(final_dmg)), heavy, silence_dur > 0.0)
 	hp_changed.emit(hp, max_hp)
@@ -1834,6 +1868,11 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 		brake_timer = 0.0
 		spring_pitch_vel += 2.4 if heavy else 1.2
 		spring_roll_vel += 1.6 if heavy else 0.8
+		# 受击压扁：命中帧立即给出压缩量与压缩初速，随后由高阻尼弹簧快速回弹
+		spring_stretch = minf(spring_stretch, -0.15 if heavy else -0.09)
+		spring_stretch_vel = -4.2 if heavy else -2.4
+		if heavy:
+			_squash_left = 0.14
 		_spawn_dust(global_position + Vector3(0, 0.06, 0), _character_accent(), 1.2 if heavy else 0.65)
 		_play_anim("Hit_Heavy" if heavy else "Hit_Light", 0.04, 1.25)
 

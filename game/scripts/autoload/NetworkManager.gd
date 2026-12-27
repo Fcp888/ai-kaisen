@@ -11,6 +11,9 @@ signal ping_updated(ms: int)
 signal lobby_updated(peers: Dictionary, stage_id: String, fmt: int)
 signal match_config_changed(stage_id: String, fmt: int)
 
+const DEFAULT_PORT := 27890
+const RECENT_LAN_PATH := "user://lan_recent.cfg"
+
 var last_error_msg: String = ""
 var _netmasks: Dictionary = {}
 var peer: ENetMultiplayerPeer = null
@@ -143,14 +146,62 @@ func retry_last_join() -> Error:
 func get_firewall_help_text() -> String:
 	return "若连不上：① 确认同一 WiFi/热点 ② 允许游戏通过 Windows 防火墙（端口 27890 UDP）"
 
+static func parse_invite_endpoint(raw: String) -> Dictionary:
+	var fallback_port := DEFAULT_PORT
+	var text := raw.strip_edges()
+	if text.is_empty():
+		return {"ok": false, "ip": "", "port": fallback_port}
+	# 支持纯 IP、IP:端口，以及带中文/全角冒号与房间说明的整段邀请口令。
+	var re := RegEx.new()
+	if re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?:\s*[:：]\s*(\d+))?(?![\d.])") != OK:
+		return {"ok": false, "ip": "", "port": fallback_port}
+	for m in re.search_all(text):
+		var ip := m.get_string(1)
+		if not ip.is_valid_ip_address():
+			continue
+		var port_str := m.get_string(2)
+		var port := fallback_port
+		if port_str != "":
+			# 限制位数，避免超长数字串 to_int 溢出后误判为合法端口。
+			if port_str.length() > 5:
+				continue
+			port = port_str.to_int()
+			if port < 1 or port > 65535:
+				continue
+		return {"ok": true, "ip": ip, "port": port}
+	return {"ok": false, "ip": "", "port": fallback_port}
+
+static func save_recent_ip(ip: String) -> void:
+	var clean := ip.strip_edges()
+	if not clean.is_valid_ip_address():
+		return
+	var cfg := ConfigFile.new()
+	cfg.load(RECENT_LAN_PATH)
+	cfg.set_value("lan", "recent_ip", clean)
+	cfg.save(RECENT_LAN_PATH)
+
+static func load_recent_ip() -> String:
+	var cfg := ConfigFile.new()
+	if cfg.load(RECENT_LAN_PATH) != OK:
+		return ""
+	var saved := str(cfg.get_value("lan", "recent_ip", "")).strip_edges()
+	return saved if saved.is_valid_ip_address() else ""
+
 func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 	last_error_msg = ""
 	ip = ip.strip_edges()
+	# 手动直连允许直接粘贴整段邀请口令，自动提取 IP 与可选端口。
+	if not ip.is_valid_ip_address():
+		var parsed := parse_invite_endpoint(ip)
+		if bool(parsed.get("ok", false)):
+			if port == GameState.DEFAULT_PORT and int(parsed["port"]) != DEFAULT_PORT:
+				port = int(parsed["port"])
+			ip = str(parsed["ip"])
 	if ip.is_empty():
 		last_error_msg = "请先填写房主 IP，或点击上方房间直接加入。"
 		return ERR_INVALID_PARAMETER
 	if not ip.is_valid_ip_address():
-		last_error_msg = "IP 格式不正确，请填写房主 IP，例如 192.168.1.25。"
+		last_error_msg = "没识别到有效 IP：请填写如 192.168.1.25 的房主 IP，或直接粘贴房主发来的邀请口令。"
 		return ERR_INVALID_PARAMETER
 	if port < 1 or port > 65535:
 		last_error_msg = "房间端口无效，请刷新房间后重试。"
@@ -329,11 +380,12 @@ func _on_connected_to_server() -> void:
 
 func _on_connection_failed() -> void:
 	close_connection()
-	last_error_msg = "连接失败，请确认同一 WiFi 或热点，且房主已开放端口 %d。" % GameState.DEFAULT_PORT
+	last_error_msg = "请确认双方连同一 WiFi / 热点、房主已点【创建房间】，且防火墙已放行端口 %d。" % GameState.DEFAULT_PORT
 	connection_failed_game.emit()
 
 func _on_server_disconnected() -> void:
 	close_connection()
+	last_error_msg = "房主已断开连接（房间已关闭或网络波动）。"
 	peer_disconnected_game.emit(1)
 
 func send_char_choice(char_id: String) -> void:

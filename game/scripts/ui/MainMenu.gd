@@ -1117,7 +1117,7 @@ func _build_page_home(root: Control) -> void:
 	gold_line.color = Color(0.95, 0.78, 0.34)
 	sub_row.add_child(gold_line)
 	var sub := Label.new()
-	sub.text = "AI 咒术回战 · v0.11.3"
+	sub.text = "AI 咒术回战 · v0.11.4"
 	sub.add_theme_font_size_override("font_size", 18)
 	sub.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42))
 	sub.add_theme_color_override("font_outline_color", Color(0.04, 0.03, 0.08, 0.92))
@@ -1754,17 +1754,17 @@ func _build_page_lan(root: Control) -> void:
 	var compact := get_viewport().get_visible_rect().size.y < 777
 	page_lan = PanelContainer.new()
 	page_lan.set_anchors_preset(Control.PRESET_LEFT_WIDE)
-	page_lan.offset_left = 44; page_lan.offset_top = 80; page_lan.offset_right = 620; page_lan.offset_bottom = -28
+	page_lan.offset_left = 44; page_lan.offset_top = 74 if compact else 80; page_lan.offset_right = 620; page_lan.offset_bottom = -20 if compact else -28
 	page_lan.add_theme_stylebox_override("panel", _style_box(Color(0.04, 0.06, 0.13, 0.84), Color(0.38, 0.92, 0.66, 0.48), 1, 12, 4))
 	root.add_child(page_lan)
 
 	var mg := MarginContainer.new()
 	mg.add_theme_constant_override("margin_left", 22); mg.add_theme_constant_override("margin_right", 22)
-	mg.add_theme_constant_override("margin_top", 8 if compact else 12); mg.add_theme_constant_override("margin_bottom", 8 if compact else 12)
+	mg.add_theme_constant_override("margin_top", 6 if compact else 12); mg.add_theme_constant_override("margin_bottom", 6 if compact else 12)
 	page_lan.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 3 if compact else 5)
+	vb.add_theme_constant_override("separation", 2 if compact else 5)
 	mg.add_child(vb)
 
 	# 顶部角色快切
@@ -1791,7 +1791,7 @@ func _build_page_lan(root: Control) -> void:
 	ip_card.add_theme_stylebox_override("panel", _style_box(Color(0.05, 0.11, 0.10, 0.80), Color(0.38, 0.92, 0.66, 0.42), 1, 8))
 	var ipmg := MarginContainer.new()
 	ipmg.add_theme_constant_override("margin_left", 14); ipmg.add_theme_constant_override("margin_right", 10)
-	ipmg.add_theme_constant_override("margin_top", 8); ipmg.add_theme_constant_override("margin_bottom", 8)
+	ipmg.add_theme_constant_override("margin_top", 6 if compact else 8); ipmg.add_theme_constant_override("margin_bottom", 6 if compact else 8)
 	ip_card.add_child(ipmg)
 	var ipr := HBoxContainer.new()
 	ipr.add_theme_constant_override("separation", 10)
@@ -1815,7 +1815,7 @@ func _build_page_lan(root: Control) -> void:
 		var first_ip: String = GameState.get_lan_ips()[0]
 		DisplayServer.clipboard_set(first_ip)
 		copy_btn.text = "已复制: %s" % first_ip
-		lan_status_label.text = copy_btn.text
+		_set_lan_status(copy_btn.text)
 		await get_tree().create_timer(2.5).timeout
 		copy_btn.text = "复制 IP"
 	)
@@ -1839,7 +1839,7 @@ func _build_page_lan(root: Control) -> void:
 		var format_btn: Button = lan_fmt_btns[GameState.match_format]
 		var domain_txt := "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
 		var scale_txt := "标准 1×" if _get_arena_scale_mode() == 0 else "超大 4.5×"
-		var invite := "AI拟人乱斗 v0.11.3 · 房间 %s · %s · %s · %s · IP: %s（打开游戏→局域网联机直连）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0]]
+		var invite := "AI拟人乱斗 v0.11.4 · 房间 %s · %s · %s · %s · IP: %s:%d（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）" % [stage.name, format_btn.text, domain_txt, scale_txt, ips[0], GameState.DEFAULT_PORT]
 		DisplayServer.clipboard_set(invite)
 		invite_btn.text = "已复制邀请 ✓" if DisplayServer.clipboard_get() == invite else "复制失败"
 		invite_timer.start(1.6)
@@ -1861,12 +1861,12 @@ func _build_page_lan(root: Control) -> void:
 	lan_room_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var b_host := Button.new()
 	b_host.text = "创建房间"
-	b_host.custom_minimum_size = Vector2(126, 40)
+	b_host.custom_minimum_size = Vector2(126, 36 if compact else 40)
 	_style_button(b_host, Color(0.08, 0.24, 0.18, 0.92), Color(0.12, 0.36, 0.26, 1.0), Color(0.38, 0.92, 0.66, 0.72), Color(0.68, 1.0, 0.84, 1.0), 8)
 	b_host.pressed.connect(func():
 		AudioManager.play("ui_click")
 		var err := NetworkManager.start_host(lan_room_input.text)
-		lan_status_label.text = "已开房，等待同学加入。端口 %d" % GameState.DEFAULT_PORT if err == OK else NetworkManager.last_error_msg
+		_set_lan_status("已开房，等待同学加入。端口 %d" % GameState.DEFAULT_PORT, false) if err == OK else _set_lan_status(NetworkManager.last_error_msg, true)
 	)
 	host_row.add_child(lan_room_input); host_row.add_child(b_host)
 	vb.add_child(host_row)
@@ -1881,7 +1881,7 @@ func _build_page_lan(root: Control) -> void:
 	discovery_row.add_child(s_lbl)
 	var refresh := Button.new()
 	refresh.text = "刷新房间"
-	refresh.custom_minimum_size = Vector2(88, 40)
+	refresh.custom_minimum_size = Vector2(88, 36 if compact else 40)
 	refresh.add_theme_font_size_override("font_size", 13)
 	refresh.pressed.connect(func():
 		AudioManager.play("ui_click")
@@ -1922,27 +1922,45 @@ func _build_page_lan(root: Control) -> void:
 		if open:
 			lan_ip_input.grab_focus()
 	)
-	join_row.add_theme_constant_override("separation", 10)
+	join_row.add_theme_constant_override("separation", 6 if compact else 10)
 	lan_ip_input = LineEdit.new()
-	lan_ip_input.placeholder_text = "输入同学 IP（如 192.168.1.25）"
+	lan_ip_input.placeholder_text = "房主 IP / 邀请口令（如 192.168.1.25）"
 	lan_ip_input.custom_minimum_size = Vector2(0, 36 if compact else 40)
 	lan_ip_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var recent_ip := NetworkManager.load_recent_ip()
+	if not recent_ip.is_empty():
+		lan_ip_input.text = recent_ip
+	lan_ip_input.text_submitted.connect(func(_submitted: String):
+		_submit_manual_join()
+	)
+	var b_paste := Button.new()
+	b_paste.name = "PasteInviteButton"
+	b_paste.text = "粘贴识别"
+	b_paste.tooltip_text = "读取剪贴板里的房主 IP 或整段邀请口令，自动提取 IP"
+	b_paste.custom_minimum_size = Vector2(84, 36 if compact else 40)
+	b_paste.add_theme_font_size_override("font_size", 12)
+	b_paste.disabled = DisplayServer.get_name() == "headless" or not DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD)
+	_style_button(b_paste, Color(0.10, 0.20, 0.20, 0.92), Color(0.14, 0.30, 0.28, 1.0), Color(0.38, 0.85, 0.72, 0.60), Color(0.60, 1.0, 0.86, 0.95), 8)
+	b_paste.pressed.connect(func():
+		AudioManager.play("ui_click", -2.0)
+		_paste_invite_endpoint()
+	)
 	var b_join := Button.new()
 	b_join.text = "直连加入"
-	b_join.custom_minimum_size = Vector2(126, 36 if compact else 40)
+	b_join.custom_minimum_size = Vector2(112 if compact else 126, 36 if compact else 40)
 	_style_button(b_join, Color(0.10, 0.16, 0.30, 0.92), Color(0.16, 0.24, 0.44, 1.0), Color(0.45, 0.72, 1.0, 0.68), Color(0.72, 0.90, 1.0, 1.0), 8)
 	b_join.pressed.connect(func():
 		AudioManager.play("ui_click")
-		_join_room(lan_ip_input.text.strip_edges())
+		_submit_manual_join()
 	)
-	join_row.add_child(lan_ip_input); join_row.add_child(b_join)
+	join_row.add_child(lan_ip_input); join_row.add_child(b_paste); join_row.add_child(b_join)
 	vb.add_child(join_row)
 
 	# 局域网房间场地与赛制选择（主机同步广播）
 	var lcfg_row := HBoxContainer.new()
 	lcfg_row.add_theme_constant_override("separation", 4)
 	for sid in GameState.get_stage_order():
-		var lsb := _make_stage_button(sid, 28 if compact else 30)
+		var lsb := _make_stage_button(sid, 26 if compact else 30)
 		var s_id2: String = sid
 		lsb.pressed.connect(func():
 			AudioManager.play("ui_click", -2.0)
@@ -1958,7 +1976,7 @@ func _build_page_lan(root: Control) -> void:
 	for pair2 in [[0, "1v1 单挑"], [2, "2v2 组队"], [1, "4人混战"]]:
 		var lfb := Button.new()
 		lfb.text = str(pair2[1])
-		lfb.custom_minimum_size = Vector2(0, 28 if compact else 30)
+		lfb.custom_minimum_size = Vector2(0, 26 if compact else 30)
 		lfb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		lfb.add_theme_font_size_override("font_size", 12)
 		var fid2: int = int(pair2[0])
@@ -1990,10 +2008,10 @@ func _build_page_lan(root: Control) -> void:
 	status_card.add_theme_stylebox_override("panel", _style_box(Color(0.06, 0.08, 0.16, 0.80), Color(0.95, 0.78, 0.34, 0.38), 1, 8))
 	var smg := MarginContainer.new()
 	smg.add_theme_constant_override("margin_left", 14); smg.add_theme_constant_override("margin_right", 14)
-	smg.add_theme_constant_override("margin_top", 6); smg.add_theme_constant_override("margin_bottom", 6)
+	smg.add_theme_constant_override("margin_top", 4 if compact else 6); smg.add_theme_constant_override("margin_bottom", 4 if compact else 6)
 	status_card.add_child(smg)
 	var svb := VBoxContainer.new()
-	svb.add_theme_constant_override("separation", 4)
+	svb.add_theme_constant_override("separation", 3 if compact else 4)
 	smg.add_child(svb)
 	lan_matchup_label = Label.new()
 	lan_matchup_label.add_theme_font_size_override("font_size", 13)
@@ -2014,7 +2032,7 @@ func _build_page_lan(root: Control) -> void:
 	lan_slot_owners.clear()
 	lan_slot_chars.clear()
 	for slot_idx in range(4):
-		lan_slots_grid.add_child(_make_lan_slot_card(slot_idx))
+		lan_slots_grid.add_child(_make_lan_slot_card(slot_idx, compact))
 
 	lan_status_label = Label.new()
 	lan_status_label.text = "准备就绪：建房或加入房间后即可开战。"
@@ -2026,7 +2044,7 @@ func _build_page_lan(root: Control) -> void:
 
 	lan_start_btn = Button.new()
 	lan_start_btn.text = "开始联机对战"
-	lan_start_btn.custom_minimum_size = Vector2(0, 40 if compact else 48)
+	lan_start_btn.custom_minimum_size = Vector2(0, 36 if compact else 48)
 	lan_start_btn.disabled = true
 	lan_start_btn.add_theme_font_size_override("font_size", 17)
 	lan_start_btn.add_theme_color_override("font_color", Color(0.06, 0.10, 0.06))
@@ -2038,7 +2056,7 @@ func _build_page_lan(root: Control) -> void:
 	vb.add_child(lan_start_btn)
 	_refresh_lan_lobby()
 
-func _make_lan_slot_card(slot_idx: int) -> PanelContainer:
+func _make_lan_slot_card(slot_idx: int, compact: bool = false) -> PanelContainer:
 	var card := PanelContainer.new()
 	card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	card.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -2046,7 +2064,7 @@ func _make_lan_slot_card(slot_idx: int) -> PanelContainer:
 
 	var mg := MarginContainer.new()
 	mg.add_theme_constant_override("margin_left", 5); mg.add_theme_constant_override("margin_right", 6)
-	mg.add_theme_constant_override("margin_top", 3); mg.add_theme_constant_override("margin_bottom", 3)
+	mg.add_theme_constant_override("margin_top", 1 if compact else 3); mg.add_theme_constant_override("margin_bottom", 1 if compact else 3)
 	mg.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	card.add_child(mg)
 
@@ -2638,9 +2656,67 @@ func _refresh_lan_lobby() -> void:
 			lan_start_btn.text = "开始联机对战" if peers.size() >= 4 else "开始联机对战 (AI自动补位)"
 
 # ====================== 网络回调 ======================
+func _set_lan_status(text: String, is_error: bool = false) -> void:
+	if lan_status_label == null:
+		return
+	lan_status_label.text = text
+	lan_status_label.add_theme_color_override("font_color", Color(1.0, 0.56, 0.46) if is_error else Color(1.0, 0.86, 0.40))
+
+func _apply_invite_candidate(raw_text: String, source_tip: String) -> bool:
+	if raw_text.strip_edges().is_empty():
+		_set_lan_status("%s是空的：请先复制房主发来的 IP 或整段邀请口令。" % source_tip, true)
+		return false
+	var ep := NetworkManager.parse_invite_endpoint(raw_text)
+	if not bool(ep.get("ok", false)):
+		_set_lan_status("没能从%s识别出房主 IP。请复制如 192.168.1.25 的 IP，或房主发来的完整邀请口令。" % source_tip, true)
+		return false
+	var ip := str(ep["ip"])
+	var port := int(ep["port"])
+	lan_ip_input.text = ip if port == NetworkManager.DEFAULT_PORT else "%s:%d" % [ip, port]
+	_set_lan_status("已识别房主 IP：%s，点加入即可" % ip)
+	return true
+
+func _paste_invite_endpoint() -> void:
+	if lan_ip_input == null:
+		return
+	if DisplayServer.get_name() == "headless" or not DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
+		_set_lan_status("当前环境不支持读取剪贴板，请手动按 Ctrl+V 把口令粘贴进输入框。", true)
+		return
+	_apply_invite_candidate(DisplayServer.clipboard_get(), "剪贴板")
+
+func _submit_manual_join() -> void:
+	if lan_ip_input == null:
+		return
+	var raw_text := lan_ip_input.text.strip_edges()
+	if raw_text.is_empty():
+		_set_lan_status("请先填入房主 IP，或直接粘贴房主发来的邀请口令，再点【直连加入】。", true)
+		return
+	var ep := NetworkManager.parse_invite_endpoint(raw_text)
+	if bool(ep.get("ok", false)):
+		var clean_ip := str(ep["ip"])
+		var target_port := int(ep["port"])
+		lan_ip_input.text = clean_ip if target_port == NetworkManager.DEFAULT_PORT else "%s:%d" % [clean_ip, target_port]
+		_join_room(clean_ip, target_port)
+	else:
+		_join_room(raw_text, GameState.DEFAULT_PORT)
+
 func _join_room(ip: String, port: int = GameState.DEFAULT_PORT) -> void:
-	var err := NetworkManager.join_host(ip, port)
-	lan_status_label.text = "正在连接 %s …" % ip if err == OK else NetworkManager.last_error_msg
+	var target_ip := ip.strip_edges()
+	if not target_ip.is_valid_ip_address():
+		var ep := NetworkManager.parse_invite_endpoint(target_ip)
+		if not bool(ep.get("ok", false)):
+			_set_lan_status("IP 格式不正确：没识别到有效房主 IP。请填写如 192.168.1.25 的地址，或粘贴房主邀请口令。", true)
+			return
+		target_ip = str(ep["ip"])
+		if port == GameState.DEFAULT_PORT and int(ep["port"]) != NetworkManager.DEFAULT_PORT:
+			port = int(ep["port"])
+	var err := NetworkManager.join_host(target_ip, port)
+	if err == OK:
+		NetworkManager.save_recent_ip(target_ip)
+		lan_ip_input.text = target_ip if port == NetworkManager.DEFAULT_PORT else "%s:%d" % [target_ip, port]
+		_set_lan_status("正在连接房主 %s:%d …（已记住该 IP，下次直连自动填入）" % [target_ip, port])
+	else:
+		_set_lan_status(NetworkManager.last_error_msg, true)
 
 func _make_lan_empty_label() -> Label:
 	var lbl := Label.new()
@@ -2704,18 +2780,29 @@ func _on_remote_char_selected(cid: String) -> void:
 func _on_peer_connected(id: int) -> void:
 	_refresh_lan_lobby()
 	if NetworkManager.is_hosting:
-		lan_status_label.text = "同学已连入！(ID %d) 点【开始联机对战】即可开打！" % id
+		_set_lan_status("同学已连入！(ID %d) 点【开始联机对战】即可开打！" % id)
 	else:
-		lan_status_label.text = "已连入主机！等待房主开始对战……"
+		if NetworkManager.last_join_ip.is_valid_ip_address():
+			NetworkManager.save_recent_ip(NetworkManager.last_join_ip)
+		_set_lan_status("已成功连入房主房间！等待房主点【开始联机对战】……")
 
-func _on_peer_disconnected(_id: int) -> void:
+func _on_peer_disconnected(id: int) -> void:
 	_refresh_lan_lobby()
-	lan_status_label.text = "对方已断开连接。"
+	if NetworkManager.is_hosting:
+		_set_lan_status("有同学掉线离开（ID %d）。房间仍开着，可让 TA 重新加入，或直接开局由 AI 补位。" % id)
+	elif id == 1 or not NetworkManager.is_client_connected:
+		_set_lan_status("与房主的连接已断开：房主可能关闭了房间、切出后台或网络波动。可点上方房间或【手动直连加入】重连。", true)
+	else:
+		_set_lan_status("有玩家离开房间（ID %d），你与房主的连接仍正常。" % id)
 
 func _on_conn_failed() -> void:
 	_refresh_lan_lobby()
-	lan_start_btn.disabled = true
-	lan_status_label.text = NetworkManager.last_error_msg
+	if lan_start_btn != null:
+		lan_start_btn.disabled = true
+	var detail := NetworkManager.last_error_msg.strip_edges()
+	if detail.is_empty():
+		detail = "连接房主失败：请确认双方在同一 WiFi / 手机热点，且房主已创建房间。"
+	_set_lan_status("连接失败：" + detail + "（可直接重试，或点上方【刷新房间】重新查找）", true)
 
 func _on_start_match_rpc(_p1: String, _p2: String) -> void:
 	get_tree().change_scene_to_file("res://scenes/Arena.tscn")

@@ -5,6 +5,8 @@ class_name Projectile
 
 const LIGHT_BOLTS := ["water", "page", "dragon", "gemini_star", "orb", "blade"]
 const HEAVY_BOLTS := ["giant_whale", "fengjin"]
+# 重击打击感判定专用（含超新星）：不参与弹体分组或对撞销毁判定，不影响原有对撞规则。
+const HEAVY_IMPACT_TYPES := ["giant_whale", "fengjin", "gemini_super_star"]
 var _heavy_bolt := false
 
 var proj_type: String = "orb"
@@ -634,6 +636,8 @@ func _resolve_clashes() -> void:
 		if _heavy_bolt or other._heavy_bolt:
 			var heavy := self if _heavy_bolt else other
 			heavy._spawn_impact_rings(contact)
+			heavy._spawn_heavy_shock_sparks(contact, direction)
+			heavy._request_hitstop(0.045)
 		else:
 			StageProps.spawn_ring(get_parent(), contact, Color(_primary, 0.86), 0.28, 1.85, 0.26)
 			StageProps.spawn_ring(get_parent(), contact, Color(second, 0.86), 0.28, 1.65, 0.24, Vector3(PI / 2.0, 0, 0))
@@ -770,7 +774,14 @@ func _on_hit(target: Node) -> void:
 	var kb_dir := Vector3(direction.x, 0.0, direction.z).normalized()
 	if kb_dir.length_squared() < 0.01:
 		kb_dir = Vector3.FORWARD
+	var hp_before: float = float(target.get("hp")) if target.get("hp") != null else -1.0
 	target.take_hit(damage, kb_dir * knockback + Vector3(0, knockup, 0), proj_type in ["giant_whale", "fengjin", "gemini_super_star"], owner_fighter, silence_duration)
+	if proj_type in HEAVY_IMPACT_TYPES and is_instance_valid(target):
+		_spawn_heavy_shock_sparks(target.global_position + Vector3(0, 1.15, 0), direction)
+		var hp_after: Variant = target.get("hp")
+		# 仅在真实扣血命中时传递干净的止帧时长参数（未命中/被闪避不触发）
+		if hp_before < 0.0 or (hp_after != null and float(hp_after) < hp_before):
+			_request_hitstop(0.055 if proj_type == "gemini_super_star" else 0.07)
 	if arena_ref != null:
 		if proj_type == "giant_whale":
 			AudioManager.play("impact_whale", 3.0)
@@ -785,6 +796,46 @@ func _on_hit(target: Node) -> void:
 			_impact(target.global_position + Vector3.UP * 1.0, target.global_position + Vector3.UP * 0.4, 5.0, 16, 0.45, 0.55, 0.35)
 		else:
 			_impact(target.global_position + Vector3.UP * 1.0, target.global_position + Vector3.UP * 0.3, 1.6, 10, 0.30, 0.35, 0.16)
+
+# 锐利外扩冲击火花层：白炽热亮芯 + 环形小尺寸短寿命火花簇并赋予向外辐射初速度，只复用 spawn_fx_burst。
+func _spawn_heavy_shock_sparks(center: Vector3, dir_hint: Vector3) -> void:
+	if not is_instance_valid(arena_ref) or not arena_ref.has_method("spawn_fx_burst"):
+		return
+	var fwd := Vector3(dir_hint.x, 0.0, dir_hint.z)
+	fwd = fwd.normalized() if fwd.length_squared() > 0.0001 else Vector3.FORWARD
+	var side := fwd.cross(Vector3.UP).normalized()
+	if side.length_squared() < 0.001:
+		side = Vector3.RIGHT
+	var up := side.cross(fwd).normalized()
+	var hot := _accent.lerp(Color.WHITE, 0.70)
+	var fx_list: Variant = arena_ref.get("fx_particles")
+	var fx_start: int = fx_list.size() if fx_list is Array else -1
+	arena_ref.spawn_fx_burst(center, hot, 10, 0.10, 0.20)
+	for i in range(8):
+		var ang := TAU * float(i) / 8.0
+		var radial := (side * cos(ang) + up * sin(ang)).normalized()
+		arena_ref.spawn_fx_burst(center + radial * 0.48 + fwd * 0.12, hot.lerp(_primary, 0.30), 3, 0.08, 0.16)
+	if fx_start >= 0 and fx_list is Array and fx_list.size() > fx_start:
+		for i in range(fx_start, fx_list.size()):
+			if not (fx_list[i] is Dictionary):
+				continue
+			var outward := Vector3.UP * 0.35
+			var node := fx_list[i].get("node") as Node3D
+			if node != null and is_instance_valid(node):
+				outward = node.global_position - center
+			if outward.length_squared() < 0.0001:
+				outward = fwd
+			fx_list[i]["vel"] = outward.normalized() * randf_range(13.0, 21.0) + fwd * 2.5 + Vector3.UP * randf_range(0.8, 3.5)
+
+# 干净的命中止帧参数传递：单一 float 时长参数传给 trigger_hitstop，非战斗状态与训练场安全跳过。
+func _request_hitstop(duration: float) -> void:
+	if duration <= 0.0 or GameState.mode == GameState.GameMode.TRAINING:
+		return
+	if not is_instance_valid(arena_ref) or not arena_ref.has_method("trigger_hitstop"):
+		return
+	if str(arena_ref.get("match_state")) != "fighting":
+		return
+	arena_ref.trigger_hitstop(float(duration))
 
 ## 封禁命中特效：面向相机的红色十字封条，瞬时展开后碎散
 func _spawn_fengjin_cross(pos: Vector3) -> void:

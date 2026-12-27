@@ -30,6 +30,15 @@ var shockwaves: Array[Dictionary] = []
 var slash_arcs: Array[Dictionary] = []
 var dmg_labels: Array[Dictionary] = []
 var rain_timers: Array[Dictionary] = []
+# 3D 浮动伤害数字体系：扇形错位槽位、活跃上限、世界空间像素缩放与分级阈值。
+const POPUP_PIXEL_SIZE := 0.008
+const POPUP_MAX_ACTIVE := 18
+const POPUP_FAN_OFFSETS := [-0.55, 0.55, -0.28, 0.28]
+const POPUP_FAN_RESET_MSEC := 260
+const POPUP_DAMAGE_HEAVY_MIN := 70
+const POPUP_DAMAGE_BURST_MIN := 140
+var _popup_slot_idx: int = 0
+var _popup_last_spawn_ms: int = -100000
 
 var cam_current_pos: Vector3 = Vector3(0, 5.5, 11.5)
 var cam_current_look: Vector3 = Vector3(0, 1.4, 0)
@@ -1549,28 +1558,187 @@ func spawn_slash_arc(pos: Vector3, yaw: float, color: Color, heavy: bool) -> voi
 	add_child(m)
 	slash_arcs.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.20})
 
+func _popup_fan_axis() -> Vector3:
+	# 沿镜头水平右方向展开扇面，任意机位下左右交错都落在屏幕横向。
+	if camera != null and is_instance_valid(camera):
+		var cam_x := camera.global_transform.basis.x
+		cam_x.y = 0.0
+		if cam_x.length_squared() > 0.0001:
+			return cam_x.normalized()
+	return Vector3.RIGHT
+
+func _popup_lateral_busy(lateral: float) -> bool:
+	for d in dmg_labels:
+		if absf(float(d["lateral"]) - lateral) > 0.01:
+			continue
+		var t := float(d["age"]) / maxf(0.05, float(d["dur"]))
+		# 只避让仍贴近出字点、还清晰可见的旧字；已飘到高处的旧字不占位。
+		if t < 0.45:
+			return true
+	return false
+
+func _next_popup_slot() -> int:
+	var now := Time.get_ticks_msec()
+	var rapid := now - _popup_last_spawn_ms <= POPUP_FAN_RESET_MSEC
+	var count: int = POPUP_FAN_OFFSETS.size()
+	if dmg_labels.is_empty():
+		_popup_slot_idx = 0
+	elif not rapid:
+		# 新一轮出字重新从扇面外侧起扇；目标扇位仍有旧字时顺延，避免叠字。
+		var probe := 0
+		while probe < count and _popup_lateral_busy(float(POPUP_FAN_OFFSETS[probe])):
+			probe += 1
+		_popup_slot_idx = probe % count
+	var slot: int = _popup_slot_idx % count
+	_popup_slot_idx = (_popup_slot_idx + 1) % count
+	_popup_last_spawn_ms = now
+	return slot
+
+func _register_popup(lb: Label3D, d: Dictionary) -> void:
+	# 同时活跃飘字上限：超限回收最旧节点，杜绝群殴叠字掉帧与 ObjectDB 残留。
+	while dmg_labels.size() >= POPUP_MAX_ACTIVE:
+		var oldest: Dictionary = dmg_labels.pop_front()
+		var old_node = oldest.get("node")
+		if is_instance_valid(old_node) and old_node is Label3D:
+			old_node.hide()
+			old_node.queue_free()
+	dmg_labels.append(d)
+	_apply_popup_pose(lb, d)
+
+func _clear_popups() -> void:
+	for d in dmg_labels:
+		var node = d.get("node")
+		if is_instance_valid(node) and node is Label3D:
+			node.hide()
+			node.queue_free()
+	dmg_labels.clear()
+	_popup_slot_idx = 0
+	_popup_last_spawn_ms = -100000
+
+func _apply_popup_pose(lb: Label3D, d: Dictionary) -> void:
+	var age := float(d["age"])
+	var dur := maxf(0.05, float(d["dur"]))
+	var t := clampf(age / dur, 0.0, 1.0)
+	# 抛物线弧：起手快、顶点缓；横向沿扇位继续外扩，连段越打越散开。
+	var arc := t * (2.0 - t)
+	var lateral := float(d["lateral"])
+	var x_off := lateral + signf(lateral) * float(d["drift"]) * arc
+	var origin: Vector3 = d["origin"]
+	var right: Vector3 = d["right"]
+	lb.position = origin + right * x_off + Vector3.UP * (float(d["rise"]) * arc)
+	# 阻尼弹性缩放：重击 1.35×、高爆发 1.60× 起跳，随后弹性回落并收敛到 1.0×。
+	var s := 1.0
+	if age < 0.62:
+		s = 1.0 + float(d["pop_amp"]) * exp(-float(d["pop_damp"]) * age) * cos(float(d["pop_freq"]) * age)
+	lb.scale = Vector3.ONE * s
+	# 分级配色 + 命中瞬间热闪 + 后段淡出（前 60% 生命满不透明，保证可读）。
+	var base_col: Color = d["base_color"]
+	var col := base_col
+	var flash := float(d["flash"])
+	if flash > 0.0 and age < flash:
+		var flash_col: Color = d["flash_color"]
+		col = base_col.lerp(flash_col, 1.0 - age / flash)
+	col.a = base_col.a * (1.0 - smoothstep(0.62, 1.0, t))
+	lb.modulate = col
+
 func spawn_status_text(pos: Vector3, message: String, tint: Color) -> void:
 	var lb := Label3D.new()
 	lb.text = message
 	lb.font_size = 80
-	lb.outline_size = 16
+	lb.outline_size = 22
+	lb.outline_modulate = Color(0.0, 0.0, 0.0, 1.0)
+	lb.pixel_size = POPUP_PIXEL_SIZE
 	lb.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	lb.no_depth_test = true
+	lb.render_priority = 13
 	lb.modulate = tint
 	add_child(lb)
-	lb.global_position = pos + Vector3.UP * 3.05
-	dmg_labels.append({"node": lb, "age": 0.0, "dur": 0.75})
+	var slot := _next_popup_slot()
+	var lateral: float = float(POPUP_FAN_OFFSETS[slot])
+	var right := _popup_fan_axis()
+	var origin := pos + Vector3.UP * 3.05
+	lb.position = origin + right * lateral
+	_register_popup(lb, {
+		"node": lb, "age": 0.0, "dur": 0.88,
+		"origin": origin, "right": right,
+		"lateral": lateral, "drift": 0.20, "rise": 1.40,
+		"base_color": tint,
+		"pop_amp": 0.22, "pop_damp": 10.0, "pop_freq": 20.0,
+		"flash": 0.0, "flash_color": tint,
+	})
 
 func spawn_damage_text(pos: Vector3, amount: int, heavy: bool, is_ban: bool) -> void:
+	# 三级伤害分级：<70 普攻白字；70–139 重击/技能金橙；>=140 高爆发/大招/破阵炽金红。
+	var tier := 0
+	if amount >= POPUP_DAMAGE_BURST_MIN:
+		tier = 2
+	elif amount >= POPUP_DAMAGE_HEAVY_MIN or heavy or is_ban:
+		tier = 1
+	var font_size := 58
+	var outline_size := 18
+	var color := Color(1.0, 1.0, 1.0)
+	var pop_amp := 0.10
+	var pop_damp := 15.0
+	var pop_freq := 22.0
+	var dur := 0.72
+	var rise := 1.50
+	var drift := 0.26
+	var flash := 0.0
+	var flash_color := Color(1.0, 1.0, 1.0)
+	var priority := 10
+	if tier == 1:
+		font_size = 78
+		outline_size = 20
+		color = Color(1.0, 0.78, 0.24)
+		pop_amp = 0.35
+		pop_damp = 9.0
+		pop_freq = 19.0
+		dur = 0.86
+		rise = 1.75
+		drift = 0.30
+		flash = 0.06
+		flash_color = Color(1.0, 0.96, 0.74)
+		priority = 11
+	elif tier == 2:
+		font_size = 100
+		outline_size = 26
+		color = Color(1.0, 0.34, 0.14)
+		pop_amp = 0.60
+		pop_damp = 8.0
+		pop_freq = 16.0
+		dur = 0.98
+		rise = 2.00
+		drift = 0.34
+		flash = 0.08
+		flash_color = Color(1.0, 0.90, 0.55)
+		priority = 12
+	if is_ban:
+		# 封禁伤害保留原语义绯红，不并入金橙/炽金红分级色。
+		color = Color(1.0, 0.22, 0.28)
+		flash_color = Color(1.0, 0.80, 0.76)
 	var lb := Label3D.new()
 	lb.text = "-" + str(amount)
-	lb.font_size = 72 if (heavy or is_ban) else 48
-	lb.outline_size = 14
+	lb.font_size = font_size
+	lb.outline_size = outline_size
+	lb.outline_modulate = Color(0.0, 0.0, 0.0, 1.0)
+	lb.pixel_size = POPUP_PIXEL_SIZE
 	lb.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	lb.modulate = Color(1.0, 0.22, 0.26) if is_ban else (Color(1.0, 0.88, 0.22) if heavy else Color(1.0, 1.0, 1.0))
-	lb.position = pos + Vector3(randf_range(-0.4, 0.4), 0, randf_range(-0.4, 0.4))
+	lb.no_depth_test = true
+	lb.render_priority = priority
+	lb.modulate = color
 	add_child(lb)
-	dmg_labels.append({"node": lb, "age": 0.0, "dur": 0.78})
+	var slot := _next_popup_slot()
+	var lateral: float = float(POPUP_FAN_OFFSETS[slot])
+	var right := _popup_fan_axis()
+	lb.position = pos + right * lateral
+	_register_popup(lb, {
+		"node": lb, "age": 0.0, "dur": dur,
+		"origin": pos, "right": right,
+		"lateral": lateral, "drift": drift, "rise": rise,
+		"tier": tier, "base_color": color,
+		"pop_amp": pop_amp, "pop_damp": pop_damp, "pop_freq": pop_freq,
+		"flash": flash, "flash_color": flash_color,
+	})
 
 func add_screen_shake(v: float) -> void:
 	if AudioManager.get("camera_shake_enabled") == false:
@@ -1654,12 +1822,17 @@ func _update_fx(delta: float) -> void:
 		a["mat"].albedo_color.a = (1.0 - t) * 0.9
 	for i in range(dmg_labels.size() - 1, -1, -1):
 		var d := dmg_labels[i]
-		d["age"] = float(d["age"]) + delta
-		var t := float(d["age"]) / float(d["dur"])
-		var lb: Label3D = d["node"]
-		if t >= 1.0: lb.queue_free(); dmg_labels.remove_at(i); continue
-		lb.position.y += delta * 2.2
-		lb.modulate.a = 1.0 - t
+		var lb = d.get("node")
+		if not is_instance_valid(lb) or not (lb is Label3D):
+			dmg_labels.remove_at(i)
+			continue
+		var age := float(d["age"]) + delta
+		d["age"] = age
+		if age >= float(d["dur"]):
+			lb.queue_free()
+			dmg_labels.remove_at(i)
+			continue
+		_apply_popup_pose(lb as Label3D, d)
 
 func _on_fighter_defeated(loser: FighterController) -> void:
 	if match_state in ["over", "ko"]:
@@ -1747,6 +1920,7 @@ func _show_round_intro(number: int) -> void:
 func _reset_field() -> void:
 	_clear_spectate()
 	_clear_attacks()
+	_clear_popups()
 	_update_domain_gameplay(0.0)
 	clash_tick_timer = 0.0
 	gemini_node_timer = 0.0
