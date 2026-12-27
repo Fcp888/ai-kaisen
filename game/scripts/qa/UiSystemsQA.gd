@@ -179,6 +179,7 @@ func _match_features(hud: HUD) -> void:
 	ai.combo_left = 2
 	ai.reset_timers()
 	check(is_zero_approx(ai.pause_timer) and ai.combo_left == 0 and ai.strafe_timer > 0.0, "AI round reset")
+	_check_opening_counters(ai)
 	ai.free()
 
 	# Pips are drawn on the timer, with no separate visibility flag.
@@ -201,6 +202,39 @@ func _match_features(hud: HUD) -> void:
 	hud.set_cinematic_ko(false)
 	await hud._ko_fade.finished
 	check(hud._combat.is_visible_in_tree() and is_equal_approx(hud._combat.modulate.a, 1.0), "KO fade in")
+
+func _check_opening_counters(ai: FighterAI) -> void:
+	var saved_mode := GameState.mode
+	GameState.mode = GameState.GameMode.VS_AI
+	var player := FighterController.new()
+	player.is_local_player = true
+	player.is_ai = false
+	ai._op = player
+	var mirror_ok := true
+	var standard_ok := true
+	for slot in ["melee", "Q", "E", "R"]:
+		var data := PlayerHabitTracker.EMPTY.duplicate(true)
+		data.opening_skill_hist[slot] = 2
+		ai.difficulty = FighterAI.DIFF_MIRROR
+		ai._load_mirror_habits(data)
+		var spacing := 1.5 if slot == "melee" else (-1.8 if slot == "R" else 0.0)
+		var boost := 0.45 if slot in ["Q", "E"] else 0.0
+		mirror_ok = mirror_ok and ai._opening_habit == slot and is_equal_approx(ai._opening_counter_timer, 3.8) \
+			and is_equal_approx(ai._opening_counter_spacing_delta(), spacing) and is_equal_approx(ai._opening_counter_strafe_boost(), boost)
+		ai._opening_counter_timer = 0.0
+		mirror_ok = mirror_ok and is_zero_approx(ai._opening_counter_spacing_delta()) and is_zero_approx(ai._opening_counter_strafe_boost())
+		ai._opening_counter_timer = 3.8
+		ai.difficulty = 1
+		standard_ok = standard_ok and ai._opening_habit == "" and is_zero_approx(ai._opening_counter_timer)
+		# 即使残留旧状态，标准难度也不能获得开局反制。
+		ai._opening_habit = slot
+		ai._opening_counter_timer = 3.8
+		standard_ok = standard_ok and is_zero_approx(ai._opening_counter_spacing_delta()) and is_zero_approx(ai._opening_counter_strafe_boost())
+	ai._op = null
+	player.free()
+	GameState.mode = saved_mode
+	check(mirror_ok, "Mirror opening spacing, weave and expiry")
+	check(standard_ok, "Standard clears and ignores Mirror opening habits")
 
 func _audio() -> void:
 	AudioManager.set_sfx_muted(true)

@@ -107,13 +107,20 @@ const BIG_TYPES: Array[String] = ["giant_whale", "fengjin", "gemini_super_star"]
 
 # ═══════════════════════ 运行时状态 ═══════════════════════
 var fighter: FighterController = null
-var difficulty: int = 1  # 0 新手 / 1 标准 / 2 困难 / 3 炼狱 / 4 宗师 / 5 魔王 / 6 镜影
+var difficulty: int = 1:  # 0 新手 / 1 标准 / 2 困难 / 3 炼狱 / 4 宗师 / 5 魔王 / 6 镜影
+	set(value):
+		difficulty = value
+		if value != DIFF_MIRROR:
+			_clear_opening_counter()
 
 # 镜影只用上一局结束时的统计，局内不读取按键。
 var _dodge_bias := Vector2.ZERO
 var _finisher := 0
 var _domain_hp := -1.0
 var _spacing_offset := 0.0
+var _opening_profile: Dictionary = {}
+var _opening_habit: String = ""
+var _opening_counter_timer: float = 0.0
 var style: String = STYLE_CHATGPT
 
 # —— 节奏 ——
@@ -205,6 +212,7 @@ func reset_state() -> void:
 
 func reset_timers() -> void:
 	_round_running = false
+	_clear_opening_counter()
 	think_timer = randf_range(0.0, THINK_INTERVAL[difficulty] * 2.0) if difficulty >= 3 else randf_range(0.15, 0.35)
 	strafe_dir = 1.0 if randf() < 0.5 else -1.0
 	strafe_timer = randf_range(0.9, 1.8)
@@ -298,8 +306,12 @@ func _physics_process(delta: float) -> void:
 	if mode != _dummy_mode:
 		_dummy_mode = mode
 		reset_timers()
-	_round_running = true
 	_op = op
+	if not _round_running and _mirroring_player():
+		_load_mirror_habits(_opening_profile)
+	_round_running = true
+	if _opening_counter_timer > 0.0:
+		_opening_counter_timer = maxf(0.0, _opening_counter_timer - delta)
 	if mode == 0 or mode == 1:
 		_update_geometry()
 		_tick_dummy(delta, mode == 1)
@@ -857,7 +869,10 @@ func _try_evade(busy: bool) -> bool:
 		var since: float = _clock - float(rec[1])
 		# 困难及以上可从出招/施法中直接闪避 CANCEL；标准只在被巨型弹体锁定时才肯中断动作
 		var can_cancel: bool = (not busy) or difficulty >= 2 or _threat_big
-		if noticed and can_cancel and since >= REACTION[difficulty] and _threat_tti <= DODGE_TTI[difficulty]:
+		var dodge_tti := DODGE_TTI[difficulty]
+		if _opening_counter_strafe_boost() > 0.0 and _op.state_name == "cast" and _op.cast_slot in ["Q", "E"]:
+			dodge_tti += 0.06
+		if noticed and can_cancel and since >= REACTION[difficulty] and _threat_tti <= dodge_tti:
 			if fighter.try_dodge(_pick_dodge_dir(_threat_lat)):
 				_dodge_lock = DODGE_LOCK[difficulty]
 				rec[0] = false
@@ -1476,9 +1491,12 @@ func _apply_movement(delta: float, busy: bool) -> void:
 	else:
 		var bmin: float = float(BAND_MIN.get(style, 4.0))
 		var bmax: float = float(BAND_MAX.get(style, 8.0))
-		if _spacing_offset != 0.0 and _mirroring_player() and enemy_domain == "" and fighter.domain_buff_id == "":
-			bmin += _spacing_offset
-			bmax += _spacing_offset
+		var weave := 0.0
+		if _mirroring_player() and enemy_domain == "" and fighter.domain_buff_id == "":
+			var offset := _spacing_offset + _opening_counter_spacing_delta()
+			bmin += offset
+			bmax += offset
+			weave = _opening_counter_strafe_boost()
 		if closed_inside:
 			# 封闭结界内：无处可逃也不顶结界墙，主动向对手压进或贴身游斗反打。
 			if _dist_flat > bmin + 1.5:
@@ -1519,14 +1537,14 @@ func _apply_movement(delta: float, busy: bool) -> void:
 			want = (_dir + _side * strafe_dir * 0.12).normalized() * spd
 			accel = 16.0
 		elif _dist_flat > bmax:
-			want = (_dir + _side * strafe_dir * 0.28).normalized() * spd
+			want = (_dir + _side * strafe_dir * (0.28 + weave)).normalized() * spd
 		elif _dist_flat < bmin:
 			var away: Vector3 = _center_dir() if _cornered() else -_dir
-			want = (away + _side * strafe_dir * 0.65).normalized() * spd
+			want = (away + _side * strafe_dir * (0.65 + weave)).normalized() * spd
 		else:
 			var mid: float = (bmin + bmax) * 0.5
 			var radial: float = clampf((_dist_flat - mid) * 0.45, -0.6, 0.6)
-			want = (_side * strafe_dir + _dir * radial).normalized() * spd * 0.85
+			want = (_side * strafe_dir * (1.0 + weave) + _dir * radial).normalized() * spd * 0.85
 		anim = "Run"
 		# 若目标在高处且场地有上升风柱，优先借风柱追击高台
 		if not closed_inside and _clock >= _pad_ready_at and _op.global_position.y - fighter.global_position.y > 2.2 and fighter.arena_ref != null and fighter.arena_ref.get("arena_builder") != null and fighter.arena_ref.arena_builder.has_method("get_updraft_pads"):
@@ -1713,6 +1731,33 @@ func _mirroring_player() -> bool:
 	return difficulty == DIFF_MIRROR and GameState.mode == GameState.GameMode.VS_AI \
 		and is_instance_valid(_op) and _op.is_local_player and not _op.is_ai
 
+func _clear_opening_counter() -> void:
+	_opening_habit = ""
+	_opening_counter_timer = 0.0
+
+func _load_mirror_habits(data: Dictionary) -> void:
+	_clear_opening_counter()
+	if not _mirroring_player():
+		return
+	# 统计接口返回中文展示名，战斗逻辑使用槽位。
+	const SLOTS := {"体术突脸": "melee", "技能1试探": "Q", "招牌技能": "E", "技能3控场": "R"}
+	_opening_habit = SLOTS.get(Habits.get_opening_tendency(data), "")
+	if _opening_habit != "":
+		_opening_counter_timer = 3.8
+
+func _opening_counter_spacing_delta() -> float:
+	if _opening_counter_timer <= 0.0 or not _mirroring_player():
+		return 0.0
+	match _opening_habit:
+		"melee": return 1.5
+		"R": return -1.8
+	return 0.0
+
+func _opening_counter_strafe_boost() -> float:
+	if _opening_counter_timer > 0.0 and _mirroring_player() and _opening_habit in ["Q", "E"]:
+		return 0.45
+	return 0.0
+
 func _expect_domain() -> bool:
 	if _domain_hp < 0.0 or not _mirroring_player() or _op.max_hp <= 0.0 or _opponent_domain_active():
 		return false
@@ -1724,9 +1769,11 @@ func _load_local_profile() -> void:
 	_finisher = 0
 	_domain_hp = -1.0
 	_spacing_offset = 0.0
+	_opening_profile = {}
 	if difficulty != DIFF_MIRROR or GameState.mode != GameState.GameMode.VS_AI:
 		return
 	var data := Habits.load_profile()
+	_opening_profile = data
 	_spacing_offset = clampf(Habits.spacing_bias(data), -1.0, 1.0) * 0.8
 	# 两个中性样本抑制首局过拟合。收尾样本不足或并列时保留宗师节奏。
 	var total: float = data.dodge_left_count + data.dodge_right_count + data.dodge_back_count
