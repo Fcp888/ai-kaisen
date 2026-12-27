@@ -226,6 +226,12 @@ func _run_closed_case() -> void:
 	_check(overlay.is_active, "CLOSED：arena.activate_domain() 后领域激活")
 	_check(is_equal_approx(overlay.active_radius, GameState.DOMAIN_RADIUS_CLOSED), "CLOSED：overlay.active_radius=%.2fm == 17.5m" % overlay.active_radius)
 	_check(overlay.is_closed_barrier, "CLOSED：overlay.is_closed_barrier == true")
+	# 同步一次以消除 ArenaMain 和 DomainOverlay 的帧内更新顺序差异。
+	arena._update_domain_gameplay(0.0)
+	var badge := arena.hud.p1_domain_badge
+	var label := badge.get_node("DomainText") as Label
+	var initial_left := overlay.duration_left
+	var initial_ok := badge.visible and label.text.begins_with("[封闭] ") and label.text.ends_with(" · %.1fs" % initial_left)
 
 	# 取 135° 方向 r=20.0m 的空地（避开星海神殿外圈看台/晶柱/风柱），观察结界壁是否把敌方钳回。
 	var probe_dir := Vector3(-1.0, 0.0, 1.0).normalized()
@@ -240,6 +246,10 @@ func _run_closed_case() -> void:
 	print("[DomainModesQA] CLOSED 结界钳制：敌方 r %.2fm -> %.2fm" % [before_r, after_r])
 	_check(after_r <= GameState.DOMAIN_RADIUS_CLOSED + 0.05, "CLOSED：敌方被结界壁物理钳制回 r=%.2fm（<= 17.5m）" % after_r)
 	_check(not enemy.is_dead, "CLOSED：探测期间敌方存活")
+	var seconds := label.text.get_slice(" · ", label.text.get_slice_count(" · ") - 1).trim_suffix("s")
+	_check(initial_ok and badge.visible and label.text.begins_with("[封闭] ") and label.text.ends_with("s")
+		and seconds.is_valid_float() and seconds.to_float() < ("%.1f" % initial_left).to_float()
+		and seconds.to_float() >= overlay.duration_left - 0.051, "CLOSED：阵主徽章显示封闭标签和逐帧递减的秒数")
 	await _check_closed_traversal(probe_dir)
 	overlay.cancel_all()
 	await get_tree().process_frame
@@ -299,6 +309,15 @@ func _run_open_giant_case() -> void:
 	_check(overlay.is_active, "OPEN：arena.activate_domain() 后领域激活")
 	_check(is_equal_approx(overlay.active_radius, GameState.DOMAIN_RADIUS_OPEN), "OPEN：overlay.active_radius=%.2fm == 25.5m（领域不随超大场放大）" % overlay.active_radius)
 	_check(not overlay.is_closed_barrier, "OPEN：overlay.is_closed_barrier == false")
+	arena._update_domain_gameplay(0.0)
+	var badge := arena.hud.p1_domain_badge
+	var label := badge.get_node("DomainText") as Label
+	var open_ok := badge.visible and label.text.begins_with("[开放] ") and label.text.ends_with(" · %.1fs" % overlay.duration_left)
+	arena.hud.set_domain_badge(caster.fighter_slot, "阵主", Color.CYAN, 0.8, "开放")
+	var style := badge.get_theme_stylebox("panel") as StyleBoxFlat
+	var warning_ok := badge.visible and style != null and style.border_color == Color("#FFB84D")
+	arena.hud.set_domain_badge(caster.fighter_slot, "", Color.CYAN, 0.8, "开放")
+	_check(open_ok and warning_ok and not badge.visible, "OPEN：阵主徽章显示开放标签，0.8s 金色预警，空文本隐藏")
 
 	enemy.velocity = Vector3.ZERO
 	enemy.global_position = Vector3(32.0, 0.15, 0.0)

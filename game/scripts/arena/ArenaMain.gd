@@ -1418,7 +1418,10 @@ func _update_domain_gameplay(delta: float) -> void:
 
 	if domain_overlay.clash_active:
 		_clear_domain_trap_state()
-	if domain_overlay.clash_active and owner_f != null and is_instance_valid(owner_f) and chal_f != null and is_instance_valid(chal_f):
+		if not is_instance_valid(owner_f) or not is_instance_valid(chal_f):
+			if hud:
+				hud.clear_domain_badges()
+			return
 		var d1 := GameState.get_domain(owner_f.char_id)
 		var d2 := GameState.get_domain(chal_f.char_id)
 		# 对峙期间双方各自获得本阵增益，交锋压制分界线！
@@ -1461,6 +1464,8 @@ func _update_domain_gameplay(delta: float) -> void:
 		var dinfo := GameState.get_domain(cid)
 		owner_f.domain_buff_id = cid
 		var mode_tag := _domain_barrier_label(is_domain_closed_barrier())
+		var barrier_tag := "封闭" if domain_overlay.is_closed_barrier else "开放"
+		var time_left := domain_overlay.duration_left
 		var p_col: Color = dinfo.get("primary", Color.CYAN)
 
 		# 遍历所有非友方存活角色（兼容 1v1 与 4P/2v2 多敌），只有站在领域半径 d_r 内才挂 debuff。
@@ -1473,9 +1478,10 @@ func _update_domain_gameplay(delta: float) -> void:
 				foe.domain_debuff_id = cid
 			if hud and hud.has_method("set_domain_badge"):
 				var badge_txt: String = str(dinfo.get("effect_tag", "")) if in_domain else "已脱离%s范围" % mode_tag
-				hud.set_domain_badge(foe.fighter_slot, badge_txt, dinfo.get("secondary", Color.WHITE) if in_domain else Color(0.62, 0.68, 0.76))
+				var badge_col: Color = dinfo.get("secondary", Color.WHITE) if in_domain else Color(0.62, 0.68, 0.76)
+				hud.set_domain_badge(foe.fighter_slot, badge_txt, badge_col, time_left, barrier_tag)
 		if hud and hud.has_method("set_domain_badge"):
-			hud.set_domain_badge(owner_f.fighter_slot, "【%s·%s】阵主" % [str(dinfo.get("name", "")), mode_tag], p_col)
+			hud.set_domain_badge(owner_f.fighter_slot, "【%s·%s】阵主" % [str(dinfo.get("name", "")), mode_tag], p_col, time_left, barrier_tag)
 
 		# 兼容主锁定目标指针：若 owner.opponent 不是当前圈内敌人但恰好也是敌方，上面循环已覆盖。
 		var primary_enemy: FighterController = owner_f.opponent

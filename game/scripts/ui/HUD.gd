@@ -3741,7 +3741,7 @@ func clear_domain_badges() -> void:
 	p2_domain_badge.hide()
 
 ## 按真实槽位匹配顶部两名角色，兼容联机视角和重新排序的 HUD。
-func set_domain_badge(slot: int, text: String, col: Color) -> void:
+func set_domain_badge(slot: int, text: String, col: Color, time_left: float = -1.0, barrier_tag: String = "") -> void:
 	var badge: PanelContainer
 	if is_instance_valid(p1) and p1.fighter_slot == slot:
 		badge = p1_domain_badge
@@ -3752,14 +3752,27 @@ func set_domain_badge(slot: int, text: String, col: Color) -> void:
 	if text.is_empty():
 		badge.visible = false
 		return
+	var urgent := time_left > 0.0 and time_left <= 1.25
 	var st: StyleBoxFlat = badge.get_theme_stylebox("panel") as StyleBoxFlat
 	if st != null:
-		st.bg_color = Color(col.r * 0.16, col.g * 0.16, col.b * 0.16, 0.94)
-		st.border_color = Color(col.r, col.g, col.b, 0.95)
+		var bg := Color(col.r * 0.16, col.g * 0.16, col.b * 0.16, 0.94)
+		var border := Color("#FFB84D") if urgent else Color(col.r, col.g, col.b, 0.95)
+		if st.bg_color != bg:
+			st.bg_color = bg
+		if st.border_color != border:
+			st.border_color = border
 	var lb := badge.get_node_or_null("DomainText") as Label
 	if lb != null:
-		lb.text = text
-		lb.add_theme_color_override("font_color", col.lightened(0.45))
+		var display := text
+		if not barrier_tag.is_empty():
+			display = "[%s] " % barrier_tag + display
+		if time_left >= 0.0:
+			display += " · %.1fs" % maxf(0.0, time_left)
+		if lb.text != display:
+			lb.text = display
+		var font_color := col.lightened(0.65 if urgent else 0.45)
+		if lb.get_theme_color("font_color") != font_color:
+			lb.add_theme_color_override("font_color", font_color)
 	badge.visible = true
 
 ## 全屏氛围暗角（供主场景调用，均为低光污染边缘效果）：
