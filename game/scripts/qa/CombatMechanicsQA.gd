@@ -230,6 +230,31 @@ func _dummy_modes(ai: FighterAI) -> void:
 	ai._physics_process(STEP)
 	_check(ai._round_running and ai.think_timer < before, "sparring decision timer")
 	_check(Vector2(dummy.velocity.x, dummy.velocity.z).length() > 0.0, "sparring movement")
+	var old_team := player.team_id
+	var old_pos := player.global_position
+	var old_hp := player.hp
+	GameState.match_format = GameState.MatchFormat.TEAM_2V2
+	player.team_id = dummy.team_id
+	player.global_position = dummy.global_position
+	_check(ai._pick_best_enemy() == null, "team AI excludes self and ally")
+	_check(absf(ai._spread_from_ally(ai._dir).dot(ai._side)) > 0.2, "overlapping allies spread sideways")
+	ai.combo_left = 2
+	ai._opening_counter_timer = 1.0
+	dummy.wish_dir = Vector3.RIGHT
+	ai._physics_process(STEP)
+	_check(dummy.opponent == null and ai._op == null and ai.combo_left == 0
+		and ai._opening_counter_timer == 0.0 and dummy.wish_dir == Vector3.ZERO, "no enemy clears AI intent")
+	GameState.match_format = GameState.MatchFormat.FFA_4P
+	_check(ai._pick_best_enemy() == player, "FFA ignores team ids")
+	player.hp = 0.0
+	dummy.opponent = player
+	ai._physics_process(STEP)
+	_check(dummy.opponent == null, "FFA rejects zero HP before death flag")
+	player.hp = old_hp
+	player.team_id = old_team
+	player.global_position = old_pos
+	dummy.opponent = player
+	GameState.match_format = GameState.MatchFormat.DUEL_1V1
 	ai.reset_timers()
 	_check(not ai._round_running and ai.scan_timer == 0.0, "reset AI timers")
 

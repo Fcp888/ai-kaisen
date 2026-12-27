@@ -57,6 +57,7 @@ func _run() -> void:
 	arena.settings_panel.closed.connect(arena._on_settings_closed)
 	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
 	check(with_empty_history(_match_history), "history fixture and cleanup")
+	_lan_ips()
 	_lan_lobby()
 	_audio()
 	_settings(arena)
@@ -73,6 +74,24 @@ func _run() -> void:
 	print("UI checks=", checks, " failures=", failures)
 	print("UI_SYSTEMS_QA=PASS" if failures == 0 else "UI_SYSTEMS_QA=FAIL")
 	get_tree().quit(0 if failures == 0 else 1)
+
+func _lan_ips() -> void:
+	var ranked := GameState.rank_lan_ips(PackedStringArray([
+		"172.17.0.1", "192.168.56.1", "10.0.0.5", "192.168.1.8", "192.168.0.2",
+	]))
+	check(ranked == ["192.168.1.8", "192.168.0.2", "10.0.0.5", "172.17.0.1", "192.168.56.1"],
+		"LAN priority and stable order within a tier")
+	check(GameState.rank_lan_ips(PackedStringArray([
+		"172.15.255.255", "172.16.0.0", "172.31.255.255", "172.32.0.0",
+	])) == ["172.16.0.0", "172.31.255.255"], "LAN 172.16/12 boundaries")
+	check(GameState.rank_lan_ips(PackedStringArray([
+		"127.0.0.1", "127.1.2.3", "169.254.1.2", "198.18.0.1", "198.19.255.254",
+		"8.8.8.8", "::1", "::ffff:192.168.1.1",
+	])).is_empty(), "LAN excludes loopback, APIPA, TUN benchmark, public and IPv6 addresses")
+	check(GameState.rank_lan_ips(PackedStringArray([
+		"10.0.1", "10.0.0.1.2", "10..0.1", "10.0.0.", "10.256.0.1", "192.168.1.999",
+		"10.-1.0.1", "10.0.+1.2", "10.0.01.2", "10.0.a.1", "172.16.0.1 ",
+	])).is_empty(), "LAN requires four canonical IPv4 octets")
 
 func _lan_lobby() -> void:
 	var old_format := GameState.match_format

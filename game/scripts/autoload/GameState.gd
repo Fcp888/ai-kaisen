@@ -356,12 +356,44 @@ func get_domain(id: String) -> Dictionary:
 	return c.get("domain", CHARACTERS["chatgpt"]["domain"])
 
 func get_lan_ips() -> Array[String]:
-	var ips: Array[String] = []
-	for addr in IP.get_local_addresses():
-		if addr.contains(":") or addr.begins_with("127.") or addr.begins_with("169.254."):
-			continue
-		if addr.begins_with("192.168.") or addr.begins_with("10.") or addr.begins_with("172."):
-			ips.append(addr)
+	var ips := rank_lan_ips(IP.get_local_addresses())
 	if ips.is_empty():
 		ips.append("127.0.0.1")
 	return ips
+
+func rank_lan_ips(raw_ips: PackedStringArray) -> Array[String]:
+	# Keep OS order within each tier. VirtualBox host-only is a last resort.
+	var ranked: Array[String] = []
+	var private_10: Array[String] = []
+	var private_172: Array[String] = []
+	var host_only: Array[String] = []
+	for addr in raw_ips:
+		var parts := addr.split(".")
+		if not _valid_ipv4_parts(parts):
+			continue
+		# RFC1918 only, excluding loopback, link-local and 198.18.0.0/15.
+		if parts[0] == "192" and parts[1] == "168":
+			if parts[2] == "56":
+				host_only.append(addr)
+			else:
+				ranked.append(addr)
+		elif parts[0] == "10":
+			private_10.append(addr)
+		elif parts[0] == "172" and int(parts[1]) in range(16, 32):
+			private_172.append(addr)
+	ranked.append_array(private_10)
+	ranked.append_array(private_172)
+	ranked.append_array(host_only)
+	return ranked
+
+static func _valid_ipv4_parts(parts: PackedStringArray) -> bool:
+	if parts.size() != 4:
+		return false
+	for part in parts:
+		if part.is_empty() or part.length() > 3 or not part.is_valid_int():
+			return false
+		var value := int(part)
+		# Require canonical decimal octets without signs or leading zeros.
+		if value < 0 or value > 255 or str(value) != part:
+			return false
+	return true

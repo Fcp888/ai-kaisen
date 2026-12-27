@@ -182,7 +182,7 @@ static func parse_invite_endpoint(raw: String) -> Dictionary:
 		return {"ok": false, "ip": "", "port": fallback_port}
 	# 支持纯 IP、IP:端口，以及带中文/全角冒号与房间说明的整段邀请口令。
 	var re := RegEx.new()
-	if re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?:\s*[:：]\s*(\d+))?(?![\d.])") != OK:
+	if re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?:\s*[:：]\s*(\d+)(?![\d.a-zA-Z_])|(?!\s*[:：]))(?![\d.])") != OK:
 		return {"ok": false, "ip": "", "port": fallback_port}
 	for m in re.search_all(text):
 		var ip := m.get_string(1)
@@ -219,6 +219,8 @@ static func load_recent_ip() -> String:
 func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 	last_error_msg = ""
 	ip = ip.strip_edges()
+	if ip.is_empty():
+		ip = "127.0.0.1"
 	# 手动直连允许直接粘贴整段邀请口令，自动提取 IP 与可选端口。
 	if not ip.is_valid_ip_address():
 		var parsed := parse_invite_endpoint(ip)
@@ -226,9 +228,6 @@ func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 			if port == GameState.DEFAULT_PORT and int(parsed["port"]) != DEFAULT_PORT:
 				port = int(parsed["port"])
 			ip = str(parsed["ip"])
-	if ip.is_empty():
-		last_error_msg = "请先填写房主 IP，或点击上方房间直接加入。"
-		return ERR_INVALID_PARAMETER
 	if not ip.is_valid_ip_address():
 		last_error_msg = "没识别到有效 IP：请填写如 192.168.1.25 的房主 IP，或直接粘贴房主发来的邀请口令。"
 		return ERR_INVALID_PARAMETER
@@ -252,6 +251,7 @@ func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 
 func close_connection() -> void:
 	_discovery_until_ms = 0
+	var had_ping := not peer_pings.is_empty() or current_ping_ms != 0
 	var had_lobby: bool = not lobby_peers.is_empty()
 	_close_peer(multiplayer)
 	is_hosting = false
@@ -269,6 +269,8 @@ func close_connection() -> void:
 	if had_lobby:
 		GameState.sync_lan_peers(lobby_peers, 1)
 		_emit_lobby()
+	if had_ping and peer == null:
+		ping_updated.emit(0)
 
 func get_ping_tier() -> Dictionary:
 	# 已收到回包的 0ms 也属于有效测量。
@@ -444,7 +446,9 @@ func send_char_choice(char_id: String) -> void:
 	GameState.local_char_id = char_id
 	if is_hosting:
 		_publish_lobby()
-	elif is_client_connected:
+	elif (is_client_connected and peer != null
+			and peer.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTED
+			and multiplayer.get_peers().has(1)):
 		rpc_id(1, "_rpc_sync_char", char_id)
 
 @rpc("any_peer", "reliable")
@@ -532,6 +536,7 @@ func _refresh_lobby() -> void:
 			continue
 		if first_remote == 0 or lobby_peers[id]["slot"] < lobby_peers[first_remote]["slot"]:
 			first_remote = id
+	var previous_remote := remote_peer_id
 	if first_remote != remote_peer_id:
 		_first_remote_char = ""
 		remote_peer_id = first_remote
@@ -548,6 +553,8 @@ func _refresh_lobby() -> void:
 				_first_remote_char = choice
 				remote_char_selected.emit(choice)
 	_emit_lobby()
+	if is_hosting and previous_remote != 0 and previous_remote != remote_peer_id:
+		ping_updated.emit(current_ping_ms)
 
 func _emit_lobby() -> void:
 	if is_hosting:

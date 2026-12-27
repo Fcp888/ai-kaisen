@@ -9,16 +9,18 @@ const STAT_FIELDS := ["duration_sec", "max_combo", "damage_dealt", "domains"]
 const RANKS: Array[String] = ["S+", "S", "A", "B"]
 
 static func _number(value: Variant) -> float:
-	if (value is float or value is int) and is_finite(float(value)):
-		return maxf(0.0, float(value))
+	if (value is float or value is int) and is_finite(float(value)) and value >= 0 and value <= 2147483647:
+		return float(value)
 	return 0.0
 
 static func _normalize(entry: Dictionary) -> Dictionary:
-	if entry.get("result") not in ["胜", "负", "平"]:
+	if not entry.get("result") is String or entry.result not in ["胜", "负", "平"]:
 		return {}
 	var row := {"result": entry.result}
 	for key in TEXT_FIELDS:
-		row[key] = entry[key] if entry.get(key) is String else ""
+		row[key] = entry[key].left(128).strip_edges() if entry.get(key) is String else ""
+	if not row.time_str.replace("T", " ").match("????-??-?? ??:??:??"):
+		row.time_str = ""
 	var rank_value: Variant = entry.get("rank", "")
 	var clean_rank: String = rank_value.strip_edges() if rank_value is String else ""
 	row["rank"] = clean_rank if clean_rank in RANKS else ""
@@ -46,17 +48,33 @@ static func _read() -> Dictionary:
 	if file == null:
 		data.error = FileAccess.get_open_error()
 		return data
+	var length := file.get_length()
+	if length > 4 * 1024 * 1024:
+		data.error = ERR_FILE_CORRUPT
+		return data
+	var bytes := file.get_buffer(length)
+	var read_error := file.get_error()
+	file.close()
+	if read_error != OK or bytes.size() != length:
+		data.error = ERR_FILE_CANT_READ
+		return data
+	var source := bytes.get_string_from_utf8()
 	var json := JSON.new()
-	if json.parse(file.get_as_text()) != OK:
+	if source.to_utf8_buffer() != bytes or json.parse(source) != OK:
+		data.corrupt = true
 		return data
 	var parsed: Variant = json.data
 	if not parsed is Dictionary or not parsed.get("entries") is Array:
+		data.corrupt = true
 		return data
 	for item in parsed.entries:
 		if not item is Dictionary:
+			data.corrupt = true
 			continue
 		var row := _normalize(item)
-		if not row.is_empty():
+		if row.is_empty():
+			data.corrupt = true
+		else:
 			data.entries.append(row)
 			_count(data.career, row)
 			if data.entries.size() == LIMIT:
@@ -99,6 +117,14 @@ static func record_match(entry: Dictionary) -> Error:
 	var data := _read()
 	if data.has("error"):
 		return data.error
+	# 仅在恢复写入时保留损坏原件，读取战绩不会产生文件。
+	if data.erase("corrupt"):
+		var backup := PATH + ".corrupt-" + str(Time.get_unix_time_from_system())
+		if FileAccess.file_exists(backup):
+			return ERR_ALREADY_EXISTS
+		var err := DirAccess.copy_absolute(PATH, backup)
+		if err != OK:
+			return err
 	_count(data.career, row)
 	data.entries.push_front(row)
 	if data.entries.size() > LIMIT:

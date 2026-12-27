@@ -811,12 +811,15 @@ func _history_button(parent: Control, caption: String, width: int, callback: Cal
 	return btn
 
 func _close_history() -> void:
+	if not is_instance_valid(history_overlay):
+		return
 	AudioManager.play("ui_click", -1.5)
 	history_overlay.hide()
 	history_overlay.queue_free()
 	history_overlay = null
 	history_close = null
-	history_btn.grab_focus()
+	if is_instance_valid(history_btn) and history_btn.is_visible_in_tree():
+		history_btn.grab_focus()
 
 func _open_history() -> void:
 	if history_overlay != null:
@@ -838,8 +841,8 @@ func _open_history() -> void:
 	card.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
 	card.grow_horizontal = Control.GROW_DIRECTION_BOTH
 	card.grow_vertical = Control.GROW_DIRECTION_BOTH
-	var vp := get_viewport().get_visible_rect().size
-	card.custom_minimum_size = Vector2(minf(960.0, maxf(520.0, vp.x - 48.0)), minf(648.0, maxf(460.0, vp.y - 44.0)))
+	var available := ui_root.size - Vector2(48, 44)
+	card.custom_minimum_size = available.clamp(Vector2.ZERO, Vector2(960, 648))
 	var frame := _style_box(Color("#101420"), Color("#ac8549"), 1, 16)
 	frame.set_content_margin_all(18)
 	card.add_theme_stylebox_override("panel", frame)
@@ -859,6 +862,7 @@ func _open_history() -> void:
 		title += " · S+×%d" % s_plus
 	_guide_label(header, title, 24, gold).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	history_close = _history_button(header, _modal_close_text(), 108, _close_history)
+	history_close.custom_minimum_size.y = 44 if _is_touch_input_active() else 34
 	var summary := HBoxContainer.new()
 	summary.add_theme_constant_override("separation", 10)
 	body.add_child(summary)
@@ -882,8 +886,9 @@ func _open_history() -> void:
 	body.add_child(filters)
 	var hint := _guide_label(filters, "", 15, muted)
 	hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hint.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size.y = 320
+	scroll.custom_minimum_size.y = clampf(available.y - 300.0, 64.0, 320.0)
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.focus_mode = Control.FOCUS_NONE
@@ -895,7 +900,7 @@ func _open_history() -> void:
 	for entry in entries:
 		_history_row(rows, entry)
 	var empty := _guide_label(rows, "暂无战绩", 18, muted)
-	empty.custom_minimum_size.y = 320
+	empty.custom_minimum_size.y = scroll.custom_minimum_size.y
 	empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	var group := ButtonGroup.new()
 	var pills: Array[Button] = []
@@ -1140,7 +1145,7 @@ func _build_guide(root: Control) -> void:
 	_guide_label(header, "操作说明", 22, gold).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	guide_close = Button.new()
 	guide_close.text = _modal_close_text()
-	guide_close.custom_minimum_size.x = 108
+	guide_close.custom_minimum_size = Vector2(108, 44 if _is_touch_input_active() else 0)
 	_style_button(guide_close, Color("#142540"), Color("#214060"), Color("#417491"), cyan)
 	guide_close.pressed.connect(_toggle_guide)
 	header.add_child(guide_close)
@@ -1920,6 +1925,20 @@ func _build_page_roster(root: Control) -> void:
 	_refresh_stage_fmt_btns()
 
 # -------------------- PAGE 2: 独立局域网联机界面 --------------------
+func _refresh_lan_ip() -> String:
+	var ips := GameState.get_lan_ips()
+	while ips.has("127.0.0.1"):
+		ips.erase("127.0.0.1")
+	if ips.is_empty():
+		lan_ip_label.text = "无 IP，请连接同一 Wi-Fi"
+		lan_ip_label.tooltip_text = "请确认双方已连接同一局域网"
+		return ""
+	lan_ip_label.text = "IP：%s:%d" % [ips[0], GameState.DEFAULT_PORT]
+	if ips.size() > 1:
+		lan_ip_label.text += "（另有 %d 个）" % (ips.size() - 1)
+	lan_ip_label.tooltip_text = "本机 IP：%s   端口：%d" % [", ".join(ips), GameState.DEFAULT_PORT]
+	return ips[0]
+
 func _build_page_lan(root: Control) -> void:
 	var compact := get_viewport().get_visible_rect().size.y < 777
 	page_lan = PanelContainer.new()
@@ -1974,50 +1993,49 @@ func _build_page_lan(root: Control) -> void:
 	var ipr := HBoxContainer.new()
 	ipr.add_theme_constant_override("separation", 10)
 	lan_ip_label = Label.new()
-	var lan_ips := GameState.get_lan_ips()
-	var full_ip_tip := "本机 IP：%s   端口：%d" % [", ".join(lan_ips), GameState.DEFAULT_PORT]
-	lan_ip_label.text = ("IP：%s:%d" % [lan_ips[0], GameState.DEFAULT_PORT]) + ("" if lan_ips.size() <= 1 else "（+%d）" % (lan_ips.size() - 1))
 	lan_ip_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	lan_ip_label.tooltip_text = full_ip_tip
 	lan_ip_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	lan_ip_label.add_theme_font_size_override("font_size", 13)
 	lan_ip_label.add_theme_color_override("font_color", Color(0.76, 0.98, 0.86))
 	ipr.add_child(lan_ip_label)
 	var copy_btn := Button.new()
 	copy_btn.text = "复制 IP"
-	copy_btn.custom_minimum_size = Vector2(82, 30)
+	var copy_height := 44 if _is_touch_input_active() else 30
+	copy_btn.custom_minimum_size = Vector2(82, copy_height)
+	copy_btn.disabled = DisplayServer.get_name() == "headless" or not DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD)
 	copy_btn.add_theme_font_size_override("font_size", 12)
 	_style_button(copy_btn, Color(0.08, 0.22, 0.16, 0.9), Color(0.12, 0.34, 0.24, 1.0), Color(0.38, 0.92, 0.66, 0.65), Color(0.65, 1.0, 0.82, 1.0), 6)
 	copy_btn.pressed.connect(func():
 		AudioManager.play("ui_click", -2.0)
-		var first_ip: String = GameState.get_lan_ips()[0]
+		var first_ip := _refresh_lan_ip()
+		if first_ip.is_empty():
+			_set_lan_status(lan_ip_label.tooltip_text, true)
+			return
 		DisplayServer.clipboard_set(first_ip)
-		copy_btn.text = "已复制: %s" % first_ip
-		_set_lan_status(copy_btn.text)
-		await get_tree().create_timer(2.5).timeout
-		copy_btn.text = "复制 IP"
+		_set_lan_status("已复制 IP：%s" % first_ip if DisplayServer.clipboard_get() == first_ip else "复制失败")
 	)
 	ipr.add_child(copy_btn)
 	var invite_btn := Button.new()
 	invite_btn.text = "复制邀请"
-	invite_btn.custom_minimum_size = Vector2(100, 30)
+	invite_btn.custom_minimum_size = Vector2(100, copy_height)
 	invite_btn.add_theme_font_size_override("font_size", 12)
 	_style_button(invite_btn, Color("382a16"), Color("594222"), Color("967338"), Color("e6bd69"), 6)
 	ipr.add_child(invite_btn)
-	invite_btn.disabled = DisplayServer.get_name() == "headless" or not DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD)
+	invite_btn.disabled = copy_btn.disabled
 	var invite_timer := Timer.new()
 	invite_timer.one_shot = true
 	invite_btn.add_child(invite_timer)
 	invite_timer.timeout.connect(func(): invite_btn.text = "复制邀请")
 	invite_btn.pressed.connect(func():
-		var ips := GameState.get_lan_ips()
-		if invite_btn.disabled or ips.is_empty():
+		var first_ip := _refresh_lan_ip()
+		if first_ip.is_empty():
+			_set_lan_status(lan_ip_label.tooltip_text, true)
 			return
 		var stage := StageCatalog.get_stage(GameState.selected_stage_id)
 		var format_btn: Button = lan_fmt_btns[GameState.match_format]
 		var domain_txt := "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
 		var scale_txt := "标准 1×" if _get_arena_scale_mode() == 0 else "超大 4.5×"
-		var invite := "AI拟人乱斗 %s · 房间 %s · %s · %s · %s · IP: %s:%d（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）" % [GameState.APP_VERSION, stage.name, format_btn.text, domain_txt, scale_txt, ips[0], GameState.DEFAULT_PORT]
+		var invite := "AI拟人乱斗 %s · 房间 %s · %s · %s · %s · IP: %s:%d（复制整段口令发给同学，对方在局域网联机点「粘贴识别」或粘贴进直连框即可加入）" % [GameState.APP_VERSION, stage.name, format_btn.text, domain_txt, scale_txt, first_ip, GameState.DEFAULT_PORT]
 		DisplayServer.clipboard_set(invite)
 		invite_btn.text = "已复制邀请 ✓" if DisplayServer.clipboard_get() == invite else "复制失败"
 		invite_timer.start(1.6)
@@ -2481,6 +2499,7 @@ func _switch_page(target: Page, animate: bool = true) -> void:
 	page_lan.visible = is_lan
 	_refresh_domain_scale_btns()
 	if is_lan:
+		_refresh_lan_ip()
 		NetworkManager.refresh_discovery()
 	if animate:
 		var active_ctrl: Control = page_home if is_home else (page_roster if is_roster else page_lan)

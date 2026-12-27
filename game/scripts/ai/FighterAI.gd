@@ -211,6 +211,8 @@ func reset_state() -> void:
 	reset_timers()
 
 func reset_timers() -> void:
+	if is_instance_valid(fighter) and fighter.is_ai:
+		fighter.wish_dir = Vector3.ZERO
 	_round_running = false
 	_clear_opening_counter()
 	think_timer = randf_range(0.0, THINK_INTERVAL[difficulty] * 2.0) if difficulty >= 3 else randf_range(0.15, 0.35)
@@ -258,17 +260,22 @@ func reset_timers() -> void:
 	_op = null
 
 # ═══════════════════════ 主循环 ═══════════════════════
+func _live_other(f: FighterController) -> bool:
+	return is_instance_valid(f) and f != fighter and not f.is_queued_for_deletion() \
+		and f.is_inside_tree() and not f.is_dead and f.hp > 0.0
+
+func _valid_enemy(f: FighterController) -> bool:
+	return _live_other(f) and not GameState.are_allies(fighter.team_id, f.team_id, GameState.match_format)
+
 func _pick_best_enemy() -> FighterController:
 	var arena: Node = fighter.arena_ref
-	if arena == null or not arena.has_method("get_fighters"):
-		return fighter.opponent
+	if not is_instance_valid(arena) or not arena.has_method("get_fighters"):
+		return fighter.opponent if _valid_enemy(fighter.opponent) else null
 	var best: FighterController = null
 	var best_score: float = 99999.0
 	for cand in arena.get_fighters():
 		var f := cand as FighterController
-		if f == null or f == fighter or not is_instance_valid(f) or f.is_dead:
-			continue
-		if GameState.are_allies(fighter.team_id, f.team_id, GameState.match_format):
+		if not _valid_enemy(f):
 			continue
 		var score: float = fighter.global_position.distance_to(f.global_position) - (1.0 - f.hp / maxf(f.max_hp, 1.0)) * 4.0
 		if score < best_score:
@@ -278,25 +285,22 @@ func _pick_best_enemy() -> FighterController:
 
 func _physics_process(delta: float) -> void:
 	# —— 0. 安全闸门：任何一环无效都直接停手，绝不空引用 ——
-	if fighter == null or not is_instance_valid(fighter):
-		return
-	if not fighter.is_ai or fighter.is_dead:
-		return
-	var op: FighterController = fighter.opponent
-	if op == null or not is_instance_valid(op) or op.is_dead or GameState.are_allies(fighter.team_id, op.team_id, GameState.match_format):
-		op = _pick_best_enemy()
-		fighter.opponent = op
-	elif GameState.get_expected_fighter_count() > 2 and think_timer <= 0.0:
-		var swapped := _pick_best_enemy()
-		if swapped != null:
-			op = swapped
-			fighter.opponent = op
-	if op == null or not is_instance_valid(op) or op.is_dead:
-		return
-	if not _match_running():
+	if not is_instance_valid(fighter) or not fighter.is_ai or fighter.is_dead or fighter.hp <= 0.0 \
+			or not is_instance_valid(fighter.arena_ref) or not _match_running():
 		if _round_running:
 			reset_timers()
 		return
+	var op: FighterController = fighter.opponent
+	if not is_instance_valid(op) or not _valid_enemy(op) or (GameState.get_expected_fighter_count() > 2 and think_timer <= 0.0):
+		op = _pick_best_enemy()
+		fighter.opponent = op
+	if op == null:
+		if _round_running:
+			reset_timers()
+		return
+	if _round_running and _op != op:
+		reset_timers()
+		_round_running = true  # 换目标不重播开局反制。
 
 	var mode := -1
 	if GameState.mode == GameState.GameMode.TRAINING and not fighter.is_local_player:
@@ -1421,6 +1425,22 @@ func _think_melee_and_space() -> void:
 		pause_timer = randf_range(0.45, 0.9)
 
 # ═══════════════════════ 移动 ═══════════════════════
+func _spread_from_ally(want: Vector3) -> Vector3:
+	if GameState.match_format != GameState.MatchFormat.TEAM_2V2 or not fighter.arena_ref.has_method("get_fighters"):
+		return want
+	for cand in fighter.arena_ref.get_fighters():
+		var ally := cand as FighterController
+		if not _live_other(ally) or ally.team_id != fighter.team_id:
+			continue
+		var gap := fighter.global_position - ally.global_position
+		if gap.length_squared() >= 2.25:
+			return want
+		var lateral := gap.dot(_side)
+		if absf(lateral) < 0.01:
+			lateral = 1.0 if fighter.fighter_slot > ally.fighter_slot else -1.0
+		return want + _side * signf(lateral) * want.length() * 0.28 * (1.0 - gap.length() / 1.5)
+	return want
+
 func _apply_movement(delta: float, busy: bool) -> void:
 	if busy:
 		_want_moving = false
@@ -1571,6 +1591,8 @@ func _apply_movement(delta: float, busy: bool) -> void:
 		if evac_dir.length_squared() > 0.001:
 			want = evac_dir.normalized() * want_len
 		else:
+			if slide_timer <= 0.0:
+				want = _spread_from_ally(want)
 			want = _steer_off_wall(_avoid_closed_wall(want).normalized()) * want_len
 	fighter.velocity.x = lerpf(fighter.velocity.x, want.x, minf(1.0, delta * accel))
 	fighter.velocity.z = lerpf(fighter.velocity.z, want.z, minf(1.0, delta * accel))
