@@ -68,6 +68,8 @@ const RESULT_RANK_STYLES := {
 
 var settings_btn: Button
 var _help_btn: Button = null
+var _touch_mute_btn: Button = null
+var _last_bgm_muted: bool = false
 var _help_card: PanelContainer
 var _tip_card: PanelContainer
 var _tip_title: Label
@@ -1606,6 +1608,22 @@ func _apply_touch_top_buttons(enabled: bool) -> void:
 		_help_btn.text = HELP_TEXT_TOUCH if enabled else HELP_TEXT_PC
 		_help_btn.custom_minimum_size = Vector2(78, 42) if enabled else Vector2.ZERO
 		_help_btn.add_theme_font_size_override("font_size", 16 if enabled else 14)
+	if _touch_mute_btn != null:
+		_touch_mute_btn.visible = enabled
+		_refresh_touch_mute()
+
+func _toggle_touch_mute() -> void:
+	AudioManager.set_bgm_muted(not AudioManager.bgm_muted)
+	if not AudioManager.sfx_muted:
+		AudioManager.play("ui_click")
+	_refresh_touch_mute()
+
+func _refresh_touch_mute() -> void:
+	_last_bgm_muted = AudioManager.bgm_muted
+	_touch_mute_btn.text = "♪ 静" if _last_bgm_muted else "♪ 音"
+	var tint := Color("#94A3B8") if _last_bgm_muted else Color("#FFD166")
+	for key in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color"]:
+		_touch_mute_btn.add_theme_color_override(key, tint)
 
 ## 触控模式技能盘战斗微标：普攻=连击；Q/E/R=蓝耗（如 16蓝）；F=满能可展开 / 充能中 100能
 func _touch_disc_text(slot: String, cost: float, disc: SkillDisc = null) -> String:
@@ -2253,6 +2271,12 @@ func _build_ui() -> void:
 	_help_btn = _action_button(HELP_TEXT_PC)
 	_help_btn.pressed.connect(toggle_help_card)
 	p2_name_row.add_child(_help_btn)
+	_touch_mute_btn = _action_button("")
+	_touch_mute_btn.name = "TouchMuteButton"
+	_touch_mute_btn.custom_minimum_size = Vector2(44, 42)
+	_touch_mute_btn.visible = false
+	_touch_mute_btn.pressed.connect(_toggle_touch_mute)
+	p2_name_row.add_child(_touch_mute_btn)
 	right_box.add_child(p2_name_row)
 	p2_hp_ghost = _make_ghost_bar(Color(1.0, 0.60, 0.50, 0.85))
 	p2_hp_ghost.visible = false
@@ -2965,9 +2989,7 @@ func _add_extra_card(f: FighterController) -> void:
 	var is_ko: bool = f.is_dead or f.hp <= 0.0
 	var lb := Label.new()
 	lb.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	lb.text = base_title + (" [KO]" if is_ko else "")
 	lb.add_theme_font_size_override("font_size", 12)
-	lb.add_theme_color_override("font_color", color.lightened(0.5))
 
 	# 槽底、白色延迟残影、主血条三层叠放：槽底常显，主血条背景透明避免遮住残影。
 	var wrap := Control.new()
@@ -3007,12 +3029,38 @@ func _add_extra_card(f: FighterController) -> void:
 	wrap.add_child(ghost)
 	wrap.add_child(bar)
 
-	card.modulate = Color(0.58, 0.62, 0.68, 0.72) if is_ko else Color.WHITE
 	vb.add_child(lb)
 	vb.add_child(wrap)
 	card.add_child(vb)
 	extra_cards_box.add_child(card)
-	extra_bars.append({"fighter": f, "bar": bar, "ghost": ghost, "ghost_bar": ghost, "label": lb, "card": card, "title": base_title, "style": st, "color": color, "ghost_val": bar.value, "ghost_delay": 0.0, "ghost_last_hp": bar.value})
+	var entry := {"fighter": f, "bar": bar, "ghost": ghost, "ghost_bar": ghost, "label": lb, "card": card, "title": base_title, "style": st, "color": color, "ghost_val": bar.value, "ghost_delay": 0.0, "ghost_last_hp": bar.value}
+	extra_bars.append(entry)
+	_update_extra_title(entry, f, is_ko)
+
+func _update_extra_title(entry: Dictionary, f: FighterController, is_ko: bool) -> void:
+	var suffix := ""
+	if is_ko:
+		suffix = " [KO]"
+	elif f.silence_timer > 0.05:
+		suffix = " [封]"
+	elif f.overload_timer > 0.05:
+		suffix = " [载]"
+	elif f.shield_timer > 0.05:
+		suffix = " [盾]"
+	if entry.get("suffix") == suffix:
+		return
+	entry["suffix"] = suffix
+	var label: Label = entry["label"]
+	var card: Control = entry["card"]
+	var color: Color = entry["color"]
+	var accent := color.lightened(0.5)
+	match suffix:
+		" [封]": accent = Color("#FF697B")
+		" [载]": accent = Color("#52D6FF")
+		" [盾]": accent = Color("#8EF5DA")
+	label.text = str(entry["title"]) + suffix
+	label.add_theme_color_override("font_color", accent)
+	card.modulate = Color(0.58, 0.62, 0.68, 0.72) if is_ko else Color.WHITE
 
 func _update_plates() -> void:
 	var cam := get_viewport().get_camera_3d()
@@ -3262,6 +3310,8 @@ func _sync_hp_visual_state(f: FighterController, hp_bar: ProgressBar, ghost_bar:
 		ghost_bar.visible = false
 
 func _process(delta: float) -> void:
+	if _touch_mode_enabled and _last_bgm_muted != AudioManager.bgm_muted:
+		_refresh_touch_mute()
 	_update_status_badges()
 	if not _event_rows.is_empty():
 		_update_events()
@@ -3326,13 +3376,7 @@ func _process(delta: float) -> void:
 				eb["ghost_delay"] = ghost_delay
 				eb["ghost_last_hp"] = hp
 			var is_ko: bool = ef.is_dead or ef.hp <= 0.0
-			var card: Control = eb.get("card") as Control
-			if card != null and is_instance_valid(card):
-				card.modulate = Color(0.58, 0.62, 0.68, 0.72) if is_ko else Color.WHITE
-			var lb: Label = eb["label"] as Label
-			if lb != null:
-				var base_title := str(eb.get("title", _fighter_title(ef)))
-				lb.text = base_title + (" [KO]" if is_ko else "")
+			_update_extra_title(eb, ef, is_ko)
 			var targeted := _is_locked_ui and is_instance_valid(me) and me.opponent == ef and not is_ko
 			eb["style"].border_color = LOCK_COLOR if targeted else eb["color"]
 	if me != null and is_instance_valid(me):

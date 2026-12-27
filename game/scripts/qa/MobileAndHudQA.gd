@@ -332,8 +332,19 @@ func _run() -> void:
 				restore_pc_ok = false
 				break
 	_expect(restore_pc_ok, "真手游去 PC 键帽：关闭触控后 settings_btn [Esc] 与全部 PC 键帽完整还原")
+	var mute_btn: Button = arena.hud._touch_mute_btn
+	var mute_ok := mute_btn != null and not mute_btn.visible
 	GameState.set_touch_control_mode(GameState.TouchControlMode.ALWAYS_ON)
 	await get_tree().process_frame
+	var original_muted: bool = AudioManager.bgm_muted
+	if mute_ok:
+		mute_ok = mute_btn.is_visible_in_tree() and mute_btn.text == ("♪ 静" if original_muted else "♪ 音")
+		mute_btn.pressed.emit()
+		mute_ok = mute_ok and AudioManager.bgm_muted != original_muted and mute_btn.text == ("♪ 音" if original_muted else "♪ 静")
+		AudioManager.set_bgm_muted(original_muted)
+		await get_tree().process_frame
+		mute_ok = mute_ok and mute_btn.text == ("♪ 静" if original_muted else "♪ 音")
+	_expect(mute_ok and AudioManager.bgm_muted == original_muted, "触控静音按钮随模式显隐，点击切换 BGM，外部恢复后文案同步")
 
 	# 验证掉血触发延迟残影
 	var hp_before := arena.p2.hp
@@ -432,6 +443,30 @@ func _run() -> void:
 		bar_gone_after_break = not is_instance_valid(prop._bar_root) and prop.get_node_or_null("PropHealthBar") == null
 	var drop_ok: bool = drop_pickup != null and is_instance_valid(drop_pickup) and drop_pickup is StageProps.EnergyPickup and not drop_pickup.is_queued_for_deletion() and drop_pickup.is_inside_tree() and int(drop_pickup.collision_mask) == 3 and bool(drop_pickup.monitoring) and drop_pickup.is_in_group("pickup") and arena.is_ancestor_of(drop_pickup)
 	_expect(prop != null and is_instance_valid(prop) and broke_ret and prop.is_broken and bar_gone_after_break and drop_ok, "击碎晶柱后 3D 微血条销毁消失，并在 Arena 内掉落 collision_mask=3 的可拾取晶石")
+
+	# 临时角色不进场景树，同步验证侧卡后恢复双人绑定。
+	var p3 := FighterController.new()
+	var p4 := FighterController.new()
+	p3.is_local_player = false
+	p4.is_local_player = false
+	p3.fighter_slot = 2
+	p4.fighter_slot = 3
+	arena.hud.bind_all_fighters([arena.p1, arena.p2, p3, p4])
+	var suffix_ok := arena.hud.extra_bars.size() == 2
+	if suffix_ok:
+		var entry: Dictionary = arena.hud.extra_bars[0]
+		var title_label: Label = entry["label"]
+		var clean_title := title_label.text
+		p3.silence_timer = 1.0
+		arena.hud._update_extra_title(entry, p3, false)
+		suffix_ok = not clean_title.is_empty() and title_label.text == clean_title + " [封]"
+		p3.silence_timer = 0.0
+		arena.hud._update_extra_title(entry, p3, false)
+		suffix_ok = suffix_ok and title_label.text == clean_title
+	arena.hud.bind_fighters(arena.p1, arena.p2)
+	p3.free()
+	p4.free()
+	_expect(suffix_ok, "四人侧卡显示 [封]，封禁解除后恢复原始标题")
 
 	# 4.3 结算评级勋章（v0.11.5）：高战绩胜利 S+ 与低战绩败北 B 落章，结算卡与触控抑制联动
 	arena.p1.hp = arena.p1.max_hp
