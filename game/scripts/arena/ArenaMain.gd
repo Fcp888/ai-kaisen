@@ -26,6 +26,7 @@ var _fov_release_at := 0
 var base_fov: float = 60.0
 var match_state: String = "intro"  # intro, fighting, ko, over
 var intro_timer: float = 1.6
+var _entry_fade: Tween
 var match_time: float = 0.0
 var fx_particles: Array[Dictionary] = []
 var shockwaves: Array[Dictionary] = []
@@ -206,10 +207,10 @@ func _setup_entry_fade() -> void:
 	curtain.add_child(gold_line)
 
 	curtain.modulate.a = 1.0
-	var tw := curtain.create_tween()
-	tw.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
-	tw.tween_property(curtain, "modulate:a", 0.0, 0.26)
-	tw.tween_callback(func() -> void:
+	_entry_fade = curtain.create_tween()
+	_entry_fade.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+	_entry_fade.tween_property(curtain, "modulate:a", 0.0, 0.26)
+	_entry_fade.tween_callback(func() -> void:
 		if is_instance_valid(layer):
 			layer.queue_free()
 	)
@@ -472,6 +473,12 @@ func _on_touch_move_changed(vec: Vector2) -> void:
 	me.set_virtual_move(Vector2.ZERO if _touch_move_blocked() else vec)
 
 func _on_touch_action_triggered(action: String) -> void:
+	if action == "camera_recenter":
+		cam_user_yaw = 0.0
+		cam_user_pitch = 0.0
+		if is_instance_valid(AudioManager):
+			AudioManager.play("ui_click", -10.0)
+		return
 	if action == "cycle_target":
 		if not _cycle_spectate_target():
 			cycle_local_target()
@@ -946,7 +953,9 @@ func _update_spectator_state() -> void:
 		return
 	var info: Dictionary = GameState.get_char(_spectate_target.char_id)
 	var label_name := str(info.get("short", info.get("name", _spectate_target.char_id)))
-	_push_spectator_hint("观战中：%s · [G/切] 切换视角" % label_name)
+	var hp_pct := roundi(clampf(_spectate_target.hp / maxf(_spectate_target.max_hp, 1.0), 0.0, 1.0) * 100.0)
+	var switch_tip := "点「切」切换视角" if GameState.is_touch_controls_active() else "[G/Tab] 切换视角"
+	_push_spectator_hint("观战中：%s (%d%%) · %s" % [label_name, hp_pct, switch_tip])
 
 func _cycle_spectate_target() -> bool:
 	var me := get_local_fighter()
@@ -2205,6 +2214,11 @@ func _on_peer_left(_id: int) -> void:
 	match_state = "over"
 
 func _exit_tree() -> void:
+	if is_instance_valid(NetworkManager) and NetworkManager.peer_disconnected_game.is_connected(_on_peer_left):
+		NetworkManager.peer_disconnected_game.disconnect(_on_peer_left)
+	if _entry_fade != null and _entry_fade.is_valid():
+		_entry_fade.kill()
+	_entry_fade = null
 	_restore_normal_speed()
 	_duck_bgm(false)
 	get_tree().paused = false

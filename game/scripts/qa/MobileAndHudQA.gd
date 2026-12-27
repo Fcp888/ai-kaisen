@@ -122,6 +122,27 @@ func _run() -> void:
 	mtc.reset_touches()
 	_expect(mtc.get_stick_vector() == Vector2.ZERO, "MobileTouchControls.reset_touches 清空全部活跃手指并归零摇杆")
 
+	var t2_up := InputEventScreenTouch.new()
+	t2_up.index = 2
+	t2_up.pressed = false
+	t2_up.position = t2_down.position
+	mtc._input(t2_down)
+	mtc._input(t2_up)
+	mtc._input(t2_down)
+	mtc._input(t2_drag)
+	t2_up.position = t2_drag.position
+	mtc._input(t2_up)
+	var cam_drag_ok := not acts.has("camera_recenter")
+	mtc.reset_touches()
+	t2_up.position = t2_down.position
+	mtc._input(t2_down)
+	mtc._input(t2_up)
+	var single_ok := not acts.has("camera_recenter")
+	mtc._input(t2_down)
+	mtc._input(t2_up)
+	_expect(cam_drag_ok and single_ok and acts.count("camera_recenter") == 1,
+		"右侧空白区单击或点按后拖动超过 30px 不回正，快速双击仅回正一次")
+
 	# 3.1 触控透明度 3 档与浮动摇杆落盘/归零/回位（v0.11.3）
 	var expected_alphas: Array[float] = [1.0, 0.8, 0.58]
 	var expected_labels: Array[String] = ["透明 100%", "透明 80%", "透明 58%"]
@@ -326,6 +347,12 @@ func _run() -> void:
 	var moved_dist := arena.p1.global_position.distance_to(start_pos)
 	_expect(moved_dist > 0.45, "虚拟摇杆矢量经 ArenaMain 真实驱动角色移动 (dist=%.2fm)" % moved_dist)
 	arena.hud.touch_move_changed.emit(Vector2.ZERO)
+
+	arena.cam_user_yaw = 0.65
+	arena.cam_user_pitch = -0.35
+	arena.hud.touch_action_triggered.emit("camera_recenter")
+	_expect(is_zero_approx(arena.cam_user_yaw) and is_zero_approx(arena.cam_user_pitch),
+		"HUD 触控回正同时清零镜头水平和俯仰偏移")
 
 	var lock_before := arena.p1.lock_on
 	arena.hud.touch_action_triggered.emit("lock_toggle")

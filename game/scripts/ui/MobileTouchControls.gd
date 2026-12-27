@@ -24,6 +24,9 @@ var _stick_finger: int = -1
 var _stick_vec: Vector2 = Vector2.ZERO
 var _cam_finger: int = -1
 var _cam_last_pos: Vector2 = Vector2.ZERO
+var _cam_drag_dist: float = 0.0
+var _last_cam_tap_ms: int = 0
+var _last_cam_tap_pos: Vector2 = Vector2.ZERO
 var _button_fingers: Dictionary = {}   # finger_index -> action_id
 var _action_pulses: Dictionary = {}    # action_id -> remaining flash [0..1]
 
@@ -118,6 +121,8 @@ func reset_touches() -> void:
 	_stick_finger = -1
 	_stick_vec = Vector2.ZERO
 	_cam_finger = -1
+	_cam_drag_dist = 0.0
+	_last_cam_tap_ms = 0
 	_button_fingers.clear()
 	_action_pulses.clear()
 	if had_stick:
@@ -330,6 +335,7 @@ func _handle_pointer_down(finger_id: int, pos: Vector2, is_mouse: bool = false) 
 	if not is_mouse and _cam_finger == -1 and pos.x >= size.x * 0.44 and pos.y >= 116.0:
 		_cam_finger = finger_id
 		_cam_last_pos = pos
+		_cam_drag_dist = 0.0
 		return true
 	return false
 
@@ -339,6 +345,7 @@ func _handle_pointer_drag(finger_id: int, pos: Vector2, relative: Vector2) -> bo
 		return true
 	if finger_id == _cam_finger:
 		var delta := relative if relative.length_squared() > 0.0001 else (pos - _cam_last_pos)
+		_cam_drag_dist += delta.length()
 		_cam_last_pos = pos
 		if delta.length_squared() > 0.0001:
 			camera_dragged.emit(delta)
@@ -356,6 +363,18 @@ func _handle_pointer_up(finger_id: int) -> bool:
 		return true
 	if finger_id == _cam_finger:
 		_cam_finger = -1
+		if _cam_drag_dist >= 18.0:
+			_last_cam_tap_ms = 0
+			return true
+		var now := Time.get_ticks_msec()
+		if (_last_cam_tap_ms > 0 and now - _last_cam_tap_ms <= 340
+				and _cam_last_pos.distance_to(_last_cam_tap_pos) <= 56.0):
+			_last_cam_tap_ms = 0
+			action_triggered.emit("camera_recenter")
+			_trigger_haptic("camera_recenter")
+		else:
+			_last_cam_tap_ms = now
+			_last_cam_tap_pos = _cam_last_pos
 		return true
 	if _button_fingers.has(finger_id):
 		_button_fingers.erase(finger_id)
@@ -379,6 +398,8 @@ func _update_stick_from_pos(pos: Vector2) -> void:
 func _trigger_haptic(action: String) -> void:
 	if OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios"):
 		var ms := 24 if action in ["skill_f", "skill_e"] else 12
+		if action == "camera_recenter":
+			ms = 8
 		Input.vibrate_handheld(ms)
 
 func _draw() -> void:
