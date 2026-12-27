@@ -78,6 +78,7 @@ func _raycast(from: Vector3, to: Vector3) -> Dictionary:
 	if world == null:
 		return {}
 	var q := PhysicsRayQueryParameters3D.create(from, to)
+	q.collision_mask = 1 # 只探测场景，忽略台沿上的角色胶囊体。
 	q.exclude = [body.get_rid()]
 	q.collide_with_areas = false
 	q.collide_with_bodies = true

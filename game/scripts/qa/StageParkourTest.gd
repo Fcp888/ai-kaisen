@@ -140,10 +140,25 @@ func _run_all() -> void:
 	low_wall.global_position = Vector3(55.0, 0.8, 0.0)
 	parkour.setup(jumper)
 	jumper.global_position = Vector3(55.0, 0.05, 1.55)
+	# 让台沿上的角色胶囊横穿头部射线，先用第 2 层对照射线确认遮挡成立。
+	var enemy := FighterController.new()
+	add_child(enemy)
+	enemy.set_physics_process(false)
+	enemy.global_position = Vector3(55.0, 1.6, 0.42)
 	await get_tree().physics_frame
 	await get_tree().physics_frame
+	var head := jumper.global_position + Vector3.UP * (1.98 + ParkourController.MANTLE_EXTRA_REACH)
+	var head_end := head + Vector3.FORWARD * (ParkourController.WALL_CHECK_DIST + 0.35)
+	var control := PhysicsRayQueryParameters3D.create(head, head_end, 2)
+	var blocker := get_world_3d().direct_space_state.intersect_ray(control)
+	var ledge := parkour._probe_ledge_top(Vector3.BACK, Vector3(55.0, 1.0, 1.0))
+	var blocked: bool = blocker.get("collider") == enemy
+	var on_wall: bool = ledge.get("collider") == low_wall
+	print("[LEDGE_MASK_TEST] enemy_in_path=%s wall_hit=%s PASS=%s" % [blocked, on_wall, blocked and on_wall])
+	ok = ok and blocked and on_wall
 	var m_taken := parkour.step_traversal(Vector3(0, 0, -1), false, 0.016)
 	var m_state := parkour.is_mantling
+	enemy.queue_free()
 
 	var pk_ok := c_taken and c_state and c_anim == "Wall_Climb" and wj_taken and wj_vy > 10.0 and m_taken and m_state
 	print("[PARKOUR_TEST] climb=%s/%s wj=%s(vy=%.1f) mantle=%s/%s PASS=%s" % [c_taken, c_state, wj_taken, wj_vy, m_taken, m_state, pk_ok])

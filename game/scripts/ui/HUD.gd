@@ -1417,7 +1417,11 @@ var _caption_lan_active := false
 var extra_fighters: Array[FighterController] = []
 var extra_cards_box: VBoxContainer = null
 var extra_bars: Array[Dictionary] = []
+const STAMINA_MINT := Color("#4FE6B0")
+const STAMINA_AMBER := Color("#FFD166")
+const STAMINA_CORAL := Color("#FF5D6C")
 var stamina_bar: ProgressBar = null
+var _stamina_fill: StyleBoxFlat
 
 var p1_hp: ProgressBar
 var p2_hp: ProgressBar
@@ -1581,6 +1585,9 @@ func _on_touch_mode_changed(enabled: Variant = true) -> void:
 
 func _apply_touch_mode(enabled: bool) -> void:
 	_touch_mode_enabled = enabled
+	if stamina_bar != null:
+		stamina_bar.offset_top = -54.0 if enabled else -36.0
+		stamina_bar.offset_bottom = -44.0 if enabled else -28.0
 	# 触控模式下隐藏 PC 底部两行键盘提示、键位设置按钮与键盘锁敌徽章，避免与虚拟摇杆/技能盘重叠
 	if _hint_bg != null:
 		_hint_bg.visible = not enabled
@@ -2168,7 +2175,8 @@ func _build_ui() -> void:
 	root.add_child(_event_feed)
 
 	# 攀岩体力细条（满体力时自动隐藏；中下方低存在感贴底位置，不挡人物与左右操作区）
-	stamina_bar = _make_bar(Color(0.04, 0.06, 0.12, 0.62), Color(0.32, 0.94, 0.72), Vector2(200, 8))
+	stamina_bar = _make_bar(Color(0.04, 0.06, 0.12, 0.62), STAMINA_MINT, Vector2(200, 8))
+	_stamina_fill = stamina_bar.get_theme_stylebox("fill") as StyleBoxFlat
 	stamina_bar.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
 	stamina_bar.offset_left = -100; stamina_bar.offset_right = 100
 	stamina_bar.offset_top = -36; stamina_bar.offset_bottom = -28
@@ -3375,7 +3383,15 @@ func _process(delta: float) -> void:
 		var show_st := (me != null and is_instance_valid(me) and me.parkour != null and me.parkour.stamina < 99.0)
 		stamina_bar.visible = show_st
 		if show_st:
-			stamina_bar.value = me.parkour.stamina
+			var stamina: float = me.parkour.stamina
+			stamina_bar.value = stamina
+			var tint := STAMINA_MINT
+			if stamina < 25.0:
+				tint = STAMINA_CORAL
+			elif stamina < 45.0:
+				tint = STAMINA_AMBER
+			if _stamina_fill.bg_color != tint:
+				_stamina_fill.bg_color = tint
 	for eb in extra_bars:
 		var ef: FighterController = eb["fighter"]
 		var ebar: ProgressBar = eb["bar"]
