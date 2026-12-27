@@ -1,6 +1,6 @@
 extends Node3D
 class_name DomainOverlay
-## 场心固定在世界原点。施法点决定展开前沿，阵盘、穹顶和争夺边界共用世界坐标。
+## 单人领域固定在施法点，对顶固定在双方中点。阵盘、穹顶和幕墙共用领域相对坐标。
 
 const EXPAND_SECONDS := 0.42
 const EXPIRY_SECONDS := 1.2
@@ -67,7 +67,8 @@ uniform vec4 u_primary_a : source_color;
 uniform vec4 u_secondary_a : source_color;
 uniform vec4 u_primary_b : source_color;
 uniform vec4 u_secondary_b : source_color;
-varying vec3 world;
+uniform vec3 u_center;
+varying vec3 domain_pos;
 
 float safe_angle(vec2 p) {
 	if (p.x == 0.0) { return sign(p.y) * (0.5 * PI); }
@@ -89,9 +90,9 @@ bool side_b(vec2 p) {
 }
 """
 
-const VERTEX_WORLD := """
+const VERTEX_DOMAIN := """
 void vertex() {
-	world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	domain_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz - u_center;
 }
 """
 
@@ -259,7 +260,7 @@ vec2 twins(vec2 p, float r, float a, float aa) {
 }
 
 void fragment() {
-	vec2 p = world.xz;
+	vec2 p = domain_pos.xz;
 	float aa = clamp(0.38*length(fwidth(p)),0.012,0.105);
 	float r = length(p);
 	float a = safe_angle(p);
@@ -287,7 +288,7 @@ void fragment() {
 		float reveal = 1.0-smoothstep(-aa,aa,front);
 		float lead = stroke(front,0.09,aa)*(1.0-smoothstep(0.94,1.0,u_expand));
 		if (front > 0.09+aa) { discard; }
-		// 内环跟随移动的展开圆心，十二道短刻线只在波前附近计算。
+		// 十二道短刻线只在波前附近计算。
 		float echo = 0.0;
 		if (u_expand < 1.0 && abs(front+1.55) < 0.45) {
 			float angle = safe_angle(radial);
@@ -396,7 +397,7 @@ uniform float u_sides;
 uniform float u_speed;
 
 void fragment() {
-	vec2 p = world.xz;
+	vec2 p = domain_pos.xz;
 	float aa = clamp(0.38*length(fwidth(p)),0.015,0.12);
 	float r = length(p);
 	float a = safe_angle(p);
@@ -424,15 +425,15 @@ void vertex() {
 	if (u_pillar) {
 		VERTEX.y = (VERTEX.y+9.0)*smoothstep(0.56,1.0,u_expand)-9.0;
 	}
-	world = (MODEL_MATRIX * vec4(VERTEX,1.0)).xyz;
+	domain_pos = (MODEL_MATRIX * vec4(VERTEX,1.0)).xyz - u_center;
 }
 void fragment() {
-	bool b = side_b(world.xz);
+	bool b = side_b(domain_pos.xz);
 	vec3 primary = b ? u_primary_b.rgb : u_primary_a.rgb;
 	vec3 secondary = b ? u_secondary_b.rgb : u_secondary_a.rgb;
 	float rise = smoothstep(0.56,1.0,u_expand);
 	float unit = max(u_radius, 0.01) / 25.0;
-	float h = world.y-0.09;
+	float h = domain_pos.y-0.09;
 	if (h < 0.0 || (!u_pillar && h > rise*(u_radius+0.1*unit))) { discard; }
 	float cap = step(18.0*unit*rise-0.62*unit,h);
 	float joint = step(0.88,fract(h/(3.0*unit)));
@@ -444,14 +445,14 @@ void fragment() {
 
 const WALL := """
 void vertex() {
-	world = (MODEL_MATRIX * vec4(VERTEX,1.0)).xyz;
-	world.x += ripple(world.z);
-	POSITION = PROJECTION_MATRIX * VIEW_MATRIX * vec4(world,1.0);
+	domain_pos = (MODEL_MATRIX * vec4(VERTEX,1.0)).xyz - u_center;
+	domain_pos.x += ripple(domain_pos.z);
+	POSITION = PROJECTION_MATRIX * VIEW_MATRIX * vec4(domain_pos + u_center,1.0);
 }
 void fragment() {
-	float h = world.y-0.09;
-	float z = world.z;
-	float radius = length(world.xz);
+	float h = domain_pos.y-0.09;
+	float z = domain_pos.z;
+	float radius = length(domain_pos.xz);
 	float aa = clamp(0.38*length(fwidth(vec2(h,z))),0.015,0.09);
 	float edge = min(min(h,14.0-h),u_radius-radius);
 	float seam_bot = stroke(h,0.10,aa);
@@ -526,14 +527,14 @@ void fragment() {
 # 开放式领域专属：中心阵眼强化光柱（清晰竖纹与环带，无泛光白雾）。
 const BEAM := """
 void fragment() {
-	float h = world.y;
+	float h = domain_pos.y;
 	float rise = smoothstep(0.0, 1.6, h);
 	float fall = 1.0 - smoothstep(10.5, 17.0, h);
 	float fade = rise * fall;
-	float a = safe_angle(world.xz);
+	float a = safe_angle(domain_pos.xz);
 	float strands = 1.0 - smoothstep(0.10, 0.30, abs(fract(a * 3.0 / TAU + h * 0.028 - u_time * 0.14) - 0.5));
 	float bands = 1.0 - smoothstep(0.035, 0.095, abs(fract(h * 0.42 - u_time * 0.45) - 0.5));
-	float core = 1.0 - smoothstep(0.0, 1.35, length(world.xz));
+	float core = 1.0 - smoothstep(0.0, 1.35, length(domain_pos.xz));
 	float lines = max(strands * 0.55, bands * 0.50);
 	vec3 color = mix(u_primary_a.rgb, u_secondary_a.rgb, max(lines, core * 0.60));
 	ALBEDO = min(color, vec3(0.95));
@@ -563,14 +564,14 @@ func _build_motes() -> void:
 
 
 func _ready() -> void:
-	_floor_mat = _material(_shader(VERTEX_WORLD + DIAL + GROUND))
+	_floor_mat = _material(_shader(VERTEX_DOMAIN + DIAL + GROUND))
 	_floor_mat.render_priority = -10
 	var floor_disc := _disc("Formation", (active_radius + 1.0) * 2.0, 0.09, _floor_mat, self)
 	_floor_mesh = floor_disc.mesh as PlaneMesh
 	_canopy = Node3D.new()
 	_canopy.name = "Canopy"
 	add_child(_canopy)
-	var halo_shader := _shader(VERTEX_WORLD + DIAL + HALO, true)
+	var halo_shader := _shader(VERTEX_DOMAIN + DIAL + HALO, true)
 	_halo(halo_shader, 22.0, 11.5, 8, 0.095)
 	_halo(halo_shader, 16.0, 18.0, 6, -0.135)
 	_build_cage()
@@ -578,6 +579,10 @@ func _ready() -> void:
 	_build_curtain()
 	_build_motes()
 	_build_open_beam()
+	if is_active:
+		# 入树前已收到施法请求，此时才能按父节点变换定位并初始化材质。
+		_begin(total_duration)
+		return
 	_apply_radius()
 	visible = false
 	set_process(false)
@@ -818,7 +823,7 @@ func _build_open_beam() -> void:
 	_open_beam.name = "OpenEyeBeam"
 	_open_beam.mesh = mesh
 	_open_beam.position.y = 8.5
-	_open_beam.material_override = _material(_shader(VERTEX_WORLD + BEAM, true))
+	_open_beam.material_override = _material(_shader(VERTEX_DOMAIN + BEAM, true))
 	_open_beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_canopy.add_child(_open_beam)
 
@@ -831,12 +836,22 @@ func _fighter_id(fighter: Node) -> String:
 	return "chatgpt"
 
 
+func _fighter_ground_position(fighter: Node) -> Vector3:
+	if not is_instance_valid(fighter) or not (fighter is Node3D):
+		return Vector3.INF
+	var body := fighter as Node3D
+	var pos := body.global_position if body.is_inside_tree() else body.position
+	return Vector3(pos.x, 0.0, pos.z)
+
+
 func activate(caster: Node, center: Vector3, duration: float = 6.0, char_id: String = "", radius_override: float = -1.0, closed_barrier: bool = true) -> void:
 	owner_fighter = caster
 	challenger_fighter = null
 	active_char_id = char_id if not char_id.is_empty() else _fighter_id(caster)
 	challenger_char_id = ""
 	center_pos = Vector3(center.x, 0.0, center.z)
+	if not center_pos.is_finite():
+		center_pos = _fighter_ground_position(caster)
 	clash_active = false
 	if radius_override > 0.0:
 		active_radius = clampf(radius_override, 4.0, GameState.ARENA_RADIUS_GIANT)
@@ -854,7 +869,13 @@ func start_clash(defender: Node, challenger: Node, duration: float = 5.0) -> voi
 	challenger_fighter = challenger
 	active_char_id = _fighter_id(defender)
 	challenger_char_id = _fighter_id(challenger)
-	center_pos = Vector3.ZERO
+	var first := _fighter_ground_position(defender)
+	var second := _fighter_ground_position(challenger)
+	# 单方有效时取该方位置，双方都不可用时沿用原领域圆心。
+	if first.is_finite() and second.is_finite():
+		center_pos = first * 0.5 + second * 0.5
+	elif first.is_finite() or second.is_finite():
+		center_pos = first if first.is_finite() else second
 	clash_active = true
 	# 对顶时取标准较大半径（25.5m），双方阵图不穿模。
 	active_radius = GameState.DOMAIN_RADIUS_OPEN
@@ -864,6 +885,12 @@ func start_clash(defender: Node, challenger: Node, duration: float = 5.0) -> voi
 
 
 func _begin(duration: float) -> void:
+	var arena_radius := GameState.get_active_arena_radius()
+	center_pos = center_pos.limit_length(arena_radius) if center_pos.is_finite() else Vector3.ZERO
+	if is_inside_tree():
+		global_position = center_pos
+	else:
+		position = center_pos
 	is_active = true
 	total_duration = maxf(duration, 0.0)
 	duration_left = total_duration
@@ -871,6 +898,8 @@ func _begin(duration: float) -> void:
 	clash_balance = 0.0
 	_tick_time = 0.0
 	_shatter = -1.0
+	if _floor_mat == null:
+		return
 	_sparks.visible = false
 	_expiry_ring.scale = Vector3.ONE * (active_radius / NODE_RADIUS)
 	var a := GameState.get_domain(active_char_id)
@@ -883,6 +912,7 @@ func _begin(duration: float) -> void:
 		_accent = _accent.lerp(b["primary"], 0.5)
 		_ink = _ink.lerp(b["ink"], 0.5)
 	for mat in _materials:
+		mat.set_shader_parameter("u_center", center_pos)
 		mat.set_shader_parameter("u_primary_a", a["primary"])
 		mat.set_shader_parameter("u_secondary_a", a["secondary"])
 		mat.set_shader_parameter("u_primary_b", b["primary"])
@@ -893,7 +923,7 @@ func _begin(duration: float) -> void:
 		mat.set_shader_parameter("u_mode_b", b["mode"])
 	_floor_mat.set_shader_parameter("u_ink_a", a["ink"])
 	_floor_mat.set_shader_parameter("u_ink_b", b["ink"])
-	_floor_mat.set_shader_parameter("u_origin", Vector2(center_pos.x, center_pos.z).limit_length(GameState.get_active_arena_radius()))
+	_floor_mat.set_shader_parameter("u_origin", Vector2.ZERO)
 	_floor_mat.set_shader_parameter("u_shatter", -1.0)
 	_apply_radius()
 	_curtain.visible = clash_active
@@ -927,6 +957,9 @@ func cancel_all() -> void:
 	_elapsed = 0.0
 	_tick_time = 0.0
 	visible = false
+	# 自然结束时等坍缩结算与碎裂动画都完成后再归零。
+	position = Vector3.ZERO
+	center_pos = Vector3.ZERO
 	set_process(false)
 	if is_instance_valid(arena_ref):
 		arena_ref.set_domain_blend(0.0)

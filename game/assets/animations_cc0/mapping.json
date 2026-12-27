@@ -1,0 +1,242 @@
+{
+  "target": "game/assets/models/whale_adult.glb",
+  "target_joints": [
+    "root",
+    "pelvis",
+    "spine",
+    "tail.01",
+    "thigh.L",
+    "skirt.L",
+    "thigh.R",
+    "skirt.R",
+    "chest",
+    "tail.02",
+    "shin.L",
+    "shin.R",
+    "neck",
+    "clavicle.L",
+    "clavicle.R",
+    "tail.03",
+    "foot.L",
+    "foot.R",
+    "head",
+    "upper_arm.L",
+    "upper_arm.R",
+    "forearm.L",
+    "forearm.R",
+    "hand.L",
+    "hand.R"
+  ],
+  "method": "world quaternion delta; T-pose arm alignment; scaled root/pelvis motion",
+  "animation_license": "CC0-1.0",
+  "credits": {
+    "Quaternius": "https://quaternius.com/packs/universalanimationlibrary.html",
+    "Kay Lousberg": "https://kaylousberg.itch.io/kaykit-character-animations"
+  },
+  "sources": [
+    {
+      "source": "01_Quaternius_UAL通用46动作_CC0/AnimationLibrary_Godot_Standard.gltf",
+      "author": "Quaternius",
+      "target_to_source": {
+        "root": "root",
+        "pelvis": "DEF-hips",
+        "spine": "DEF-spine.002",
+        "chest": "DEF-spine.003",
+        "neck": "DEF-neck",
+        "head": "DEF-head",
+        "clavicle.L": "DEF-shoulder.L",
+        "upper_arm.L": "DEF-upper_arm.L",
+        "forearm.L": "DEF-forearm.L",
+        "hand.L": "DEF-hand.L",
+        "thigh.L": "DEF-thigh.L",
+        "shin.L": "DEF-shin.L",
+        "foot.L": "DEF-foot.L",
+        "clavicle.R": "DEF-shoulder.R",
+        "upper_arm.R": "DEF-upper_arm.R",
+        "forearm.R": "DEF-forearm.R",
+        "hand.R": "DEF-hand.R",
+        "thigh.R": "DEF-thigh.R",
+        "shin.R": "DEF-shin.R",
+        "foot.R": "DEF-foot.R"
+      },
+      "inherit_parent": [
+        "tail.01",
+        "skirt.L",
+        "skirt.R",
+        "tail.02",
+        "tail.03"
+      ],
+      "clips": [
+        {
+          "name": "Spell_Simple_Enter",
+          "output": "Spell_Simple_Enter.glb",
+          "samples": 13,
+          "duration_seconds": 0.5,
+          "tracks": 22,
+          "translation_scale": 0.9265252054085058
+        },
+        {
+          "name": "Spell_Simple_Shoot",
+          "output": "Spell_Simple_Shoot.glb",
+          "samples": 13,
+          "duration_seconds": 0.5,
+          "tracks": 22,
+          "translation_scale": 0.9265252054085058
+        },
+        {
+          "name": "Sword_Attack",
+          "output": "Sword_Attack.glb",
+          "samples": 37,
+          "duration_seconds": 1.5,
+          "tracks": 22,
+          "translation_scale": 0.9265252054085058
+        },
+        {
+          "name": "Jump_Start",
+          "output": "Jump_Start.glb",
+          "samples": 33,
+          "duration_seconds": 1.3333333730697632,
+          "tracks": 22,
+          "translation_scale": 0.9265252054085058
+        },
+        {
+          "name": "Jump_Land",
+          "output": "Jump_Land.glb",
+          "samples": 31,
+          "duration_seconds": 1.25,
+          "tracks": 22,
+          "translation_scale": 0.9265252054085058
+        }
+      ]
+    },
+    {
+      "source": "02_已选闪避起跳与开领域GLB_CC0/kay-dodge-forward.glb",
+      "author": "Kay Lousberg",
+      "target_to_source": {
+        "root": "root",
+        "pelvis": "hips",
+        "spine": "spine",
+        "chest": "chest",
+        "head": "head",
+        "upper_arm.L": "upperarm.l",
+        "forearm.L": "lowerarm.l",
+        "hand.L": "hand.l",
+        "thigh.L": "upperleg.l",
+        "shin.L": "lowerleg.l",
+        "foot.L": "foot.l",
+        "upper_arm.R": "upperarm.r",
+        "forearm.R": "lowerarm.r",
+        "hand.R": "hand.r",
+        "thigh.R": "upperleg.r",
+        "shin.R": "lowerleg.r",
+        "foot.R": "foot.r"
+      },
+      "inherit_parent": [
+        "tail.01",
+        "skirt.L",
+        "skirt.R",
+        "tail.02",
+        "neck",
+        "clavicle.L",
+        "clavicle.R",
+        "tail.03"
+      ],
+      "clips": [
+        {
+          "name": "kay-dodge-forward",
+          "output": "kay-dodge-forward.glb",
+          "samples": 10,
+          "duration_seconds": 0.375,
+          "tracks": 19,
+          "translation_scale": 1.1707838638765053
+        }
+      ]
+    },
+    {
+      "source": "02_已选闪避起跳与开领域GLB_CC0/kay-ranged-magic-raise.glb",
+      "author": "Kay Lousberg",
+      "target_to_source": {
+        "root": "root",
+        "pelvis": "hips",
+        "spine": "spine",
+        "chest": "chest",
+        "head": "head",
+        "upper_arm.L": "upperarm.l",
+        "forearm.L": "lowerarm.l",
+        "hand.L": "hand.l",
+        "thigh.L": "upperleg.l",
+        "shin.L": "lowerleg.l",
+        "foot.L": "foot.l",
+        "upper_arm.R": "upperarm.r",
+        "forearm.R": "lowerarm.r",
+        "hand.R": "hand.r",
+        "thigh.R": "upperleg.r",
+        "shin.R": "lowerleg.r",
+        "foot.R": "foot.r"
+      },
+      "inherit_parent": [
+        "tail.01",
+        "skirt.L",
+        "skirt.R",
+        "tail.02",
+        "neck",
+        "clavicle.L",
+        "clavicle.R",
+        "tail.03"
+      ],
+      "clips": [
+        {
+          "name": "kay-ranged-magic-raise",
+          "output": "kay-ranged-magic-raise.glb",
+          "samples": 51,
+          "duration_seconds": 2.0833332538604736,
+          "tracks": 19,
+          "translation_scale": 1.1707838638765053
+        }
+      ]
+    },
+    {
+      "source": "02_已选闪避起跳与开领域GLB_CC0/ual-ninja-jump-start.glb",
+      "author": "Quaternius",
+      "target_to_source": {
+        "root": "root",
+        "pelvis": "pelvis",
+        "spine": "spine_02",
+        "chest": "spine_03",
+        "neck": "neck_01",
+        "head": "Head",
+        "clavicle.L": "clavicle_l",
+        "upper_arm.L": "upperarm_l",
+        "forearm.L": "lowerarm_l",
+        "hand.L": "hand_l",
+        "thigh.L": "thigh_l",
+        "shin.L": "calf_l",
+        "foot.L": "foot_l",
+        "clavicle.R": "clavicle_r",
+        "upper_arm.R": "upperarm_r",
+        "forearm.R": "lowerarm_r",
+        "hand.R": "hand_r",
+        "thigh.R": "thigh_r",
+        "shin.R": "calf_r",
+        "foot.R": "foot_r"
+      },
+      "inherit_parent": [
+        "tail.01",
+        "skirt.L",
+        "skirt.R",
+        "tail.02",
+        "tail.03"
+      ],
+      "clips": [
+        {
+          "name": "ual-ninja-jump-start",
+          "output": "ual-ninja-jump-start.glb",
+          "samples": 30,
+          "duration_seconds": 0.9666666388511658,
+          "tracks": 22,
+          "translation_scale": 0.9265253936609017
+        }
+      ]
+    }
+  ]
+}

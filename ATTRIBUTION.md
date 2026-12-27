@@ -34,6 +34,7 @@
 - **巨型蓝鲸 (`giant_whale.glb`)、Gemini 四角星 (`gemini_star.glb`)**：本项目通过 Blender 4.5.9 LTS 脚本程序化建模与贴图生成（MIT）。
 - **3D「封禁」钢印 (`fengjin_stamp.glb`)**：使用 `fontTools` 读取本地 Windows 系统黑体（`simhei.ttf`）两字矢量轮廓后由 Blender 挤出倒角生成；仓库不包含原始字体文件。
 - **17 个战斗音效 (`game/assets/audio/*.wav`)**：由 `tools/gen_sfx.py` 使用 Python + `numpy` 离线程序化合成（MIT）。
+- **大厅与 5 张舞台的 6 首循环音乐**（`game/assets/audio/bgm_*.wav`）由本项目的 `tools/gen_bgm.py` 生成。舞台布局与场景搭建见 `StageCatalog.gd` 和 `ArenaBuilder.gd`。项目原创部分的 [MIT 许可](LICENSE) 署名为 `Copyright (c) 2026 Fcp888`，新增的第三方场景特效另见第 5 节。
 
 ---
 
@@ -41,3 +42,73 @@
 
 - **Godot Engine 4.4.1**：[MIT License](https://godotengine.org/license/)（仓库未打包编辑器可执行文件）
 - **Blender 4.5.9 LTS**：[GPL License](https://www.blender.org/about/license/)（仓库未打包 Blender 可执行文件）
+
+---
+
+## 5. 3D 战斗与场景特效（5 组 MIT 插件）
+
+本项目通过 `game/scripts/combat/VfxLibrary.gd` 调用下列预设。三个以 `_fx` 结尾的目录来自同一仓库，版权人按上游许可文件记为 **gennai**。
+
+| 插件与上游仓库 | 作者 / 版权人 | 项目目录 | 用途 |
+|---|---|---|---|
+| [REEBOO Stylized VFX Free](https://github.com/reeboolabs/reeboo-stylized-vfx-free) | REEBOO Labs | `game/addons/reeboo_vfx/` | 斩击、金色命中火花、拾取闪烁 |
+| [Godot 4 Free VFX · EDGEFLUX](https://github.com/kai777123/godot-4-free-vfx) | gennai（kai777123） | `game/addons/edgeflux_fx/` | 弧形斩击、钢色火花 |
+| [Godot 4 Free VFX · GLYPHLUX](https://github.com/kai777123/godot-4-free-vfx) | gennai（kai777123） | `game/addons/glyphlux_fx/` | 暗紫能量爆裂 |
+| [Godot 4 Free VFX · ATMOLUX](https://github.com/kai777123/godot-4-free-vfx) | gennai（kai777123） | `game/addons/atmolux_fx/` | 青竹林谷、星海神殿的萤火 |
+| [Emberset Lite](https://github.com/jv18creator/emberset-lite) | jv18creator | `game/addons/emberset/` | 闪电冲击波、螺旋漩涡门、晶石光柱 |
+
+上游许可原文见 [REEBOO Labs](https://github.com/reeboolabs/reeboo-stylized-vfx-free/blob/fddedf658887add1aa62c8bc532f08b43b23528a/LICENSE)、[gennai](https://github.com/kai777123/godot-4-free-vfx/blob/7549d83bce41f2a209348a17237f2abf76fac766/LICENSE) 和 [jv18creator](https://github.com/jv18creator/emberset-lite/blob/a6c102166f5080795884adc8fb7e44bfb800bd8d/LICENSE)。版权声明与 MIT 全文收录在第 8 节。
+
+## 6. GDQuest 着色器与贴图（两种许可）
+
+**GDQuest** 的 [Godot 4 VFX Assets](https://github.com/gdquest-demos/godot-4-VFX-assets) 对代码与美术素材采用[不同许可](https://github.com/gdquest-demos/godot-4-VFX-assets/blob/f6034a88877f6ea144ae487694cc8fde82d4da7f/LICENSE)。下列 4 个文件从上游复制至 `game/assets/vfx_shaders/`，仅调整存放路径，文件内容未改动。
+
+| 上游材质 | 代码 / Shader（MIT） | 配套贴图（CC BY-NC-SA 4.0） |
+|---|---|---|
+| [Iridescent · 虹彩星体](https://github.com/gdquest-demos/godot-4-VFX-assets/tree/f6034a88877f6ea144ae487694cc8fde82d4da7f/materials/iridescent/source) | `star_shader.gdshader` | `face_noise_direction.png` |
+| [3D Stylized Water · 风格化水面](https://github.com/gdquest-demos/godot-4-VFX-assets/tree/f6034a88877f6ea144ae487694cc8fde82d4da7f/materials/3d_stylized_water/source) | `water_shader.gdshader` | `caustic_texture.png` |
+
+**商用前需替换这两张 PNG**，并检查导出包中是否仍包含原图或其导入产物。两张贴图遵循 [CC BY-NC-SA 4.0（署名、非商业性使用、相同方式共享）](https://creativecommons.org/licenses/by-nc-sa/4.0/)。分享时须保留 GDQuest 署名、来源和许可链接，标明修改情况，分发改编贴图时按相同许可共享。许可及免责条款见[法律文本](https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode)。两个 Shader 的 MIT 条款见第 8 节。
+
+## 7. 待接入的人形动作
+
+待审预览器列出 20 个动作，其中 17 个采用 CC0 1.0，3 个采用 CC BY 4.0。另一个演示项目还预览了 Quaternius 免费版中的 `Spell_Simple_Enter`。这些动作均为本轮待接入素材，第 2 节的 KinemIQ 动作参考单独列出。
+
+| 原作者与动作库 | 预览动作 | 整理来源 | 许可 |
+|---|---|---|---|
+| Quaternius · [Universal Animation Library 免费版](https://quaternius.itch.io/universal-animation-library) | `Punch_Jab`、`Punch_Cross`、`Punch_Enter`、`Sword_Attack`、`Spell_Simple_Shoot`、`Roll`、`Hit_Chest`、`Hit_Head`、`Death01`、`Sprint_Loop`、`Jump_Start`、`Jump_Land` | [J-Ponzo 的 glTF 整理版](https://github.com/J-Ponzo/gltf-universal-animation-library) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| Quaternius · [Universal Animation Library 2](https://quaternius.com/packs/universalanimationlibrary2.html) | `ual-melee-hook`、`ual-climb-up-1m-rm`、`ual-ninja-jump-start` | [RavioleLabs / Game Motion Library](https://github.com/RavioleLabs/game-motion-library) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+| Kay Lousberg · [KayKit Character Animations](https://kaylousberg.itch.io/kaykit-character-animations) | `kay-dodge-forward`、`kay-ranged-magic-raise` | [RavioleLabs / Game Motion Library](https://github.com/RavioleLabs/game-motion-library) | [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) |
+
+[RavioleLabs 的 Strike 与 Dance](https://github.com/RavioleLabs/game-motion-library#collections) 中另有 3 个预览动作 `strike-front-kick`、`strike-jump-kick`、`dance-victory`。这些动作及该库目录元数据适用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，分发时应保留 RavioleLabs 署名、来源、许可链接并注明改动。
+
+## 8. 第三方 MIT 版权声明与许可全文
+
+以下声明分别对应第 5 节的插件和第 6 节的 Shader。分发这些软件的副本或实质部分时，请一并保留相应版权声明、许可和免责声明。本项目原创部分的版权声明见 [LICENSE](LICENSE)。
+
+```text
+MIT License
+
+Copyright (c) 2026 REEBOO Labs
+Copyright (c) 2026 gennai
+Copyright (c) 2026 jv18creator
+Copyright (c) 2023-present GDQuest
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

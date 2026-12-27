@@ -4,6 +4,7 @@ class_name Projectile
 ## Gemini 紫蓝渐变四角星 + 十字星芒、弯弧新月书页光刃、通用能量球
 
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 const IMPACT_PALETTES := {
 	"giant_whale": "whale", "water": "whale", "whale": "whale", "vortex": "whale", "whirlpool": "whale",
 	"fengjin": "claude", "page": "claude", "blade": "claude", "claude": "claude",
@@ -73,6 +74,14 @@ static func preload_props() -> void:
 
 func _node_available(node: Variant) -> bool:
 	return is_instance_valid(node) and not node.is_queued_for_deletion() and node.is_inside_tree()
+
+func _is_low_perf() -> bool:
+	if not _node_available(arena_ref):
+		return true
+	if arena_ref.has_method("_is_low_perf"):
+		return bool(arena_ref._is_low_perf())
+	var panel: Variant = arena_ref.get("settings_panel")
+	return is_instance_valid(panel) and panel.get("perf_mode_enabled") == true
 
 func setup(params: Dictionary) -> void:
 	preload_props()
@@ -327,6 +336,15 @@ func _build_vortex() -> void:
 			layer.add_child(arc)
 			arc.rotation.x = PI * 0.5
 			arc.rotate_y(j * PI)
+	var low := _is_low_perf()
+	if low:
+		return
+	# 预设竖直，圆心高 1.3。平铺后抵消圆心偏移，让外沿留在漩涡内。
+	var portal_scale := clampf(radius / 1.5, 0.05, 0.65)
+	var origin := Vector3(global_position.x, 0.04, global_position.z + 1.3 * portal_scale)
+	var portal := VfxLib.spawn_arcane_portal(arena_ref, origin, 0.0, portal_scale, 1.2, low)
+	if _node_available(portal):
+		portal.rotate_object_local(Vector3.RIGHT, -PI * 0.5)
 
 # 单次绘制的微网格池。飞行尾迹保留世界坐标，漩涡水滴跟随中心。
 func _build_wake() -> void:
@@ -659,7 +677,7 @@ func _resolve_clashes() -> void:
 		var second := other._primary if other._primary != _primary else other._accent
 		if _heavy_bolt or other._heavy_bolt:
 			var heavy := self if _heavy_bolt else other
-			heavy._impact(contact, false)
+			heavy._impact(contact, false, true)
 			heavy._request_hitstop(0.045)
 		else:
 			StageProps.spawn_ring(get_parent(), contact, Color(_primary, 0.86), 0.28, 1.85, 0.26)
@@ -800,7 +818,7 @@ func _process(delta: float) -> void:
 					queue_free()
 					return
 
-func _impact(pos: Vector3, fighter_hit: bool = false) -> void:
+func _impact(pos: Vector3, fighter_hit: bool = false, heavy_clash: bool = false) -> void:
 	if not _node_available(arena_ref):
 		return
 	var p := Feel.get_projectile_profile(proj_type)
@@ -811,8 +829,7 @@ func _impact(pos: Vector3, fighter_hit: bool = false) -> void:
 	var hit_dir := Feel.safe_hit_dir(Vector3.ZERO, direction)
 	var heavy := fighter_hit and proj_type in HEAVY_IMPACT_TYPES
 	var skill := Feel.get_skill_profile(id, "E" if heavy else "Q")
-	var panel: Variant = arena_ref.get("settings_panel")
-	var low: bool = is_instance_valid(panel) and panel.get("perf_mode_enabled") == true
+	var low := _is_low_perf()
 	var ring_count: int = skill.cast_ring_count if heavy and not low else 1
 	# ArenaMain adds a white center and halves sparks in performance mode.
 	var ring_scale: float = p.wave_size / (1.3 + 0.48 * ring_count)
@@ -821,8 +838,14 @@ func _impact(pos: Vector3, fighter_hit: bool = false) -> void:
 		arena_ref.spawn_combat_burst(pos, hit_dir, primary, core, ring_scale, ring_count, spark_count, heavy and not low and skill.ground_ripple)
 	elif is_inside_tree():
 		_spawn_impact_rings(pos)
-	if not fighter_hit or not _node_available(arena_ref):
+	if not _node_available(arena_ref):
 		return
+	if (fighter_hit or heavy_clash) and proj_type in ["giant_whale", "dragon", "fengjin"]:
+		VfxLib.spawn_lightning_strike(arena_ref, pos, 0.72, low)
+	if not fighter_hit:
+		return
+	if proj_type in ["gemini_star", "gemini_super_star"]:
+		VfxLib.spawn_dark_orb_impact(arena_ref, pos, 0.72 if proj_type == "gemini_super_star" else 0.45, low)
 	if arena_ref.has_method("trigger_camera_punch"):
 		arena_ref.trigger_camera_punch(hit_dir, p.shake, skill.cast_fov_kick)
 	elif arena_ref.has_method("add_screen_shake"):

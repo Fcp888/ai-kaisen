@@ -2,6 +2,8 @@ extends RefCounted
 class_name StageProps
 ## 场地交互物件库：上升风柱弹跳台、可破坏能量掩体/爆炸散热核心、掉落能量光球与发光攀岩墙标记
 
+const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
+
 static func reset_all_props(root: Node = null) -> void:
 	var tree := Engine.get_main_loop() as SceneTree
 	for prop in tree.get_nodes_in_group("destructible"):
@@ -251,12 +253,24 @@ class EnergyPickup extends Area3D:
 	var _dim_factor := 1.0
 	var _arena: Node
 
+	func _is_low_perf() -> bool:
+		var node := get_parent()
+		while node != null:
+			if node.has_method("_is_low_perf"):
+				return bool(node.call("_is_low_perf"))
+			node = node.get_parent()
+		return false
+
 	func setup(pos: Vector3, pickup_kind: String) -> void:
 		kind = pickup_kind
 		position = Vector3(pos.x, maxf(0.95, pos.y), pos.z)
 		var root := get_parent()
 		if root and root.get_parent() and "_domain_blend" in root.get_parent():
 			_arena = root.get_parent()
+		var low_perf := _is_low_perf()
+		if not low_perf and is_inside_tree():
+			# VfxLibrary converts world coordinates to the parent's local space.
+			VfxLib.spawn_loot_beam(self, global_position, 0.72, low_perf)
 		add_to_group("pickup")
 		monitoring = true
 		monitorable = true
@@ -398,6 +412,8 @@ class EnergyPickup extends Area3D:
 				_:
 					if body.get("mp") != null and body.get("max_mp") != null:
 						body.set("mp", minf(float(body.get("max_mp")), float(body.get("mp")) + amount))
+		if is_inside_tree():
+			VfxLib.spawn_pickup_sparkle(get_parent(), global_position + Vector3(0, 0.6, 0), _is_low_perf())
 		if is_inside_tree() and _halo:
 			StageProps.spawn_ring(get_parent(), _float_root.global_position, Color(_halo.albedo_color, 0.8 * _dim_factor), 0.52, 1.05, 0.22, Vector3.ZERO, 0.85)
 		if DisplayServer.get_name() != "headless" and is_instance_valid(AudioManager):

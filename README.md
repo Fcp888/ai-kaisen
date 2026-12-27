@@ -1,16 +1,26 @@
 # AI 拟人乱斗 · AI 咒术回战 (`ai-kaisen`)
 
-基于 **Godot 4.4.1** 与 **Blender 4.5.9 LTS** 自动化管线制作的 **原生桌面 3D 格斗小游戏**（100% 离线可玩，支持**局域网 ENet 联机**）。
+基于 **Godot 4.4.1** 与 **Blender 4.5.9 LTS** 制作的 3D 格斗游戏。支持离线对战和最多 4 人的局域网 ENet 联机，可选 1v1、2v2 或 4 人混战。
 
-> **v0.14.3** · 支持离线对战和最多 4 人局域网联机（4 进程 ENet 全链路广播同步与房主「再来一局」全员同步重开，UDP 自动发现房间直接展示地图/赛制/结界/规模/人数，支持粘贴邀请口令提 IP、4 槽位实时延迟绿/金/红三档色标与房客等待提示），可选 1v1、2v2 或 4 人混战；内置斜切三层延迟残影血条（连段掉血数字、回血翠绿扫光、30% 斩杀菱标、封禁/过载/护盾实时倒计时徽章）、**后手反开领域霸体防打断与「领域反制 · 阵法对顶」专属斩入过场**、领域生效倒计时与最后 1.25s 收束预警、双领域对顶实时占比与领先箭头、弹道对拼/破弹反馈与极限闪避 55ms 微顿帧、护盾减伤声光反馈、攀岩体力三阶色阶与受击安全打断、训练场 60fps 实时帧差读数、镜影第 7 档 AI 开局起手动态反制、战后 `S+/S/A/B` 评级与连胜统计、《咒术回战》式「封闭结界 / 开放领域」20:9 国漫篆印特写、「标准 1× / 超大 4.5×」平滑防遮挡镜头、圆形战术雷达，以及**零 PC 键帽穿帮的原生级手机横屏触控适配（3 档按键缩放、局内一键静音、设置/键位弹窗自动防拦截防卡键、双击右半屏视角回正、过场触屏跳过、大厅单指旋转 3D 展示台，跨 16:9 / 20:9 / 2340×1080 零溢出）**。
+> **v0.15.0 规划 · Waves C26–C49**
+>
+> 本页说明开发中的改动。已发布安装包见 [GitHub Releases](https://github.com/Fcp888/ai-kaisen/releases)。Android 实机运行、触觉震动和跨设备 WiFi 联机仍待真机验证。
 
 - **5 张立体对战舞台**各有不同的高台、风柱与掩体，分别为星海神殿 / 浮空仙岛 / 霓虹算力塔 / 玄冰剑阁 / 青竹林谷。
 - **6 首专属 BGM** 均可无缝循环，大厅和每张舞台各有一首。
 - **7 档 AI** 可选新手、标准、困难、炼狱、宗师、魔王和镜影自学习。魔王有属性加成，镜影根据以往对局习惯调整打法。
 
+## v0.15.0 本轮改动
+
+- **触控与组队（C26–C30）**　在【设置】里可单独开关「触觉震动」，重启后保留选择。2v2 中 AI 与队友相距不足 1.5 米时会尝试向侧面散开。房主有多张网卡时，大厅和邀请口令优先选用常见 WiFi 私网地址。
+- **移动端稳定性（C31–C41）**　补充触控、键位、攀岩、领域过场和战绩读取等场景的异常处理与回归检查。
+- **打击手感（C42–C46）**　[CombatFeelConfig.gd](game/scripts/combat/CombatFeelConfig.gd) 按连击段数、角色技能和弹体类型配置顿帧、镜头、音效与火花。技能 2（`E`）强化了施法冲击环、地面波纹和镜头反馈。配置别名 `KP_6` 与小键盘 `6` 的实际绑定有区别，见「操作按键」。
+- **5 组 MIT 3D 特效（C47–C49）**　近战加入斩击和白芯火花，施法与命中可见天蓝闪电冲击波、紫白螺旋漩涡门和暗紫能量爆裂。能量晶石带光柱，拾取时闪烁。青竹林谷与星海神殿增加萤火。开启「流畅画质」会减少特效。
+- **Android 测试包**　已配置仅含 `arm64-v8a` 的 Android 导出预设，文末提供 Debug APK 构建步骤。
+
 ---
 
-## 实机截图（Godot 4.4.1 GPU 实时渲染 · 1440×810）
+## 游戏截图与触控预览（Godot 4.4.1 GPU 实时渲染 · 1440×810）
 
 | 斜切三层延迟残影血条 + 手机原生触控模式（无 PC 键帽） | 国漫暗金篆印领域切入（20:9 全面屏 + 封闭/开放副标） |
 |---|---|
@@ -42,7 +52,7 @@
 
 ---
 
-## 最近更新（只保留最新三次）
+## 历史更新（最近三次）
 
 - **v0.14.3** **反开领域霸体修复 + 全链路 6 项深层实机 Bug 清零里程碑（`v0.14.1–v0.14.3`）**：彻底修复敌方先开领域后、己方后手开大 `0.24s` 抬手期被敌方领域跳伤/沉默/扣费打断并白吞大招的致命 Bug，新增「领域反制 · 阵法对顶」专属全屏过场与脚下冲击波，拦截对顶中/友方领域内误按浪费大招；同步修复 Bo3 换局与受击/KO 攀岩状态残留、第 1 局 `READY` 1.6s 偷跑、4P/2v2 局域网 3/4 号玩家位置同步广播与房主「再来一局」客户端同步重开、手机触控模式开设置/键位面板防底层抢点击与卡摇杆，以及 2v2/4P 多人战下 Gemini/Claude 领域与 R 技能多目标覆盖及防鞭尸（全 7 组自动化 QA `CombatMechanicsQA 78/78`、`MobileAndHudQA 52/52`、`DomainModesQA 54/54`、`ResponsiveLayoutQA 35/35`、`AllCharsCombatQA 12/12` + 4 进程 ENet 压测 0 错 0 泄漏）。
 - **v0.14.0** **Codex `gpt-6.3-astra` 联机发现升级 + 真 Bug 修复 + 手机端细节收口里程碑（`v0.13.6–v0.14.0`）**：局域网 UDP 房间广播补齐结界类型（`封闭/开放`）、场地规模（`1×/4.5×`）与实时人数（如 `2/4人`），大厅房间卡支持 44px 触控高度与长名称省略；修复 `SkillDisc` 缺蓝标题色缓存 Bug 与 `ParkourController` 攀岩射线误撞角色层 Bug（限定仅扫 layer 1 地形）；新增手机局内一键静音按钮（`♪ 音 / ♪ 静`）、4P/2v2 侧边卡 `[封]/[载]/[盾]` 实时标签与顶栏存活计数、弹道对拼/破弹 3D 飘字与重弹震屏、`DomainCutin` 手机触屏跳过与攀岩体力三阶预警色（全 7 组自动化 QA **`370+`** 项 + 4 进程真 ENet 压测 + 18 图实渲染全绿 0 泄漏）。
@@ -68,6 +78,7 @@
 | 小键盘（默认） | 小4 | 小5 | 小7 | 小6 | 小8 | 小9 |
 | 笔记本/全键 | J | Q | E | R | F | Tab |
 
+- **技能 2 和技能 3 的区别**　初始绑定中，`E` / 小键盘 `7` 释放技能 2，`R` / 小键盘 `6` 释放技能 3。`CombatFeelConfig.gd` 把 `6`、`KP_6` 当作 `E` 的配置别名，只用于查找反馈参数。切换预设或重绑后以【键位设置】为准。
 - 用 `WASD` 或方向键移动，`空格` 跳跃、二段跳或蹬墙，`Shift` 闪避，`G` 切换目标，解除锁定后用 `Alt + 鼠标` 调整视角。
 - 局内按 `Esc` 打开设置（单机暂停，联机继续），按 `F1` 查看或收起技能卡。
 
@@ -77,14 +88,37 @@
 2. 其他人进入联机页，点击自动发现的房间即可加入，无需输入 IP。找不到时点【刷新房间】（UDP `27891`），或展开【手动直连加入】输入房主局域网 IP（UDP `27890`）。
 3. 各自选好角色，由房主点击【开始联机对战】。
 
+房主点【复制邀请】后，其他人可用【粘贴识别】提取 IP。地址排序根据网段推测，连不上时请核对房主当前 WiFi 的 IPv4。`127.0.0.1` 仅限本机。详见[战斗手册](docs/COMBAT_GUIDE.md)第 6 节。
+
 ## 本地运行与打包
-- 双击 `启动游戏.bat` 启动（自动优先运行已导出的独立单文件 `build\AI娘化3D角斗场.exe`，`131.07 MB`；无 `.exe` 时回退自带便携版 Godot 4.4.1）。也可直接前往 [GitHub Releases](https://github.com/Fcp888/ai-kaisen/releases) 下载打包好的 Windows 免安装压缩包。
+
+### Windows
+
+- 可从 [GitHub Releases](https://github.com/Fcp888/ai-kaisen/releases) 下载 Windows 免安装压缩包。双击 `启动游戏.bat` 优先启动 `build\AI娘化3D角斗场.exe`，找不到时尝试调用 `tools\godot\` 下的便携版 Godot。源码仓库不含编辑器，可用 Godot 4.4.1 打开 `game/project.godot`。
 - 需要重新导出单文件 Windows `.exe` 时，运行 `tools/fetch_win_templates.py`（HTTP Range 仅拉取 Windows x86_64 导出模板，约 61 MB）后双击 `导出独立EXE.bat`。
 - 配套文档与校验工具：[docs/COMBAT_GUIDE.md](docs/COMBAT_GUIDE.md)（全数值与机制手册）、`tools/check_project_health.py`（资源/着色器/署名体检）、`game/scenes/AllCharsCombatQA.tscn`（48 项技能回归）、`game/scenes/Lan4PlayerStressTest.tscn`（4 进程 ENet 压测）、`game/scenes/BalanceSim.tscn`（传入 `--rounds=3` 模拟 36 场）。
+
+### Android · arm64-v8a Debug APK
+
+1. 准备 Godot 4.4.1 及同版本 Android 导出模板、OpenJDK 17 和 Android SDK（Platform 34、Build-Tools 34.0.0、Platform-Tools）。在编辑器设置的「导出 → Android」中配置 JDK、SDK 和调试签名库。可参考 [Godot 4.4 Android 导出指南](https://docs.godotengine.org/en/4.4/tutorials/export/exporting_for_android.html)。
+2. [Android 预设](game/export_presets.cfg) 使用预编译模板、横屏和包名 `com.aikaisen.arena`。要测试手机震动，先确认导出预设勾选 [VIBRATE 权限](https://docs.godotengine.org/en/4.4/classes/class_input.html#class-input-method-vibrate-handheld)。当前预设仅显式声明网络相关权限。
+3. 在仓库根目录打开 PowerShell，按实际安装位置调整编辑器路径，再执行以下命令。输出文件名由命令指定。
+
+```powershell
+New-Item -ItemType Directory -Force -Path .\build | Out-Null
+& ".\tools\godot\Godot_v4.4.1-stable_win64_console.exe" --headless --path game --export-debug "Android" "../build/AI-Kaisen-Android-debug.apk"
+```
+
+输出为 `build\AI-Kaisen-Android-debug.apk`，供 64 位 ARM 安卓设备调试。安装、触控、震动、帧率与跨设备 WiFi 对战仍需真机验证。
+
+### GitHub Releases 保留策略
+
+**至少保留最新 3 个版本，超出 3 个版本的旧 Release 自动清理。** 按发布时间排序，预发布计入，草稿不计入。发布流程调用 `tools/prune_github_releases.py` 时，默认只预览，带 `--apply` 才执行清理，默认保留 Git 标签。
 
 ## 致谢与许可
 - **本项目原创代码与脚本**：[MIT License](LICENSE)。
 - **3D 角色模型**（`whale-adult`、`claude-adult`、`chatgpt-adult`、`gemini`）：**Manny / [ningfangtianwai-pixel](https://github.com/ningfangtianwai-pixel)**，[AI Girls 3D](https://github.com/ningfangtianwai-pixel/ai-girls-3d)（[CC BY 4.0](assets/LICENSE_CC_BY_4.0.txt)），完整署名与修改说明见 [ATTRIBUTION.md](ATTRIBUTION.md) 与 [assets/ATTRIBUTION.md](assets/ATTRIBUTION.md)。
 - **动作库参考**：[Kinemiq/free-game-animations](https://github.com/Kinemiq/free-game-animations)（CC0 1.0）。
+- **特效与待接入动作**　5 组 3D 特效插件和 GDQuest 的两个 Shader 采用 MIT。配套贴图 `face_noise_direction.png` 与 `caustic_texture.png` 采用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)，**商用前需替换**。插件、贴图及待接入动作的作者和许可见 [ATTRIBUTION.md](ATTRIBUTION.md) 第 5–8 节。
 - **引擎与工具**：Godot 4.4.1（MIT）；Blender 4.5.9 LTS（GPL）。
 - **品牌声明**：角色名称仅用于同人创作主题识别，不代表各 AI 品牌官方出品或背书。

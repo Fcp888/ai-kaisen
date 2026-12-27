@@ -39,6 +39,8 @@ func _run() -> void:
 	await _free_arena()
 	await _run_open_giant_case()
 	await _free_arena()
+	await _run_giant_offcenter_domain_case()
+	await _free_arena()
 	_restore_defaults()
 	AudioManager.stop_all_audio()
 	# 允许无头音频混音器释放已停止的 WAV 播放。
@@ -164,10 +166,10 @@ func _check_overlay_parameters() -> void:
 # ---------------------------------------------------------------------------
 # 3. 实战封闭困敌 vs 开放自由进出（加载 Arena.tscn）
 # ---------------------------------------------------------------------------
-func _spawn_arena() -> bool:
+func _spawn_arena(match_format: GameState.MatchFormat = GameState.MatchFormat.DUEL_1V1) -> bool:
 	NetworkManager.close_connection()
 	GameState.mode = GameState.GameMode.TRAINING
-	GameState.match_format = GameState.MatchFormat.DUEL_1V1
+	GameState.match_format = match_format
 	GameState.selected_stage_id = "star_temple"
 	GameState.local_char_id = "whale"
 	GameState.remote_char_id = "chatgpt"
@@ -372,3 +374,74 @@ func _check_props_physics_layer() -> void:
 	if pickup != null:
 		_check((pickup.collision_mask & 2) != 0 and pickup.monitoring,
 			"EnergyPickup：(collision_mask & 2) != 0（mask=%d, monitoring=true）" % pickup.collision_mask)
+
+func _run_giant_offcenter_domain_case() -> void:
+	print("[DomainModesQA] ===== 5. 超大场偏心封闭结界与双领域对顶 =====")
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.GIANT
+	# 同一次展开同时观测圈内、圈外两名敌人，角色均随 Arena 释放。
+	if not await _spawn_arena(GameState.MatchFormat.FFA_4P) or arena.fighters.size() < 3:
+		_check(false, "加载 Arena.tscn（GIANT + CLOSED，至少两名敌人）")
+		return
+	const CAST_CENTER := Vector3(28.0, 0.0, 12.0)
+	var overlay := arena.domain_overlay
+	var caster := arena.p1
+	var near_enemy := arena.p2
+	var far_enemy := arena.fighters[2]
+	caster.velocity = Vector3.ZERO
+	near_enemy.velocity = Vector3.ZERO
+	far_enemy.velocity = Vector3.ZERO
+	caster.global_position = CAST_CENTER
+	near_enemy.global_position = Vector3(34.0, 0.0, 12.0)
+	far_enemy.global_position = Vector3.ZERO
+	arena.activate_domain(caster, caster.global_position)
+	_check(is_equal_approx(GameState.get_active_arena_radius(), 53.0) and arena.arena_builder.arena_radius > 50.0,
+		"GIANT：配置半径 53m，实建半径 %.2fm 覆盖越界探测点" % arena.arena_builder.arena_radius)
+	_check(overlay.is_active and overlay.is_closed_barrier and is_equal_approx(overlay.active_radius, 17.5),
+		"GIANT：偏心封闭结界已展开，半径 17.5m")
+	_check(_flat_radius(arena.get_active_domain_center() - CAST_CENTER) < 0.5,
+		"GIANT：判定圆心 %s 距施法点 (28, 0, 12) < 0.5m" % arena.get_active_domain_center())
+	_check(_flat_radius(overlay.global_position - CAST_CENTER) < 0.5,
+		"GIANT：表现圆心 %s 距施法点 (28, 0, 12) < 0.5m" % overlay.global_position)
+	_check(arena._domain_trapped_ids.has(near_enemy.get_instance_id()), "GIANT：距施法点 6m 的敌人被捕获")
+	_check(not arena._domain_trapped_ids.has(far_enemy.get_instance_id()), "GIANT：场心敌人未被误捕")
+
+	# 先让结界在初始站位生效，再越界。以施法点为基准，避免圆心偏移时自证通过。
+	await get_tree().physics_frame
+	await get_tree().process_frame
+	_check(arena.is_domain_debuff_active_on(near_enemy), "GIANT：圈内敌人受到领域减益")
+	near_enemy.velocity = Vector3.ZERO
+	near_enemy.global_position = Vector3(50.0, 0.0, 12.0)
+	var max_far_drift := _flat_radius(far_enemy.global_position)
+	var far_debuffed := arena.is_domain_debuff_active_on(far_enemy)
+	for _i in range(12):
+		await get_tree().physics_frame
+		await get_tree().process_frame
+		max_far_drift = maxf(max_far_drift, _flat_radius(far_enemy.global_position))
+		far_debuffed = far_debuffed or arena.is_domain_debuff_active_on(far_enemy)
+	var after_r := _flat_radius(near_enemy.global_position - CAST_CENTER)
+	_check(after_r <= 17.5, "GIANT：被捕敌人越界后距施法点 22m -> %.2fm（应 ≤ 17.5m）" % after_r)
+	_check(max_far_drift < 0.5, "GIANT：场心敌人未被拉动，最大水平位移 %.3fm" % max_far_drift)
+	_check(not far_debuffed, "GIANT：场心敌人始终不受领域减益")
+
+	# 向场心移动，避开站在原点的敌人。
+	caster.global_position = Vector3(8.0, 0.0, 4.0)
+	await get_tree().physics_frame
+	await get_tree().process_frame
+	_check(_flat_radius(caster.global_position - CAST_CENTER) > 10.0
+		and _flat_radius(arena.get_active_domain_center() - CAST_CENTER) < 0.5
+		and _flat_radius(overlay.global_position - CAST_CENTER) < 0.5,
+		"GIANT：施法者远离施法点后，判定与表现圆心仍固定在 (28, 0, 12)")
+
+	# 由第二名施法者触发 ArenaMain 的 start_clash 分支，取双方当前位置的中点。
+	const MIDPOINT := Vector3(30.0, 0.0, 0.0)
+	caster.global_position = Vector3(24.0, 0.0, 0.0)
+	near_enemy.global_position = Vector3(36.0, 0.0, 0.0)
+	arena.activate_domain(near_enemy, near_enemy.global_position)
+	await get_tree().process_frame
+	_check(overlay.clash_active, "GIANT：双方展开领域触发 start_clash")
+	_check(_flat_radius(arena.get_active_domain_center() - MIDPOINT) < 0.5
+		and _flat_radius(overlay.global_position - MIDPOINT) < 0.5,
+		"GIANT：对顶判定圆心 %s、表现圆心 %s 距中点 (30, 0, 0) < 0.5m"
+		% [arena.get_active_domain_center(), overlay.global_position])
+	overlay.cancel_all()

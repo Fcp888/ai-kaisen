@@ -2,6 +2,11 @@ extends Node3D
 class_name ArenaMain
 ## 主战斗场景：1:30 大圆形角斗场 + 双方角色 + 电影感镜头 + 全套特效/星雨/领域/局域网结算
 
+const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
+
+var _stage_fireflies: Node3D
+var _firefly_stage := ""
+
 var arena_builder: ArenaBuilder = null
 var domain_overlay: DomainOverlay = null
 var domain_cutin: DomainCutin = null
@@ -64,7 +69,7 @@ var clash_tick_timer: float = 0.0
 const GEMINI_DOMAIN_STAR_DAMAGE := 24.0
 var gemini_node_timer: float = 0.0
 var claude_pulse_timer: float = 0.0
-# 封闭结界：本次单人领域中被卷入/捕获的敌方 instance_id，以及撞壁反馈节流（按物理帧计 0.35s = 21 帧）。
+# 封闭结界：开圈瞬间被封的敌方 instance_id，以及撞壁反馈节流（按物理帧计 0.35s = 21 帧）。
 var _domain_trapped_ids: Dictionary = {}
 var _domain_wall_last_fx_frame: Dictionary = {}
 var _active_domain_radius_cache: float = 25.5
@@ -168,6 +173,7 @@ func _ready() -> void:
 	settings_panel.glow_changed.connect(_on_glow_changed)
 	settings_panel.shake_toggle.toggled.connect(_on_shake_changed)
 	_on_glow_changed(settings_panel.glow_enabled)
+	_sync_stage_fireflies()
 	# 常规非训练局与训练首次进入：亮青 READY（0.65s）弹性横幅 -> intro 结束时金辉 FIGHT!。
 	# 训练中途重置位置不再弹 READY/FIGHT!；QA 手动切 fighting 并清空 banner_label 后无任何回调重弹。
 	hud.show_banner("READY", Color(0.35, 0.88, 1.0), 0.65)
@@ -570,7 +576,24 @@ func _set_cutin_dim(playing: bool) -> void:
 	if hud != null and hud.has_method("set_cutin_dim"):
 		hud.call("set_cutin_dim", playing)
 
+func _is_low_perf() -> bool:
+	return is_instance_valid(settings_panel) and settings_panel.perf_mode_enabled
+
+func _sync_stage_fireflies() -> void:
+	var stage_id := arena_builder.current_stage_id
+	var target := stage_id if stage_id in ["bamboo_valley", "star_temple"] and not _is_low_perf() else ""
+	if target == _firefly_stage:
+		return
+	_firefly_stage = target
+	if is_instance_valid(_stage_fireflies):
+		_stage_fireflies.hide()
+		_stage_fireflies.queue_free()
+		_stage_fireflies = null
+	if not target.is_empty():
+		_stage_fireflies = VfxLib.spawn_stage_fireflies(self, Vector3(0, 1.6, 0), 1.6, false)
+
 func _process(delta: float) -> void:
+	_sync_stage_fireflies()
 	_update_spectator_state()
 	_update_fov()
 	_set_cutin_dim(match_state == "fighting" and domain_cutin != null and domain_cutin.is_playing_cutin())
@@ -598,7 +621,7 @@ func _process(delta: float) -> void:
 					dom_col = GameState.get_domain(dom_cid).get("primary", dom_col)
 			var domain_info := {
 				"active": has_domain and domain_overlay.is_active,
-				"center": domain_overlay.global_position if has_domain else Vector3.ZERO,
+				"center": get_active_domain_center(),
 				"radius": float(domain_overlay.active_radius) if has_domain else 25.5,
 				"closed": bool(domain_overlay.is_closed_barrier) if has_domain else true,
 				"color": dom_col,
@@ -1178,7 +1201,7 @@ func _game_state_domain_radius(closed: bool) -> float:
 	return 17.5 if closed else 25.5
 
 func get_active_domain_center() -> Vector3:
-	# 阵盘、穹顶与结界壁在 DomainOverlay 中以节点本地坐标绘制，因此领域中心就是 overlay 的世界坐标（通常是世界原点）。
+	# 坍缩回调时 is_active 已关闭，仍需读取节点保留的世界圆心。
 	if domain_overlay != null and is_instance_valid(domain_overlay):
 		return domain_overlay.global_position if domain_overlay.is_inside_tree() else domain_overlay.position
 	return Vector3.ZERO
@@ -1233,6 +1256,11 @@ func is_enemy_affected_by_domain(caster: Node, target: Node) -> bool:
 func is_domain_debuff_active_on(target: Node) -> bool:
 	return domain_overlay != null and is_instance_valid(domain_overlay) and is_enemy_affected_by_domain(domain_overlay.owner_fighter, target)
 
+func _spawn_domain_portal(caster: FighterController) -> void:
+	var yaw := caster.global_rotation.y
+	var caster_pos := caster.global_position + Vector3.BACK.rotated(Vector3.UP, yaw) * 1.2
+	VfxLib.spawn_arcane_portal(self, caster_pos, yaw, 1.35, 1.8, _is_low_perf())
+
 func activate_domain(caster: FighterController, center: Vector3) -> void:
 	var cid := caster.char_id
 	var d_info := GameState.get_domain(cid)
@@ -1247,6 +1275,7 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 			domain_cutin.try_play(cid, true)
 			if domain_cutin.has_method("is_playing_cutin") and domain_cutin.is_playing_cutin():
 				_clear_local_virtual_move()
+		_spawn_domain_portal(caster)
 		domain_overlay.start_clash(domain_overlay.owner_fighter, caster, 5.0)
 		clash_tick_timer = 0.0
 		hud.show_banner("阵法对顶 · 双领域展开！", Color(1.0, 0.90, 0.45), 1.6)
@@ -1255,7 +1284,7 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 		trigger_fov_punch(-4.5)
 		if hud.has_method("set_screen_fx"):
 			hud.set_screen_fx("ult_flash", 0.55)
-		spawn_shockwave(Vector3(0, 0.25, 0), Color(1.0, 0.92, 0.65), 24.0)
+		spawn_shockwave(get_active_domain_center() + Vector3.UP * 0.25, Color(1.0, 0.92, 0.65), 24.0)
 		spawn_shockwave(caster.global_position + Vector3(0, 0.28, 0), d_col, 16.0)
 		return
 
@@ -1273,6 +1302,7 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 	var d_r: float = _game_state_domain_radius(closed)
 	_active_domain_closed_cache = closed
 	_active_domain_radius_cache = d_r
+	_spawn_domain_portal(caster)
 
 	if domain_cutin != null:
 		domain_cutin.try_play(cid)
@@ -1297,8 +1327,8 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 	gemini_node_timer = 0.0
 	claude_pulse_timer = 0.0
 
-	# 领域展开瞬间：先记录初始被卷入的敌方（或当前已在圈内的敌方），封闭结界当帧即可建立困敌壁。
-	_capture_initial_domain_enemies(caster)
+	if _active_domain_closed_cache:
+		_capture_initial_domain_enemies(caster)
 
 	var title_txt := str(d_info.get("title", "领域展开！"))
 	hud.show_banner("%s（%s）" % [title_txt, mode_tag], d_col, 1.6)
@@ -1355,23 +1385,18 @@ func _enforce_closed_domain_barrier() -> void:
 	if owner_f == null or not is_instance_valid(owner_f):
 		return
 
-	# 规则说明：封闭式结界只困「施法者的敌方角色」，施法者本人及其队友完全自由出入、不受结界壁阻挡。
-	# 敌方只要「初始被卷入（或进入过 d_r + 0.5 捕获范围）」或「当前距离中心 <= d_r + 0.5」即被结界捕获；
-	# 一旦被捕获，维持期间持续受困（即使被外力/瞬移送到圈外也会拉回壁内），直到领域结束。
+	# 只限制展开瞬间被封的敌人。圈外敌人之后擦边或穿过结界都不补抓。
 	var center := get_active_domain_center()
 	var wall_r := maxf(0.5, get_active_domain_radius() - 0.8)
-	var capture_r := get_active_domain_radius() + 0.5
 	var now_frame := Engine.get_physics_frames()
 	for f in get_fighters():
 		if f == null or not is_instance_valid(f) or f.is_dead or not _is_enemy_of(owner_f, f):
 			continue
+		var id: int = f.get_instance_id()
+		if not _domain_trapped_ids.has(id):
+			continue
 		var offset := Vector3(f.global_position.x - center.x, 0.0, f.global_position.z - center.z)
 		var dist := offset.length()
-		var id: int = f.get_instance_id()
-		if dist <= capture_r:
-			_domain_trapped_ids[id] = true
-		elif not _domain_trapped_ids.has(id):
-			continue
 		var outward: Vector3 = offset / dist if dist > 0.001 else Vector3.RIGHT
 		var radial_v: float = f.velocity.x * outward.x + f.velocity.z * outward.z
 		# 超过壁面立即钳制；若已被压回壁内边缘但仍持续向外推挤（dash/闪避速度），也给予壁面阻尼与节流波纹。
@@ -1606,12 +1631,15 @@ func apply_domain_clash_result(defender: Node, challenger: Node, balance: float)
 		spawn_shockwave(defender.global_position + Vector3(0, 0.3, 0), c_win.get("primary", Color.RED), 22.0)
 	else:
 		hud.show_banner("双阵抵消 · 崩解！", Color(1.0, 0.92, 0.55), 1.2)
-		spawn_shockwave(Vector3(0, 0.3, 0), Color(1.0, 0.92, 0.65), 24.0)
+		var center := get_active_domain_center()
+		spawn_shockwave(center + Vector3.UP * 0.3, Color(1.0, 0.92, 0.65), 24.0)
 		for f in [defender, challenger]:
 			if f != null and is_instance_valid(f) and not f.is_dead:
-				var away: Vector3 = f.global_position.normalized() * 12.0 + Vector3(0, 6.0, 0)
-				if away.length_squared() < 1.0:
-					away = Vector3(12.0, 6.0, 0.0)
+				var away: Vector3 = f.global_position - center
+				away.y = 0.0
+				if away.is_zero_approx():
+					away = Vector3.LEFT if f == defender else Vector3.RIGHT
+				away = away.normalized() * 12.0 + Vector3.UP * 6.0
 				f.take_hit(70.0, away, true, null, 0.0)
 
 func spawn_star_rain(caster: FighterController, target_pos: Vector3, count: int, dmg: float) -> void:
@@ -1696,7 +1724,14 @@ func spawn_skill_cast_burst(caster: Node3D, char_id: String, slot: String) -> vo
 	if caster is FighterController:
 		dir = Feel.safe_hit_dir(Vector3.ZERO, caster.cast_aim, dir)
 	var tint: Color = Feel.get_accent_pair(char_id).rim if char_id == "chatgpt" else p.cast_color
-	spawn_combat_burst(caster.global_position + Vector3.UP * 1.15, dir, tint, p.core_color,
+	var pos := caster.global_position
+	if slot == "E":
+		match char_id:
+			"chatgpt", "whale", "claude":
+				VfxLib.spawn_lightning_strike(self, pos, 0.85, _is_low_perf())
+			"gemini":
+				VfxLib.spawn_dark_orb_impact(self, pos + Vector3.UP * 1.15, 0.85, _is_low_perf())
+	spawn_combat_burst(pos + Vector3.UP * 1.15, dir, tint, p.core_color,
 		p.cast_ring_scale, p.cast_ring_count, p.cast_spark_count, p.ground_ripple)
 	trigger_camera_punch(dir, p.cast_shake, p.cast_fov_kick)
 
@@ -1707,6 +1742,8 @@ func spawn_dragon_surge_hit(pos: Vector3, dir: Vector3) -> void:
 
 func spawn_combat_burst(pos: Vector3, dir: Vector3, primary: Color, core: Color, ring_scale: float, ring_count: int, spark_count: int, ground_ripple: bool = false) -> void:
 	var axis := Feel.safe_hit_dir(Vector3.ZERO, dir)
+	var low := _is_low_perf()
+	VfxLib.spawn_hit_spark(self, pos, ring_count >= 2, "", low)
 	var white := core.lerp(Color.WHITE, 0.85)
 	for i in range(ring_count + 1):
 		var radius := ring_scale * (0.85 if i == 0 else 1.3 + 0.48 * i)
@@ -1722,7 +1759,6 @@ func spawn_combat_burst(pos: Vector3, dir: Vector3, primary: Color, core: Color,
 	if side.is_zero_approx():
 		side = Vector3.RIGHT
 	var up := side.cross(axis)
-	var low := is_instance_valid(settings_panel) and settings_panel.perf_mode_enabled
 	var count := ceili(spark_count * 0.5) if low else spark_count
 	for i in range(count):
 		var angle := i * 2.39996
@@ -1786,6 +1822,7 @@ func spawn_shockwave(pos: Vector3, color: Color, max_r: float, duration: float =
 	shockwaves.append({"node": m, "mat": mat, "age": 0.0, "dur": duration, "max_r": max_r})
 
 func spawn_slash_arc(pos: Vector3, yaw: float, color: Color, heavy: bool) -> void:
+	VfxLib.spawn_melee_slash(self, pos, yaw, 4 if heavy else 1, heavy, _is_low_perf())
 	var m := MeshInstance3D.new()
 	var tm := TorusMesh.new()
 	tm.inner_radius = 1.15 if heavy else 0.75
@@ -2183,6 +2220,7 @@ func _reset_field() -> void:
 	_on_shake_changed(false)
 	_restore_normal_speed()
 	arena_builder.build_stage(arena_builder.current_stage_id)
+	_sync_stage_fireflies()
 	for prop in arena_builder.get_destructibles():
 		prop.prop_broken.connect(_on_stage_prop_broken)
 	var spawns := arena_builder.get_spawn_points()
@@ -2340,6 +2378,7 @@ func _on_lan_rematch_started(_p1_char: String, _p2_char: String) -> void:
 func _exit_tree() -> void:
 	_on_shake_changed(false)
 	Projectile.clear_visual_cache()
+	VfxLib.clear_cache()
 	if is_instance_valid(NetworkManager):
 		if NetworkManager.peer_disconnected_game.is_connected(_on_peer_left):
 			NetworkManager.peer_disconnected_game.disconnect(_on_peer_left)
