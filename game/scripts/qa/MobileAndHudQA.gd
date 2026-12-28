@@ -119,6 +119,60 @@ func _check_giant_domain_badges(arena: ArenaMain) -> void:
 	GameState.domain_barrier_mode = old_barrier
 	arena.set_process(was_processing)
 
+## AirChargeBadge：豆点文案、双分辨率触控布局零重叠、特写/结算跟随隐藏。
+func _check_air_charge_badge(arena: ArenaMain) -> void:
+	var hud := arena.hud
+	_expect(hud.air_badge != null and hud.air_badge_label != null, "HUD 已创建 AirChargeBadge 与标签")
+	if hud.air_badge == null or hud.air_badge_label == null:
+		return
+	hud.update_air_charges(1, 2, 0, 1)
+	_expect(hud.air_badge_label.text == "连跳 ●○  空闪 ○", "update_air_charges(1,2,0,1) 文本为 连跳 ●○  空闪 ○")
+	hud.update_air_charges(0, 2, 0, 1)
+	var empty_color: Color = hud.air_badge_label.get_theme_color("font_color")
+	hud.update_air_charges(2, 2, 1, 1)
+	_expect(hud.air_badge_label.text == "连跳 ●●  空闪 ●" and empty_color.is_equal_approx(Color(1.0, 0.82, 0.45)),
+		"满配额豆点文本正确，跳数耗尽时标签转警示金色")
+	# 1280×720 与 1600×720 触控模式：徽章在视口内，且与锁定徽章/键位钮/雷达/左摇杆热区零重叠。
+	var win := get_window()
+	var old_size: Vector2i = win.size
+	var old_scale_size: Vector2i = win.content_scale_size
+	var old_mode: int = int(GameState.touch_control_mode)
+	GameState.set_touch_control_mode(GameState.TouchControlMode.ALWAYS_ON)
+	for res: Vector2i in [Vector2i(1280, 720), Vector2i(1600, 720)]:
+		win.size = res
+		win.content_scale_size = res
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var vp: Vector2 = hud.get_viewport().get_visible_rect().size
+		var rect: Rect2 = hud.air_badge.get_global_rect()
+		var in_view: bool = rect.position.x >= 0.0 and rect.position.y >= 0.0 and rect.end.x <= vp.x and rect.end.y <= vp.y
+		var overlap := false
+		for other: Control in [hud.lock_badge, hud.keybind_btn, hud._minimap]:
+			if other != null and rect.intersects(other.get_global_rect()):
+				overlap = true
+		var tc := hud.touch_controls
+		if tc != null:
+			var c: Vector2 = tc.get_stick_center()
+			var r: float = MobileTouchControls.STICK_HIT_RADIUS * tc._touch_scale
+			if rect.intersects(Rect2(c - Vector2(r, r), Vector2(r * 2.0, r * 2.0))):
+				overlap = true
+		_expect(in_view and not overlap,
+			"%dx%d 触控 AirChargeBadge 在视口内且与锁定徽章/键位钮/雷达/左摇杆热区零重叠" % [res.x, res.y])
+	win.size = old_size
+	win.content_scale_size = old_scale_size
+	GameState.set_touch_control_mode(old_mode)
+	await get_tree().process_frame
+	# 领域特写暗场 / KO 特写期间跟随隐藏，结束后恢复。
+	hud.set_cutin_dim(true)
+	var dim_hidden := not hud.air_badge.visible
+	hud.set_cutin_dim(false)
+	var dim_restored := hud.air_badge.visible
+	hud.set_cinematic_ko(true)
+	var ko_hidden := not hud.air_badge.visible
+	hud.set_cinematic_ko(false)
+	_expect(dim_hidden and dim_restored and ko_hidden and hud.air_badge.visible,
+		"领域特写暗场与 KO 特写期间 AirChargeBadge 跟随隐藏并恢复")
+
 func _run() -> void:
 	await get_tree().process_frame
 
@@ -687,6 +741,7 @@ func _run() -> void:
 	_expect(suffix_ok, "四人侧卡显示 [封]，封禁解除后恢复原始标题")
 	await _check_giant_radar(arena)
 	await _check_giant_domain_badges(arena)
+	await _check_air_charge_badge(arena)
 
 	# 4.3 结算评级勋章（v0.11.5）：高战绩胜利 S+ 与低战绩败北 B 落章，结算卡与触控抑制联动
 	arena.p1.hp = arena.p1.max_hp
@@ -703,6 +758,7 @@ func _run() -> void:
 	var rank_high_ok: bool = stamp_high != null and is_instance_valid(stamp_high) and stamp_high.visible and stamp_high.is_visible_in_tree() and str(stamp_high.rank_key) == "S+"
 	var result_card_ok: bool = arena.hud.result_panel != null and arena.hud.result_panel.visible and arena.hud.result_panel.is_visible_in_tree() and str(arena.hud.result_title.text) == "VICTORY!" and arena.hud._result_stats.visible and arena.hud._stat_values.size() == 4 and str(arena.hud._stat_values[0].text) == "01:08" and str(arena.hud._stat_values[1].text) == "12" and str(arena.hud._stat_values[2].text) == "1280" and str(arena.hud._stat_values[3].text) == "2" and not arena.hud.touch_controls.controls_active and arena.hud.touch_controls.get_stick_vector() == Vector2.ZERO
 	_expect(result_card_ok, "show_result 后结算卡可见、四项统计正确、触控层抑制归零且无脚本报错")
+	_expect(arena.hud.air_badge != null and not arena.hud.air_badge.visible, "show_result 结算卡期间 AirChargeBadge 跟随隐藏")
 
 	arena.hud.show_result("K.O. — 败北", "对手获胜，下次再战", {
 		"winner_char_id": "chatgpt",

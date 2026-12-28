@@ -9,6 +9,7 @@ const CC0_CLIPS := [
 	&"cc0_jump_land", &"cc0_dodge_fwd", &"cc0_domain_raise", &"cc0_ninja_jump",
 ]
 const STEP := 1.0 / 60.0
+const OBSTACLE_SIGHT_PATH := "res://scripts/combat/ObstacleSight.gd"
 var checks := 0
 var failures := 0
 var arena: ArenaMain
@@ -76,6 +77,10 @@ func _run() -> void:
 		_cc0_root_fixed()
 		_vfx_custom_char_safety()
 		_domain_cutin_custom_char()
+		_skill_interrupt_refund()
+		await _air_cancel_and_charges()
+		await _obstacle_occlusion_rules()
+		_screen_fx_and_domain_ripple()
 	_cutin_touch_and_teardown()
 	arena.queue_free()
 	await get_tree().process_frame
@@ -634,3 +639,258 @@ func _domain_cutin_custom_char() -> void:
 	remove_child(dc)
 	dc.free()
 	_check(ok, "DomainCutin renders unknown custom char with safe fallback theme")
+
+# ---- Round 6：/goal 新功能回归（技能打断返还 / 空中取消配额 / 障碍遮挡 / 屏效与结界涟漪）----
+
+## 前摇未打出即被打断：CD/蓝量/大招/last_cast_slot 全额返还；正常释放后受击绝不退 CD。
+func _skill_interrupt_refund() -> void:
+	arena.domain_overlay.cancel_all()
+	arena.domain_cutin.stop_cutin()
+	player.reset_for_new_round(player.global_position, dummy.global_position)
+	player.cooldowns["Q"] = 0.0
+	player.mp = player.max_mp
+	player.ult = 40.0
+	player.invuln_timer = 0.0
+	player.shield_timer = 0.0
+	var mp_before: float = player.mp
+	var ult_before: float = player.ult
+	var last_before: String = player.last_cast_slot
+	var cast_ok: bool = player.try_skill("Q")
+	_check(cast_ok and player.state_name == "cast" and not player.cast_fired, "Q enters unfired windup")
+	_check(float(player.cooldowns["Q"]) > 0.0 and player.mp < mp_before, "windup consumes CD and MP")
+	player.take_hit(18.0, Vector3.LEFT * 3.0, false, dummy)
+	_check(is_equal_approx(float(player.cooldowns["Q"]), 0.0), "interrupt refunds Q cooldown to zero")
+	_check(is_equal_approx(player.mp, mp_before), "interrupt refunds MP in full")
+	_check(is_equal_approx(player.ult, ult_before), "interrupt restores pre-cast ult (no free gain)")
+	_check(player.last_cast_slot == last_before, "interrupt restores last_cast_slot")
+	# 反向防 Bug：前摇正常释放（cast_fired）后再受击，CD 保持不被错误清空，杜绝无限刷新。
+	player.reset_for_new_round(player.global_position, dummy.global_position)
+	player.mp = player.max_mp
+	player.ult = 40.0
+	player.invuln_timer = 0.0
+	player.shield_timer = 0.0
+	var fire_ok: bool = player.try_skill("Q")
+	for _i in range(12):
+		player._update_cast(STEP)
+	_check(fire_ok and player.cast_fired, "Q fires after windup steps")
+	var cd_fired: float = float(player.cooldowns["Q"])
+	player.take_hit(18.0, Vector3.LEFT * 3.0, false, dummy)
+	_check(cd_fired > 0.0 and is_equal_approx(float(player.cooldowns["Q"]), cd_fired),
+		"released cast keeps CD on hit (no infinite refresh)")
+	player.reset_for_new_round(player.global_position, dummy.global_position)
+
+## 连跳/空闪配额、air_charges_changed 信号、闪避/施法后摇取消窗口、攀岩攻技一致性。
+func _air_cancel_and_charges() -> void:
+	_check(FighterController.MAX_JUMPS == 2 and FighterController.MAX_AIR_DASHES == 1,
+		"air quota constants are 2 jumps / 1 air dash")
+	GameState.training_dummy_mode = 0
+	var sig: Dictionary = {"count": 0, "last": []}
+	var cb := func(j: int, mj: int, d: int, md: int) -> void:
+		sig["count"] = int(sig["count"]) + 1
+		sig["last"] = [j, mj, d, md]
+	player.air_charges_changed.connect(cb)
+	var spawn := Vector3(-4.0, 0.05, 0.0)
+	var face := Vector3(4.0, 0.05, 0.0)
+	player.reset_for_new_round(spawn, face)
+	dummy.reset_for_new_round(face, spawn)
+	for _i in range(3):
+		await get_tree().physics_frame
+	_check(player.is_on_floor() and player.jumps_left == 2 and player.air_dashes_left == 1,
+		"grounded start with full air charges")
+	# 地面跳 -> 空中二段跳 -> 空中 Shift：配额逐级扣减并广播信号。
+	player._perform_jump()
+	_check(player.jumps_left == 1, "ground jump consumes one charge")
+	player._physics_process(STEP)
+	_check(not player.is_on_floor(), "airborne after jump step")
+	player._coyote_timer = 0.0
+	player._perform_jump()
+	_check(player.jumps_left == 0, "double jump consumes last charge")
+	_check(player.try_dodge(Vector3.RIGHT), "air dash allowed with quota")
+	_check(player.air_dashes_left == 0, "air dash consumes quota")
+	player.state_name = "jump"
+	_check(not player.try_dodge(Vector3.RIGHT), "second air dash rejected at zero quota")
+	_check(int(sig["count"]) >= 3 and (sig["last"] as Array) == [0, 2, 0, 1],
+		"air_charges_changed broadcasts current quota")
+	# 落地回满 2/1。
+	player.global_position = spawn
+	player.velocity = Vector3.ZERO
+	player.state_name = "jump"
+	for _i in range(10):
+		player._physics_process(STEP)
+	_check(player.is_on_floor() and player.jumps_left == 2 and player.air_dashes_left == 1,
+		"landing refills air charges to 2/1")
+	# 闪避不再被 0.32s 锁死：0.12s 后可接技能、0.14s 后可接跳。
+	player.cooldowns["Q"] = 0.0
+	player.mp = player.max_mp
+	player.try_dodge(Vector3.RIGHT)
+	player.dodge_elapsed = 0.05
+	_check(not player._can_cancel_into("skill") and not player._can_cancel_into("jump"),
+		"early dodge still locked")
+	player.dodge_elapsed = 0.15
+	_check(player.try_skill("Q"), "skill cancels dodge after 0.15s")
+	player.state_name = "dodge"
+	player.dodge_elapsed = 0.15
+	player.state_timer = 0.17
+	_check(player._can_jump(), "jump cancels dodge after 0.15s")
+	# 施法释放后摇（cast_release_at + 0.16）可取消接闪避/攻击/跳/技能。
+	player.state_name = "idle"
+	player.cooldowns["Q"] = 0.0
+	player.mp = player.max_mp
+	player.try_skill("Q")
+	player.cast_fired = true
+	player.cast_elapsed = player.cast_release_at + 0.16
+	_check(player._can_cancel_into("dodge") and player._can_cancel_into("attack") and player._can_jump(),
+		"cast recovery cancelable into dodge/attack/jump")
+	_check(player.try_dodge(Vector3.RIGHT), "dodge out of cast recovery")
+	player.state_name = "cast"
+	player.cast_fired = true
+	player.cast_elapsed = player.cast_release_at + 0.16
+	_check(player.try_attack(), "attack out of cast recovery")
+	player.state_name = "cast"
+	player.cast_fired = true
+	player.cast_elapsed = player.cast_release_at + 0.16
+	player.cooldowns["Q"] = 0.0
+	player.mp = player.max_mp
+	_check(player.try_skill("Q"), "skill out of cast recovery")
+	# 攀岩攻技 100% 一致：攻击与技能都先脱离墙面再成功出招。
+	player.reset_for_new_round(spawn, face)
+	player.state_name = "climb"
+	player.parkour.is_climbing = true
+	player.cooldowns["Q"] = 0.0
+	player.mp = player.max_mp
+	_check(player.try_attack(), "attack exits climb")
+	_check(not player.parkour.is_climbing and player.state_name == "attack", "attack detaches wall")
+	player.state_name = "climb"
+	player.parkour.is_climbing = true
+	player.cooldowns["Q"] = 0.0
+	player.mp = player.max_mp
+	_check(player.try_skill("Q"), "skill exits climb")
+	_check(not player.parkour.is_climbing and player.state_name == "cast", "skill detaches wall identically")
+	player.air_charges_changed.disconnect(cb)
+	player.reset_for_new_round(spawn, face)
+
+## 大型建筑全挡 / 1~2 身位擦边放行 / 小型掩体严格阻挡（实跑真实物理射线 + 实跑弹道撞墙/放行）。
+func _obstacle_occlusion_rules() -> void:
+	if not ResourceLoader.exists(OBSTACLE_SIGHT_PATH):
+		_check(false, "ObstacleSight.gd must exist")
+		return
+	var os_script: GDScript = load(OBSTACLE_SIGHT_PATH) as GDScript
+	if os_script == null:
+		_check(false, "ObstacleSight script loads")
+		return
+	var large_box := StaticBody3D.new()
+	large_box.collision_layer = 1
+	var lcs := CollisionShape3D.new()
+	var lshape := BoxShape3D.new()
+	lshape.size = Vector3(8.0, 4.0, 6.0)
+	lcs.shape = lshape
+	large_box.add_child(lcs)
+	arena.add_child(large_box)
+	large_box.global_position = Vector3(0.0, 2.0, 0.0)
+	var small_cyl := StaticBody3D.new()
+	small_cyl.collision_layer = 1
+	var scs := CollisionShape3D.new()
+	var sshape := CylinderShape3D.new()
+	sshape.radius = 1.0
+	sshape.height = 3.5
+	scs.shape = sshape
+	small_cyl.add_child(scs)
+	arena.add_child(small_cyl)
+	small_cyl.global_position = Vector3(20.0, 1.75, 0.0)
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	_check(bool(os_script.call("is_large_structure", large_box))
+		and not bool(os_script.call("is_small_cover", large_box)), "large box classified as structure")
+	_check(bool(os_script.call("is_small_cover", small_cyl))
+		and not bool(os_script.call("is_large_structure", small_cyl)), "small cylinder classified as cover")
+	var w3d: World3D = arena.get_world_3d()
+	# 1) 大型建筑彻底挡住目标：中心与 ±1~2 身位全被遮蔽 → 必须阻挡，近战也不通。
+	var full: Dictionary = os_script.call("evaluate_shot", w3d, Vector3(-6.0, 1.2, 0.0), Vector3(6.0, 1.2, 0.0))
+	var melee_blocked: bool = not bool(os_script.call("has_melee_los", w3d, Vector3(-6.0, 1.2, 0.0), Vector3(6.0, 1.2, 0.0)))
+	_check(bool(full.get("blocked", false)) and not bool(full.get("edge_grace", true)) and melee_blocked,
+		"large structure fully blocks center shot and melee LOS")
+	# 2) 大型建筑仅遮挡 1~2 身位（z=2.6 < 半宽 3.0，但偏移 +0.9m 到 z=3.5 畅通）：放行并返回该建筑宽限 RID。
+	var edge: Dictionary = os_script.call("evaluate_shot", w3d, Vector3(-6.0, 1.2, 2.6), Vector3(6.0, 1.2, 2.6))
+	var grace_rids: Variant = edge.get("grace_rids", [])
+	_check(not bool(edge.get("blocked", true)) and bool(edge.get("edge_grace", false))
+		and (grace_rids is Array and (grace_rids as Array).has(large_box.get_rid())),
+		"1-2 body edge graze on large structure passes with grace RID")
+	# 3) 小型掩体（圆柱 Ø2.0m）：哪怕旁边 1.1m 就是空地，也绝不放行，必须严挡！
+	var small: Dictionary = os_script.call("evaluate_shot", w3d, Vector3(17.0, 1.2, 0.0), Vector3(23.0, 1.2, 0.0))
+	_check(bool(small.get("blocked", false)) and not bool(small.get("edge_grace", true))
+		and bool(small.get("small_cover", false)), "small cover strictly blocks despite easy sidestep")
+	# 4) 实弹撞墙 vs 擦边宽限对比：无宽限弹道撞大型建筑即消亡；带 grace_rids 弹道顺利穿边通过！
+	var p_wall := arena.spawn_projectile({
+		"type": "orb", "owner": player, "arena": arena, "pos": Vector3(-5.0, 1.5, 0.0), "dir": Vector3.RIGHT,
+		"speed": 30.0, "damage": 20.0, "radius": 0.5, "life": 2.0, "color": Color.CYAN,
+	})
+	var p_grace := arena.spawn_projectile({
+		"type": "orb", "owner": player, "arena": arena, "pos": Vector3(-5.0, 1.5, 2.6), "dir": Vector3.RIGHT,
+		"speed": 30.0, "damage": 20.0, "radius": 0.5, "life": 2.0, "color": Color.CYAN,
+		"grace_rids": [large_box.get_rid()],
+	})
+	var p_small := arena.spawn_projectile({
+		"type": "giant_whale", "owner": player, "arena": arena, "pos": Vector3(17.5, 1.5, 0.0), "dir": Vector3.RIGHT,
+		"speed": 30.0, "damage": 20.0, "radius": 1.0, "life": 2.0, "pierce": true, "color": Color.CYAN,
+	})
+	for _i in range(12):
+		if is_instance_valid(p_wall) and not p_wall.is_queued_for_deletion():
+			p_wall._process(0.03)
+		if is_instance_valid(p_grace) and not p_grace.is_queued_for_deletion():
+			p_grace._process(0.03)
+		if is_instance_valid(p_small) and not p_small.is_queued_for_deletion():
+			p_small._process(0.03)
+	var wall_stopped: bool = (not is_instance_valid(p_wall)) or p_wall.is_queued_for_deletion()
+	var grace_passed: bool = is_instance_valid(p_grace) and not p_grace.is_queued_for_deletion() and p_grace.global_position.x > 4.0
+	var small_stopped: bool = (not is_instance_valid(p_small)) or p_small.is_queued_for_deletion()
+	_check(wall_stopped, "projectile stops on fully occluding large building")
+	_check(grace_passed, "edge-graced projectile passes grazed large building cleanly")
+	_check(small_stopped, "even piercing signature projectile stops on small cover")
+	for p in [p_wall, p_grace, p_small]:
+		if is_instance_valid(p) and not p.is_queued_for_deletion():
+			p.queue_free()
+	await get_tree().process_frame
+	arena.remove_child(large_box)
+	large_box.free()
+	arena.remove_child(small_cyl)
+	small_cyl.free()
+
+## 第三批全屏冲击波/径向模糊/色散/故障抖动自然衰减归零；结界涟漪在开放/封闭/无头下安全。
+func _screen_fx_and_domain_ripple() -> void:
+	_check(arena.screen_fx != null, "arena owns ScreenFxLayer")
+	if arena.screen_fx == null:
+		return
+	var fx = arena.screen_fx
+	fx.clear_all()
+	fx.trigger_shockwave(Vector2(0.5, 0.5))
+	fx.trigger_radial_blur(Vector2(0.5, 0.5))
+	fx.trigger_chromatic()
+	fx.trigger_glitch()
+	_check(fx.get_active_effects().size() == 4, "all four screen pulses active")
+	for _i in range(5):
+		fx._process(0.25)
+	_check(fx.get_active_effects().is_empty() and not fx.visible, "screen pulses decay to zero and hide")
+	fx.trigger_shockwave()
+	fx.clear_all()
+	_check(fx.get_active_effects().is_empty() and not fx.visible, "clear_all empties and hides")
+	# 未激活时调用涟漪安全空操作；开放/封闭领域下调用均不报错（无头渲染守卫内部短路）。
+	arena.domain_overlay.cancel_all()
+	arena.domain_cutin.stop_cutin()
+	arena.domain_overlay.trigger_barrier_ripple(Vector3(10.0, 1.2, 0.0))
+	var old_barrier: int = int(GameState.domain_barrier_mode)
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	arena.activate_domain(player, Vector3.ZERO)
+	arena.domain_cutin.stop_cutin()
+	var closed_ok: bool = arena.domain_overlay.is_active and arena.domain_overlay.is_closed_barrier
+	arena.domain_overlay.trigger_barrier_ripple(Vector3(10.0, 1.2, 0.0))
+	arena.domain_overlay.cancel_all()
+	arena.domain_cutin.stop_cutin()
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.OPEN
+	arena.activate_domain(player, Vector3.ZERO)
+	arena.domain_cutin.stop_cutin()
+	var open_ok: bool = arena.domain_overlay.is_active and not arena.domain_overlay.is_closed_barrier
+	arena.domain_overlay.trigger_barrier_ripple(Vector3(10.0, 1.2, 0.0))
+	arena.domain_overlay.cancel_all()
+	arena.domain_cutin.stop_cutin()
+	GameState.domain_barrier_mode = old_barrier
+	_check(closed_ok and open_ok, "barrier ripple safe in closed and open domains")

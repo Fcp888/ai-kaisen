@@ -9,6 +9,8 @@ signal combo_changed(combo: int)
 signal state_badge_changed(text: String, color: Color)
 signal lock_changed(is_locked: bool)
 signal defeated(fighter: FighterController)
+## 空中资源配额变化（HUD 连跳/空闪豆点）：跳数与空闪数在任何变化、落地、起跳、重置时广播。
+signal air_charges_changed(jumps_left: int, max_jumps: int, air_dashes_left: int, max_air_dashes: int)
 
 @export var fighter_slot: int = 0
 @export var char_id: String = "whale"
@@ -30,7 +32,15 @@ var max_ult: float = 100.0
 var move_speed: float = 8.4
 var jump_velocity: float = 10.6
 var gravity: float = 28.0
-var jumps_left: int = 2
+## 空中资源配额：地面起跳 + 1 次空中二段跳；蹬墙反跳补 1 次；翻越/弹跳风柱/落地回满。
+const MAX_JUMPS: int = 2
+## 每次滞空允许 1 次空中 Shift 位移；落地/蹬墙/翻越/风柱自动刷新。地面 Shift 不消耗空中次数。
+const MAX_AIR_DASHES: int = 1
+const COYOTE_TIME: float = 0.11
+var jumps_left: int = MAX_JUMPS
+var air_dashes_left: int = MAX_AIR_DASHES
+var _coyote_timer: float = 0.0
+var _air_charges_dirty: bool = false
 
 var model_root: Node3D = null
 var anim_player: AnimationPlayer = null
@@ -60,6 +70,8 @@ const SPELL_ENTER := "cc0/cc0_spell_enter"
 const SPELL_SHOOT := "cc0/cc0_spell_shoot"
 const LAND_FALLBACK := "cc0/cc0_jump_land"
 const DODGE_FALLBACK := "cc0/cc0_dodge_fwd"
+# 防穿模（解耦预留）：ObstacleSight.gd 由其他任务写入，这里只做安全探测，不产生硬依赖。
+const OBSTACLE_SIGHT_PATH := "res://scripts/combat/ObstacleSight.gd"
 var _body_collider: CollisionShape3D
 var _skeleton_rig: SkeletonRig = SkeletonRig.new()
 var _surge_pending := false
@@ -107,8 +119,11 @@ var cam_yaw: float = 0.0
 var cam_pitch: float = -0.22
 var lock_on: bool = true
 
-# 六类输入共享 0.18s 缓冲；同类新输入刷新旧输入，避免一次按键被执行两次。
-const INPUT_BUFFER_WINDOW: float = 0.18
+# 六类输入共享统一缓冲；同类新输入刷新旧输入，避免一次按键被执行两次。消费时按优先级排序。
+const INPUT_BUFFER_WINDOW: float = 0.22
+const INPUT_PRIORITY: Dictionary = {
+	"skill_f": 0, "dodge": 1, "jump": 2, "skill_e": 3, "skill_r": 4, "skill_q": 5, "attack": 6,
+}
 var input_buffer: Array[Dictionary] = []
 var wish_dir: Vector3 = Vector3.ZERO
 # 360° 虚拟摇杆输入（x 左右、y 前后，长度 [0, 1]）；负 y 对应向前，与键盘 in_vec 约定一致。
@@ -174,12 +189,19 @@ var cast_elapsed: float = 0.0
 var cast_duration: float = 0.0
 var cast_release_at: float = 0.0
 var cast_fired: bool = false
+var _pending_cast_refund: Dictionary = {}
 var hit_direction: Vector3 = Vector3.ZERO
 var hitstun_duration: float = 0.0
 
 func _ready() -> void:
 	collision_layer = 2
 	collision_mask = 1
+	# CharacterBody3D 抗卡边：更小的安全边距让胶囊贴近直角时不被提前顶开；
+	# 低滑移角 + 更大的可站立坡角 + 不在斜坡上急停，共同消除 90° 边角"吸住"与半空急停。
+	safe_margin = 0.04
+	wall_min_slide_angle = deg_to_rad(10.0)
+	floor_max_angle = deg_to_rad(50.0)
+	floor_stop_on_slope = false
 	var col: CollisionShape3D = CollisionShape3D.new()
 	var cap: CapsuleShape3D = CapsuleShape3D.new()
 	cap.radius = 0.45
@@ -339,6 +361,7 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	cast_slot = ""
 	cast_elapsed = 0.0
 	cast_fired = false
+	_pending_cast_refund.clear()
 	remote_action_only = false
 	attack_step = 0
 	attack_combo_window = 0.0
@@ -356,7 +379,10 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	wish_dir = Vector3.ZERO
 	virtual_move_vec = Vector2.ZERO
 	aim_dir_override = Vector3.ZERO
-	jumps_left = 2
+	jumps_left = MAX_JUMPS
+	air_dashes_left = MAX_AIR_DASHES
+	_coyote_timer = 0.0
+	_air_charges_dirty = false
 	_parkour_jump_edge = false
 	_virtual_jump_pending = false
 	if parkour != null:
@@ -377,6 +403,7 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	mp_changed.emit(mp, max_mp)
 	ult_changed.emit(ult, max_ult)
 	combo_changed.emit(0)
+	_emit_air_charges()
 
 func _reset_feel_state() -> void:
 	prev_flat_vel = Vector3.ZERO
@@ -615,17 +642,34 @@ func _physics_process(delta: float) -> void:
 			velocity.y = -0.5
 
 	var impact_vy: float = velocity.y
-	if not (parkour != null and parkour.is_mantling):
+	var mantling: bool = parkour != null and parkour.is_mantling
+	if not mantling:
 		move_and_slide()
+	# 跳跃 / 空中 Shift 闪现撞上建筑上沿或 90° 边角：在物理移动后立即尝试顺滑登台。
+	# 包括 dodge 状态（parkour.step_traversal 平时被 dodge 排除），避免闪现死卡在角上。
+	var edge_assist_ok: bool = (not mantling and parkour != null and not is_on_floor() and hitstun_timer <= 0.0
+		and state_name in ["jump", "dodge", "climb"] and not parkour.is_climbing)
+	if edge_assist_ok:
+		var move_hint := wish_dir if wish_dir.length_squared() > 0.04 else Vector3(velocity.x, 0.0, velocity.z)
+		if move_hint.length_squared() > 0.04 and parkour.try_edge_assist(move_hint, dt):
+			_consume_input_buffer()
 	if _surge_pending:
 		if state_name == "dodge":
 			_check_surge_contact()
 		else:
 			_surge_pending = false
-	if not was_on_floor and is_on_floor() and impact_vy < -1.5:
+	var landed_this_frame: bool = not was_on_floor and is_on_floor()
+	if landed_this_frame and impact_vy < -1.5:
 		_on_landed(-impact_vy)
+	# 土狼时间：脚刚离开平台边缘仍保留 0.11s 地面跳资格；落地则回满空中资源。
 	if is_on_floor():
-		jumps_left = 2
+		jumps_left = MAX_JUMPS
+		air_dashes_left = MAX_AIR_DASHES
+		_coyote_timer = COYOTE_TIME
+		if _air_charges_dirty or landed_this_frame:
+			_emit_air_charges()
+	else:
+		_coyote_timer = maxf(0.0, _coyote_timer - dt)
 	_clamp_to_arena()
 	_update_step_dust(dt)
 	_update_domain_billing(dt)
@@ -836,8 +880,22 @@ func _buffer_action(action: String, dir_hint: Vector3) -> void:
 		input_buffer.pop_front()
 
 func _consume_input_buffer() -> bool:
+	# 按优先级排序消费：skill_f > dodge > jump > skill_e/r/q > attack，杜绝动作衔接掉键。
+	if input_buffer.is_empty():
+		return false
+	var order: Array[int] = []
 	for i in range(input_buffer.size()):
-		var entry: Dictionary = input_buffer[i]
+		order.append(i)
+	order.sort_custom(func(a: int, b: int) -> bool:
+		var pa: int = int(INPUT_PRIORITY.get(str(input_buffer[a]["action"]), 99))
+		var pb: int = int(INPUT_PRIORITY.get(str(input_buffer[b]["action"]), 99))
+		if pa != pb:
+			return pa < pb
+		return a < b)
+	for idx in order:
+		if idx >= input_buffer.size():
+			continue
+		var entry: Dictionary = input_buffer[idx]
 		var action: String = str(entry["action"])
 		var buffered_dir: Vector3 = entry.get("dir", Vector3.ZERO)
 		var succeeded: bool = false
@@ -859,19 +917,77 @@ func _consume_input_buffer() -> bool:
 			"skill_f":
 				succeeded = try_skill("F")
 		if succeeded:
-			input_buffer.remove_at(i)
+			input_buffer.remove_at(idx)
 			return true
 	return false
 
-func _can_jump() -> bool:
-	if is_dead or hitstun_timer > 0.0 or overload_timer > 0.0 or jumps_left <= 0:
+# 单一取消规则源：try_dodge / try_attack / try_skill / _can_jump 全部经此判定当前状态能否进入 action。
+# idle/run/jump/hit(硬直结束)：全动作即时可用。
+# dodge：skill 在 0.12s 后可取消；jump 在 0.14s 后可取消；attack 保持基线 state_timer <= 0.09 契约。
+# attack：命中帧已生效后可取消接 skill/jump/dodge；进度 >= 0.62 可接下一段 attack。
+# cast：cast_fired 且 cast_elapsed >= cast_release_at + 0.14 后可取消后摇接 dodge/jump/attack/skill。
+# climb：attack/skill/dodge 一律先脱离墙面（由调用方执行 parkour.cancel_traversal(0.18)）。
+func _can_cancel_into(action: String) -> bool:
+	if is_dead or state_name == "victory":
 		return false
-	return state_name in ["idle", "run", "jump", "hit"]
+	if hitstun_timer > 0.0:
+		return false
+	if action == "skill" and silence_timer > 0.0:
+		return false
+	if action == "jump" and overload_timer > 0.0:
+		return false
+	match state_name:
+		"idle", "run", "jump":
+			return true
+		"hit":
+			return true
+		"dodge":
+			match action:
+				"skill":
+					return dodge_elapsed >= 0.12
+				"jump":
+					return dodge_elapsed >= 0.14
+				"dodge":
+					return false
+				_:
+					# attack：保留基线 try_attack 的 state_timer <= 0.09 契约。
+					return state_timer <= 0.09
+		"attack":
+			if action == "attack":
+				if not attack_hit_done:
+					return false
+				var ap: float = clampf(attack_elapsed / maxf(attack_duration, 0.01), 0.0, 1.0)
+				return ap >= 0.62
+			return attack_hit_done
+		"cast":
+			if not cast_fired:
+				return false
+			return cast_elapsed >= cast_release_at + 0.14
+		"climb", "mantle":
+			return action in ["attack", "skill", "dodge", "jump"]
+		_:
+			return false
+	return false
+
+func _can_jump() -> bool:
+	if is_dead or hitstun_timer > 0.0 or overload_timer > 0.0:
+		return false
+	# 土狼时间：刚离台 0.11s 内按跳仍算地面跳（不消耗二段跳次数）。
+	var coyote: bool = _coyote_timer > 0.0 and not is_on_floor()
+	if jumps_left <= 0 and not coyote:
+		return false
+	return _can_cancel_into("jump")
 
 func _perform_jump() -> void:
-	var second_jump: bool = not is_on_floor()
+	var coyote: bool = _coyote_timer > 0.0 and not is_on_floor()
+	var ground_jump: bool = is_on_floor() or coyote
+	var second_jump: bool = not ground_jump
 	velocity.y = jump_velocity * (0.94 if second_jump else 1.0)
-	jumps_left -= 1
+	# 土狼跳按地面跳计费：回满后扣 1，二段跳只扣剩余次数。
+	if ground_jump:
+		jumps_left = MAX_JUMPS
+	jumps_left = maxi(0, jumps_left - 1)
+	_coyote_timer = 0.0
 	state_name = "jump"
 	state_timer = 0.0
 	brake_timer = 0.0
@@ -880,7 +996,37 @@ func _perform_jump() -> void:
 	spring_y_vel = 0.30
 	_play_anim("Jump_Rise", 0.065, 1.25 if second_jump else 1.15, true)
 	_spawn_dust(global_position + Vector3(0, 0.08, 0), _character_accent(), 1.1 if second_jump else 0.8)
-	AudioManager.play("whoosh_light", -4.0)
+	if second_jump:
+		# 二段跳：略高音调（1.18）+ 青白双环尘圈，凭听觉与视觉即可数清跳了几次。
+		_play_sfx("whoosh_light", 1.18, -4.0)
+		_spawn_second_jump_rings()
+	else:
+		AudioManager.play("whoosh_light", -4.0)
+	_emit_air_charges()
+
+func _spawn_second_jump_rings() -> void:
+	if not is_instance_valid(arena_ref):
+		return
+	var accent: Color = _character_accent()
+	var cyan := Color(0.56, 0.96, 1.0)
+	if arena_ref.has_method("spawn_dust_ring"):
+		arena_ref.spawn_dust_ring(global_position + Vector3(0, 0.06, 0), cyan, 1.25)
+		arena_ref.spawn_dust_ring(global_position + Vector3(0, 0.16, 0), Color(0.92, 0.98, 1.0), 0.85)
+	elif arena_ref.has_method("spawn_fx_burst"):
+		arena_ref.spawn_fx_burst(global_position + Vector3(0, 0.08, 0), Color(cyan, 0.6), 7, 0.26, 0.34)
+		arena_ref.spawn_fx_burst(global_position + Vector3(0, 0.18, 0), Color(0.94, 0.98, 1.0, 0.5), 5, 0.20, 0.28)
+	else:
+		_spawn_dust(global_position + Vector3(0, 0.08, 0), accent, 1.1)
+
+func _emit_air_charges() -> void:
+	_air_charges_dirty = false
+	air_charges_changed.emit(jumps_left, MAX_JUMPS, air_dashes_left, MAX_AIR_DASHES)
+
+# ParkourController 在翻越/蹬墙/边缘登台后回调：空中资源刷新并广播。
+func _on_air_charges_refreshed() -> void:
+	air_dashes_left = MAX_AIR_DASHES
+	_coyote_timer = 0.0
+	_emit_air_charges()
 
 func _should_play_landing(speed: float) -> bool:
 	if landing_timer <= (0.14 if speed > RUN_THRESHOLD else 0.06):
@@ -1007,6 +1153,23 @@ func _current_gravity_scale(dt: float) -> float:
 	if state_name == "cast" and cast_slot == "F" and not cast_fired:
 		velocity.y = move_toward(velocity.y, 0.0, 12.0 * dt)
 		return 0.20
+	# 丝滑空中重力曲线：
+	# - 空中 dodge 前 0.22s：重力系数 0.12，下坠速度不低于 -1.2，实现水平凌空闪现。
+	# - 空中 attack / 空中 cast（释放与攻击有效窗口内）：重力系数 0.24，下坠限速 >= -2.6。
+	if not is_on_floor():
+		if state_name == "dodge" and dodge_elapsed < 0.22:
+			velocity.y = maxf(velocity.y, -1.2)
+			return 0.12
+		if state_name == "attack":
+			var ap: float = clampf(attack_elapsed / maxf(attack_duration, 0.01), 0.0, 1.0)
+			if ap >= 0.24 and ap <= 0.62:
+				velocity.y = maxf(velocity.y, -2.6)
+				return 0.24
+		elif state_name == "cast":
+			var in_window: bool = (cast_fired and cast_elapsed >= cast_release_at) or (not cast_fired and cast_elapsed >= cast_release_at * 0.5)
+			if in_window:
+				velocity.y = maxf(velocity.y, -2.6)
+				return 0.24
 	return 1.0
 
 func _measure_motion(dt: float) -> void:
@@ -1047,7 +1210,6 @@ func _update_dodge(dt: float) -> void:
 	velocity.z = dodge_dir.z * dash_speed
 	_play_dodge_anim(p)
 	if p >= 1.0:
-		state_name = "idle"
 		state_timer = 0.0
 		dodge_recovery_timer = 0.22
 		var side := dodge_dir.dot(global_basis.x)
@@ -1055,6 +1217,8 @@ func _update_dodge(dt: float) -> void:
 		spring_yaw_vel += side * 0.42
 		velocity.x = dodge_dir.x * move_speed * 0.62
 		velocity.z = dodge_dir.z * move_speed * 0.62
+		# 闪避结束时仍在空中：回到 jump 状态，下一帧由 _update_locomotion 继续空中动作，而非错误落地为 idle。
+		state_name = "jump" if not is_on_floor() else "idle"
 
 func _spawn_dodge_ghost() -> void:
 	if _ghosts.is_empty():
@@ -1292,7 +1456,16 @@ func _update_cast(dt: float) -> void:
 		velocity.z = move_toward(velocity.z, 0.0, 20.0 * dt)
 		if cast_elapsed >= cast_release_at:
 			cast_fired = true
-			_execute_skill(cast_slot, cast_aim)
+			var fired_ok: bool = _execute_skill(cast_slot, cast_aim)
+			if fired_ok:
+				_pending_cast_refund.clear()
+			else:
+				_refund_unfired_cast(false)
+				state_name = "jump" if not is_on_floor() else "idle"
+				state_timer = 0.0
+				cast_slot = ""
+				remote_action_only = false
+				return
 			spring_pitch_vel -= 1.50 if cast_slot == "F" else 1.0
 			spring_stretch_vel += 1.20
 			if state_name != "cast":
@@ -1583,18 +1756,19 @@ func get_aim_direction() -> Vector3:
 	return _unit_or(-global_transform.basis.z, Vector3.FORWARD)
 
 func try_dodge(dir_hint: Vector3) -> bool:
-	if is_dead or hitstun_timer > 0.0 or state_name == "dodge" or state_name == "victory":
+	if not _can_cancel_into("dodge"):
 		return false
-	if state_name == "attack":
-		var p: float = clampf(attack_elapsed / maxf(attack_duration, 0.01), 0.0, 1.0)
-		if not attack_hit_done and p < 0.52:
-			return false
-	elif state_name == "cast":
-		var p: float = clampf(cast_elapsed / maxf(cast_duration, 0.01), 0.0, 1.0)
-		if not cast_fired or p < 0.65:
-			return false
+	if state_name == "climb" and parkour != null:
+		# 攀岩中按 Shift：先优雅脱离墙面，再执行闪避；与攻击/技能行为完全一致。
+		parkour.cancel_traversal(0.18)
+		state_name = "jump"
 
 	dodge_dir = _flat_dodge_direction(dir_hint)
+	# 空中 Shift 消耗 1 次空闪配额；地面 Shift 不消耗空中次数。蹬墙/翻越/风柱/落地自动刷新。
+	if not is_on_floor():
+		if air_dashes_left <= 0:
+			return false
+		air_dashes_left -= 1
 	if is_ai or not lock_on:
 		rotation.y = atan2(-dodge_dir.x, -dodge_dir.z)
 	state_name = "dodge"
@@ -1616,19 +1790,18 @@ func try_dodge(dir_hint: Vector3) -> bool:
 	dodge_clip = _dodge_clip_for_dir(dodge_dir)
 	_play_dodge_anim(0.0)
 	AudioManager.play("dodge", -1.0)
+	_emit_air_charges()
 	if NetworkManager.is_lan_active() and is_local_player:
 		rpc("_rpc_anim_event", "dodge", global_position, rotation.y, dodge_dir)
 	return true
 
 func try_attack() -> bool:
-	if is_dead or hitstun_timer > 0.0 or state_name == "victory":
+	if not _can_cancel_into("attack"):
 		return false
-	if state_name in ["attack", "cast"]:
-		return false
-	if state_name == "dodge" and state_timer > 0.09:
-		return false
-	if state_name not in ["idle", "run", "jump", "hit", "dodge"]:
-		return false
+	if state_name == "climb" and parkour != null:
+		# 攀岩中按攻击：与技能一致，先脱离墙面再出招。
+		parkour.cancel_traversal(0.18)
+		state_name = "jump"
 	if is_ai or lock_on:
 		if opponent != null and is_instance_valid(opponent):
 			var to_op: Vector3 = opponent.global_position - global_position
@@ -1676,6 +1849,7 @@ func _resolve_melee_hit() -> void:
 	var hit_any := false
 	var p := Feel.get_melee_profile(attack_step)
 	var palette := Feel.get_accent_pair(char_id)
+	var my_chest: Vector3 = global_position + Vector3(0, 1.05, 0)
 	for cand in targets:
 		var foe := cand as FighterController
 		if foe == null or foe == self or not is_instance_valid(foe) or foe.is_dead:
@@ -1684,6 +1858,9 @@ func _resolve_melee_hit() -> void:
 			continue
 		var dist: float = global_position.distance_to(foe.global_position)
 		if dist <= reach and not foe._blocks_hit(self):
+			# 防穿模（解耦预留）：完全被墙/小掩体隔开时近战不再隔墙打人。ObstacleSight 缺失时按基线处理。
+			if not _has_melee_los(my_chest, foe.global_position + Vector3(0, 1.05, 0), foe):
+				continue
 			var kb: Vector3 = fwd * (4.5 if attack_step < 3 else (7.5 if attack_step == 3 else 13.5)) + Vector3(0, 1.0 if attack_step < 4 else 5.2, 0)
 			foe.take_hit(dmg, kb, attack_step >= 3, self, 0.0, p)
 			if arena_ref != null:
@@ -1732,9 +1909,13 @@ func _check_surge_contact() -> void:
 
 func try_skill(slot: String) -> bool:
 	slot = slot.to_upper()
-	var can_attack_cancel: bool = state_name == "attack" and attack_hit_done
-	if is_dead or hitstun_timer > 0.0 or silence_timer > 0.0 or (state_name in ["dodge", "cast", "victory"]) or (state_name == "attack" and not can_attack_cancel):
+	# 统一取消源：dodge 0.12s 后 / attack 命中后 / cast 释放后摇 0.14s 后均可接技能；cast 未打出前不可自取消。
+	if not _can_cancel_into("skill"):
 		return false
+	if state_name == "climb" and parkour != null:
+		# 攀岩中按技能：与攻击一致，先脱离墙面再施法。
+		parkour.cancel_traversal(0.18)
+		state_name = "jump"
 	var skills: Dictionary = char_info.get("skills", {})
 	var sdata: Dictionary = skills.get(slot, {})
 	if sdata.is_empty() or float(cooldowns.get(slot, 0.0)) > 0.0:
@@ -1763,6 +1944,8 @@ func try_skill(slot: String) -> bool:
 				show_combat_status("友方领域中!", _character_accent())
 				return false
 
+	var ult_before: float = ult
+	var prev_last_cast: String = last_cast_slot
 	mp -= cost
 	if ult_req > 0.0:
 		ult = 0.0
@@ -1771,6 +1954,13 @@ func try_skill(slot: String) -> bool:
 		ult = minf(max_ult, ult + float(sdata.get("ult", 10.0)))
 	cooldowns[slot] = float(sdata.get("cd", 3.0))
 	last_cast_slot = slot
+	# 防吞技能：记录前摇尚未打出前的消耗快照；一旦前摇内被打断或未能实际释放，全额返还 CD/蓝量/大招。
+	_pending_cast_refund = {
+		"slot": slot,
+		"mp_cost": cost,
+		"ult_before": ult_before,
+		"prev_last_cast": prev_last_cast,
+	}
 	if not is_ai and not lock_on:
 		_face_free_input()
 	var aim: Vector3 = get_aim_direction()
@@ -1784,7 +1974,36 @@ func try_skill(slot: String) -> bool:
 		take_domain_drain(16.0, 8.0)
 	return true
 
-func _activate_domain() -> void:
+func _refund_unfired_cast(show_tip: bool = true) -> void:
+	if _pending_cast_refund.is_empty():
+		return
+	var r_slot: String = str(_pending_cast_refund.get("slot", ""))
+	var mp_cost: float = float(_pending_cast_refund.get("mp_cost", 0.0))
+	var ult_before: float = float(_pending_cast_refund.get("ult_before", ult))
+	var prev_last: String = str(_pending_cast_refund.get("prev_last_cast", ""))
+	_pending_cast_refund.clear()
+	if not r_slot.is_empty() and cooldowns.has(r_slot):
+		cooldowns[r_slot] = 0.0
+	if mp_cost > 0.0:
+		mp = minf(max_mp, mp + mp_cost)
+		mp_changed.emit(mp, max_mp)
+	ult = clampf(ult_before, 0.0, max_ult)
+	_ult_was_full = ult >= max_ult
+	ult_changed.emit(ult, max_ult)
+	last_cast_slot = prev_last
+	if show_tip and is_local_player and not is_ai:
+		show_combat_status("打断返还CD", Color("#7BE8FF"), false)
+
+func _activate_domain() -> bool:
+	if arena_ref != null:
+		if arena_ref.has_method("is_clash_active") and arena_ref.is_clash_active():
+			return false
+		if arena_ref.has_method("is_domain_active") and arena_ref.is_domain_active() and arena_ref.has_method("get_domain_owner"):
+			var d_owner: Variant = arena_ref.get_domain_owner()
+			if d_owner == self:
+				return false
+			if d_owner is FighterController and GameState.are_allies(team_id, (d_owner as FighterController).team_id, GameState.match_format):
+				return false
 	domains_cast_count += 1
 	state_timer = maxf(state_timer, 0.72)
 	cast_duration = maxf(cast_duration, cast_elapsed + 0.72)
@@ -1795,6 +2014,7 @@ func _activate_domain() -> void:
 	_vibrate_mobile(40)
 	if arena_ref != null and arena_ref.has_method("activate_domain"):
 		arena_ref.activate_domain(self, global_position)
+	return true
 
 func _resolve_living_enemy() -> FighterController:
 	if opponent != null and is_instance_valid(opponent) and not opponent.is_dead:
@@ -1815,7 +2035,7 @@ func _resolve_living_enemy() -> FighterController:
 		return best
 	return null
 
-func _execute_skill(slot: String, aim: Vector3) -> void:
+func _execute_skill(slot: String, aim: Vector3) -> bool:
 	_training_release_frame = Engine.get_physics_frames()
 	var dmg_mul: float = 1.20 if domain_buff_id == "whale" else 1.0
 	if deep_think_timer > 0.0:
@@ -1844,16 +2064,15 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 			elif slot == "R":
 				AudioManager.play("impact_whale", -2.0)
 				var target_w := _resolve_living_enemy()
-				if target_w != null:
-					var center: Vector3 = target_w.global_position
-					if arena_ref != null:
-						arena_ref.spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.18, 0.72, 1.0), 7.5)
-						arena_ref.spawn_fx_burst(center + Vector3(0, 0.9, 0), Color(0.32, 0.88, 1.0), 22, 0.52, 0.65)
-					if not target_w._blocks_hit(self):
-						var pull: Vector3 = _unit_or(global_position - target_w.global_position, Vector3.ZERO) * 9.0 + Vector3(0, 4.5, 0)
-						target_w.take_hit(92.0 * dmg_mul, pull, true, self, 0.0)
+				var center: Vector3 = target_w.global_position if target_w != null else (global_position + Vector3(aim.x, 0.0, aim.z).normalized() * 8.0)
+				if arena_ref != null:
+					arena_ref.spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.18, 0.72, 1.0), 7.5)
+					arena_ref.spawn_fx_burst(center + Vector3(0, 0.9, 0), Color(0.32, 0.88, 1.0), 22, 0.52, 0.65)
+				if target_w != null and not target_w._blocks_hit(self):
+					var pull: Vector3 = _unit_or(global_position - target_w.global_position, Vector3.ZERO) * 9.0 + Vector3(0, 4.5, 0)
+					target_w.take_hit(92.0 * dmg_mul, pull, true, self, 0.0)
 			elif slot == "F":
-				_activate_domain()
+				return _activate_domain()
 
 		"claude":
 			if slot == "Q":
@@ -1886,7 +2105,7 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 						var push_dir := away.normalized() if away.length_squared() > 0.01 else -global_transform.basis.z
 						foe.take_hit(108.0 * dmg_mul, push_dir * 18.0 + Vector3(0, 5.0, 0), true, self, 1.0)
 			elif slot == "F":
-				_activate_domain()
+				return _activate_domain()
 
 		"chatgpt":
 			if slot == "Q":
@@ -1913,7 +2132,7 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 				AudioManager.play("shield", 1.5)
 				_spawn_orbit_orbs()
 			elif slot == "F":
-				_activate_domain()
+				return _activate_domain()
 
 		"gemini":
 			if slot == "Q":
@@ -1931,20 +2150,90 @@ func _execute_skill(slot: String, aim: Vector3) -> void:
 			elif slot == "R":
 				AudioManager.play("skill_supernova", 0.5)
 				var target_g := _resolve_living_enemy()
-				if arena_ref != null and target_g != null:
-					arena_ref.spawn_star_rain(self, target_g.global_position, 11, 36.0 * dmg_mul)
+				var rain_center: Vector3 = target_g.global_position if target_g != null else (global_position + Vector3(aim.x, 0.0, aim.z).normalized() * 8.0)
+				if arena_ref != null:
+					arena_ref.spawn_star_rain(self, rain_center, 11, 36.0 * dmg_mul)
 			elif slot == "F":
-				_activate_domain()
+				return _activate_domain()
+	return true
 
 func _spawn_proj(type: String, pos: Vector3, dir: Vector3, spd: float, dmg: float, rad: float, life: float, kb: float, ku: float, sil: float, pierce: bool, col: Color, homing: float = 0.0) -> void:
 	if arena_ref == null or not arena_ref.has_method("spawn_projectile"):
 		return
-	arena_ref.spawn_projectile({
-		"type": type, "owner": self, "arena": arena_ref, "pos": pos, "dir": dir,
+	var caster_chest: Vector3 = global_position + Vector3(0, 1.25, 0)
+	var foe_live := _resolve_living_enemy()
+	var target_chest: Vector3 = (foe_live.global_position + Vector3(0, 1.0, 0)) if foe_live != null else (caster_chest + dir * 22.0)
+	var sight: Dictionary = _evaluate_shot_sight(caster_chest, target_chest)
+	var spawn_at: Vector3 = pos
+	# 若弹道被前方建筑/小掩体彻底挡住且出生点比墙还靠前，回拉到胸前避免直接刷进墙内穿模。
+	if bool(sight.get("blocked", false)):
+		var hit_pos: Vector3 = sight.get("hit_pos", Vector3.ZERO)
+		if hit_pos != Vector3.ZERO and caster_chest.distance_squared_to(hit_pos) < caster_chest.distance_squared_to(pos):
+			spawn_at = caster_chest + dir * 0.45
+	var params: Dictionary = {
+		"type": type, "owner": self, "arena": arena_ref, "pos": spawn_at, "dir": dir,
 		"speed": spd, "damage": dmg, "radius": rad, "life": life, "knockback": kb,
 		"knockup": ku, "silence": sil, "pierce": pierce, "color": col,
 		"homing_target": opponent if homing > 0.0 else null, "homing_strength": homing,
-	})
+	}
+	var grace_rids: Array[RID] = []
+	var raw_rids: Variant = sight.get("grace_rids", null)
+	if raw_rids is Array:
+		for r in raw_rids:
+			if r is RID:
+				grace_rids.append(r)
+	if not grace_rids.is_empty():
+		params["grace_rids"] = grace_rids
+	arena_ref.spawn_projectile(params)
+
+func _obstacle_sight() -> GDScript:
+	if not ResourceLoader.exists(OBSTACLE_SIGHT_PATH):
+		return null
+	var script = load(OBSTACLE_SIGHT_PATH)
+	if script == null or not (script is GDScript):
+		return null
+	return script as GDScript
+
+func _script_has_static(script: GDScript, method: String) -> bool:
+	if script == null:
+		return false
+	for m in script.get_script_method_list():
+		if str(m.get("name", "")) == method:
+			return true
+	return false
+
+# 防穿模（解耦预留）：近战视线检查。ObstacleSight.gd 不存在或签名不匹配时返回 true（基线行为）。
+func _has_melee_los(from_pos: Vector3, to_pos: Vector3, foe: FighterController) -> bool:
+	var script: GDScript = _obstacle_sight()
+	if not _script_has_static(script, "has_melee_los"):
+		return true
+	var exclude: Array[RID] = [get_rid()]
+	if foe != null and is_instance_valid(foe):
+		exclude.append(foe.get_rid())
+	var result: Variant = script.call("has_melee_los", get_world_3d(), from_pos, to_pos, exclude)
+	return bool(result) if result is bool else true
+
+# 防穿模：由施法者胸口向目标评估整条弹道视线（大型建筑 1~2 身位擦边放行、完全遮挡与小型掩体严禁穿模）。
+func _evaluate_shot_sight(from_pos: Vector3, target_pos: Vector3) -> Dictionary:
+	var script: GDScript = _obstacle_sight()
+	if not _script_has_static(script, "evaluate_shot"):
+		return {}
+	var exclude: Array[RID] = [get_rid()]
+	var foe_live := _resolve_living_enemy()
+	if foe_live != null and is_instance_valid(foe_live):
+		exclude.append(foe_live.get_rid())
+	var result: Variant = script.call("evaluate_shot", get_world_3d(), from_pos, target_pos, exclude)
+	return result as Dictionary if result is Dictionary else {}
+
+func _resolve_shot_grace(spawn_pos: Vector3, target_pos: Vector3) -> Array[RID]:
+	var out: Array[RID] = []
+	var sight: Dictionary = _evaluate_shot_sight(spawn_pos, target_pos)
+	var rids: Variant = sight.get("grace_rids", null)
+	if rids is Array:
+		for r in rids:
+			if r is RID:
+				out.append(r)
+	return out
 
 func _clear_orbit_orbs() -> void:
 	for orb in orbit_orbs:
@@ -2140,6 +2429,9 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 	hp_changed.emit(hp, max_hp)
 
 	if shield_timer <= 0.0:
+		if state_name == "cast" and not cast_fired:
+			# 前摇尚未打出即被受击打断：全额返还 CD / 蓝量 / 大招，杜绝"技能没放出却进 CD"！
+			_refund_unfired_cast(true)
 		if parkour != null and (parkour.is_climbing or parkour.is_mantling):
 			parkour.cancel_traversal()
 		velocity = impulse

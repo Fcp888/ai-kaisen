@@ -1505,6 +1505,8 @@ var hint_line2: Label = null
 var keybind_panel: KeybindPanel = null
 var lock_badge: PanelContainer = null
 var lock_badge_label: Label = null
+var air_badge: PanelContainer = null
+var air_badge_label: Label = null
 var keybind_btn: Button = null
 var melee_disc: SkillDisc = null
 var _hint_bg: PanelContainer = null
@@ -2053,6 +2055,7 @@ func set_cutin_dim(active: bool) -> void:
 	if _cutin_dimmed == active:
 		return
 	_cutin_dimmed = active
+	_refresh_air_badge_visibility()
 	_event_feed.visible = not active
 	_refresh_minimap_visibility()
 	_refresh_touch_active()
@@ -2076,6 +2079,7 @@ func set_cinematic_ko(active: bool) -> void:
 	if _cinematic == active:
 		return
 	_cinematic = active
+	_refresh_air_badge_visibility()
 	_refresh_touch_active()
 	if _ko_fade:
 		_ko_fade.kill()
@@ -2614,6 +2618,33 @@ func _build_ui() -> void:
 			keybind_panel.open_panel()
 	)
 	root.add_child(keybind_btn)
+
+	# ── 空中位移 / 连跳豆点徽章：键位按钮右侧安全空位（318..434, -108..-86，116×22）──
+	# 与锁敌徽章(24..204)、键位按钮(214..308)、底部提示条(-66..-20)、左下雷达(x36..160, y≤-120)、
+	# 中下体力条与右下技能轮盘均零矩形重叠；触控模式下左摇杆(中心≈128, 半径68)与左上雷达亦不相交。
+	air_badge = PanelContainer.new()
+	air_badge.name = "AirChargeBadge"
+	air_badge.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	air_badge.offset_left = 318; air_badge.offset_top = -108; air_badge.offset_right = 434; air_badge.offset_bottom = -86
+	air_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var ab_st := StyleBoxFlat.new()
+	ab_st.bg_color = Color(0.03, 0.05, 0.09, 0.62)
+	ab_st.border_color = Color(0.55, 0.85, 1.0, 0.35)
+	ab_st.set_border_width_all(1); ab_st.set_corner_radius_all(11)
+	ab_st.content_margin_left = 8; ab_st.content_margin_right = 8
+	ab_st.content_margin_top = 0; ab_st.content_margin_bottom = 0
+	air_badge.add_theme_stylebox_override("panel", ab_st)
+	air_badge_label = Label.new()
+	air_badge_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	air_badge_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	air_badge_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	air_badge_label.add_theme_font_size_override("font_size", 12)
+	air_badge_label.add_theme_color_override("font_color", Color(0.80, 0.92, 1.0))
+	air_badge_label.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.8))
+	air_badge_label.add_theme_constant_override("outline_size", 2)
+	air_badge.add_child(air_badge_label)
+	root.add_child(air_badge)
+	update_air_charges(2, 2, 1, 1)
 
 	# ── 左下角：圆形战术雷达小地图（仅超大场 4.5× / 4P 混战 / 2v2 自动显示） ──
 	# 位于锁敌徽章正上方（left=36, bottom=-120），避开底部操作提示条、左侧训练场面板与右下圆形技能轮盘。
@@ -3914,6 +3945,7 @@ func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	result_panel.offset_top = -half_height
 	result_panel.offset_bottom = half_height
 	result_panel.visible = true
+	_refresh_air_badge_visibility()
 	_refresh_minimap_visibility()
 	_refresh_touch_active()
 	_result_tween = _pop_banner(result_title, _result_tween)
@@ -3991,6 +4023,30 @@ func _animate_rank_stamp() -> void:
 func set_lock_mode(is_locked: bool) -> void:
 	_is_locked_ui = is_locked
 	_refresh_lock_badge_text()
+
+## 连跳 / 空闪豆点：● 可用 ○ 已消耗，落地瞬间由信号亮回。初始默认 2/2 与 1/1。
+func update_air_charges(jumps_left: int, max_jumps: int, air_dashes_left: int, max_air_dashes: int) -> void:
+	if air_badge == null or air_badge_label == null:
+		return
+	var mj: int = clampi(max_jumps, 0, 6)
+	var jl: int = clampi(jumps_left, 0, mj)
+	var md: int = clampi(max_air_dashes, 0, 6)
+	var dl: int = clampi(air_dashes_left, 0, md)
+	var jump_dots := ""
+	for i in range(mj):
+		jump_dots += "●" if i < jl else "○"
+	var dash_dots := ""
+	for i in range(md):
+		dash_dots += "●" if i < dl else "○"
+	air_badge_label.text = ("连跳 %s  空闪 %s" % [jump_dots, dash_dots]) if md > 0 else ("连跳 %s" % jump_dots)
+	air_badge_label.add_theme_color_override("font_color", Color(1.0, 0.82, 0.45) if jl == 0 else Color(0.80, 0.92, 1.0))
+	_refresh_air_badge_visibility()
+
+## 隐藏 HUD（KO 特写由 _combat 整体淡出）/ 结算卡 / 领域特写暗场时自动跟随隐藏。
+func _refresh_air_badge_visibility() -> void:
+	if air_badge == null:
+		return
+	air_badge.visible = not _cutin_dimmed and not _cinematic and (result_panel == null or not result_panel.visible)
 
 func _refresh_lock_badge_text() -> void:
 	if lock_badge == null or lock_badge_label == null:

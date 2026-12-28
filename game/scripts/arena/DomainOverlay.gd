@@ -54,6 +54,26 @@ var _halo_nodes: Array[MeshInstance3D] = []
 var _halo_base_radii: Array[float] = []
 var _halo_base_heights: Array[float] = []
 
+# ---- 第三批 MIT 领域着色器叠层（batch3，缺失时安全降级） ----
+const MAGIC_DRAW_SECONDS := 0.95
+const RIPPLE_SECONDS := 0.55
+const SW_RING_SECONDS := 0.85
+var _headless := false
+var _magic_circle: MeshInstance3D = null
+var _magic_mat: ShaderMaterial = null
+var _magic_mesh: PlaneMesh = null
+var _magic_draw_t: float = -1.0
+var _shield: MeshInstance3D = null
+var _shield_mat: ShaderMaterial = null
+var _shield_mesh: SphereMesh = null
+var _ripple_t: float = -1.0
+var _sw_ring: MeshInstance3D = null
+var _sw_mat: ShaderMaterial = null
+var _sw_mesh: PlaneMesh = null
+var _sw_t: float = -1.0
+var _arcs: Array[MeshInstance3D] = []
+var _arc_mats: Array[ShaderMaterial] = []
+
 # 共享接缝函数，地面、天盘、经线和幕墙不会错位。
 const COMMON := """
 shader_type spatial;
@@ -606,6 +626,8 @@ func _ready() -> void:
 	_build_curtain()
 	_build_motes()
 	_build_open_beam()
+	_headless = DisplayServer.get_name() == "headless"
+	_build_batch3_layers()
 	if is_active:
 		# 入树前已收到施法请求，此时才能按父节点变换定位并初始化材质。
 		_begin(total_duration)
@@ -774,6 +796,18 @@ func _apply_radius() -> void:
 			sphere.radius = active_radius
 			sphere.height = active_radius * 2.0
 		_barrier_sheen.visible = is_closed_barrier
+	# batch3 叠层尺寸同步：法阵 / 结界球 / 冲击环随 active_radius 缩放。
+	if _magic_mesh != null:
+		_magic_mesh.size = Vector2.ONE * active_radius * 2.0
+	if _shield_mesh != null:
+		_shield_mesh.radius = active_radius
+		_shield_mesh.height = active_radius * 2.0
+	if _shield_mat != null:
+		_shield_mat.set_shader_parameter("mesh_radius", active_radius)
+	if _shield != null:
+		_shield.visible = is_closed_barrier and is_active
+	if _sw_mesh != null:
+		_sw_mesh.size = Vector2.ONE * active_radius * 2.05
 
 
 func _build_sparks() -> void:
@@ -879,6 +913,221 @@ func _build_barrier_sheen() -> void:
 	_canopy.add_child(_barrier_sheen)
 
 
+# ====================== 第三批 MIT 领域叠层 ======================
+
+func _load_batch3_shader(path: String) -> Shader:
+	if not ResourceLoader.exists(path):
+		return null
+	return load(path) as Shader
+
+
+## 法阵 / 结界球 / 冲击环 / 双电弧。任一着色器缺失即跳过该层，不影响其余层与既有契约。
+## 材质不入 _materials（batch3 无 u_* uniform），由本组函数独立驱动。
+func _build_batch3_layers() -> void:
+	var magic_shader := _load_batch3_shader("res://assets/vfx_shaders/batch3/magic_circle_draw.gdshader")
+	if magic_shader != null:
+		_magic_mesh = PlaneMesh.new()
+		_magic_mesh.size = Vector2.ONE * active_radius * 2.0
+		_magic_mat = ShaderMaterial.new()
+		_magic_mat.shader = magic_shader
+		# depth=0：角色站圈内绝不视觉穿地；backing=0.20 克制不过黑，保留原阵盘底图层次。
+		_magic_mat.set_shader_parameter("depth", 0.0)
+		_magic_mat.set_shader_parameter("backing", 0.20)
+		_magic_mat.set_shader_parameter("brightness", 1.15)
+		_magic_mat.set_shader_parameter("spin_speed", 0.5)
+		_magic_mat.set_shader_parameter("progress", 0.0)
+		_magic_mat.set_shader_parameter("fade_out", 0.0)
+		_magic_circle = MeshInstance3D.new()
+		_magic_circle.name = "RuneCircle"
+		_magic_circle.mesh = _magic_mesh
+		_magic_circle.position.y = 0.065
+		_magic_circle.material_override = _magic_mat
+		_magic_circle.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_magic_circle.visible = false
+		_canopy.add_child(_magic_circle)
+	var shield_shader := _load_batch3_shader("res://assets/vfx_shaders/batch3/energy_shield_ripple.gdshader")
+	if shield_shader != null:
+		_shield_mesh = SphereMesh.new()
+		_shield_mesh.radius = active_radius
+		_shield_mesh.height = active_radius * 2.0
+		_shield_mesh.radial_segments = 48
+		_shield_mesh.rings = 24
+		_shield_mat = ShaderMaterial.new()
+		_shield_mat.shader = shield_shader
+		# 防过曝红线：低填充 + 低强度 + 细蜂窝线。
+		_shield_mat.set_shader_parameter("fill", 0.035)
+		_shield_mat.set_shader_parameter("intensity", 0.85)
+		_shield_mat.set_shader_parameter("rim_strength", 1.15)
+		_shield_mat.set_shader_parameter("line_width", 0.18)
+		_shield_mat.set_shader_parameter("hex_scale", 8.0)
+		_shield_mat.set_shader_parameter("rim_power", 3.0)
+		_shield_mat.set_shader_parameter("flow_speed", 0.6)
+		_shield_mat.set_shader_parameter("hit_width", 0.3)
+		_shield_mat.set_shader_parameter("hit_progress", 1.0)
+		_shield_mat.set_shader_parameter("appear", 0.0)
+		_shield_mat.set_shader_parameter("mesh_radius", active_radius)
+		_shield = MeshInstance3D.new()
+		_shield.name = "HexBarrier"
+		_shield.mesh = _shield_mesh
+		_shield.material_override = _shield_mat
+		_shield.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_shield.visible = false
+		_canopy.add_child(_shield)
+	var ring_shader := _load_batch3_shader("res://assets/vfx_shaders/batch3/shockwave_ring.gdshader")
+	if ring_shader != null:
+		_sw_mesh = PlaneMesh.new()
+		_sw_mesh.size = Vector2.ONE * active_radius * 2.05
+		_sw_mat = ShaderMaterial.new()
+		_sw_mat.shader = ring_shader
+		_sw_mat.set_shader_parameter("intensity", 2.0)
+		_sw_mat.set_shader_parameter("thickness", 0.12)
+		_sw_mat.set_shader_parameter("trail", 0.5)
+		_sw_mat.set_shader_parameter("streaks", 0.6)
+		_sw_mat.set_shader_parameter("progress", 0.0)
+		_sw_ring = MeshInstance3D.new()
+		_sw_ring.name = "BlastRing"
+		_sw_ring.mesh = _sw_mesh
+		_sw_ring.position.y = 0.09
+		_sw_ring.material_override = _sw_mat
+		_sw_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_sw_ring.visible = false
+		_canopy.add_child(_sw_ring)
+	var arc_shader := _load_batch3_shader("res://assets/vfx_shaders/batch3/lightning_arc.gdshader")
+	if arc_shader != null:
+		for i in range(2):
+			var quad := QuadMesh.new()
+			quad.size = Vector2.ONE
+			var mat := ShaderMaterial.new()
+			mat.shader = arc_shader
+			mat.set_shader_parameter("seed", 17.0 if i == 0 else 63.0)
+			mat.set_shader_parameter("intensity", 1.8)
+			mat.set_shader_parameter("jaggedness", 0.8)
+			mat.set_shader_parameter("restrike_rate", 14.0)
+			mat.set_shader_parameter("duty", 0.9)
+			var arc := MeshInstance3D.new()
+			arc.name = "ClashArc%d" % i
+			arc.mesh = quad
+			arc.material_override = mat
+			arc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			arc.visible = false
+			_canopy.add_child(arc)
+			_arcs.append(arc)
+			_arc_mats.append(mat)
+
+
+func _is_low_perf_mode() -> bool:
+	var arena := get_parent()
+	if arena != null and arena.has_method("_is_low_perf"):
+		return bool(arena.call("_is_low_perf"))
+	return false
+
+
+## 封闭结界命中涟漪：世界坐标 → 结界球局部坐标并投影到球面。开放领域 / 无头 / 低配安全空操作。
+func trigger_barrier_ripple(world_pos: Vector3) -> void:
+	if not is_active or not is_closed_barrier or not is_inside_tree():
+		return
+	if _shield == null or _shield_mat == null or not _shield.is_visible_in_tree():
+		return
+	if _headless or _is_low_perf_mode():
+		return
+	if not world_pos.is_finite():
+		return
+	var local: Vector3 = _shield.to_local(world_pos)
+	var dir: Vector3 = local.normalized() if local.length_squared() > 0.0001 else Vector3.RIGHT
+	_shield_mat.set_shader_parameter("hit_position", dir * active_radius)
+	_shield_mat.set_shader_parameter("hit_reach", clampf(active_radius * 0.32, 1.8, 4.0))
+	_shield_mat.set_shader_parameter("hit_progress", 0.0)
+	_ripple_t = 0.0
+
+
+func _trigger_sw_ring() -> void:
+	if _sw_ring == null or _sw_mat == null:
+		return
+	_sw_t = 0.0
+	_sw_mat.set_shader_parameter("progress", 0.0)
+	_sw_mat.set_shader_parameter("ring_color", _accent.lightened(0.25))
+	_sw_mat.set_shader_parameter("trail_color", _accent)
+	_sw_mat.set_shader_parameter("seed", randf() * 100.0)
+	_sw_ring.visible = true
+
+
+func _advance_sw_ring(delta: float) -> void:
+	if _sw_t < 0.0 or _sw_ring == null or _sw_mat == null:
+		return
+	_sw_t += delta
+	var p := clampf(_sw_t / SW_RING_SECONDS, 0.0, 1.0)
+	_sw_mat.set_shader_parameter("progress", p)
+	if p >= 1.0:
+		_sw_t = -1.0
+		_sw_ring.visible = false
+
+
+func _update_batch3(delta: float) -> void:
+	if _magic_circle != null and _magic_mat != null and _magic_draw_t >= 0.0:
+		_magic_draw_t += delta
+		var p := clampf(_magic_draw_t / MAGIC_DRAW_SECONDS, 0.0, 1.0)
+		_magic_mat.set_shader_parameter("progress", p)
+		if p >= 1.0:
+			_magic_draw_t = -1.0
+	if _shield_mat != null and is_closed_barrier:
+		_shield_mat.set_shader_parameter("appear", expand)
+		if _ripple_t >= 0.0:
+			_ripple_t += delta
+			var hp := clampf(_ripple_t / RIPPLE_SECONDS, 0.0, 1.0)
+			_shield_mat.set_shader_parameter("hit_progress", hp)
+			if hp >= 1.0:
+				_ripple_t = -1.0
+	_advance_sw_ring(delta)
+	_update_arcs()
+
+
+## 对顶双电弧：局部 X 轴从 a 指向 b、缩放 X 为距离、位置放中点（着色器文档约定）。
+func _update_arcs() -> void:
+	var show_arcs := clash_active and not _headless and not _is_low_perf_mode()
+	for i in range(_arcs.size()):
+		var arc := _arcs[i]
+		arc.visible = show_arcs
+		if not show_arcs:
+			continue
+		var lift := 1.4 if i == 0 else 2.2
+		var a_world: Vector3
+		var b_world: Vector3
+		if is_instance_valid(owner_fighter) and owner_fighter is Node3D and is_instance_valid(challenger_fighter) and challenger_fighter is Node3D:
+			a_world = (owner_fighter as Node3D).global_position + Vector3.UP * lift
+			b_world = (challenger_fighter as Node3D).global_position + Vector3.UP * lift
+		else:
+			a_world = center_pos + Vector3(-active_radius * 0.25, lift, 0.0)
+			b_world = center_pos + Vector3(active_radius * 0.25, lift, 0.0)
+		var d := b_world - a_world
+		var dist := d.length()
+		if dist < 0.05:
+			arc.visible = false
+			continue
+		var x := d / dist
+		var y := x.cross(Vector3.UP).normalized() if absf(x.dot(Vector3.UP)) < 0.99 else Vector3.RIGHT
+		arc.global_transform = Transform3D(Basis(x * dist, y, x.cross(y)), (a_world + b_world) * 0.5)
+
+
+func _reset_batch3() -> void:
+	_magic_draw_t = -1.0
+	_ripple_t = -1.0
+	_sw_t = -1.0
+	if _magic_circle != null:
+		_magic_circle.visible = false
+	if _magic_mat != null:
+		_magic_mat.set_shader_parameter("progress", 0.0)
+		_magic_mat.set_shader_parameter("fade_out", 0.0)
+	if _shield != null:
+		_shield.visible = false
+	if _shield_mat != null:
+		_shield_mat.set_shader_parameter("appear", 0.0)
+		_shield_mat.set_shader_parameter("hit_progress", 1.0)
+	if _sw_ring != null:
+		_sw_ring.visible = false
+	for arc in _arcs:
+		arc.visible = false
+
+
 func _fighter_id(fighter: Node) -> String:
 	if is_instance_valid(fighter) and "char_id" in fighter:
 		var id: String = str(fighter.get("char_id"))
@@ -976,6 +1225,28 @@ func _begin(duration: float) -> void:
 	_floor_mat.set_shader_parameter("u_ink_b", b["ink"])
 	_floor_mat.set_shader_parameter("u_origin", Vector2.ZERO)
 	_floor_mat.set_shader_parameter("u_shatter", -1.0)
+	# batch3：法阵逐笔绘制（对顶立即成阵）、结界球配色、冲击环复位、电弧辉光色。
+	for node in _halo_nodes:
+		node.visible = true
+	if _motes != null:
+		_motes.visible = true
+	if _magic_mat != null:
+		_magic_mat.set_shader_parameter("color", a["primary"])
+		_magic_mat.set_shader_parameter("lit_color", a["secondary"])
+		_magic_mat.set_shader_parameter("fade_out", 0.0)
+		_magic_mat.set_shader_parameter("progress", 1.0 if clash_active else 0.0)
+	_magic_draw_t = -1.0 if clash_active else 0.0
+	if _magic_circle != null:
+		_magic_circle.visible = true
+	if _shield_mat != null:
+		_shield_mat.set_shader_parameter("shield_color", a["primary"])
+		_shield_mat.set_shader_parameter("hit_color", a["secondary"])
+		_shield_mat.set_shader_parameter("appear", expand)
+		_shield_mat.set_shader_parameter("hit_progress", 1.0)
+	_ripple_t = -1.0
+	for mat in _arc_mats:
+		mat.set_shader_parameter("glow_color", _accent)
+	_trigger_sw_ring()
 	_apply_radius()
 	_curtain.visible = clash_active
 	_canopy.visible = true
@@ -1007,6 +1278,7 @@ func cancel_all() -> void:
 	_shatter = -1.0
 	_elapsed = 0.0
 	_tick_time = 0.0
+	_reset_batch3()
 	visible = false
 	# 自然结束时等坍缩结算与碎裂动画都完成后再归零。
 	position = Vector3.ZERO
@@ -1032,6 +1304,7 @@ func _exit_tree() -> void:
 	owner_fighter = null
 	challenger_fighter = null
 	visible = false
+	_reset_batch3()
 	if _sparks != null:
 		_sparks.visible = false
 	# 缓存的 ShaderMaterial 为 RefCounted 且与子网格 material_override 共享，随节点释放自动回收；
@@ -1073,6 +1346,10 @@ func _process(delta: float) -> void:
 			else:
 				_floor_mat.set_shader_parameter("u_shatter", _shatter)
 				_update_sparks()
+				# 碎裂阶段：法阵从边缘向内燃尽，冲击环继续扩散。
+				if _magic_mat != null:
+					_magic_mat.set_shader_parameter("fade_out", clampf(_shatter, 0.0, 1.0))
+				_advance_sw_ring(delta)
 				if is_instance_valid(arena_ref):
 					var fade := 1.0 - smoothstep(0.0, 0.82, _shatter)
 					arena_ref.set_domain_blend(smoothstep(0.0, 0.85, expand) * fade, _accent, _ink)
@@ -1097,6 +1374,7 @@ func _process(delta: float) -> void:
 				if not is_active or clash_active:
 					return
 	_update_visuals()
+	_update_batch3(delta)
 	if duration_left <= 0.000001:
 		duration_left = 0.0
 		clash_duration_left = 0.0
@@ -1108,7 +1386,19 @@ func _finish() -> void:
 	var was_clash := clash_active
 	is_active = false
 	clash_active = false
-	_canopy.visible = false
+	# 碎裂阶段仅保留法阵燃尽与冲击环可见，其余穹顶叠层隐藏；下一轮 _begin/_apply_radius 恢复。
+	if _magic_circle != null or _sw_ring != null:
+		_canopy.visible = true
+		for child: Node in _canopy.get_children():
+			if child is Node3D:
+				(child as Node3D).visible = (child == _magic_circle or child == _sw_ring)
+	else:
+		_canopy.visible = false
+	if _magic_mat != null:
+		_magic_mat.set_shader_parameter("fade_out", 0.0)
+	_trigger_sw_ring()
+	for arc in _arcs:
+		arc.visible = false
 	_shatter = 0.0
 	(_sparks.material_override as ShaderMaterial).set_shader_parameter("pigment", _accent)
 	_update_sparks()

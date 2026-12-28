@@ -60,8 +60,8 @@ func _ready() -> void:
 
 func _exit_tree() -> void:
 	reset_touches()
-	if GameState.touch_prefs_changed.is_connected(_on_touch_prefs_changed):
-		GameState.touch_prefs_changed.disconnect(_on_touch_prefs_changed)
+	if GameState.has_signal("touch_prefs_changed") and GameState.is_connected("touch_prefs_changed", _on_touch_prefs_changed):
+		GameState.disconnect("touch_prefs_changed", _on_touch_prefs_changed)
 
 func _notification(what: int) -> void:
 	if what in [NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED,

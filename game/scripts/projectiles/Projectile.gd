@@ -5,6 +5,8 @@ class_name Projectile
 
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
+# 防穿模：实时扫掠判定（大建筑擦边放行 / 小掩体永久阻挡）。
+const ObstacleSight = preload("res://scripts/combat/ObstacleSight.gd")
 const IMPACT_PALETTES := {
 	"giant_whale": "whale", "water": "whale", "whale": "whale", "vortex": "whale", "whirlpool": "whale",
 	"fengjin": "claude", "page": "claude", "blade": "claude", "claude": "claude",
@@ -37,6 +39,12 @@ var age: float = 0.0
 var trail_timer: float = 0.0
 var tint_color: Color = Color(0.3, 0.8, 1.0)
 var arena_ref: Node = null
+
+# 防穿模状态：grace_rids 为允许平滑穿过的大型建筑 RID（1~2 身位擦边放行）。
+var grace_rids: Array[RID] = []
+var _prev_pos: Vector3 = Vector3.ZERO
+var _has_prev_pos := false
+var _sight_evaluated := false
 
 # 打磨版附加节点引用
 var whale_rings: Array[MeshInstance3D] = []     # 巨鲸两侧尾流波纹环（脉动扩张）
@@ -101,6 +109,7 @@ func _exit_tree() -> void:
 	_ground_ring = null
 	_seal = null
 	_orbit = null
+	grace_rids.clear()
 
 func _is_low_perf() -> bool:
 	if not _node_available(arena_ref):
@@ -137,6 +146,14 @@ func setup(params: Dictionary) -> void:
 	var candidate: Variant = params.get("homing_target")
 	homing_target = candidate if _node_available(candidate) else null
 	homing_strength = float(params.get("homing_strength", 0.0))
+	# 防穿模：调用方已评估过视线时直接沿用其 grace_rids，并跳过弹体自身的首次评估。
+	if params.has("grace_rids"):
+		_sight_evaluated = true
+		var grace_src: Variant = params.get("grace_rids")
+		if grace_src is Array:
+			for item in grace_src:
+				if item is RID:
+					grace_rids.append(item)
 	tint_color = params.get("color", Color(0.3, 0.8, 1.0))
 
 	global_position = params.get("pos", Vector3.ZERO)
@@ -772,6 +789,10 @@ func _process(delta: float) -> void:
 		queue_free()
 		return
 
+	# 防穿模：调用方未提供 grace_rids 时，首帧自动补全一次视线评估（零遗漏）。
+	if not _sight_evaluated:
+		_auto_eval_sight()
+
 	# 可选软追踪（目标倒地后停止拐弯鞭尸）
 	if not _node_available(homing_target) or bool(homing_target.get("is_dead")):
 		homing_target = null
@@ -781,6 +802,9 @@ func _process(delta: float) -> void:
 		direction = direction.lerp(to_t, minf(1.0, homing_strength * delta)).normalized()
 		_orient_to_dir()
 
+	var prev: Vector3 = global_position
+	_prev_pos = prev
+	_has_prev_pos = true
 	global_position += direction * speed * delta
 	if _ground_ring != null:
 		_sync_ground_ring()
@@ -857,6 +881,12 @@ func _process(delta: float) -> void:
 			queue_free()
 			return
 
+	# 防穿模：prev -> 当前位置实时扫掠。被实体大墙或小掩体完全挡住时碰撞爆散，绝不穿墙。
+	if _has_prev_pos:
+		var sight_world: World3D = get_world_3d()
+		if sight_world != null and _sweep_obstacle(sight_world, _prev_pos):
+			return
+
 	# 命中判定（支持 2v2 友伤免疫与 4 人混战）
 	if _node_available(arena_ref) and arena_ref.has_method("get_fighters"):
 		for f in arena_ref.get_fighters():
@@ -876,6 +906,70 @@ func _process(delta: float) -> void:
 				if not pierce or _lost_context():
 					queue_free()
 					return
+
+# 防穿模：调用方未提供 grace_rids 时，首帧自动补全一次视线评估。
+func _auto_eval_sight() -> void:
+	_sight_evaluated = true
+	var world: World3D = get_world_3d()
+	if world == null:
+		return
+	var target: Node = homing_target
+	if not _node_available(target):
+		var opponent: Variant = null
+		if _node_available(owner_fighter):
+			opponent = owner_fighter.get("opponent")
+		if _node_available(opponent):
+			target = opponent
+	if not _node_available(target):
+		return
+	var target_pos: Vector3 = target.global_position + Vector3(0, 1.0, 0)
+	var exclude: Array[RID] = []
+	if _node_available(owner_fighter) and owner_fighter.has_method("get_rid"):
+		exclude.append(owner_fighter.get_rid())
+	var result: Dictionary = ObstacleSight.evaluate_shot(world, global_position, target_pos, exclude)
+	var rids: Variant = result.get("grace_rids", null)
+	if rids is Array:
+		for item in rids:
+			if item is RID:
+				grace_rids.append(item)
+
+
+# 防穿模：prev -> 当前位置扫掠。命中实体大墙（未放行）或小掩体时碰撞爆散并返回 true。
+func _sweep_obstacle(world: World3D, prev: Vector3) -> bool:
+	if not _node_available(self) or is_queued_for_deletion():
+		return false
+	var delta_vec: Vector3 = global_position - prev
+	if delta_vec.length_squared() < 0.00000001:
+		return false
+	var query := PhysicsRayQueryParameters3D.create(prev, global_position)
+	query.collision_mask = 1
+	query.collide_with_bodies = true
+	query.collide_with_areas = false
+	var exclude: Array[RID] = []
+	for item in grace_rids:
+		exclude.append(item)
+	if _node_available(owner_fighter) and owner_fighter.has_method("get_rid"):
+		exclude.append(owner_fighter.get_rid())
+	query.exclude = exclude
+	var space: PhysicsDirectSpaceState3D = world.direct_space_state
+	if space == null:
+		return false
+	var hit: Dictionary = space.intersect_ray(query)
+	if hit.is_empty():
+		return false
+	var collider: Object = hit.get("collider")
+	var normal: Vector3 = hit.get("normal", Vector3.UP)
+	# 垂直下砸时允许命中屋顶/地面；平飞时忽略平坦地面，避免空旷地带误伤。
+	if ObstacleSight.is_ground_or_floor(collider, normal) and direction.y >= -0.35:
+		return false
+	if ObstacleSight.is_small_cover(collider) or ObstacleSight.is_large_structure(collider):
+		var hit_pos: Vector3 = hit["position"]
+		global_position = hit_pos
+		_impact(hit_pos, false)
+		queue_free()
+		return true
+	return false
+
 
 func _impact(pos: Vector3, fighter_hit: bool = false, heavy_clash: bool = false) -> void:
 	if not _node_available(self) or not _node_available(arena_ref):

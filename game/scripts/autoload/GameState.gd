@@ -3,7 +3,7 @@ extends Node
 
 const SETTINGS_PATH := "user://settings.cfg"
 const SETTINGS_SECTION := "settings"
-const APP_VERSION: String = "v0.15.1"
+const APP_VERSION: String = "v0.15.2"
 const ARENA_RADIUS: float = 25.5   # 直径 51m ≈ 人物占地宽度 (1.7m) 的 30 倍 (1:30 大圆形角斗场!)
 const DOMAIN_RADIUS_CLOSED: float = 17.5
 const DOMAIN_RADIUS_OPEN: float = 25.5

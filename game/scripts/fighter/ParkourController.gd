@@ -16,14 +16,28 @@ const MANTLE_DURATION: float = 0.26
 const WALL_JUMP_GRACE := 0.10
 const MANTLE_EXTRA_REACH := 0.12
 const WALL_CHECK_DIST: float = 1.08
+# 边角探测：脚踝/胸口双高度 × 0°/±24° 扇形射线，消除直角边漏探。
+const PROBE_FAN_ANGLE: float = 0.42
+const PROBE_ANKLE_HEIGHT: float = 0.35
+const PROBE_CHEST_HEIGHT: float = 1.02
+const EDGE_ASSIST_DIST: float = 0.95
+const EDGE_ASSIST_MIN_RISE: float = 0.05
+const EDGE_ASSIST_MAX_RISE: float = 0.95
+const EDGE_ASSIST_HEADROOM: float = 1.72
+const EDGE_ASSIST_DURATION: float = MANTLE_DURATION * 0.68
+# 翻越先垂直抬升跨过台沿（前 55%），再水平跨入屋顶；胶囊擦到邻墙法线时沿上滑而不中断。
+const MANTLE_PHASE_RISE: float = 0.55
+const MANTLE_SLOP: float = 0.0001
 
 var body: CharacterBody3D = null
 var stamina: float = MAX_STAMINA
 var is_climbing: bool = false
 var is_mantling: bool = false
+var is_edge_assist: bool = false
 var wall_normal: Vector3 = Vector3.FORWARD
 var grab_cooldown: float = 0.0
 var mantle_elapsed: float = 0.0
+var mantle_duration: float = MANTLE_DURATION
 var mantle_start: Vector3 = Vector3.ZERO
 var mantle_target: Vector3 = Vector3.ZERO
 var _wall_grace := 0.0
@@ -48,7 +62,9 @@ func cancel_traversal(cooldown: float = 0.24) -> void:
 	var was_climbing := is_climbing
 	is_climbing = false
 	is_mantling = false
+	is_edge_assist = false
 	mantle_elapsed = 0.0
+	mantle_duration = MANTLE_DURATION
 	mantle_start = Vector3.ZERO
 	mantle_target = Vector3.ZERO
 	_wall_grace = 0.0
@@ -67,7 +83,7 @@ func reset_for_new_round() -> void:
 
 func is_busy() -> bool:
 	# 输入层在 step_traversal 前询问，避免同一次按键先消耗普通跳跃。
-	return is_climbing or is_mantling or _can_grace_jump(get_physics_process_delta_time())
+	return is_climbing or is_mantling or is_edge_assist or _can_grace_jump(get_physics_process_delta_time())
 
 func _can_grace_jump(dt: float) -> bool:
 	return _wall_grace > 0.0 and _wall_grace + 0.000001 >= dt and not body.is_on_floor()
@@ -106,22 +122,65 @@ func _is_valid_climb_hit(hit: Dictionary) -> bool:
 	return false
 
 func _probe_ledge_top(normal: Vector3, wall_hit_pos: Vector3) -> Dictionary:
-	var into := Vector3(-normal.x, 0.0, -normal.z).normalized()
+	return _probe_ledge_top_dir(normal, wall_hit_pos, Vector3.ZERO)
+
+# 角落宽容台顶探测：优先沿墙面内法线取屋顶；在建筑 90° 尖角落空时依次改用
+# 冲向方向与“内法线 + 冲向”的对角方向，保证从任意对角跳上建筑角都能找到有效落点。
+func _probe_ledge_top_dir(normal: Vector3, wall_hit_pos: Vector3, probe_dir: Vector3) -> Dictionary:
+	var flat_n := Vector3(normal.x, 0.0, normal.z)
+	if not flat_n.is_finite() or flat_n.length_squared() < 0.000001:
+		return {}
+	var into := (-flat_n).normalized()
 	var head_from := body.global_position + Vector3(0, 1.98 + MANTLE_EXTRA_REACH, 0)
 	var head_to := head_from + into * (WALL_CHECK_DIST + 0.35)
 	if not _raycast(head_from, head_to).is_empty():
 		return {}
-	var over_x := wall_hit_pos.x + into.x * 0.58
-	var over_z := wall_hit_pos.z + into.z * 0.58
-	var top_from := Vector3(over_x, body.global_position.y + 2.45 + MANTLE_EXTRA_REACH, over_z)
-	var top_to := Vector3(over_x, body.global_position.y + 0.35, over_z)
-	var top_hit := _raycast(top_from, top_to)
-	if top_hit.is_empty():
+	var offsets: Array[Vector3] = [into * 0.58]
+	if probe_dir.is_finite() and probe_dir.length_squared() > 0.000001:
+		var pd := probe_dir.normalized()
+		offsets.append(pd * 0.65)
+		var diag := into + pd
+		if diag.length_squared() > 0.000001:
+			offsets.append(diag.normalized() * 0.62)
+	for offset in offsets:
+		var over_x := wall_hit_pos.x + offset.x
+		var over_z := wall_hit_pos.z + offset.z
+		var top_from := Vector3(over_x, body.global_position.y + 2.45 + MANTLE_EXTRA_REACH, over_z)
+		var top_to := Vector3(over_x, body.global_position.y + 0.35, over_z)
+		var top_hit := _raycast(top_from, top_to)
+		if top_hit.is_empty():
+			continue
+		var tn: Vector3 = top_hit.get("normal", Vector3.ZERO)
+		if not tn.is_finite() or tn.y < 0.72:
+			continue
+		return top_hit
+	return {}
+
+# 多高度 × 扇形墙面探测：脚踝/膝盖与胸口两个高度，各沿 probe_dir、+24°、-24° 三条射线。
+# 斜角冲向建筑直角或脚尖仅差半米够到屋顶时也能命中台沿，而不是只在胸口单点漏探。
+func _probe_wall(probe_dir: Vector3) -> Dictionary:
+	if probe_dir.length_squared() < 0.000001:
 		return {}
-	var tn: Vector3 = top_hit.get("normal", Vector3.ZERO)
-	if not tn.is_finite() or tn.y < 0.72:
-		return {}
-	return top_hit
+	var base := probe_dir.normalized()
+	var best: Dictionary = {}
+	var best_facing: float = -1.0
+	for height in [PROBE_CHEST_HEIGHT, PROBE_ANKLE_HEIGHT]:
+		for angle in [0.0, PROBE_FAN_ANGLE, -PROBE_FAN_ANGLE]:
+			var dir := base.rotated(Vector3.UP, float(angle))
+			var origin := body.global_position + Vector3(0, float(height), 0)
+			var hit := _raycast(origin, origin + dir * WALL_CHECK_DIST)
+			if not _is_valid_climb_hit(hit):
+				continue
+			var wn := (hit["normal"] as Vector3).normalized()
+			var facing: float = base.dot(-wn)
+			if facing < 0.35:
+				continue
+			# 同等命中优先胸口高度（更接近真实抓沿），其次优先正前方。
+			var rank: float = facing + (0.30 if float(height) >= PROBE_CHEST_HEIGHT else 0.0) - absf(float(angle)) * 0.25
+			if rank > best_facing:
+				best_facing = rank
+				best = hit
+	return best
 
 func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bool:
 	if not is_instance_valid(body) or not body.is_inside_tree() or body.is_queued_for_deletion() or _interrupted():
@@ -136,32 +195,9 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 	grab_cooldown = maxf(0.0, grab_cooldown - dt)
 	_wall_jump_anim_timer = maxf(0.0, _wall_jump_anim_timer - dt)
 
-	# 1) 正在翻越台沿
+	# 1) 正在翻越台沿（含短翻越 edge assist）
 	if is_mantling:
-		mantle_elapsed = minf(MANTLE_DURATION, mantle_elapsed + dt)
-		var t := mantle_elapsed / MANTLE_DURATION
-		# 抬升先行，前跨与抬升在 28%～65% 之间重叠。
-		var next_pos := mantle_start.lerp(mantle_target, smoothstep(0.28, 1.0, t))
-		next_pos.y = lerpf(mantle_start.y, mantle_target.y, smoothstep(0.0, 0.65, t))
-		body.velocity = Vector3.ZERO
-		var motion := (next_pos - body.global_position).limit_length(0.36)
-		var collision := body.move_and_collide(motion)
-		if collision != null:
-			# 贴墙起步时胶囊下缘可能仍抵着台沿。仅补走未完成的上升量，顶板或前方阻挡仍中断。
-			var normal := collision.get_normal()
-			var rise_left := collision.get_remainder().y
-			if rise_left <= 0.0 or normal.y < -0.001 or normal.dot(wall_normal) <= 0.0:
-				cancel_traversal()
-				return true
-			if body.move_and_collide(Vector3.UP * rise_left) != null:
-				cancel_traversal()
-				return true
-		if t >= 1.0 and body.global_position.distance_squared_to(mantle_target) < 0.000001:
-			is_mantling = false
-			body.velocity = Vector3(-wall_normal.x, 0.0, -wall_normal.z).normalized() * 3.5
-			if body.get("jumps_left") != null:
-				body.set("jumps_left", 2)
-		return true
+		return _step_mantle(dt)
 
 	if jump_just_pressed and (is_climbing or _can_grace_jump(dt)):
 		var was_climbing := is_climbing
@@ -171,8 +207,7 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 		_wall_jump_anim_timer = 0.36
 		body.velocity = Vector3(wall_normal.x * WALL_JUMP_AWAY, WALL_JUMP_UP, wall_normal.z * WALL_JUMP_AWAY)
 		body.rotation.y = atan2(-wall_normal.x, -wall_normal.z)
-		if body.get("jumps_left") != null:
-			body.set("jumps_left", 1)
+		_refresh_body_air_charges(1)
 		AudioManager.play("whoosh_light", -2.0)
 		if was_climbing:
 			climb_ended.emit()
@@ -197,18 +232,10 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 
 		wall_normal = (hit["normal"] as Vector3).normalized()
 		_wall_contact = hit["position"]
-		var ledge := _probe_ledge_top(wall_normal, hit["position"] as Vector3)
+		var ledge := _probe_ledge_top_dir(wall_normal, hit["position"] as Vector3, wish_dir)
 		if not ledge.is_empty():
-			is_climbing = false
-			is_mantling = true
-			mantle_elapsed = 0.0
-			mantle_start = body.global_position
-			var lp: Vector3 = ledge["position"]
-			mantle_target = Vector3(lp.x, lp.y + 0.08, lp.z)
-			AudioManager.play("mantle", -1.5)
+			_begin_mantle(ledge["position"] as Vector3)
 			climb_ended.emit()
-			mantle_started.emit()
-			_spawn_traversal_fx(false)
 			return true
 
 		into = -Vector3(wall_normal.x, 0.0, wall_normal.z).normalized()
@@ -233,26 +260,16 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 	if grab_cooldown > 0.0 or stamina < 10.0 or wish_dir.length_squared() < 0.04:
 		return false
 	var probe_dir := wish_dir.normalized()
-	var origin := body.global_position + Vector3(0, 1.02, 0)
-	var hit := _raycast(origin, origin + probe_dir * WALL_CHECK_DIST)
+	var hit := _probe_wall(probe_dir)
 	if not _is_valid_climb_hit(hit):
 		return false
 	var wn := (hit["normal"] as Vector3).normalized()
-	if probe_dir.dot(-wn) < 0.35:
-		return false
 
 	# 矮墙边缘直接触发抓边翻越，否则进入攀岩
-	var ledge := _probe_ledge_top(wn, hit["position"] as Vector3)
+	var ledge := _probe_ledge_top_dir(wn, hit["position"] as Vector3, probe_dir)
 	if not ledge.is_empty():
 		wall_normal = wn
-		is_mantling = true
-		mantle_elapsed = 0.0
-		mantle_start = body.global_position
-		var lp: Vector3 = ledge["position"]
-		mantle_target = Vector3(lp.x, lp.y + 0.08, lp.z)
-		AudioManager.play("mantle", -1.5)
-		mantle_started.emit()
-		_spawn_traversal_fx(false)
+		_begin_mantle(ledge["position"] as Vector3)
 		return true
 
 	wall_normal = wn
@@ -261,6 +278,135 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 	body.velocity = Vector3.ZERO
 	_step_sfx_timer = 0.05
 	climb_started.emit()
+	return true
+
+# 统一启动翻越：默认时长 MANTLE_DURATION，边缘辅助登台用更短的 EDGE_ASSIST_DURATION。
+func _begin_mantle(top_pos: Vector3, short_mantle: bool = false) -> void:
+	is_climbing = false
+	is_mantling = true
+	is_edge_assist = short_mantle
+	mantle_elapsed = 0.0
+	mantle_duration = EDGE_ASSIST_DURATION if short_mantle else MANTLE_DURATION
+	mantle_start = body.global_position
+	mantle_target = Vector3(top_pos.x, top_pos.y + 0.08, top_pos.z)
+	body.velocity = Vector3.ZERO
+	AudioManager.play("mantle", -1.5)
+	mantle_started.emit()
+	_spawn_traversal_fx(false)
+
+# 翻越推进：前 55% 只做垂直抬升越过 mantle_target.y，之后才水平跨入屋顶。
+# 胶囊下缘擦到 90° 邻墙时，若剩余位移仍向上，则改为“向上 + 向落点”滑移而不是中断弹回。
+func _step_mantle(dt: float) -> bool:
+	mantle_elapsed = minf(mantle_duration, mantle_elapsed + dt)
+	var t := mantle_elapsed / maxf(mantle_duration, 0.01)
+	var rise_p := smoothstep(0.0, MANTLE_PHASE_RISE, t)
+	var forward_p := smoothstep(MANTLE_PHASE_RISE, 1.0, t)
+	var next_pos := mantle_start.lerp(mantle_target, forward_p)
+	next_pos.y = lerpf(mantle_start.y, mantle_target.y, rise_p)
+	body.velocity = Vector3.ZERO
+	var motion := (next_pos - body.global_position).limit_length(0.36)
+	var collision := body.move_and_collide(motion)
+	if collision != null:
+		var normal := collision.get_normal()
+		var remain: Vector3 = collision.get_remainder()
+		# 向上的剩余位移 + 垂直或迎面法线（邻墙/台沿侧壁）：向上并向落点滑移，绝不弹回角下。
+		if remain.y > MANTLE_SLOP and normal.y < 0.35:
+			var slide := Vector3.UP * remain.y + (mantle_target - body.global_position).normalized() * 0.06
+			slide = slide.limit_length(0.36)
+			if body.move_and_collide(slide) != null:
+				# 仍被顶板或正前方挡住：保留翻越状态，下一帧继续尝试，不取消。
+				return true
+		elif remain.length_squared() > MANTLE_SLOP * MANTLE_SLOP:
+			# 水平阶段擦到台沿外侧：向落点方向补走，再次阻挡才取消。
+			var lateral := (mantle_target - body.global_position)
+			lateral.y = 0.0
+			if lateral.length_squared() < 0.000001 or body.move_and_collide(lateral.limit_length(0.24)) != null:
+				if normal.y < -0.001 or normal.dot(wall_normal) > 0.0:
+					cancel_traversal()
+					return true
+				return true
+	if t >= 1.0 and body.global_position.distance_squared_to(mantle_target) < 0.0009:
+		_finish_mantle()
+	return true
+
+func _finish_mantle() -> void:
+	is_mantling = false
+	is_edge_assist = false
+	mantle_duration = MANTLE_DURATION
+	var away := Vector3(-wall_normal.x, 0.0, -wall_normal.z)
+	away = away.normalized() if away.length_squared() > 0.000001 else Vector3.FORWARD
+	body.velocity = away * 3.5
+	_refresh_body_air_charges()
+
+# 翻越/蹬墙/边缘登台后刷新宿主的空中资源（存在时），让连跳与空闪立即回满。
+# jumps<2 表示蹬墙反跳只补 1 次；空闪配额由宿主 _on_air_charges_refreshed 自行回满。
+func _refresh_body_air_charges(jumps: int = 2) -> void:
+	if not is_instance_valid(body):
+		return
+	if body.get("jumps_left") != null:
+		body.set("jumps_left", jumps)
+	if body.has_method("_on_air_charges_refreshed"):
+		body.call("_on_air_charges_refreshed")
+	elif body.has_method("_emit_air_charges"):
+		body.call("_emit_air_charges")
+
+# 边缘辅助登台：跳跃 / 空中 Shift 闪现撞上建筑上沿或 90° 边角时自动顺滑登台。
+# 条件：空中或贴墙（含闪现撞墙），前方 0.95m 内命中墙面，屋顶仅高于脚底 0.05~0.95m，头顶净空 >= 1.72m。
+func try_edge_assist(wish_dir: Vector3, dt: float) -> bool:
+	if not is_instance_valid(body) or not body.is_inside_tree() or body.is_queued_for_deletion() or _interrupted():
+		return false
+	if is_mantling or is_climbing or is_edge_assist:
+		return false
+	if not is_finite(dt) or dt <= 0.0:
+		return false
+	if stamina < 10.0:
+		return false
+	if body.is_on_floor():
+		return false
+	if not wish_dir.is_finite() or wish_dir.length_squared() < 0.04:
+		return false
+	var probe_dir := wish_dir.normalized()
+	var feet := body.global_position
+	var best: Dictionary = {}
+	var best_rank: float = -INF
+	for height in [PROBE_ANKLE_HEIGHT, PROBE_CHEST_HEIGHT]:
+		for angle in [0.0, PROBE_FAN_ANGLE, -PROBE_FAN_ANGLE]:
+			var dir := probe_dir.rotated(Vector3.UP, float(angle))
+			var origin := feet + Vector3(0, float(height), 0)
+			var hit := _raycast(origin, origin + dir * EDGE_ASSIST_DIST)
+			if not _is_valid_climb_hit(hit):
+				continue
+			var wn := (hit["normal"] as Vector3).normalized()
+			var facing: float = probe_dir.dot(-wn)
+			if facing < 0.35:
+				continue
+			var rank: float = facing - absf(float(angle)) * 0.25 + (0.15 if float(height) >= PROBE_CHEST_HEIGHT else 0.0)
+			if rank <= best_rank:
+				continue
+			# 屋顶高度必须落在“脚尖刚好够到”的区间内，否则交给常规攀爬/翻越。
+			var ledge := _probe_ledge_top_dir(wn, hit["position"] as Vector3, probe_dir)
+			if ledge.is_empty():
+				continue
+			var lp: Vector3 = ledge["position"]
+			var rise: float = lp.y - feet.y
+			if rise < EDGE_ASSIST_MIN_RISE or rise > EDGE_ASSIST_MAX_RISE:
+				continue
+			# 头顶净空：以屋顶落点上方 1.72m 内无遮挡为准。
+			var head_from := Vector3(lp.x, lp.y + 0.02, lp.z)
+			var head_to := Vector3(lp.x, lp.y + EDGE_ASSIST_HEADROOM, lp.z)
+			if not _raycast(head_from, head_to).is_empty():
+				continue
+			best_rank = rank
+			best = {"ledge": lp, "normal": wn}
+	if best.is_empty():
+		return false
+	wall_normal = best["normal"] as Vector3
+	_begin_mantle(best["ledge"] as Vector3, true)
+	# 柔和退出宿主的闪避（若正处于 dodge），由宿主状态机在下一物理帧接手 "mantle" 状态。
+	if body.get("state_name") != null and str(body.get("state_name")) == "dodge":
+		body.set("state_name", "jump")
+		body.set("dodge_elapsed", float(body.get("dodge_duration")) if body.get("dodge_duration") != null else 0.32)
+		body.set("velocity", Vector3.ZERO)
 	return true
 
 func _fx_mesh(parent: Node3D, mesh: Mesh, tint: Color, tween: Tween, duration: float) -> MeshInstance3D:

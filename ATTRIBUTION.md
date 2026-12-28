@@ -91,7 +91,7 @@
 
 ## 8. 第三方 MIT 版权声明与许可全文
 
-以下声明分别对应第 5 节的插件和第 6 节的 Shader。分发这些软件的副本或实质部分时，请一并保留相应版权声明、许可和免责声明。本项目原创部分的版权声明见 [LICENSE](LICENSE)。
+以下声明分别对应第 5 节的插件、第 6 节的 Shader 和第 9 节的第三批着色器。分发这些软件的副本或实质部分时，请一并保留相应版权声明、许可和免责声明。本项目原创部分的版权声明见 [LICENSE](LICENSE)。
 
 ```text
 MIT License
@@ -100,6 +100,8 @@ Copyright (c) 2026 REEBOO Labs
 Copyright (c) 2026 gennai
 Copyright (c) 2026 jv18creator
 Copyright (c) 2023-present GDQuest
+Copyright (c) 2026 kelpekk | frogy
+Copyright (c) 2026 GonchoMaster Industries
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -120,8 +122,26 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## 9. 第三批屏效与结界着色器（9 个 MIT，已合入）
+
+下列 9 个着色器已经用户审核选用，正式合入 `game/assets/vfx_shaders/batch3/`，均为 MIT License。
+
+| 上游与作者 | 文件 | 用途 |
+|---|---|---|
+| [Juicee](https://github.com/Kelpekk/Juicee) · kelpekk \| frogy | `shockwave.gdshader`、`radial_blur.gdshader`、`chromatic.gdshader`、`glitch.gdshader` | 全屏后处理脉冲（领域展开 / 阵法对顶 / 对顶碎裂 / KO），由 `game/scripts/combat/ScreenFxLayer.gd` 驱动 |
+| [HYPER Magic Circle](https://godotshaders.com/shader/magic-circle-that-draws-itself-and-opens-into-the-ground/) · GonchoMaster Industries | `magic_circle_draw.gdshader` | 地面法阵自绘与开阵 |
+| [Energy Shield with Hit Ripple](https://godotshaders.com/shader/energy-shield-with-hit-ripple/) · gennai | `energy_shield_ripple.gdshader` | 结界球命中涟漪 |
+| [Shockwave Ring](https://godotshaders.com/shader/shockwave-ring-shader-expanding-ground-blast/) · gennai | `shockwave_ring.gdshader` | 地面扩散冲击环 |
+| [Sword Slash Arc](https://godotshaders.com/shader/sword-slash-arc/) · gennai | `sword_slash_arc.gdshader` | 弧光斩击 |
+| [Lightning Arc](https://godotshaders.com/shader/lightning-arc-shader-electric-arc-between-two-points/) · gennai | `lightning_arc.gdshader` | 两点间电弧 |
+
+- **Juicee** 版权行按上游 [LICENSE](https://github.com/Kelpekk/Juicee) 记为 `Copyright (c) 2026 kelpekk | frogy`；本项目对 4 个全屏着色器做了适配修正（冲击波环纵横比、色散改像素单位、`hint_range` 仅用于标量等），原 MIT 许可保留。
+- **HYPER Magic Circle** 版权行 `Copyright (c) 2026 GonchoMaster Industries`（https://gonchomaster.itch.io），来源 godotshaders.com。
+- **gennai** 4 个着色器版权行 `Copyright (c) 2026 gennai`（https://gennai.itch.io），来源 godotshaders.com，与第 5 节三个 `_fx` 插件作者为同一人。
+- 版权全文并入第 8 节 MIT 声明。
+
 ## 附录：待审评估素材（尚未合入 game/）
 
-第三批候选素材位于 `_asset_eval/batch3/`（Juicee 特效、Kenney 素材、额外动作 `anims/`、着色器 `shaders/` 及 `godot-4-free-vfx` 副本），连同 `_asset_eval/` 内其他上游评估副本（Burstsmith、Godot VFX Library、VFX Sketchbook、RavioleLabs 样例等）仍处于用户预览筛选阶段，**尚未合入 `game/`**，不计入上文署名清单。待正式选用并合入后，再按各自许可补充作者署名、上游链接与协议声明。
+第三批候选素材位于 `_asset_eval/batch3/`（Juicee 特效、Kenney 素材、额外动作 `anims/`、着色器 `shaders/` 及 `godot-4-free-vfx` 副本），连同 `_asset_eval/` 内其他上游评估副本（Burstsmith、Godot VFX Library、VFX Sketchbook、RavioleLabs 样例等）仍处于用户预览筛选阶段，**尚未合入 `game/`**，不计入上文署名清单。其中 9 个着色器已经用户审核选用并正式合入，署名见第 9 节。其余待正式选用并合入后，再按各自许可补充作者署名、上游链接与协议声明。
 
 资产级速查署名另见 [game/assets/ATTRIBUTION.md](game/assets/ATTRIBUTION.md)。

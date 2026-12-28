@@ -4,6 +4,8 @@ class_name ArenaMain
 
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
+const ScreenFxLayer = preload("res://scripts/combat/ScreenFxLayer.gd")
+var screen_fx: ScreenFxLayer = null
 
 var _stage_fireflies: Node3D
 var _firefly_stage := ""
@@ -158,6 +160,10 @@ func _ready() -> void:
 	_sync_score()
 	domain_cutin = DomainCutin.new()
 	add_child(domain_cutin)
+	# 第三批全屏屏效层（layer=35，闲时 0 开销）；低配探针指向 SettingsPanel.perf_mode_enabled。
+	screen_fx = ScreenFxLayer.new()
+	screen_fx.low_perf_probe = _is_low_perf
+	add_child(screen_fx)
 	_update_camera(0.0, true)
 	if hud.has_signal("rematch_requested"):
 		hud.connect("rematch_requested", _restart_match)
@@ -270,6 +276,12 @@ func _spawn_fighters() -> void:
 		f.team_id = team
 		f.defeated.connect(_on_fighter_defeated)
 		f.hp_changed.connect(_on_fighter_hp_changed_direction.bind(f))
+		# 空中位移次数信号（并行 agent 新增，has_signal + 4 参守卫，零竞态）：仅本地角色转发 HUD 豆点徽章。
+		if is_local and f.has_signal("air_charges_changed"):
+			for sig: Dictionary in f.get_signal_list():
+				if str(sig.get("name", "")) == "air_charges_changed" and (sig.get("args", []) as Array).size() == 4:
+					f.connect("air_charges_changed", _on_air_charges_changed)
+					break
 		_hp_watch_prev[f.get_instance_id()] = f.hp
 		fighters.append(f)
 
@@ -1304,6 +1316,23 @@ func _spawn_domain_portal(caster: FighterController) -> void:
 	var caster_pos := caster.global_position + Vector3.BACK.rotated(Vector3.UP, yaw) * 1.2
 	VfxLib.spawn_arcane_portal(self, caster_pos, yaw, 1.35, 1.8, _is_low_perf())
 
+## 3D 世界坐标 → 屏幕归一化 UV（钳制 [0.15, 0.85]）；相机无效或点在相机背后时回退屏幕中心。
+func _world_to_screen_uv(world_pos: Vector3) -> Vector2:
+	var vp := get_viewport()
+	if camera == null or not is_instance_valid(camera) or vp == null:
+		return Vector2(0.5, 0.5)
+	if camera.is_position_behind(world_pos):
+		return Vector2(0.5, 0.5)
+	var sz := vp.get_visible_rect().size
+	if sz.x <= 1.0 or sz.y <= 1.0:
+		return Vector2(0.5, 0.5)
+	var px := camera.unproject_position(world_pos)
+	return Vector2(clampf(px.x / sz.x, 0.15, 0.85), clampf(px.y / sz.y, 0.15, 0.85))
+
+func _on_air_charges_changed(jumps_left: int, max_jumps: int, air_dashes_left: int, max_air_dashes: int) -> void:
+	if _live(hud) and hud.has_method("update_air_charges"):
+		hud.update_air_charges(jumps_left, max_jumps, air_dashes_left, max_air_dashes)
+
 func activate_domain(caster: FighterController, center: Vector3) -> void:
 	if not _arena_live() or not _live(caster) or not _live(domain_overlay) or not _live(hud):
 		return
@@ -1331,6 +1360,15 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 			hud.set_screen_fx("ult_flash", 0.55)
 		spawn_shockwave(get_active_domain_center() + Vector3.UP * 0.25, Color(1.0, 0.92, 0.65), 24.0)
 		spawn_shockwave(caster.global_position + Vector3(0, 0.28, 0), d_col, 16.0)
+		# 阵法对顶：以双方中点屏幕 UV 为圆心的更强一档双冲击感（冲击波+径向模糊+色散+短促故障）。
+		if is_instance_valid(screen_fx):
+			var owner_f := domain_overlay.owner_fighter as Node3D
+			var mid: Vector3 = (owner_f.global_position + caster.global_position) * 0.5 + Vector3.UP * 1.2
+			var clash_uv := _world_to_screen_uv(mid)
+			screen_fx.trigger_shockwave(clash_uv, 0.72, 0.072, 0.042)
+			screen_fx.trigger_radial_blur(clash_uv, 0.072, 0.58)
+			screen_fx.trigger_chromatic(9.5, 0.36)
+			screen_fx.trigger_glitch(0.24, 0.22)
 		return
 
 	# 若已在对顶状态，忽略重复触发
@@ -1385,6 +1423,12 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 	if hud.has_method("set_screen_fx"):
 		hud.set_screen_fx("ult_flash", 0.48)
 	spawn_shockwave(get_active_domain_center() + Vector3(0, 0.22, 0), d_col, maxf(8.0, get_active_domain_radius() - 0.5))
+	# 普通展开：以施法者屏幕 UV 为圆心的全屏冲击波 + 径向模糊 + 轻微色散（克制不过曝）。
+	if is_instance_valid(screen_fx):
+		var cast_uv := _world_to_screen_uv(caster.global_position + Vector3.UP * 1.2)
+		screen_fx.trigger_shockwave(cast_uv, 0.64, 0.058, 0.032)
+		screen_fx.trigger_radial_blur(cast_uv, 0.052, 0.46)
+		screen_fx.trigger_chromatic(5.5, 0.24)
 
 func _capture_initial_domain_enemies(owner_f: FighterController) -> void:
 	if owner_f == null or not is_instance_valid(owner_f):
@@ -1475,6 +1519,10 @@ func _enforce_closed_domain_barrier() -> void:
 			var fx_pos: Vector3 = center + outward * wall_r
 			spawn_fx_burst(Vector3(fx_pos.x + outward.x * 0.6, f.global_position.y + 1.2, fx_pos.z + outward.z * 0.6), Color(0.45, 0.90, 1.0, 0.9), 8, 0.24, 0.36)
 			spawn_shockwave(Vector3(fx_pos.x, f.global_position.y + 0.2, fx_pos.z), Color(0.55, 0.92, 1.0), 2.6, 0.28)
+			# 封闭结界弹回被困敌人：触发结界命中涟漪（has_method 探测，并行接入零竞态）。
+			if domain_overlay != null and domain_overlay.has_method("trigger_barrier_ripple"):
+				var push_pos := Vector3(fx_pos.x, f.global_position.y + 0.2, fx_pos.z)
+				domain_overlay.call("trigger_barrier_ripple", push_pos)
 			spawn_status_text(f.global_position, "结界封锁!", Color("#5ee7ff"))
 
 func report_clash_damage(attacker: Node, dmg: float) -> void:
@@ -1667,6 +1715,11 @@ func apply_domain_clash_result(defender: Node, challenger: Node, balance: float)
 	if hud and hud.has_method("update_domain_clash"):
 		hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
 	add_screen_shake(0.75)
+	# 对顶胜负碎裂：以阵心 UV 再次触发全屏冲击波 + 径向模糊。
+	if is_instance_valid(screen_fx):
+		var break_uv := _world_to_screen_uv(get_active_domain_center() + Vector3.UP * 0.8)
+		screen_fx.trigger_shockwave(break_uv, 0.65, 0.055, 0.038)
+		screen_fx.trigger_radial_blur(break_uv, 0.058, 0.42)
 	if balance >= 0.15 and _live(defender) and _live(challenger):
 		var d_win := GameState.get_domain(str(defender.get("char_id")))
 		hud.show_banner("阵法压制 · %s胜！" % str(d_win.get("name", "")), d_win.get("primary", Color.CYAN), 1.3)
@@ -2261,6 +2314,11 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 	_duck_bgm(true)
 	add_screen_shake(0.45)
 	trigger_fov_punch(-5.5)
+	# KO 终结瞬间：轻微全屏冲击波 + 径向模糊（以倒地方屏幕 UV 为圆心）。
+	if is_instance_valid(screen_fx):
+		var ko_uv := _world_to_screen_uv(loser.global_position + Vector3.UP * 1.0)
+		screen_fx.trigger_shockwave(ko_uv, 0.55, 0.05, 0.025)
+		screen_fx.trigger_radial_blur(ko_uv, 0.045, 0.36)
 	_fov_release_at = _ko_started + 1100
 	if hud.has_method("set_cinematic_ko"):
 		hud.set_cinematic_ko(true)
@@ -2314,6 +2372,8 @@ func _reset_field() -> void:
 	_clear_spectate()
 	_clear_attacks()
 	_clear_round_fx()
+	if is_instance_valid(screen_fx):
+		screen_fx.clear_all()
 	_update_domain_gameplay(0.0)
 	clash_tick_timer = 0.0
 	gemini_node_timer = 0.0
@@ -2513,6 +2573,8 @@ func _exit_tree() -> void:
 	# 弹体、独立命中特效和子 Timer 都由父节点递归销毁。
 	rain_timers.clear()
 	_clear_round_fx()
+	if is_instance_valid(screen_fx):
+		screen_fx.clear_all()
 	_domain_trapped_ids.clear()
 	_domain_wall_last_fx_frame.clear()
 	_domain_overload_ids.clear()
@@ -2522,7 +2584,7 @@ func _exit_tree() -> void:
 	if is_instance_valid(settings_panel) and settings_panel.visible:
 		Input.mouse_mode = _mouse_before_settings
 	# 只兜底回收本场创建、已失去父节点的对象，已被重新挂载的节点归新父节点管理。
-	var owned := [arena_builder, domain_overlay, domain_cutin, camera, lock_reticle,
+	var owned := [arena_builder, domain_overlay, domain_cutin, screen_fx, camera, lock_reticle,
 		_reticle_diamond, _reticle_ring, _stage_fireflies, settings_panel, hud]
 	if is_instance_valid(hud):
 		owned.append(hud.keybind_panel)
@@ -2544,6 +2606,7 @@ func _exit_tree() -> void:
 	arena_builder = null
 	domain_overlay = null
 	domain_cutin = null
+	screen_fx = null
 	settings_panel = null
 	hud = null
 	clear_combat_caches()

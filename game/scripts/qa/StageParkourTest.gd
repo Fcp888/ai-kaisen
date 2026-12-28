@@ -164,5 +164,44 @@ func _run_all() -> void:
 	print("[PARKOUR_TEST] climb=%s/%s wj=%s(vy=%.1f) mantle=%s/%s PASS=%s" % [c_taken, c_state, wj_taken, wj_vy, m_taken, m_state, pk_ok])
 	ok = ok and pk_ok
 
+	# 5) 90° 边角防卡死：跳/空闪撞上建筑边角外侧时自动边缘辅助登台，不再死卡角外。
+	var corner_ok: bool = await _corner_edge_assist_test(jumper, parkour)
+	ok = ok and corner_ok
+
 	print("STAGE_PARKOUR_TEST=", "PASS" if ok else "FAIL")
 	get_tree().quit(0 if ok else 1)
+
+## 角落宽容翻越回归：角色置于平台 90° 边角外侧、脚底低于台顶约 0.45m，
+## try_edge_assist 应触发短翻越（is_mantling + is_edge_assist），推进后真实登台而非弹回角外。
+func _corner_edge_assist_test(jumper: CharacterBody3D, parkour: ParkourController) -> bool:
+	var platform := StaticBody3D.new()
+	platform.add_to_group("climbable")
+	var cs := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(4.0, 3.0, 4.0)
+	cs.shape = box
+	platform.add_child(cs)
+	add_child(platform)
+	platform.global_position = Vector3(70.0, 1.5, 0.0)
+	# 台顶 y=3.0，90° 边角在 (x=72, z=2)。脚底 2.55（低于台顶 0.45m），卡在角外 (72.5, 2.35)。
+	parkour.cancel_traversal(0.0)
+	parkour.stamina = ParkourController.MAX_STAMINA
+	jumper.global_position = Vector3(72.5, 2.55, 2.35)
+	jumper.velocity = Vector3.ZERO
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	var toward_corner := Vector3(-1.0, 0.0, -1.0).normalized()
+	var assisted: bool = parkour.try_edge_assist(toward_corner, 1.0 / 60.0)
+	var mantling: bool = parkour.is_mantling and parkour.is_edge_assist
+	# 推进短翻越至完成，验证真实抬升登台（mantle_target.y = 台顶 + 0.08）。
+	for _i in range(24):
+		if not parkour.is_mantling:
+			break
+		parkour.step_traversal(toward_corner, false, 1.0 / 60.0)
+	var climbed: bool = jumper.global_position.y > 2.9
+	var corner_ok := assisted and mantling and climbed
+	print("[CORNER_EDGE_TEST] assisted=%s mantling=%s climbed=%s y=%.2f PASS=%s" % [
+		assisted, mantling, climbed, jumper.global_position.y, corner_ok
+	])
+	platform.queue_free()
+	return corner_ok

@@ -46,6 +46,21 @@
 - `audio/*.wav`：`tools/gen_sfx.py`、`tools/gen_bgm.py` 离线程序化合成。
 - 舞台布局与场景搭建：`scripts/arena/StageCatalog.gd`、`scripts/arena/ArenaBuilder.gd`。
 
+## 6. 第三批屏效与结界着色器（MIT，vfx_shaders/batch3/）
+
+下列 9 个着色器已经用户审核选用，正式合入 `vfx_shaders/batch3/`，均为 MIT License，版权全文见根署名第 8 节。
+
+| 文件 | 作者 / 版权人 | 上游 |
+|---|---|---|
+| `shockwave.gdshader`、`radial_blur.gdshader`、`chromatic.gdshader`、`glitch.gdshader` | kelpekk \| frogy（Juicee） | https://github.com/Kelpekk/Juicee |
+| `magic_circle_draw.gdshader` | GonchoMaster Industries（HYPER Magic Circle） | https://godotshaders.com/shader/magic-circle-that-draws-itself-and-opens-into-the-ground/ |
+| `energy_shield_ripple.gdshader` | gennai | https://godotshaders.com/shader/energy-shield-with-hit-ripple/ |
+| `shockwave_ring.gdshader` | gennai | https://godotshaders.com/shader/shockwave-ring-shader-expanding-ground-blast/ |
+| `sword_slash_arc.gdshader` | gennai | https://godotshaders.com/shader/sword-slash-arc/ |
+| `lightning_arc.gdshader` | gennai | https://godotshaders.com/shader/lightning-arc-shader-electric-arc-between-two-points/ |
+
+4 个 Juicee 全屏着色器由 `scripts/combat/ScreenFxLayer.gd` 驱动（领域展开 / 对顶 / KO），本项目做了适配修正（冲击波环纵横比、色散改像素单位等），原 MIT 许可保留；各文件头部保留原始来源与版权注释。
+
 ## 待审评估（尚未合入）
 
-第三批候选素材（`_asset_eval/batch3/`：Juicee、Kenney、额外动作与着色器等）及 `_asset_eval/` 内其他上游评估副本仍在用户预览筛选阶段，**尚未合入 `game/`**，不在本清单内。正式选用合入后再按各自许可补充署名。
+第三批候选素材（`_asset_eval/batch3/`：Juicee、Kenney、额外动作与着色器等）及 `_asset_eval/` 内其他上游评估副本仍在用户预览筛选阶段，**尚未合入 `game/`**，不在本清单内。其中 9 个着色器已审核合入，见第 6 节；其余正式选用合入后再按各自许可补充署名。
