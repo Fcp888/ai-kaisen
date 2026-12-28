@@ -115,6 +115,7 @@ class UpdraftPad extends Area3D:
 		steel.set_material(StageProps._material(Color(0.28, 0.34, 0.41), 0.78, 0.32))
 		var base := steel.commit()
 		var pit := SurfaceTool.new()
+		pit.begin(Mesh.PRIMITIVE_TRIANGLES)
 		pit.append_from(StageProps._cylinder(0.91, 0.91, 0.012, 32), 0, Transform3D(Basis.IDENTITY, Vector3.UP * 0.077))
 		pit.set_material(StageProps._material(Color(0.025, 0.04, 0.065), 0.45, 0.58))
 		return pit.commit(base)
@@ -137,86 +138,39 @@ class UpdraftPad extends Area3D:
 		cs.position.y = 1.2
 		add_child(cs)
 
-		var steel := StageProps._material(Color(0.28, 0.34, 0.41), 0.78, 0.32)
-		var pit := StageProps._material(Color(0.025, 0.04, 0.065), 0.45, 0.58)
-		StageProps._part(self, StageProps._cylinder(radius, radius * 1.09, 0.08, 48), steel, Vector3.UP * 0.035)
-		StageProps._part(self, StageProps._ring(radius * 0.86, radius), steel, Vector3.UP * 0.075).scale.y = 0.85 / radius
-		StageProps._part(self, StageProps._cylinder(radius * 0.91, radius * 0.91, 0.012, 48), pit, Vector3.UP * 0.077)
-		var vane := StageProps._box(Vector3(radius * 1.72, 0.018, radius * 0.07))
-		for blade in range(2):
-			StageProps._part(self, vane, steel, Vector3.UP * 0.094).rotation.y = PI * 0.25 + blade * PI * 0.5
-		StageProps._part(self, StageProps._cylinder(radius * 0.1, radius * 0.14, 0.04, 12), steel, Vector3.UP * 0.11)
-		var hoop := StageProps._ring(radius * 0.80, radius * 0.835)
-		hoop.rings = 32
-		hoop.ring_segments = 5
-		var tint := col.clamp(Color.TRANSPARENT, Color(0.92, 0.92, 0.92))
-		for level in range(3):
-			var ring_mat := StageProps._material(Color(tint, 0.42), 0.0, 1.0)
-			ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-			_rings.append(StageProps._part(self, hoop, ring_mat, Vector3.ZERO))
-		_wind = Node3D.new()
-		add_child(_wind)
-		var ribbon := QuadMesh.new()
-		ribbon.size = Vector2(radius * 0.065, 2.85)
-		_ribbon_mat = StageProps._material(Color(col, 0.16), 0.0, 0.6, 0.32)
-		_ribbon_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-		for index in range(4):
-			var angle := index * TAU / 4.0
-			var offset := Vector3(0, 1.62, radius * 0.62).rotated(Vector3.UP, angle)
-			StageProps._part(_wind, ribbon, _ribbon_mat, offset).rotation = Vector3(0, angle, -0.16)
-		var wisps := GPUParticles3D.new()
-		wisps.amount = 14
-		wisps.lifetime = 1.6
-		wisps.local_coords = true
-		wisps.position.y = 0.16
-		wisps.visibility_aabb = AABB(Vector3(-radius, -0.1, -radius), Vector3(radius * 2, 4, radius * 2))
-		var flow := ParticleProcessMaterial.new()
-		flow.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
-		flow.emission_box_extents = Vector3(radius * 0.55, 0.01, radius * 0.55)
-		flow.direction = Vector3.UP
-		flow.spread = 5.0
-		flow.gravity = Vector3.ZERO
-		flow.initial_velocity_min = 1.4
-		flow.initial_velocity_max = 2.2
-		wisps.process_material = flow
-		var mote := StageProps._sphere(0.04)
-		_wisp_mat = StageProps._material(Color(col, 0.38), 0.0, 0.5, 0.55)
-		mote.material = _wisp_mat
-		wisps.draw_pass_1 = mote
-		wisps.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		add_child(wisps)
-		set_domain_dim(_domain_dim)
+		var base := MeshInstance3D.new()
+		base.mesh = base_mesh if base_mesh != null else make_base_mesh()
+		base.scale = Vector3(radius, 1.0, radius)
+		base.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(base)
 		body_entered.connect(_on_body_entered)
 
-	func set_domain_dim(b: float) -> void:
-		_domain_dim = clampf(b, 0.0, 1.0)
-		if not _ribbon_mat:
-			return
-		var factor := lerpf(1.0, 0.12, _domain_dim)
-		_ribbon_mat.albedo_color.a = 0.16 * factor
-		_ribbon_mat.emission_energy_multiplier = 0.32 * factor
-		_wisp_mat.albedo_color.a = 0.38 * factor
-		_wisp_mat.emission_energy_multiplier = 0.55 * factor
+	# 静止台位只上传一次。领域压暗和起跳增亮按实例独立更新。
+	func bind_wind(batch: MultiMesh, index: int) -> void:
+		_wind = batch
+		_wind_index = index
+		_wind.set_instance_transform(index, transform)
+		_wind.set_instance_color(index, pad_color)
 		_update_rings()
+
+	func set_domain_dim(b: float) -> void:
+		var dim := clampf(b, 0.0, 1.0)
+		if not is_equal_approx(dim, _domain_dim):
+			_domain_dim = dim
+			_update_rings()
 
 	func _update_rings() -> void:
-		var factor := lerpf(1.0, 0.12, _domain_dim)
-		var boost := 0.35 * _surge_left / SURGE_TIME
-		for index in range(_rings.size()):
-			var phase := fposmod(_t * 1.35 + float(index) / _rings.size(), 1.0)
-			var ring := _rings[index]
-			ring.position.y = 0.25 + phase * 3.1
-			var width := lerpf(0.75, 1.08, phase)
-			ring.scale = Vector3(width, 1.0, width)
-			var mat := ring.material_override as StandardMaterial3D
-			mat.albedo_color.a = minf(0.92, (1.0 - phase) * 0.42 + boost) * factor
+		if _wind:
+			var factor := lerpf(1.0, 0.12, _domain_dim)
+			var boost := 0.35 * _surge_left / SURGE_TIME
+			_wind.set_instance_custom_data(_wind_index, Color(pad_radius, factor, boost, 0.0))
 
 	func _process(delta: float) -> void:
-		_t += delta
-		_surge_left = maxf(0.0, _surge_left - delta)
-		if _wind:
-			_wind.rotation.y = _t * 0.85
-		_update_rings()
+		if _surge_left > 0.0:
+			_surge_left = maxf(0.0, _surge_left - delta)
+			_update_rings()
+		if _cooldowns.is_empty():
+			return
 		for k in _cooldowns.keys():
 			_cooldowns[k] = float(_cooldowns[k]) - delta
 			if float(_cooldowns[k]) <= 0.0:

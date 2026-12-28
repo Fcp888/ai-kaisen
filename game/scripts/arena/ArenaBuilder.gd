@@ -42,6 +42,8 @@ var _cyber_skyline: Node3D = null
 var _skyline_dim_mats: Array[StandardMaterial3D] = []
 var _ring_mats: Array[StandardMaterial3D] = []
 var _star_orbit_mat: ShaderMaterial
+var _wind_mat: ShaderMaterial
+var _low_perf := false
 var _arch_gems: Array[MeshInstance3D] = []
 
 var pillars: Array[Node3D] = []
@@ -1584,11 +1586,13 @@ func build_stage(stage_id: String) -> void:
 
 	# 3) 上升灵气风柱 / 星轨弹跳阵
 	var pads: Array = stage_info.get("jump_pads", [])
+	var pad_base := StageProps.UpdraftPad.make_base_mesh()
 	for jp in pads:
 		var pad := StageProps.UpdraftPad.new()
 		stage_root.add_child(pad)
-		pad.setup(jp["pos"], float(jp.get("radius", 1.65)), float(jp.get("launch_velocity", 16.5)), jp.get("color", accent))
+		pad.setup(jp["pos"], float(jp.get("radius", 1.65)), float(jp.get("launch_velocity", 16.5)), jp.get("color", accent), pad_base)
 		jump_pads.append(pad)
+	_build_updraft_guides()
 
 	# 4) 可破坏能量晶柱 / 爆炸散热核心
 	var ds: Array = stage_info.get("destructibles", [])
@@ -1597,7 +1601,7 @@ func build_stage(stage_id: String) -> void:
 		stage_root.add_child(prop)
 		prop.setup(d["pos"], float(d.get("radius", 1.0)), float(d.get("height", 3.4)), float(d.get("hp", 110.0)), str(d.get("kind", "crystal_pillar")), str(d.get("drop_kind", "mp")))
 		destructibles.append(prop)
-	# 5) 超大场专属视觉导引：外圈 12 座方位界碑细柱 + 地面领域参考细环 + 风柱地面导引刻线（纯视觉无碰撞）
+	# 5) 超大场专属视觉导引：外圈 12 座方位界碑细柱 + 地面领域参考细环
 	if arena_radius > 40.0:
 		_build_giant_boundary_steles(accent)
 		_build_giant_ground_guides()
@@ -2557,25 +2561,130 @@ func _build_giant_ground_guides() -> void:
 		# 地面 y=0，DomainOverlay 圆盘 y=0.09，刻度与环带留缝且共用网格。
 		_add_guide_part(root, st.commit(), ref_mat, Vector3(0.0, 0.025, 0.0), ref_names[idx])
 
-	# 2) 风柱地面导引细环 + 四向短刻度（超大场中外圈风柱更易定位；贴地视觉无碰撞，领域压暗同步生效）。
-	for idx in range(jump_pads.size()):
-		var pad := jump_pads[idx]
-		if pad == null or not is_instance_valid(pad):
-			continue
-		var pr: float = maxf(pad.pad_radius, 0.8)
-		var st := SurfaceTool.new()
-		st.begin(Mesh.PRIMITIVE_TRIANGLES)
-		_flat_ring_strip(st, pr + 0.42, pr + 0.50, 48)
+
+# 全场风柱共用一个透明表面。UV.x 区分底圈、升环、风带、双箭头和超大场地标。
+func _build_updraft_guides() -> void:
+	if jump_pads.is_empty():
+		return
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st.set_uv(Vector2.ZERO)
+	_flat_ring_strip(st, 0.74, 0.84, 40)
+	for i in range(4):
+		var axes := Basis(Vector3.UP, i * TAU / 4.0)
+		st.add_vertex(axes * Vector3(-0.13, 0, 0.68))
+		st.add_vertex(axes * Vector3(0.13, 0, 0.68))
+		st.add_vertex(axes * Vector3(0, 0, 0.48))
+	for i in range(3):
+		st.set_uv(Vector2(1.0, i / 3.0))
+		_flat_ring_strip(st, 0.92, 1.0, 28)
+	for i in range(4):
+		var axes := Basis(Vector3.UP, i * TAU / 4.0)
+		st.set_uv(Vector2(2.0, 0.0))
+		st.add_vertex(axes * Vector3(-0.24, 0, 0.60))
+		st.add_vertex(axes * Vector3(-0.13, 0, 0.60))
+		st.set_uv(Vector2(2.0, 1.0))
+		st.add_vertex(axes * Vector3(0.30, 1, 0.72))
+
+	# 箭头下沿留一条深色衬线，浅色天空和冰面上也能读出朝向。
+	for row in range(2):
+		for side in [-1, 1]:
+			var peak := Vector3(0, 0.12 + row * 0.48, 0)
+			var end := peak + Vector3(side * 0.72, -0.38, 0)
+			for band in range(2):
+				st.set_uv(Vector2(3.0, band))
+				var hi := Vector3.UP * (0.18 if band == 1 else 0.0)
+				var lo := Vector3.DOWN * (0.0 if band == 1 else 0.10)
+				for v in [peak + lo, end + lo, end + hi, peak + lo, end + hi, peak + hi]:
+					st.add_vertex(v)
+
+	if arena_radius > 40.0:
+		st.set_uv(Vector2(4.0, 0.0))
+		_flat_ring_strip(st, 1.24, 1.30, 40)
 		for k in range(4):
-			_flat_tick_quad(st, TAU * float(k) / 4.0, pr + 0.68, pr + 1.32, 0.04)
-		var guide_mat := _make_ground_guide_material(pad.pad_color.lerp(dark_gold, 0.35), 0.22)
-		var gmi := MeshInstance3D.new()
-		gmi.name = "UpdraftGuide_%02d" % idx
-		gmi.mesh = st.commit()
-		gmi.material_override = guide_mat
-		gmi.position = Vector3(pad.position.x, pad.position.y - 0.05 + 0.022, pad.position.z)
-		gmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		root.add_child(gmi)
+			_flat_tick_quad(st, TAU * k / 4.0, 1.40, 1.78, 0.036)
+	st.index()
+	var batch := MultiMesh.new()
+	batch.transform_format = MultiMesh.TRANSFORM_3D
+	batch.use_colors = true
+	batch.use_custom_data = true
+	batch.mesh = st.commit()
+	batch.instance_count = jump_pads.size()
+	for i in range(jump_pads.size()):
+		jump_pads[i].bind_wind(batch, i)
+	var guides := MultiMeshInstance3D.new()
+	guides.name = "UpdraftGuides"
+	guides.multimesh = batch
+	guides.extra_cull_margin = 6.0
+	guides.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if _wind_mat == null:
+		_wind_mat = _make_wind_material()
+	guides.material_override = _wind_mat
+	stage_root.add_child(guides)
+
+
+func _make_wind_material() -> ShaderMaterial:
+	var shader := Shader.new()
+	shader.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled, depth_draw_never;
+uniform float u_time = 0.0;
+uniform bool low_perf = false;
+
+void vertex() {
+	float radius = INSTANCE_CUSTOM.x;
+	float dim = INSTANCE_CUSTOM.y;
+	float surge = INSTANCE_CUSTOM.z;
+	float dist = length(MODELVIEW_MATRIX[3].xyz);
+	float far_mix = smoothstep(14.0, 58.0, dist);
+	float phase = u_time * 0.85 + float(INSTANCE_ID) * 0.37;
+	vec3 tint = min(COLOR.rgb, vec3(0.94));
+	float opacity = 0.0;
+	if (UV.x < 0.5) {
+		VERTEX.xz *= radius;
+		VERTEX.y = 0.12;
+		opacity = 0.78 + 0.12 * sin(phase * 3.0);
+	} else if (UV.x < 1.5) {
+		float t = fract(phase + UV.y);
+		// 微斜环带在低机位仍有厚度，远端升环与箭头相接。
+		VERTEX.y = 0.28 + t * (2.85 + far_mix) + (length(VERTEX.xz) - 0.96);
+		VERTEX.xz *= radius * (0.63 + t * 0.28);
+		opacity = min(0.92, (1.0 - t) * (0.52 + 0.14 * far_mix) + surge);
+	} else if (UV.x < 2.5) {
+		// 低配将风带收成退化三角形，保留完整的弹跳提示。
+		if (low_perf) {
+			VERTEX = vec3(0.0);
+		} else {
+			float c = cos(phase);
+			float s = sin(phase);
+			VERTEX.xz = mat2(vec2(c, s), vec2(-s, c)) * VERTEX.xz * radius;
+			VERTEX.y = 0.20 + UV.y * (2.8 + far_mix);
+			opacity = (1.0 - UV.y) * 0.32;
+		}
+	} else if (UV.x < 3.5) {
+		// 只旋转箭头朝向镜头。近景让出角色头顶，远景放大，始终接受场景深度遮挡。
+		float lift = 2.84 + far_mix * 1.4 + 0.10 * sin(phase * 4.0);
+		vec3 facing = INV_VIEW_MATRIX[0].xyz * VERTEX.x + INV_VIEW_MATRIX[1].xyz * VERTEX.y;
+		VERTEX = vec3(0.0, lift, 0.0) + facing * (0.86 + far_mix * 0.96);
+		tint = mix(vec3(0.022, 0.045, 0.082), mix(tint, vec3(1.0), 0.22), UV.y);
+		opacity = smoothstep(3.0, 9.0, dist) * (0.64 + 0.30 * far_mix);
+	} else {
+		VERTEX.xz *= radius;
+		VERTEX.y = -0.028;
+		tint = mix(tint, vec3(0.60, 0.47, 0.22), 0.35);
+		opacity = 0.22;
+	}
+	COLOR = vec4(tint, opacity * dim);
+}
+
+void fragment() {
+	ALBEDO = COLOR.rgb;
+	ALPHA = COLOR.a;
+}
+"""
+	var mat := ShaderMaterial.new()
+	mat.shader = shader
+	return mat
 
 
 # ============================================================
@@ -2911,6 +3020,14 @@ func set_domain_blend(blend: float, accent_color: Color = Color(0.32, 0.78, 1.0)
 
 func _process(delta: float) -> void:
 	time_acc += delta
+	if _wind_mat:
+		_wind_mat.set_shader_parameter("u_time", time_acc)
+		# ArenaMain 在建场后才加载画质设置，对战中也可切换。
+		var arena := get_parent()
+		var low_perf := OS.has_feature("mobile") or (arena != null and arena.has_method("_is_low_perf") and bool(arena.call("_is_low_perf")))
+		if low_perf != _low_perf:
+			_low_perf = low_perf
+			_wind_mat.set_shader_parameter("low_perf", low_perf)
 	if floor_mat:
 		floor_mat.set_shader_parameter("u_time", time_acc)
 	if sky_mat:
