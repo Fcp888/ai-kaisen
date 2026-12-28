@@ -63,8 +63,14 @@ static func clear_visual_cache() -> void:
 	_ring_shader = null
 	_bow_shader = null
 	_flare_shader = null
+	_last_clash_popup_ms = -10000
 
 static func preload_props() -> void:
+	# 也支持不经过 ArenaMain 的独立弹体。根节点只订阅一次，回调不捕获弹体实例。
+	if _whale_scene == null and _fengjin_scene == null and _star_scene == null:
+		var tree := Engine.get_main_loop() as SceneTree
+		if tree != null and is_instance_valid(tree.root) and not tree.root.tree_exiting.is_connected(clear_visual_cache):
+			tree.root.tree_exiting.connect(clear_visual_cache, Object.CONNECT_ONE_SHOT)
 	if _whale_scene == null and ResourceLoader.exists("res://assets/props/giant_whale.glb"):
 		_whale_scene = load("res://assets/props/giant_whale.glb")
 	if _fengjin_scene == null and ResourceLoader.exists("res://assets/props/fengjin_stamp.glb"):
@@ -75,6 +81,27 @@ static func preload_props() -> void:
 func _node_available(node: Variant) -> bool:
 	return is_instance_valid(node) and not node.is_queued_for_deletion() and node.is_inside_tree()
 
+func _exit_tree() -> void:
+	# top_level 只改变坐标系，地环、尾迹与模型仍由弹体递归销毁。不要逐发清共享缓存。
+	arena_ref = null
+	owner_fighter = null
+	homing_target = null
+	hit_targets.clear()
+	whale_rings.clear()
+	whale_ring_mats.clear()
+	blade_trail_mats.clear()
+	_ripples.clear()
+	_wake = null
+	bow_shield_mat = null
+	star_flare_mat = null
+	visual_root = null
+	anim_player = null
+	bow_shield = null
+	fengjin_arc_root = null
+	_ground_ring = null
+	_seal = null
+	_orbit = null
+
 func _is_low_perf() -> bool:
 	if not _node_available(arena_ref):
 		return true
@@ -84,19 +111,24 @@ func _is_low_perf() -> bool:
 	return is_instance_valid(panel) and panel.get("perf_mode_enabled") == true
 
 func setup(params: Dictionary) -> void:
+	if not _node_available(self):
+		return
+	owner_fighter = params.get("owner", null)
+	arena_ref = params.get("arena", null)
+	if _lost_context():
+		queue_free()
+		return
 	preload_props()
 	proj_type = str(params.get("type", "orb"))
 	_heavy_bolt = proj_type in HEAVY_BOLTS
 	if _heavy_bolt or proj_type in LIGHT_BOLTS:
 		add_to_group("projectiles")
-	owner_fighter = params.get("owner", null)
-	arena_ref = params.get("arena", null)
 	direction = (params.get("dir", Vector3.FORWARD) as Vector3).normalized()
 	speed = float(params.get("speed", 22.0))
 	damage = float(params.get("damage", 40.0))
 	radius = float(params.get("radius", 0.7))
 	life_left = float(params.get("life", 2.8))
-	if _get_arena_boundary_radius() > 40.0:
+	if GameState.is_giant_radius(_get_arena_boundary_radius()):
 		life_left *= 1.35  # 仅超大场温和放大寿命，标准场保持原值
 	knockback = float(params.get("knockback", 7.0))
 	knockup = float(params.get("knockup", 2.0))
@@ -165,7 +197,8 @@ func _get_arena_boundary_radius() -> float:
 
 func _orient_to_dir() -> void:
 	if direction.length_squared() > 0.001:
-		look_at(global_position + direction, Vector3.UP)
+		var up := Vector3.RIGHT if absf(direction.y) > 0.99999 else Vector3.UP
+		look_at(global_position + direction, up)
 
 ## 生成一条弧形能量带网格（XY 平面，顶点色 alpha 两端渐隐），用于封禁电弧与新月刃
 func _make_arc_band(r_in: float, r_out: float, arc_deg: float, segments: int, color: Color) -> MeshInstance3D:
@@ -239,7 +272,8 @@ void fragment() {
 	_sync_ground_ring()
 
 func _sync_ground_ring() -> void:
-	_ground_ring.global_position = Vector3(global_position.x, 0.06, global_position.z)
+	if _node_available(_ground_ring):
+		_ground_ring.global_position = Vector3(global_position.x, 0.06, global_position.z)
 
 var _wake: MultiMesh
 var _seal: Node3D
@@ -390,10 +424,11 @@ func _update_wake(delta: float) -> void:
 	var count := _wake.instance_count
 	var vortex := not _ripples.is_empty()
 	for i in range(_ripples.size()):
-		_ripples[i].rotation.y = age * (2.4 + i) * (1.0 if i % 2 == 0 else -1.0)
-	if _seal:
+		if _node_available(_ripples[i]):
+			_ripples[i].rotation.y = age * (2.4 + i) * (1.0 if i % 2 == 0 else -1.0)
+	if _node_available(_seal):
 		_seal.rotation.z = 0.17 * sin(age * 3.2)
-	if _orbit:
+	if _node_available(_orbit):
 		_orbit.rotation.z = -age * 12.0
 	var visible_count := count if vortex else mini(count, 1 + int(age / duration * count))
 	_wake.visible_instance_count = visible_count
@@ -431,15 +466,30 @@ func _update_wake(delta: float) -> void:
 
 var _previous_count := 0
 
+func _add_prop(scene: PackedScene) -> Node3D:
+	if scene == null or not scene.can_instantiate():
+		return null
+	var instance := scene.instantiate()
+	if not is_instance_valid(instance):
+		return null
+	# 先保留未转换的根节点，避免错误的资源类型在 as Node3D 后丢失唯一引用。
+	if not instance is Node3D or not _node_available(visual_root):
+		instance.free()
+		return null
+	visual_root.add_child(instance)
+	if instance.get_parent() == null:
+		instance.free()
+		return null
+	return instance as Node3D
+
 func _build_visual() -> void:
 	match proj_type:
 		"giant_whale":
 			# 招牌大招：2.8~3.2 倍人物大的发光蓝鲸 + swim_surge 游动摆尾 + 破浪水幕锥形罩 + 尾流波纹环!
-			if _whale_scene != null:
-				var w := _whale_scene.instantiate()
+			var w := _add_prop(_whale_scene)
+			if w != null:
 				w.scale = Vector3.ONE * 1.15  # 原模型已 5.0m 长 ≈ 2.94× 人物身高!
 				w.rotation.y = PI  # 修正 glTF +Z 朝前匹配 look_at(-Z)!
-				visual_root.add_child(w)
 				anim_player = _find_anim_player(w)
 				if anim_player != null and anim_player.get_animation_list().size() > 0:
 					# 优先播放 swim_surge 游动摆尾动画
@@ -512,11 +562,10 @@ void fragment() {
 		"fengjin":
 			# 招牌大招：与巨鲸同大的 3D 立体黑红钢印「封禁」双字 + 猩红警示光环 + 环绕电弧锁链!
 			# 双面正读：去掉 PI 反转并移除中心红点，保证从发射者背后和对手迎面看都是端正的「封禁」!
-			if _fengjin_scene != null:
-				var fj := _fengjin_scene.instantiate()
+			var fj := _add_prop(_fengjin_scene)
+			if fj != null:
 				fj.scale = Vector3.ONE * 1.02  # 5.3m 宽 × 3.05m 高 ≈ 2.6× 人物体量!
 				fj.rotation.y = 0.0
-				visual_root.add_child(fj)
 			_build_seal()
 			var halo := MeshInstance3D.new()
 			var hm := TorusMesh.new()
@@ -548,10 +597,9 @@ void fragment() {
 			var is_big := proj_type == "gemini_super_star"
 			if is_big:
 				_build_orbit()
-			if _star_scene != null:
-				var st := _star_scene.instantiate()
+			var st := _add_prop(_star_scene)
+			if st != null:
 				st.scale = Vector3.ONE * (1.25 if is_big else 0.56)
-				visual_root.add_child(st)
 			# 十字交叉柔和紫粉星芒片（billboard 始终朝相机，晶莹四芒星辉）
 			if _flare_shader == null:
 				_flare_shader = Shader.new()
@@ -636,6 +684,8 @@ func _find_anim_player(node: Node) -> AnimationPlayer:
 
 func _spawn_impact_rings(pos: Vector3) -> void:
 	var parent := get_parent() as Node3D
+	if not _node_available(parent):
+		return
 	var outer := Color(0.32, 0.83, 0.95)
 	var end_tint := Color.TRANSPARENT
 	match proj_type:
@@ -656,11 +706,13 @@ func _spawn_impact_rings(pos: Vector3) -> void:
 func _resolve_clashes() -> void:
 	if is_queued_for_deletion() or not is_inside_tree():
 		return
-	if not is_instance_valid(owner_fighter) or get_tree().get_node_count_in_group("projectiles") < 2:
+	if not _node_available(owner_fighter) or get_tree().get_node_count_in_group("projectiles") < 2:
 		return
 	for node in get_tree().get_nodes_in_group("projectiles"):
+		if not _node_available(node) or node == self:
+			continue
 		var other := node as Projectile
-		if not other or other == self or other.is_queued_for_deletion() or other.arena_ref != arena_ref:
+		if other == null or other.arena_ref != arena_ref:
 			continue
 		if _heavy_bolt and other._heavy_bolt:
 			continue
@@ -685,14 +737,14 @@ func _resolve_clashes() -> void:
 		if _node_available(arena_ref) and arena_ref.has_method("spawn_fx_burst"):
 			arena_ref.spawn_fx_burst(contact, _primary, 8, 0.34, 0.22)
 			arena_ref.spawn_fx_burst(contact, second.lightened(0.25), 6, 0.24, 0.16)
-		if is_instance_valid(AudioManager):
+		if _node_available(AudioManager):
 			AudioManager.play_projectile_clash()
 		var now_ms := Time.get_ticks_msec()
 		if now_ms - _last_clash_popup_ms >= 360 and _node_available(arena_ref) and arena_ref.has_method("spawn_status_text"):
 			_last_clash_popup_ms = now_ms
 			if _heavy_bolt or other._heavy_bolt:
 				arena_ref.spawn_status_text(contact, "破弹!", Color("#FFD466"))
-				if AudioManager.camera_shake_enabled and arena_ref.get("shake_amount") != null:
+				if _node_available(AudioManager) and AudioManager.camera_shake_enabled and arena_ref.get("shake_amount") != null:
 					arena_ref.shake_amount = maxf(float(arena_ref.shake_amount), 0.14)
 			else:
 				arena_ref.spawn_status_text(contact, "弹道对拼!", Color("#9AEBFF"))
@@ -708,9 +760,9 @@ func _lost_context() -> bool:
 	return not is_same(arena_ref, null) and not _node_available(arena_ref)
 
 func _process(delta: float) -> void:
-	if is_queued_for_deletion():
+	if not _node_available(self):
 		return
-	if _lost_context():
+	if _lost_context() or not _node_available(visual_root) or _wake == null:
 		queue_free()
 		return
 	age += delta
@@ -730,7 +782,7 @@ func _process(delta: float) -> void:
 		_orient_to_dir()
 
 	global_position += direction * speed * delta
-	if _ground_ring:
+	if _ground_ring != null:
 		_sync_ground_ring()
 
 	# 炫酷飞行姿态
@@ -741,7 +793,7 @@ func _process(delta: float) -> void:
 	elif proj_type == "fengjin":
 		# 始终让「封禁」正面朝向当前相机 -> 发射者/对手/旁观者永远看到端正清晰的「封禁」二字！
 		var cam := get_viewport().get_camera_3d()
-		if cam != null:
+		if _node_available(cam):
 			var cp := Vector3(cam.global_position.x, visual_root.global_position.y, cam.global_position.z)
 			if cp.distance_squared_to(visual_root.global_position) > 0.2:
 				visual_root.look_at(cp, Vector3.UP)
@@ -749,13 +801,13 @@ func _process(delta: float) -> void:
 		var s := 1.0 + sin(age * 16.0) * 0.035
 		visual_root.scale = Vector3.ONE * s
 		# 猩红电弧锁链光环高速旋转 + 跳跃闪烁
-		if fengjin_arc_root != null:
+		if _node_available(fengjin_arc_root):
 			fengjin_arc_root.rotation.z += delta * 4.2
 			var flick := 0.7 + 0.3 * sin(age * 22.0) * sin(age * 7.3)
 			fengjin_arc_root.scale = Vector3.ONE * (1.0 + 0.06 * sin(age * 12.0))
 			for arc in fengjin_arc_root.get_children():
 				var arc3d := arc as Node3D
-				if arc3d:
+				if _node_available(arc3d):
 					arc3d.visible = flick > 0.45 or int(age * 20.0 + arc3d.rotation.z) % 3 != 0
 	elif proj_type == "giant_whale":
 		# 巨鲸优雅上下起伏破浪飞行
@@ -765,6 +817,8 @@ func _process(delta: float) -> void:
 			bow_shield_mat.set_shader_parameter("u_time", age)
 		# 尾流波纹环脉动扩张呼吸
 		for i in range(whale_rings.size()):
+			if not _node_available(whale_rings[i]):
+				continue
 			var phase := fposmod(age * 1.65 + i * 0.5, 1.0)
 			whale_rings[i].position.z = 1.1 + phase * 3.7
 			whale_rings[i].scale = Vector3.ONE * (0.55 + phase * 0.66)
@@ -793,6 +847,9 @@ func _process(delta: float) -> void:
 	# 可破坏掩体 / 散热核心命中判定
 	if _node_available(arena_ref) and _node_available(arena_ref.get("arena_builder")) and arena_ref.arena_builder.has_method("query_hit_destructibles"):
 		var hit_cnt: int = arena_ref.arena_builder.query_hit_destructibles(global_position, radius, damage)
+		# 散热核心爆炸可同步触发 KO，_clear_attacks 已经把正在执行的弹体标记删除。
+		if not _node_available(self) or _lost_context():
+			return
 		if hit_cnt > 0 and age >= _prop_fx_ready:
 			_prop_fx_ready = age + 0.12
 			_impact(global_position)
@@ -814,12 +871,14 @@ func _process(delta: float) -> void:
 			if global_position.distance_to(f_center) <= radius + 0.72:
 				hit_targets.append(f)
 				_on_hit(f)
-				if not pierce or is_queued_for_deletion() or _lost_context():
+				if not _node_available(self):
+					return
+				if not pierce or _lost_context():
 					queue_free()
 					return
 
 func _impact(pos: Vector3, fighter_hit: bool = false, heavy_clash: bool = false) -> void:
-	if not _node_available(arena_ref):
+	if not _node_available(self) or not _node_available(arena_ref):
 		return
 	var p := Feel.get_projectile_profile(proj_type)
 	var id: String = IMPACT_PALETTES.get(proj_type, "default")
@@ -855,17 +914,17 @@ func _impact(pos: Vector3, fighter_hit: bool = false, heavy_clash: bool = false)
 		_spawn_fengjin_cross(pos)
 
 func _on_hit(target: Node) -> void:
+	if not _node_available(self) or not _node_available(target) or _lost_context():
+		return
 	var hit_pos: Vector3 = target.global_position
 	var kb_dir := Vector3(direction.x, 0.0, direction.z).normalized()
 	if kb_dir.length_squared() < 0.01:
 		kb_dir = Vector3.FORWARD
 	var hp_before: float = float(target.get("hp")) if target.get("hp") != null else -1.0
 	target.take_hit(damage, kb_dir * knockback + Vector3(0, knockup, 0), proj_type in ["giant_whale", "fengjin", "gemini_super_star"], owner_fighter, silence_duration)
-	if is_queued_for_deletion():
+	if not _node_available(self) or not _node_available(arena_ref) or not _node_available(target):
 		return
-	if not _node_available(arena_ref):
-		return
-	var hp_after: Variant = target.get("hp") if is_instance_valid(target) else null
+	var hp_after: Variant = target.get("hp")
 	if hp_before >= 0.0 and hp_after != null and float(hp_after) >= hp_before:
 		return
 	match proj_type:
@@ -891,10 +950,13 @@ func _request_hitstop(duration: float) -> void:
 ## 封禁命中特效：面向相机的红色十字封条，瞬时展开后碎散
 func _spawn_fengjin_cross(pos: Vector3) -> void:
 	var parent := get_parent()
-	if parent == null or not parent.is_inside_tree() or parent.is_queued_for_deletion():
+	if not _node_available(self) or not _node_available(parent):
 		return
 	var cross := Node3D.new()
 	parent.add_child(cross)
+	if not cross.is_inside_tree():
+		cross.free()
+		return
 	cross.global_position = pos
 	var bar_mats: Array[StandardMaterial3D] = []
 	for i in range(2):
@@ -912,10 +974,12 @@ func _spawn_fengjin_cross(pos: Vector3) -> void:
 		bar_mats.append(mat)
 	# 面向当前相机，保证封条正面冲击感
 	var cam := get_viewport().get_camera_3d()
-	if cam != null:
+	if _node_available(cam) and (cam.global_position - pos).cross(Vector3.UP).length_squared() > 0.000001:
 		cross.look_at(cam.global_position, Vector3.UP)
 	cross.scale = Vector3.ONE * 0.35
+	# 十字命中特效比弹体活得久，Tween 仅绑定十字本身。提前离树时同时终止材质插值。
 	var tw := cross.create_tween()
+	cross.tree_exiting.connect(tw.kill, Object.CONNECT_ONE_SHOT)
 	tw.set_parallel(true)
 	tw.tween_property(cross, "scale", Vector3.ONE * 1.9, 0.5).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
 	for bm2 in bar_mats:

@@ -7,6 +7,7 @@ const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
 
 var _stage_fireflies: Node3D
 var _firefly_stage := ""
+var _exiting := false
 
 var arena_builder: ArenaBuilder = null
 var domain_overlay: DomainOverlay = null
@@ -73,7 +74,7 @@ var claude_pulse_timer: float = 0.0
 # 封闭结界：开圈瞬间被封的敌方 instance_id，以及撞壁反馈节流（按物理帧计 0.35s = 21 帧）。
 var _domain_trapped_ids: Dictionary = {}
 var _domain_wall_last_fx_frame: Dictionary = {}
-var _active_domain_radius_cache: float = 25.5
+var _active_domain_radius_cache: float = GameState.DOMAIN_RADIUS_OPEN
 var _active_domain_closed_cache: bool = true
 # ChatGPT 领域施加的过载目标，用于开放领域出圈时只清领域来源的过载、保留散热核心爆炸造成的过载。
 var _domain_overload_ids: Dictionary = {}
@@ -100,6 +101,17 @@ var _training_spot := 0
 var _spectate_target: FighterController = null
 var _spectate_hint_text: String = ""
 var _hp_watch_prev: Dictionary = {}
+
+static func clear_combat_caches() -> void:
+	Projectile.clear_visual_cache()
+	VfxLib.clear_cache()
+	Cc0Anims.clear_cache()
+
+static func _live(node: Variant) -> bool:
+	return is_instance_valid(node) and node.is_inside_tree() and not node.is_queued_for_deletion()
+
+func _arena_live() -> bool:
+	return not _exiting and is_inside_tree() and not is_queued_for_deletion()
 
 func _ready() -> void:
 	# 在角色（priority=0）物理步进之后执行结界壁钳制与训练帧采样，保证本帧位置不被二次推出。
@@ -220,13 +232,10 @@ func _setup_entry_fade() -> void:
 	curtain.add_child(gold_line)
 
 	curtain.modulate.a = 1.0
-	_entry_fade = curtain.create_tween()
+	_entry_fade = layer.create_tween()
 	_entry_fade.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
 	_entry_fade.tween_property(curtain, "modulate:a", 0.0, 0.26)
-	_entry_fade.tween_callback(func() -> void:
-		if is_instance_valid(layer):
-			layer.queue_free()
-	)
+	_entry_fade.tween_callback(layer.queue_free)
 
 func _spawn_fighters() -> void:
 	fighters.clear()
@@ -277,8 +286,7 @@ func _spawn_fighters() -> void:
 	for f in fighters:
 		f.opponent = _pick_initial_enemy(f)
 
-	for prop in arena_builder.get_destructibles():
-		prop.prop_broken.connect(_on_stage_prop_broken)
+	_connect_stage_props()
 
 	var me: FighterController = get_local_fighter()
 	var foe: FighterController = me.opponent if me != null else null
@@ -289,11 +297,16 @@ func _spawn_fighters() -> void:
 		cam_current_pos = me.global_position + cam_offset
 		cam_current_look = foe.global_position + Vector3(0, 1.3, 0)
 
+func _connect_stage_props() -> void:
+	for prop in arena_builder.get_destructibles():
+		if not prop.prop_broken.is_connected(_on_stage_prop_broken):
+			prop.prop_broken.connect(_on_stage_prop_broken)
+
 func _pick_initial_enemy(me: FighterController) -> FighterController:
 	var best: FighterController = null
 	var best_d := 99999.0
 	for cand in fighters:
-		if cand == null or cand == me or not is_instance_valid(cand) or cand.is_dead:
+		if not _live(cand) or cand == me or cand.is_dead:
 			continue
 		if GameState.are_allies(me.team_id, cand.team_id, GameState.match_format):
 			continue
@@ -309,7 +322,7 @@ func cycle_local_target() -> void:
 		return
 	var enemies: Array[FighterController] = []
 	for cand in fighters:
-		if cand == null or cand == me or not is_instance_valid(cand) or cand.is_dead:
+		if not _live(cand) or cand == me or cand.is_dead:
 			continue
 		if GameState.are_allies(me.team_id, cand.team_id, GameState.match_format):
 			continue
@@ -323,7 +336,9 @@ func cycle_local_target() -> void:
 	if next_idx != cur_idx and GameState.match_format in [GameState.MatchFormat.TEAM_2V2, GameState.MatchFormat.FFA_4P]:
 		spawn_shockwave(me.opponent.global_position + Vector3.UP * 0.08, Color(1.0, 0.78, 0.22), 2.4, 0.26)
 
-func _on_stage_prop_broken(_prop: Node3D, pos: Vector3, kind: String, _drop: String) -> void:
+func _on_stage_prop_broken(prop: Node3D, pos: Vector3, kind: String, _drop: String) -> void:
+	if not _arena_live() or not _live(prop):
+		return
 	var is_core := (kind == "cooling_core")
 	spawn_shockwave(pos + Vector3(0, 0.3, 0), Color(1.0, 0.44, 0.22) if is_core else Color(0.32, 0.88, 1.0), 8.5 if is_core else 5.2)
 	spawn_fx_burst(pos + Vector3(0, 1.2, 0), Color(1.0, 0.56, 0.24) if is_core else Color(0.42, 0.90, 1.0), 20, 0.45, 0.55)
@@ -340,7 +355,7 @@ func _on_stage_prop_broken(_prop: Node3D, pos: Vector3, kind: String, _drop: Str
 				f.take_hit(65.0, away * 12.0 + Vector3(0, 4.5, 0), true, null, 0.0)
 
 func _on_fighter_hp_changed_direction(hp: float, max_hp: float, victim: FighterController) -> void:
-	if victim == null or not is_instance_valid(victim):
+	if not _arena_live() or not _live(victim):
 		return
 	var id := victim.get_instance_id()
 	var prev_hp := float(_hp_watch_prev.get(id, maxf(hp, max_hp)))
@@ -350,7 +365,7 @@ func _on_fighter_hp_changed_direction(hp: float, max_hp: float, victim: FighterC
 	var me := get_local_fighter()
 	if victim != me and not victim.is_local_player:
 		return
-	if hud == null or not is_instance_valid(hud) or not hud.has_method("show_hit_direction"):
+	if not _live(hud) or not hud.has_method("show_hit_direction"):
 		return
 	var info := _resolve_hit_direction_source(victim)
 	if bool(info.get("found", false)):
@@ -368,7 +383,7 @@ func _resolve_hit_direction_source(victim: FighterController) -> Dictionary:
 		var p := child as Projectile
 		if p.owner_fighter == victim:
 			continue
-		if p.owner_fighter is FighterController and GameState.are_allies(victim.team_id, (p.owner_fighter as FighterController).team_id, GameState.match_format):
+		if _live(p.owner_fighter) and p.owner_fighter is FighterController and GameState.are_allies(victim.team_id, (p.owner_fighter as FighterController).team_id, GameState.match_format):
 			continue
 		var hit_r := maxf(p.radius, 0.6) + 2.4
 		var d2 := p.global_position.distance_squared_to(vcenter)
@@ -377,7 +392,7 @@ func _resolve_hit_direction_source(victim: FighterController) -> Dictionary:
 			best_proj_d2 = d2
 	if best_proj != null:
 		var src_pos := Vector3.ZERO
-		if best_proj.owner_fighter != null and is_instance_valid(best_proj.owner_fighter) and best_proj.owner_fighter is Node3D and best_proj.owner_fighter != victim:
+		if _live(best_proj.owner_fighter) and best_proj.owner_fighter is Node3D and best_proj.owner_fighter != victim:
 			src_pos = (best_proj.owner_fighter as Node3D).global_position
 		else:
 			var back_dir := Vector3(best_proj.direction.x, 0.0, best_proj.direction.z)
@@ -389,7 +404,7 @@ func _resolve_hit_direction_source(victim: FighterController) -> Dictionary:
 	var best_foe: FighterController = null
 	var best_score := INF
 	for f in fighters:
-		if f == null or not is_instance_valid(f) or f == victim or f.is_dead or f.hp <= 0.0:
+		if not _live(f) or f == victim or f.is_dead or f.hp <= 0.0:
 			continue
 		if GameState.are_allies(victim.team_id, f.team_id, GameState.match_format):
 			continue
@@ -413,24 +428,26 @@ func _resolve_hit_direction_source(victim: FighterController) -> Dictionary:
 
 func get_local_fighter() -> FighterController:
 	for f in fighters:
-		if f != null and is_instance_valid(f) and f.is_local_player:
+		if _live(f) and f.is_local_player:
 			return f
-	return p1
+	return p1 if _live(p1) else null
 
 func get_fighters() -> Array:
 	var out: Array = []
 	for f in fighters:
-		if is_instance_valid(f) and not f.is_queued_for_deletion() and f.is_inside_tree():
+		if _live(f):
 			out.append(f)
 	return out
 
 func is_match_running() -> bool:
-	return match_state == "fighting"
+	return _arena_live() and match_state == "fighting"
 
 func get_cam_basis() -> Basis:
-	return camera.global_transform.basis
+	return camera.global_transform.basis if _live(camera) else Basis.IDENTITY
 
 func _toggle_in_match_settings() -> void:
+	if not _arena_live() or not _live(settings_panel) or not _live(hud):
+		return
 	if settings_panel.visible:
 		settings_panel.close_panel()
 		return
@@ -450,7 +467,9 @@ func _toggle_in_match_settings() -> void:
 	settings_panel.open_panel()
 
 func _on_settings_closed() -> void:
-	if hud != null and hud.has_method("set_modal_blocked"):
+	if not _arena_live():
+		return
+	if _live(hud) and hud.has_method("set_modal_blocked"):
 		hud.set_modal_blocked(false)
 	if not NetworkManager.is_lan_active():
 		get_tree().paused = false
@@ -463,7 +482,7 @@ func _touch_settings_or_keybind_open() -> bool:
 		return true
 	if hud != null and is_instance_valid(hud):
 		var kb_panel: Variant = hud.get("keybind_panel")
-		if kb_panel is Control and (kb_panel as Control).visible:
+		if _live(kb_panel) and kb_panel.visible:
 			return true
 	return false
 
@@ -513,12 +532,14 @@ func _on_touch_camera_dragged(delta: Vector2) -> void:
 	cam_user_pitch = clampf(cam_user_pitch - delta.y * 0.0045, -0.55, 0.25)
 
 func _on_glow_changed(enabled: bool) -> void:
+	if not _arena_live() or not _live(arena_builder):
+		return
 	var world_env := arena_builder.world_env
-	if world_env and world_env.environment:
+	if _live(world_env) and world_env.environment:
 		world_env.environment.glow_enabled = enabled
 
 func _unhandled_input(event: InputEvent) -> void:
-	if match_state == "ko":
+	if not _arena_live() or not _live(hud) or not _live(settings_panel) or match_state == "ko":
 		return
 	if GameState.mode == GameState.GameMode.TRAINING and event is InputEventKey and event.pressed and not event.echo:
 		if not KeybindManager.is_rebind_open and not settings_panel.visible and not hud.help_card_visible():
@@ -533,7 +554,7 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_ESCAPE or event.physical_keycode == KEY_ESCAPE:
 			get_viewport().set_input_as_handled()
-			if hud.keybind_panel.visible:
+			if _live(hud.keybind_panel) and hud.keybind_panel.visible:
 				hud.keybind_panel.close_panel()
 			elif hud.help_card_visible():
 				hud.toggle_help_card()
@@ -583,6 +604,8 @@ func _is_low_perf() -> bool:
 	return is_instance_valid(settings_panel) and settings_panel.perf_mode_enabled
 
 func _sync_stage_fireflies() -> void:
+	if not _arena_live() or not _live(arena_builder):
+		return
 	var stage_id := arena_builder.current_stage_id
 	var target := stage_id if stage_id in ["bamboo_valley", "star_temple"] and not _is_low_perf() else ""
 	if target == _firefly_stage:
@@ -596,11 +619,14 @@ func _sync_stage_fireflies() -> void:
 		_stage_fireflies = VfxLib.spawn_stage_fireflies(self, Vector3(0, 1.6, 0), 1.6, false)
 
 func _process(delta: float) -> void:
+	if not _arena_live() or not _live(hud) or not _live(arena_builder):
+		return
 	_sync_stage_fireflies()
 	_update_spectator_state()
 	_update_fov()
-	_set_cutin_dim(match_state == "fighting" and domain_cutin != null and domain_cutin.is_playing_cutin())
-	if _touch_move_blocked() or (domain_cutin != null and domain_cutin.is_playing_cutin()):
+	var playing_cutin := _live(domain_cutin) and domain_cutin.is_playing_cutin()
+	_set_cutin_dim(match_state == "fighting" and playing_cutin)
+	if _touch_move_blocked() or playing_cutin:
 		_clear_local_virtual_move()
 	if NetworkManager.is_hosting or NetworkManager.is_client_connected:
 		var now := Time.get_ticks_msec()
@@ -625,7 +651,7 @@ func _process(delta: float) -> void:
 			var domain_info := {
 				"active": has_domain and domain_overlay.is_active,
 				"center": get_active_domain_center(),
-				"radius": float(domain_overlay.active_radius) if has_domain else 25.5,
+				"radius": float(domain_overlay.active_radius) if has_domain else GameState.DOMAIN_RADIUS_OPEN,
 				"closed": bool(domain_overlay.is_closed_barrier) if has_domain else true,
 				"color": dom_col,
 			}
@@ -635,7 +661,7 @@ func _process(delta: float) -> void:
 		if match_state == "over":
 			return
 	elif match_state == "over":
-		if is_instance_valid(_winner):
+		if _live(_winner) and _live(camera):
 			_orbit_winner(delta)
 		_update_fx(delta)
 		return
@@ -652,7 +678,8 @@ func _process(delta: float) -> void:
 		if intro_timer <= 0.0:
 			match_state = "fighting"
 			for f in fighters:
-				f.set_physics_process(true)
+				if _live(f):
+					f.set_physics_process(true)
 			if GameState.mode != GameState.GameMode.TRAINING or match_time == 0.0:
 				AudioManager.play_round_start()
 				hud.show_banner("FIGHT!", Color(1.0, 0.86, 0.25), 0.9)
@@ -662,7 +689,7 @@ func _process(delta: float) -> void:
 
 	# 目标倒地后自动切换锁定下一个存活敌人
 	var me_cur := get_local_fighter()
-	if me_cur != null and is_instance_valid(me_cur) and (me_cur.opponent == null or not is_instance_valid(me_cur.opponent) or me_cur.opponent.is_dead):
+	if me_cur != null and (not _live(me_cur.opponent) or me_cur.opponent.is_dead):
 		var nxt := _pick_initial_enemy(me_cur)
 		if nxt != null:
 			me_cur.opponent = nxt
@@ -699,9 +726,11 @@ func _process(delta: float) -> void:
 		_tick_training(delta)
 
 func _physics_process(_delta: float) -> void:
-	if match_state == "fighting" and domain_overlay != null and domain_overlay.is_active and not domain_overlay.clash_active:
+	if not _arena_live() or match_state != "fighting":
+		return
+	if is_domain_active() and not domain_overlay.clash_active:
 		_enforce_closed_domain_barrier()
-	if GameState.mode == GameState.GameMode.TRAINING and match_state == "fighting":
+	if GameState.mode == GameState.GameMode.TRAINING and _live(hud) and _live(p1) and _live(p2):
 		hud.push_training_frame(p1.get_training_frame_state(), p2.get_training_frame_state())
 
 func _setup_training() -> void:
@@ -864,7 +893,7 @@ func _is_training_point_clear(p: Vector3, arena_r: float) -> bool:
 	return true
 
 func _reset_training() -> void:
-	if match_state not in ["intro", "fighting"]:
+	if not _arena_live() or not _live(hud) or match_state not in ["intro", "fighting"]:
 		return
 	_current_combo_dmg = 0.0
 	_combo_age = 0.0
@@ -919,7 +948,7 @@ func _create_lock_reticle() -> void:
 
 func _has_vertical_enemy(me: FighterController) -> bool:
 	for foe in fighters:
-		if not is_instance_valid(foe) or foe == me or foe.is_dead:
+		if not _live(foe) or foe == me or foe.is_dead:
 			continue
 		if GameState.are_allies(me.team_id, foe.team_id, GameState.match_format):
 			continue
@@ -942,7 +971,7 @@ func _can_spectate_local(me: FighterController) -> bool:
 	return me != null and is_instance_valid(me) and me.is_dead and fighters.size() > 2 and match_state == "fighting"
 
 func _is_spectate_target_alive() -> bool:
-	return _spectate_target != null and is_instance_valid(_spectate_target) and not _spectate_target.is_dead
+	return _live(_spectate_target) and not _spectate_target.is_dead
 
 func _push_spectator_hint(txt: String) -> void:
 	if txt == _spectate_hint_text:
@@ -959,7 +988,7 @@ func _pick_initial_spectate_target(me: FighterController) -> FighterController:
 	if GameState.match_format == GameState.MatchFormat.TEAM_2V2:
 		# 2v2：第一个存活队友
 		for cand in fighters:
-			if cand == null or cand == me or not is_instance_valid(cand) or cand.is_dead:
+			if not _live(cand) or cand == me or cand.is_dead:
 				continue
 			if GameState.are_allies(me.team_id, cand.team_id, GameState.match_format):
 				return cand
@@ -967,7 +996,7 @@ func _pick_initial_spectate_target(me: FighterController) -> FighterController:
 	var best: FighterController = null
 	var best_d: float = INF
 	for cand in fighters:
-		if cand == null or cand == me or not is_instance_valid(cand) or cand.is_dead:
+		if not _live(cand) or cand == me or cand.is_dead:
 			continue
 		var d := me.global_position.distance_to(cand.global_position)
 		if d < best_d:
@@ -997,7 +1026,7 @@ func _cycle_spectate_target() -> bool:
 		return false
 	var alive: Array[FighterController] = []
 	for cand in fighters:
-		if cand != null and is_instance_valid(cand) and not cand.is_dead and cand != me:
+		if _live(cand) and not cand.is_dead and cand != me:
 			alive.append(cand)
 	if alive.is_empty():
 		_clear_spectate()
@@ -1009,6 +1038,8 @@ func _cycle_spectate_target() -> bool:
 	return true
 
 func _update_camera(delta: float, initial: bool = false) -> void:
+	if not _arena_live() or not _live(camera) or not _live(lock_reticle):
+		return
 	var me: FighterController = get_local_fighter()
 	if me == null or not is_instance_valid(me):
 		lock_reticle.hide()
@@ -1020,12 +1051,12 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 	var locked: bool = false if spectating else me.lock_on
 	if locked and me.has_method("is_soft_locked"):
 		locked = bool(me.call("is_soft_locked"))
-	var has_target: bool = foe != null and is_instance_valid(foe)
+	var has_target := _live(foe)
 	if _was_locked and not locked:
 		free_cam_yaw = atan2(cam_current_pos.x - anchor.global_position.x, cam_current_pos.z - anchor.global_position.z)
 		cam_user_yaw = 0.0
 	if initial or locked != _was_locked:
-		if hud != null and hud.has_method("set_lock_mode"):
+		if _live(hud) and hud.has_method("set_lock_mode"):
 			hud.set_lock_mode(locked)
 	_was_locked = locked
 	lock_reticle.visible = (not spectating) and locked and has_target and not foe.is_dead
@@ -1047,7 +1078,7 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		spec_back = spec_back.rotated(Vector3.UP, cam_user_yaw)
 		var spec_cam_dist: float = clampf(8.6 + spec_dist * 0.14, 8.6, 13.6)
 		var spec_cam_h: float = clampf(4.5 + spec_dist * 0.06 - cam_user_pitch * 2.0, 3.8, 7.2)
-		if domain_overlay and domain_overlay.is_active:
+		if is_domain_active():
 			spec_cam_dist += 2.2
 			spec_cam_h += 1.0
 		desired_pos = anchor.global_position + spec_back * spec_cam_dist + Vector3(0.0, spec_cam_h, 0.0)
@@ -1068,14 +1099,14 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		if fighters.size() > 2 and _has_vertical_enemy(me):
 			cam_dist = minf(cam_dist + 1.2, 13.4)
 			cam_h = minf(cam_h + 0.55, 6.35)
-		if domain_overlay and domain_overlay.is_active:
+		if is_domain_active():
 			cam_dist += 2.6
 			cam_h += 1.4
-		# 超大场（>40m）且锁定远距对峙（>16m）时低通平滑后拉/抬升；近战回落归零。标准场零偏移不走额外分支。
-		if get_arena_radius() > 40.0 or _giant_cam_pull > 0.0001 or _giant_cam_lift > 0.0001:
+		# 超大场（is_giant_radius）且锁定远距对峙（>16m）时低通平滑后拉/抬升；近战回落归零。标准场零偏移不走额外分支。
+		if GameState.is_giant_radius(get_arena_radius()) or _giant_cam_pull > 0.0001 or _giant_cam_lift > 0.0001:
 			var target_pull := 0.0
 			var target_lift := 0.0
-			if get_arena_radius() > 40.0 and dist > 16.0:
+			if GameState.is_giant_radius(get_arena_radius()) and dist > 16.0:
 				var far_t := clampf((dist - 16.0) / 18.0, 0.0, 1.0)
 				target_pull = 2.8 * far_t
 				target_lift = 0.9 * far_t
@@ -1142,13 +1173,16 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		lock_reticle.look_at(camera.global_position, Vector3.UP)
 		var distance: float = camera.global_position.distance_to(lock_reticle.global_position)
 		lock_reticle.scale = Vector3.ONE * clampf(distance * 0.05, 0.6, 2.5)
-		_reticle_diamond.rotate_z(delta * 0.45)
-		_reticle_ring.rotate_z(-delta * 0.75)
+		if _live(_reticle_diamond) and _live(_reticle_ring):
+			_reticle_diamond.rotate_z(delta * 0.45)
+			_reticle_ring.rotate_z(-delta * 0.75)
 
 # ====================== 技能与特效工厂 ======================
 # 只在招牌弹实际扣血后顿帧，避开无敌、闪避、致死慢镜头和普通重击。
 class SignatureProjectile extends Projectile:
 	func _on_hit(target: Node) -> void:
+		if not _node_available(target):
+			return
 		var before: float = target.hp
 		super._on_hit(target)
 		if is_queued_for_deletion() or not _node_available(target) or not _node_available(arena_ref):
@@ -1163,8 +1197,13 @@ class SignatureProjectile extends Projectile:
 			arena_ref.trigger_hitstop(0.07)
 
 func spawn_projectile(params: Dictionary) -> Projectile:
+	if not _arena_live():
+		return null
+	var owner_node: Variant = params.get("owner")
+	if not is_same(owner_node, null) and not _live(owner_node):
+		return null
 	var signature: bool = params.get("type", "") in ["giant_whale", "fengjin", "dragon_surge", "gemini_super_star"]
-	var caster := params.get("owner") as Node3D
+	var caster := owner_node as Node3D
 	match params.get("type", ""):
 		"giant_whale":
 			spawn_skill_cast_burst(caster, "whale", "E")
@@ -1172,17 +1211,20 @@ func spawn_projectile(params: Dictionary) -> Projectile:
 			spawn_skill_cast_burst(caster, "claude", "E")
 	var p: Projectile = SignatureProjectile.new() if signature else Projectile.new()
 	add_child(p)
+	if not p.is_inside_tree():
+		p.free()
+		return null
 	p.setup(params)
 	return p
 
 func is_domain_active() -> bool:
-	return domain_overlay != null and domain_overlay.is_active
+	return _live(domain_overlay) and domain_overlay.is_active
 
 func is_clash_active() -> bool:
-	return domain_overlay != null and domain_overlay.clash_active
+	return _live(domain_overlay) and domain_overlay.clash_active
 
 func get_domain_owner() -> Node:
-	if domain_overlay != null and domain_overlay.is_active:
+	if is_domain_active() and _live(domain_overlay.owner_fighter):
 		return domain_overlay.owner_fighter
 	return null
 
@@ -1199,9 +1241,7 @@ func get_arena_radius() -> float:
 	return float(GameState.ARENA_RADIUS)
 
 func _game_state_domain_radius(closed: bool) -> float:
-	if GameState.has_method("get_domain_radius"):
-		return float(GameState.call("get_domain_radius", 0 if closed else 1))
-	return 17.5 if closed else 25.5
+	return GameState.DOMAIN_RADIUS_CLOSED if closed else GameState.DOMAIN_RADIUS_OPEN
 
 func get_active_domain_center() -> Vector3:
 	# 坍缩回调时 is_active 已关闭，仍需读取节点保留的世界圆心。
@@ -1232,7 +1272,7 @@ func _domain_barrier_label(closed: bool) -> String:
 	return "封闭结界" if closed else "开放领域"
 
 func _is_enemy_of(caster: Node, target: Node) -> bool:
-	if caster == null or target == null or caster == target:
+	if not _live(caster) or not _live(target) or caster == target:
 		return false
 	if caster is FighterController and target is FighterController:
 		return not GameState.are_allies((caster as FighterController).team_id, (target as FighterController).team_id, GameState.match_format)
@@ -1242,7 +1282,7 @@ func _flat_distance(a: Vector3, b: Vector3) -> float:
 	return Vector2(a.x - b.x, a.z - b.z).length()
 
 func is_position_in_domain(pos: Vector3, include_grace: bool = false) -> bool:
-	if domain_overlay == null or not is_instance_valid(domain_overlay) or not domain_overlay.is_active:
+	if not is_domain_active():
 		return false
 	return _flat_distance(pos, get_active_domain_center()) <= get_active_domain_radius() + (0.5 if include_grace else 0.0)
 
@@ -1250,7 +1290,7 @@ func is_position_in_domain(pos: Vector3, include_grace: bool = false) -> bool:
 func is_enemy_affected_by_domain(caster: Node, target: Node) -> bool:
 	if target == null or not is_instance_valid(target) or not _is_enemy_of(caster, target):
 		return false
-	if domain_overlay == null or not is_instance_valid(domain_overlay) or not domain_overlay.is_active or domain_overlay.clash_active:
+	if not is_domain_active() or domain_overlay.clash_active:
 		return false
 	var target_node := target as Node3D
 	return target_node != null and is_position_in_domain(target_node.global_position, false)
@@ -1265,16 +1305,18 @@ func _spawn_domain_portal(caster: FighterController) -> void:
 	VfxLib.spawn_arcane_portal(self, caster_pos, yaw, 1.35, 1.8, _is_low_perf())
 
 func activate_domain(caster: FighterController, center: Vector3) -> void:
+	if not _arena_live() or not _live(caster) or not _live(domain_overlay) or not _live(hud):
+		return
 	var cid := caster.char_id
 	var d_info := GameState.get_domain(cid)
 	var d_col: Color = d_info.get("primary", Color(0.35, 0.85, 1.0))
 
 	# 若对方已经展开单人领域 → 触发「阵法对顶 / 双领域对抗」！
-	if domain_overlay.is_active and not domain_overlay.clash_active and domain_overlay.owner_fighter != null and is_instance_valid(domain_overlay.owner_fighter) and domain_overlay.owner_fighter != caster:
+	if domain_overlay.is_active and not domain_overlay.clash_active and _live(domain_overlay.owner_fighter) and domain_overlay.owner_fighter != caster:
 		if not _is_enemy_of(domain_overlay.owner_fighter, caster):
 			return
 		_clear_domain_trap_state()
-		if domain_cutin != null:
+		if _live(domain_cutin):
 			domain_cutin.try_play(cid, true)
 			if domain_cutin.has_method("is_playing_cutin") and domain_cutin.is_playing_cutin():
 				_clear_local_virtual_move()
@@ -1307,7 +1349,7 @@ func activate_domain(caster: FighterController, center: Vector3) -> void:
 	_active_domain_radius_cache = d_r
 	_spawn_domain_portal(caster)
 
-	if domain_cutin != null:
+	if _live(domain_cutin):
 		domain_cutin.try_play(cid)
 		if domain_cutin.has_method("is_playing_cutin") and domain_cutin.is_playing_cutin():
 			_clear_local_virtual_move()
@@ -1436,7 +1478,7 @@ func _enforce_closed_domain_barrier() -> void:
 			spawn_status_text(f.global_position, "结界封锁!", Color("#5ee7ff"))
 
 func report_clash_damage(attacker: Node, dmg: float) -> void:
-	if domain_overlay == null or not domain_overlay.clash_active or attacker == null or dmg <= 0.0:
+	if not is_clash_active() or not _live(attacker) or dmg <= 0.0:
 		return
 	var push := dmg / 160.0
 	if attacker == domain_overlay.owner_fighter:
@@ -1447,16 +1489,19 @@ func report_clash_damage(attacker: Node, dmg: float) -> void:
 func _duck_bgm(active: bool) -> void:
 	if active != _bgm_ducked:
 		_bgm_ducked = active
-		AudioManager.set_bgm_duck(active)
+		if _live(AudioManager):
+			AudioManager.set_bgm_duck(active)
 
 func _update_domain_gameplay(delta: float) -> void:
+	if not _arena_live() or not _live(hud):
+		return
 	# 重置双方领域 buff/debuff 标签
 	for f in get_fighters():
 		if f != null and is_instance_valid(f):
 			f.domain_buff_id = ""
 			f.domain_debuff_id = ""
 
-	if domain_overlay == null or not domain_overlay.is_active:
+	if not is_domain_active():
 		_clear_domain_trap_state()
 		_duck_bgm(false)
 		if hud and hud.has_method("update_domain_clash"):
@@ -1471,7 +1516,7 @@ func _update_domain_gameplay(delta: float) -> void:
 
 	if domain_overlay.clash_active:
 		_clear_domain_trap_state()
-		if not is_instance_valid(owner_f) or not is_instance_valid(chal_f):
+		if not _live(owner_f) or not _live(chal_f):
 			if hud:
 				hud.clear_domain_badges()
 			return
@@ -1496,7 +1541,7 @@ func _update_domain_gameplay(delta: float) -> void:
 		clash_tick_timer += delta
 		if clash_tick_timer >= 0.35:
 			clash_tick_timer = 0.0
-			var clash_half := 20.0 * (get_active_domain_radius() / 25.5)
+			var clash_half := 20.0 * (get_active_domain_radius() / GameState.DOMAIN_RADIUS_OPEN)
 			var split_x := lerpf(-clash_half, clash_half, clampf(domain_overlay.clash_balance * 0.5 + 0.5, 0.0, 1.0))
 			spawn_fx_burst(get_active_domain_center() + Vector3(split_x, 0.8, randf_range(-8.0, 8.0)), Color(1.0, 0.92, 0.62), 4, 0.16, 0.25)
 		return
@@ -1512,7 +1557,7 @@ func _update_domain_gameplay(delta: float) -> void:
 				_domain_overload_ids.erase(tracked_id)
 	if hud and hud.has_method("update_domain_clash"):
 		hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
-	if owner_f != null and is_instance_valid(owner_f):
+	if _live(owner_f):
 		var cid := domain_overlay.active_char_id if domain_overlay.active_char_id != "" else owner_f.char_id
 		var dinfo := GameState.get_domain(cid)
 		owner_f.domain_buff_id = cid
@@ -1560,7 +1605,7 @@ func _update_domain_gameplay(delta: float) -> void:
 						spawn_shockwave(foe.global_position + Vector3(0, 0.15, 0), Color(0.92, 0.18, 0.24), 4.2)
 
 func apply_domain_tick(caster: Node, char_id: String = "") -> void:
-	if caster == null or not is_instance_valid(caster):
+	if not _arena_live() or not _live(caster):
 		return
 	# 阵法对顶中不触发单人领域持续扣费/过载 tick。
 	if domain_overlay != null and is_instance_valid(domain_overlay) and domain_overlay.clash_active:
@@ -1591,7 +1636,7 @@ func apply_domain_tick(caster: Node, char_id: String = "") -> void:
 				pass  # Gemini 主要靠星阵周期落星精准轰炸
 
 func apply_domain_collapse(caster: Node, char_id: String = "") -> void:
-	if caster == null or not is_instance_valid(caster):
+	if not _arena_live() or not _live(caster) or not _live(hud):
 		return
 	# 保留领域最后的中心与半径快照（DomainOverlay._finish 已将 is_active 置 false，但节点位置与 active_radius 仍在）。
 	var center := get_active_domain_center()
@@ -1617,16 +1662,18 @@ func apply_domain_collapse(caster: Node, char_id: String = "") -> void:
 	_clear_domain_trap_state()
 
 func apply_domain_clash_result(defender: Node, challenger: Node, balance: float) -> void:
+	if not _arena_live() or not _live(hud):
+		return
 	if hud and hud.has_method("update_domain_clash"):
 		hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
 	add_screen_shake(0.75)
-	if balance >= 0.15 and defender != null and is_instance_valid(defender) and challenger != null and is_instance_valid(challenger):
+	if balance >= 0.15 and _live(defender) and _live(challenger):
 		var d_win := GameState.get_domain(str(defender.get("char_id")))
 		hud.show_banner("阵法压制 · %s胜！" % str(d_win.get("name", "")), d_win.get("primary", Color.CYAN), 1.3)
 		var push: Vector3 = (challenger.global_position - defender.global_position).normalized() * 16.0 + Vector3(0, 8.0, 0)
 		challenger.take_hit(145.0, push, true, defender, 0.8 if str(defender.get("char_id")) == "claude" else 0.0)
 		spawn_shockwave(challenger.global_position + Vector3(0, 0.3, 0), d_win.get("primary", Color.CYAN), 22.0)
-	elif balance <= -0.15 and defender != null and is_instance_valid(defender) and challenger != null and is_instance_valid(challenger):
+	elif balance <= -0.15 and _live(defender) and _live(challenger):
 		var c_win := GameState.get_domain(str(challenger.get("char_id")))
 		hud.show_banner("阵法反压 · %s胜！" % str(c_win.get("name", "")), c_win.get("primary", Color.RED), 1.3)
 		var push: Vector3 = (defender.global_position - challenger.global_position).normalized() * 16.0 + Vector3(0, 8.0, 0)
@@ -1637,7 +1684,7 @@ func apply_domain_clash_result(defender: Node, challenger: Node, balance: float)
 		var center := get_active_domain_center()
 		spawn_shockwave(center + Vector3.UP * 0.3, Color(1.0, 0.92, 0.65), 24.0)
 		for f in [defender, challenger]:
-			if f != null and is_instance_valid(f) and not f.is_dead:
+			if _live(f) and not f.is_dead:
 				var away: Vector3 = f.global_position - center
 				away.y = 0.0
 				if away.is_zero_approx():
@@ -1646,6 +1693,8 @@ func apply_domain_clash_result(defender: Node, challenger: Node, balance: float)
 				f.take_hit(70.0, away, true, null, 0.0)
 
 func spawn_star_rain(caster: FighterController, target_pos: Vector3, count: int, dmg: float) -> void:
+	if not _arena_live() or not _live(caster):
+		return
 	for i in range(count):
 		rain_timers.append({
 			"delay": i * 0.11,
@@ -1656,6 +1705,8 @@ func spawn_star_rain(caster: FighterController, target_pos: Vector3, count: int,
 		})
 
 func spawn_gemini_supernova(caster: FighterController, aim: Vector3, count: int, dmg: float) -> void:
+	if not _arena_live() or not _live(caster) or not _live(hud):
+		return
 	spawn_skill_cast_burst(caster, "gemini", "E")
 	hud.show_banner("超新星 · 紫星风暴！", Color(0.82, 0.46, 1.0), 1.3)
 	var right := aim.cross(Vector3.UP).normalized()
@@ -1681,7 +1732,7 @@ func _update_rain(delta: float) -> void:
 		var r := rain_timers[i]
 		r["delay"] = float(r["delay"]) - delta
 		if float(r["delay"]) <= 0.0:
-			if is_instance_valid(r["caster"]) and not r["caster"].is_queued_for_deletion() and r["caster"].is_inside_tree():
+			if _live(r["caster"]):
 				var caster: FighterController = r["caster"]
 				if r.has("dir"):
 					spawn_projectile({
@@ -1702,14 +1753,16 @@ func _update_rain(delta: float) -> void:
 			rain_timers.remove_at(i)
 
 func get_incoming_threat(target: FighterController) -> Vector3:
+	if not _arena_live() or not _live(target):
+		return Vector3.ZERO
 	for child in get_children():
-		if child is Projectile and child.owner_fighter != target:
+		if child is Projectile and not child.is_queued_for_deletion() and child.owner_fighter != target:
 			var d: float = child.global_position.distance_to(target.global_position)
 			if d < 10.5 and child.direction.dot((target.global_position - child.global_position).normalized()) > 0.65:
 				return child.direction.cross(Vector3.UP).normalized() * (1.0 if randf() > 0.5 else -1.0)
 	return Vector3.ZERO
 func trigger_camera_punch(dir: Vector3, strength: float, fov_kick: float = 0.0) -> void:
-	if not AudioManager.camera_shake_enabled or not is_instance_valid(camera) or match_state == "ko":
+	if not _live(camera) or not AudioManager.camera_shake_enabled or match_state == "ko":
 		return
 	var force := clampf(strength, 0.0, 0.65)
 	_push = Feel.safe_hit_dir(Vector3.ZERO, dir) * force * 0.32
@@ -1720,7 +1773,7 @@ func trigger_camera_punch(dir: Vector3, strength: float, fov_kick: float = 0.0) 
 		trigger_fov_punch(-kick)
 
 func spawn_skill_cast_burst(caster: Node3D, char_id: String, slot: String) -> void:
-	if not is_instance_valid(caster):
+	if not _arena_live() or not _live(caster):
 		return
 	var p := Feel.get_skill_profile(char_id, slot)
 	var dir := -caster.global_basis.z
@@ -1745,6 +1798,8 @@ func spawn_dragon_surge_hit(pos: Vector3, dir: Vector3) -> void:
 	trigger_camera_punch(dir, p.hit_shake, p.cast_fov_kick)
 
 func spawn_combat_burst(pos: Vector3, dir: Vector3, primary: Color, core: Color, ring_scale: float, ring_count: int, spark_count: int, ground_ripple: bool = false) -> void:
+	if not _arena_live():
+		return
 	var axis := Feel.safe_hit_dir(Vector3.ZERO, dir)
 	var low := _is_low_perf()
 	VfxLib.spawn_hit_spark(self, pos, ring_count >= 2, "", low)
@@ -1784,10 +1839,12 @@ func spawn_combat_burst(pos: Vector3, dir: Vector3, primary: Color, core: Color,
 			"life": life, "max_life": life})
 
 func spawn_fx_burst(pos: Vector3, color: Color, count: int, size_s: float = 0.35, life: float = 0.45) -> void:
+	if not _arena_live():
+		return
 	# 龙翼突进仅在释放帧发出这次特效，无投射物。
 	if count == 18 and is_equal_approx(size_s, 0.42):
 		for f in fighters:
-			if not is_instance_valid(f) or f.char_id != "chatgpt" or f.state_name != "dodge":
+			if not _live(f) or f.char_id != "chatgpt" or f.state_name != "dodge":
 				continue
 			if f.cast_slot == "E" and f.cast_fired and pos.is_equal_approx(f.global_position + Vector3.UP):
 				spawn_skill_cast_burst(f, "chatgpt", "E")
@@ -1812,6 +1869,8 @@ func spawn_fx_burst(pos: Vector3, color: Color, count: int, size_s: float = 0.35
 		})
 
 func spawn_shockwave(pos: Vector3, color: Color, max_r: float, duration: float = 0.42) -> void:
+	if not _arena_live():
+		return
 	var m := MeshInstance3D.new()
 	var tm := TorusMesh.new()
 	tm.inner_radius = 0.72; tm.outer_radius = 1.0
@@ -1826,6 +1885,8 @@ func spawn_shockwave(pos: Vector3, color: Color, max_r: float, duration: float =
 	shockwaves.append({"node": m, "mat": mat, "age": 0.0, "dur": duration, "max_r": max_r})
 
 func spawn_slash_arc(pos: Vector3, yaw: float, color: Color, heavy: bool) -> void:
+	if not _arena_live():
+		return
 	VfxLib.spawn_melee_slash(self, pos, yaw, 4 if heavy else 1, heavy, _is_low_perf())
 	var m := MeshInstance3D.new()
 	var tm := TorusMesh.new()
@@ -1845,7 +1906,7 @@ func spawn_slash_arc(pos: Vector3, yaw: float, color: Color, heavy: bool) -> voi
 
 func _popup_fan_axis() -> Vector3:
 	# 沿镜头水平右方向展开扇面，任意机位下左右交错都落在屏幕横向。
-	if camera != null and is_instance_valid(camera):
+	if _live(camera):
 		var cam_x := camera.global_transform.basis.x
 		cam_x.y = 0.0
 		if cam_x.length_squared() > 0.0001:
@@ -1883,22 +1944,32 @@ func _register_popup(lb: Label3D, d: Dictionary) -> void:
 	# 同时活跃飘字上限：超限回收最旧节点，杜绝群殴叠字掉帧与 ObjectDB 残留。
 	while dmg_labels.size() >= POPUP_MAX_ACTIVE:
 		var oldest: Dictionary = dmg_labels.pop_front()
-		var old_node = oldest.get("node")
-		if is_instance_valid(old_node) and old_node is Label3D:
-			old_node.hide()
-			old_node.queue_free()
+		_retire_fx(oldest.get("node"))
 	dmg_labels.append(d)
 	_apply_popup_pose(lb, d)
 
+func _retire_fx(node: Variant) -> void:
+	if not is_instance_valid(node):
+		return
+	if node.get_parent() == null:
+		node.free()
+	elif not _exiting and node.get_parent() == self and not node.is_queued_for_deletion():
+		node.hide()
+		node.queue_free()
+
 func _clear_popups() -> void:
 	for d in dmg_labels:
-		var node = d.get("node")
-		if is_instance_valid(node) and node is Label3D:
-			node.hide()
-			node.queue_free()
+		_retire_fx(d.get("node"))
 	dmg_labels.clear()
 	_popup_slot_idx = 0
 	_popup_last_spawn_ms = -100000
+
+func _clear_round_fx() -> void:
+	_clear_popups()
+	for effects in [fx_particles, shockwaves, slash_arcs]:
+		for effect in effects:
+			_retire_fx(effect.get("node"))
+		effects.clear()
 
 func _apply_popup_pose(lb: Label3D, d: Dictionary) -> void:
 	var age := float(d["age"])
@@ -1927,6 +1998,8 @@ func _apply_popup_pose(lb: Label3D, d: Dictionary) -> void:
 	lb.modulate = col
 
 func spawn_status_text(pos: Vector3, message: String, tint: Color) -> void:
+	if not _arena_live():
+		return
 	var lb := Label3D.new()
 	lb.text = message
 	lb.font_size = 80
@@ -1953,6 +2026,8 @@ func spawn_status_text(pos: Vector3, message: String, tint: Color) -> void:
 	})
 
 func spawn_damage_text(pos: Vector3, amount: int, heavy: bool, is_ban: bool) -> void:
+	if not _arena_live():
+		return
 	# 三级伤害分级：<70 普攻白字；70–139 重击/技能金橙；>=140 高爆发/大招/破阵炽金红。
 	var tier := 0
 	if amount >= POPUP_DAMAGE_BURST_MIN:
@@ -2031,6 +2106,8 @@ func add_screen_shake(v: float) -> void:
 	shake_amount = minf(1.0, maxf(shake_amount, v))
 
 func on_fighter_perfect_dodge(f: FighterController) -> void:
+	if not _arena_live() or not _live(f):
+		return
 	var human_duel := GameState.match_format == GameState.MatchFormat.DUEL_1V1 and not f.is_ai
 	if not NetworkManager.is_lan_active() and (f.is_local_player or human_duel):
 		trigger_hitstop(0.055)
@@ -2048,10 +2125,12 @@ func _on_shake_changed(enabled: bool) -> void:
 		_fov_punch = 0.0
 		_push = Vector3.ZERO
 		_fov_release_at = 0
-		if is_instance_valid(camera):
+		if _live(camera):
 			camera.fov = base_fov
 
 func trigger_fov_punch(delta_fov: float) -> void:
+	if not _arena_live() or not _live(camera):
+		return
 	if not AudioManager.camera_shake_enabled:
 		_on_shake_changed(false)
 		return
@@ -2063,6 +2142,8 @@ func trigger_fov_punch(delta_fov: float) -> void:
 	_update_fov()
 
 func _update_fov() -> void:
+	if not _live(camera):
+		return
 	if not AudioManager.camera_shake_enabled:
 		_on_shake_changed(false)
 		return
@@ -2072,6 +2153,8 @@ func _update_fov() -> void:
 	camera.fov = clampf(base_fov + _fov_punch, base_fov - 6.0, base_fov + 2.0)
 
 func spawn_dust_ring(pos: Vector3, color: Color = Color(0.76, 0.82, 0.92), max_r: float = 2.8) -> void:
+	if not _arena_live():
+		return
 	var m := MeshInstance3D.new()
 	var tm := TorusMesh.new()
 	tm.inner_radius = 0.55; tm.outer_radius = 0.95
@@ -2087,12 +2170,16 @@ func spawn_dust_ring(pos: Vector3, color: Color = Color(0.76, 0.82, 0.92), max_r
 	shockwaves.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.34, "max_r": max_r})
 
 func _update_fx(delta: float) -> void:
+	if not _arena_live():
+		return
 	for i in range(fx_particles.size() - 1, -1, -1):
 		var p := fx_particles[i]
 		p["life"] = float(p["life"]) - delta
+		if float(p["life"]) <= 0.0 or not _live(p["node"]):
+			_retire_fx(p["node"])
+			fx_particles.remove_at(i)
+			continue
 		var m: MeshInstance3D = p["node"]
-		if float(p["life"]) <= 0.0:
-			m.queue_free(); fx_particles.remove_at(i); continue
 		var v: Vector3 = p["vel"]; v.y -= 14.0 * delta; p["vel"] = v
 		m.position += v * delta
 		var t := float(p["life"]) / float(p["max_life"])
@@ -2102,8 +2189,11 @@ func _update_fx(delta: float) -> void:
 		var s := shockwaves[i]
 		s["age"] = float(s["age"]) + delta
 		var t := float(s["age"]) / maxf(0.0001, float(s["dur"]))
+		if t >= 1.0 or not _live(s["node"]):
+			_retire_fx(s["node"])
+			shockwaves.remove_at(i)
+			continue
 		var m: MeshInstance3D = s["node"]
-		if t >= 1.0: m.queue_free(); shockwaves.remove_at(i); continue
 		var r := lerpf(0.6, float(s["max_r"]), 1.0 - pow(1.0 - t, 3.0))
 		m.scale = Vector3(r, 0.25, r)
 		s["mat"].albedo_color.a = (1.0 - t) * 0.9
@@ -2111,31 +2201,31 @@ func _update_fx(delta: float) -> void:
 		var a := slash_arcs[i]
 		a["age"] = float(a["age"]) + delta
 		var t := float(a["age"]) / maxf(0.0001, float(a["dur"]))
+		if t >= 1.0 or not _live(a["node"]):
+			_retire_fx(a["node"])
+			slash_arcs.remove_at(i)
+			continue
 		var m: MeshInstance3D = a["node"]
-		if t >= 1.0: m.queue_free(); slash_arcs.remove_at(i); continue
 		m.scale = Vector3(1.0 + t * 0.85, 0.14, 1.0 + t * 0.85)
 		a["mat"].albedo_color.a = (1.0 - t) * 0.9
 	for i in range(dmg_labels.size() - 1, -1, -1):
 		var d := dmg_labels[i]
 		var lb = d.get("node")
-		if not is_instance_valid(lb) or not (lb is Label3D):
-			dmg_labels.remove_at(i)
-			continue
 		var age := float(d["age"]) + delta
 		d["age"] = age
-		if age >= float(d["dur"]):
-			lb.queue_free()
+		if age >= float(d["dur"]) or not _live(lb):
+			_retire_fx(lb)
 			dmg_labels.remove_at(i)
 			continue
 		_apply_popup_pose(lb as Label3D, d)
 
 func _on_fighter_defeated(loser: FighterController) -> void:
-	if match_state in ["over", "ko"]:
+	if not _arena_live() or not _live(loser) or not _live(hud) or not _live(p1) or match_state in ["over", "ko"]:
 		return
 	var alive: Array[FighterController] = []
 	var alive_teams: Array[int] = []
 	for f in fighters:
-		if f != null and is_instance_valid(f) and not f.is_dead:
+		if _live(f) and not f.is_dead:
 			alive.append(f)
 			if f.team_id not in alive_teams:
 				alive_teams.append(f.team_id)
@@ -2146,7 +2236,8 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 		if hud != null and hud.has_method("push_event"):
 			hud.push_event("%s 退场！" % loser_name, Color("#ff6b61"))
 		return
-	settings_panel.close_panel()
+	if _live(settings_panel):
+		settings_panel.close_panel()
 	_clear_local_virtual_move()
 	_clear_spectate()
 	if alive.is_empty():
@@ -2181,14 +2272,18 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 	hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
 
 func _clear_attacks() -> void:
+	# take_hit() 可在弹体自身的 _process 中同步触发 KO，不能在此 free() 正在执行的弹体。
 	for child in get_children():
-		if child is Projectile:
+		if child is Projectile and not child.is_queued_for_deletion():
+			child.hide()
 			child.queue_free()
 	rain_timers.clear()
-	domain_overlay.cancel_all()
-	domain_cutin.stop_cutin()
+	if _live(domain_overlay):
+		domain_overlay.cancel_all()
+	if _live(domain_cutin):
+		domain_cutin.stop_cutin()
+		domain_cutin._stop_banner_only()
 	_set_cutin_dim(false)
-	domain_cutin._stop_banner_only()
 
 func _sync_score() -> void:
 	if hud.has_method("set_round_score"):
@@ -2200,7 +2295,8 @@ func _sync_score() -> void:
 
 func _restore_normal_speed() -> void:
 	Engine.time_scale = 1.0
-	AudioManager.set_ko_slowmo(false)
+	if _live(AudioManager):
+		AudioManager.set_ko_slowmo(false)
 
 func _show_round_intro(number: int) -> void:
 	if GameState.mode == GameState.GameMode.TRAINING:
@@ -2213,9 +2309,11 @@ func _show_round_intro(number: int) -> void:
 
 
 func _reset_field() -> void:
+	if not _arena_live() or not _live(arena_builder) or not _live(hud):
+		return
 	_clear_spectate()
 	_clear_attacks()
-	_clear_popups()
+	_clear_round_fx()
 	_update_domain_gameplay(0.0)
 	clash_tick_timer = 0.0
 	gemini_node_timer = 0.0
@@ -2223,22 +2321,27 @@ func _reset_field() -> void:
 	hitstop_timer = 0.0
 	_on_shake_changed(false)
 	_restore_normal_speed()
+	# build_stage 将旧场地留到帧末删除，重建前即停收旧掩体的破坏信号。
+	for prop in arena_builder.destructibles:
+		if is_instance_valid(prop) and prop.prop_broken.is_connected(_on_stage_prop_broken):
+			prop.prop_broken.disconnect(_on_stage_prop_broken)
 	arena_builder.build_stage(arena_builder.current_stage_id)
 	_sync_stage_fireflies()
-	for prop in arena_builder.get_destructibles():
-		prop.prop_broken.connect(_on_stage_prop_broken)
+	_connect_stage_props()
 	var spawns := arena_builder.get_spawn_points()
 	if GameState.mode == GameState.GameMode.TRAINING:
 		_apply_training_spot(spawns)
-	for f in fighters:
+	var present := get_fighters()
+	for f in present:
 		f.set_physics_process(false)
 		f.global_position = spawns[f.fighter_slot % spawns.size()]
 		f.is_dead = false
-	for f in fighters:
+	for f in present:
 		f.opponent = _pick_initial_enemy(f)
 		f.reset_for_new_round(f.global_position, f.opponent.global_position if f.opponent != null else Vector3.ZERO)
 	for ai in ai_controllers:
-		ai.reset_timers()
+		if _live(ai):
+			ai.reset_timers()
 	_winner = null
 	_update_camera(0.0, true)
 
@@ -2265,11 +2368,14 @@ func _tick_ko() -> void:
 		return
 	match_state = "over"
 	var winner := _winner
+	if not _live(winner) or not _live(camera) or not _live(get_local_fighter()):
+		return
 	var offset := camera.global_position - winner.global_position
 	_orbit_angle = atan2(offset.x, offset.z)
-	lock_reticle.hide()
+	if _live(lock_reticle):
+		lock_reticle.hide()
 	for f in fighters:
-		if not f.is_dead:
+		if _live(f) and not f.is_dead:
 			f.play_victory()
 	var me := get_local_fighter()
 	var won := winner == me or GameState.are_allies(winner.team_id, me.team_id, GameState.match_format)
@@ -2362,43 +2468,93 @@ func _show_match_result(title: String, sub: String, result: String = "") -> void
 	hud.show_result(title, sub, stats)
 
 func _on_peer_left(_id: int) -> void:
+	if not _arena_live() or not _live(hud):
+		return
 	_clear_spectate()
 	_clear_local_virtual_move()
 	_winner = null
 	_restore_normal_speed()
 	_duck_bgm(false)
-	settings_panel.close_panel()
+	if _live(settings_panel):
+		settings_panel.close_panel()
 	_show_match_result("对手已断开连接", "点击返回大厅重新建房或单人开打")
 	match_state = "over"
 
 func _on_lan_rematch_started(_p1_char: String, _p2_char: String) -> void:
-	if not NetworkManager.is_lan_active() or NetworkManager.is_hosting:
+	if not _arena_live() or not NetworkManager.is_lan_active() or NetworkManager.is_hosting:
 		return
 	_clear_spectate()
 	get_tree().paused = false
 	_restore_normal_speed()
 	get_tree().reload_current_scene()
 
-func _exit_tree() -> void:
-	_on_shake_changed(false)
-	Projectile.clear_visual_cache()
-	VfxLib.clear_cache()
-	Cc0Anims.clear_cache()
+func _disconnect_match_signals() -> void:
 	if is_instance_valid(NetworkManager):
 		if NetworkManager.peer_disconnected_game.is_connected(_on_peer_left):
 			NetworkManager.peer_disconnected_game.disconnect(_on_peer_left)
 		if NetworkManager.start_match_signal.is_connected(_on_lan_rematch_started):
 			NetworkManager.start_match_signal.disconnect(_on_lan_rematch_started)
+	# 使用连接时的原始 Callable，包含 hp_changed.bind(f) 和 HUD 的兼容信号。
+	# 只处理本场子树发往 Arena 的连接，保留外部观察者及子节点自己的清理逻辑。
+	for link in get_incoming_connections():
+		var event: Signal = link["signal"]
+		var source := event.get_object() as Node
+		var callback: Callable = link["callable"]
+		if is_instance_valid(source) and is_ancestor_of(source) and event.is_connected(callback):
+			event.disconnect(callback)
+
+func _exit_tree() -> void:
+	_exiting = true
+	_disconnect_match_signals()
 	if _entry_fade != null and _entry_fade.is_valid():
 		_entry_fade.kill()
 	_entry_fade = null
+	# 子节点已先离树。不要再触发领域结算、操作相机、重建 HUD 或逐个释放仍挂在父节点下的子树。
+	# 弹体、独立命中特效和子 Timer 都由父节点递归销毁。
+	rain_timers.clear()
+	_clear_round_fx()
+	_domain_trapped_ids.clear()
+	_domain_wall_last_fx_frame.clear()
+	_domain_overload_ids.clear()
+	_hp_watch_prev.clear()
+	_winner = null
+	_spectate_target = null
+	if is_instance_valid(settings_panel) and settings_panel.visible:
+		Input.mouse_mode = _mouse_before_settings
+	# 只兜底回收本场创建、已失去父节点的对象，已被重新挂载的节点归新父节点管理。
+	var owned := [arena_builder, domain_overlay, domain_cutin, camera, lock_reticle,
+		_reticle_diamond, _reticle_ring, _stage_fireflies, settings_panel, hud]
+	if is_instance_valid(hud):
+		owned.append(hud.keybind_panel)
+	owned.append_array(fighters)
+	owned.append_array(ai_controllers)
+	for node in owned:
+		if is_instance_valid(node) and node.get_parent() == null and not node.is_inside_tree():
+			node.free()
+	fighters.clear()
+	ai_controllers.clear()
+	p1 = null
+	p2 = null
+	p2_ai = null
+	camera = null
+	lock_reticle = null
+	_reticle_diamond = null
+	_reticle_ring = null
+	_stage_fireflies = null
+	arena_builder = null
+	domain_overlay = null
+	domain_cutin = null
+	settings_panel = null
+	hud = null
+	clear_combat_caches()
 	_restore_normal_speed()
 	_duck_bgm(false)
-	get_tree().paused = false
-	if settings_panel and settings_panel.visible:
-		Input.mouse_mode = _mouse_before_settings
+	if is_inside_tree():
+		get_tree().paused = false
 
 func _restart_match() -> void:
+	if not _arena_live():
+		return
 	_clear_spectate()
 	get_tree().paused = false
 	_restore_normal_speed()
@@ -2407,6 +2563,8 @@ func _restart_match() -> void:
 	get_tree().reload_current_scene()
 
 func _return_to_menu() -> void:
+	if not _arena_live():
+		return
 	get_tree().paused = false
 	NetworkManager.close_connection()
 	_restore_normal_speed()

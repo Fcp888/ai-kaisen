@@ -1,8 +1,20 @@
 extends Node
 ## 立体声战斗音效管理器（池化并发播放 + 自动加载本地 wav）
 
+enum Priority { AMBIENT, NORMAL, SPECIAL, CRITICAL }
+
+class SfxVoice:
+	extends AudioStreamPlayer
+	var sfx_id := ""
+	var rank := 0
+	var play_order := 0
+	var base_pitch := 1.0
+
 var _streams: Dictionary = {}
-var _players: Array[AudioStreamPlayer] = []
+var _players: Array[SfxVoice] = []
+var _play_order := 0
+var _pitch_rng := RandomNumberGenerator.new()
+var _mix_bus: StringName
 var master_volume: float = 0.85
 var sfx_volume_db: float = 0.0
 var sfx_muted: bool = false
@@ -16,11 +28,12 @@ var _outgoing: AudioStreamPlayer
 var _tracks: Dictionary = {}
 var _fade: Tween
 var _duck: Tween
+var _gate_tween: Tween
+var _gate := 1.0
 var _pitch_tween: Tween
 var _clash_echo: Tween
 var _ko_mix := 0.0
 var _ko_active := false
-var _base_pitch: Dictionary = {}
 var _gain: float = 0.0
 var _out_gain: float = 0.0
 var _last_sfx_ms: Dictionary = {}
@@ -28,6 +41,20 @@ var _app_paused := false
 var _unfocused := false
 var _pending_track := ""
 var _pending_fade := 0.0
+var _released := false
+var _draining: Array[WeakRef] = []
+var output_device_pref: String = "Auto"
+var _known_output_devices: PackedStringArray = PackedStringArray()
+var _device_poll_acc: float = 0.0
+var _device_watch_enabled: bool = false
+
+const AUDIO_SETTINGS_PATH := "user://settings.cfg"
+const AUDIO_SETTINGS_SECTION := "audio"
+const HEADPHONE_KEYWORDS := [
+	"耳机", "蓝牙", "headphone", "headset", "earphone", "earbud",
+	"airpods", "buds", "enco", "freebuds", "bluetooth", "wh-", "wf-", "bose", "jbl",
+]
+const HANDSFREE_KEYWORDS := ["hands-free", "handsfree", "ag audio", "免提", "通话"]
 
 const SFX_LIST := [
 	"whoosh_light", "whoosh_heavy", "hit_light", "hit_heavy",
@@ -37,13 +64,37 @@ const SFX_LIST := [
 	"climb_step", "mantle", "jump_pad", "pillar_break", "pickup_orb"
 ]
 const SFX_THROTTLE_MS := 35
+# 按真实毫秒限流。UI、KO、领域、拾取和技能就绪不共用打击音的冷却。
 const THROTTLED_SFX := {
-	"hit_light": true, "hit_heavy": true,
-	"whoosh_light": true, "whoosh_heavy": true,
-	"climb_step": true, "ui_click": true,
+	"hit_light": 45, "hit_heavy": 60, "whoosh_light": SFX_THROTTLE_MS, "whoosh_heavy": 50,
+	"skill_star": 55, "skill_supernova": 75, "climb_step": 55, "shield": 45,
+	"impact_whale": 65, "impact_fengjin": 65,
+}
+# 源 WAV 峰值接近满幅，施法调用还会叠加最多 +4 dB。保留单次 UI 点击的原电平。
+const SFX_TRIM_DB := {
+	"hit_light": -2.0, "hit_heavy": -4.0, "whoosh_light": -2.0, "whoosh_heavy": -3.0,
+	"skill_whale": -7.0, "skill_fengjin": -5.0, "skill_star": -3.0, "skill_supernova": -7.0,
+	"impact_whale": -5.5, "impact_fengjin": -5.5, "skill_domain": -7.0, "impact_domain": -4.5,
+	"ko": -4.0, "dodge": -2.0, "shield": -3.0, "buff": -4.0,
+	"pillar_break": -2.5, "jump_pad": -2.0, "pickup_orb": -1.5,
 }
 
 func _ready() -> void:
+	_pitch_rng.randomize()
+	# 只限制本管理器的 SFX + BGM 总和，不改 Master 或项目的音频布局文件。
+	AudioServer.add_bus()
+	var bus_index := AudioServer.bus_count - 1
+	AudioServer.set_bus_name(bus_index, "ArenaMix_%d" % get_instance_id())
+	_mix_bus = StringName(AudioServer.get_bus_name(bus_index))
+	var limiter := AudioEffectHardLimiter.new()
+	limiter.ceiling_db = -1.0
+	AudioServer.add_bus_effect(bus_index, limiter)
+	_load_output_device_pref()
+	_device_watch_enabled = (DisplayServer.get_name() != "headless"
+			and not OS.has_feature("mobile")
+			and AudioServer.get_driver_name() != "Dummy")
+	if _device_watch_enabled:
+		_sync_audio_output_device(true)
 	_setup_bgm()
 	for sfx in SFX_LIST:
 		var path := "res://assets/audio/%s.wav" % sfx
@@ -52,33 +103,172 @@ func _ready() -> void:
 			if sound != null and sound.get_length() > 0.0:
 				_streams[sfx] = sound
 	for i in range(12 if OS.has_feature("mobile") else 18):
-		var p := AudioStreamPlayer.new()
+		var p := SfxVoice.new()
+		p.bus = _mix_bus
 		add_child(p)
 		_players.append(p)
 
+func _process(delta: float) -> void:
+	if not _device_watch_enabled or _released or _app_paused:
+		return
+	_device_poll_acc += delta
+	if _device_poll_acc < 1.5:
+		return
+	_device_poll_acc = 0.0
+	_sync_audio_output_device(false)
+
+func _load_output_device_pref() -> void:
+	var cfg := ConfigFile.new()
+	if FileAccess.file_exists(AUDIO_SETTINGS_PATH) and cfg.load(AUDIO_SETTINGS_PATH) == OK:
+		var saved := str(cfg.get_value(AUDIO_SETTINGS_SECTION, "output_device", "Auto")).strip_edges()
+		if not saved.is_empty():
+			output_device_pref = saved
+
+func _save_output_device_pref() -> void:
+	var cfg := ConfigFile.new()
+	if FileAccess.file_exists(AUDIO_SETTINGS_PATH):
+		var err := cfg.load(AUDIO_SETTINGS_PATH)
+		if err != OK:
+			return
+	cfg.set_value(AUDIO_SETTINGS_SECTION, "output_device", output_device_pref)
+	cfg.save(AUDIO_SETTINGS_PATH)
+
+func get_available_output_devices() -> Array[String]:
+	var out: Array[String] = ["Auto", "Default"]
+	if DisplayServer.get_name() == "headless" or AudioServer.get_driver_name() == "Dummy":
+		return out
+	for dev in AudioServer.get_output_device_list():
+		var name_s := str(dev)
+		if not name_s.is_empty() and name_s != "Default" and not out.has(name_s):
+			out.append(name_s)
+	return out
+
+func get_output_device_label() -> String:
+	if output_device_pref == "Auto":
+		var cur := AudioServer.output_device
+		if cur.is_empty() or cur == "Default":
+			return "自动(耳机优先)"
+		return "自动·%s" % cur
+	if output_device_pref == "Default":
+		return "跟随系统默认"
+	return output_device_pref
+
+func set_output_device_pref(pref: String, persist: bool = true) -> void:
+	var cleaned := pref.strip_edges()
+	if cleaned.is_empty():
+		cleaned = "Auto"
+	output_device_pref = cleaned
+	if persist:
+		_save_output_device_pref()
+	if _device_watch_enabled:
+		_sync_audio_output_device(true)
+
+func cycle_output_device() -> String:
+	var opts := get_available_output_devices()
+	var idx := opts.find(output_device_pref)
+	var next_pref := opts[(idx + 1) % opts.size()] if not opts.is_empty() else "Auto"
+	set_output_device_pref(next_pref, true)
+	return next_pref
+
+func _is_handsfree_device(dev_name: String) -> bool:
+	var lower := dev_name.to_lower()
+	for kw in HANDSFREE_KEYWORDS:
+		if lower.contains(kw):
+			return true
+	return false
+
+func _pick_preferred_headphone(devices: PackedStringArray) -> String:
+	var fallback_hf := ""
+	for raw in devices:
+		var dev := str(raw)
+		if dev.is_empty() or dev == "Default":
+			continue
+		var lower := dev.to_lower()
+		var matched := false
+		for kw in HEADPHONE_KEYWORDS:
+			if lower.contains(kw):
+				matched = true
+				break
+		if not matched:
+			continue
+		if not _is_handsfree_device(dev):
+			return dev
+		if fallback_hf.is_empty():
+			fallback_hf = dev
+	return fallback_hf
+
+func _apply_output_device(target: String, devices: PackedStringArray, force_rebind: bool) -> void:
+	if target.is_empty():
+		target = "Default"
+	if target != "Default" and not devices.has(target):
+		target = "Default"
+	var cur := AudioServer.output_device
+	if cur == target:
+		if not force_rebind or target != "Default":
+			return
+		# Godot 4.4 WASAPI 对同名 "Default" 赋值会直接早退；先切到其他活跃端点再切回，触发重新绑定系统默认设备。
+		var alt := ""
+		for raw in devices:
+			var d := str(raw)
+			if not d.is_empty() and d != "Default":
+				alt = d
+				break
+		if not alt.is_empty():
+			AudioServer.output_device = alt
+			AudioServer.output_device = "Default"
+		return
+	AudioServer.output_device = target
+
+func _sync_audio_output_device(force_rebind: bool) -> void:
+	if not _device_watch_enabled or _released:
+		return
+	var devices := AudioServer.get_output_device_list()
+	var changed := devices != _known_output_devices
+	_known_output_devices = devices.duplicate()
+	if not changed and not force_rebind:
+		return
+	var desired := "Default"
+	if output_device_pref == "Auto":
+		var hp := _pick_preferred_headphone(devices)
+		desired = hp if not hp.is_empty() else "Default"
+	elif output_device_pref == "Default":
+		desired = "Default"
+	elif devices.has(output_device_pref):
+		desired = output_device_pref
+	else:
+		var hp := _pick_preferred_headphone(devices)
+		desired = hp if not hp.is_empty() else "Default"
+	_apply_output_device(desired, devices, force_rebind or changed)
+
 func _notification(what: int) -> void:
-	var was_suspended := _app_paused or _unfocused
 	match what:
 		NOTIFICATION_APPLICATION_PAUSED: _app_paused = true
 		NOTIFICATION_APPLICATION_RESUMED: _app_paused = false
 		NOTIFICATION_APPLICATION_FOCUS_OUT: _unfocused = true
-		NOTIFICATION_APPLICATION_FOCUS_IN: _unfocused = false
+		NOTIFICATION_APPLICATION_FOCUS_IN:
+			_unfocused = false
+			if _device_watch_enabled:
+				_sync_audio_output_device(true)
+		NOTIFICATION_PAUSED, NOTIFICATION_UNPAUSED: pass
 		_: return
-	var suspended := _app_paused or _unfocused
-	if suspended == was_suspended or not is_instance_valid(bgm_player):
+	if not _bgm_ready():
 		return
-	if suspended:
-		_cancel_clash_echo()
-		for player in _players:
-			player.stop()
-	_mix_bgm()
-	for player in [bgm_player, _outgoing]:
-		if player.stream != null:
-			player.stream_paused = suspended or not player.can_process()
-	if not suspended and not _pending_track.is_empty():
+	if _app_paused or _unfocused:
+		_stop_sfx()
+	elif not _pending_track.is_empty():
 		var track := _pending_track
 		_pending_track = ""
 		play_bgm(track, _pending_fade)
+	_update_bgm_gate()
+
+func _kill_tween(tween: Tween) -> void:
+	if is_instance_valid(tween) and tween.is_valid():
+		tween.kill()
+
+func _mix_tween() -> Tween:
+	# 由当前节点绑定，KO 慢放与暂停菜单不改变混音包络的真实时长。
+	var tween := create_tween().set_ignore_time_scale(true).set_pause_mode(Tween.TWEEN_PAUSE_PROCESS)
+	return tween.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
 
 func play(sfx: String, volume_db: float = 0.0, pitch_jitter: float = 0.06) -> void:
 	_play_sound(sfx, volume_db, pitch_jitter, 1.0)
@@ -98,14 +288,13 @@ func play_ko_impact() -> void:
 	set_ko_slowmo(true)
 
 func set_ko_slowmo(active: bool) -> void:
-	if active == _ko_active or not is_inside_tree():
+	if active == _ko_active or not _bgm_ready():
 		return
 	_ko_active = active
-	if _pitch_tween != null:
-		_pitch_tween.kill()
-	_pitch_tween = create_tween().set_ignore_time_scale(true).set_pause_mode(Tween.TWEEN_PAUSE_PROCESS)
-	_pitch_tween.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+	_kill_tween(_pitch_tween)
+	_pitch_tween = _mix_tween()
 	_pitch_tween.tween_method(_set_ko_mix, _ko_mix, 1.0 if active else 0.0, 0.14 if active else 0.15)
+	_pitch_tween.finished.connect(func() -> void: _pitch_tween = null)
 
 func _set_ko_mix(value: float) -> void:
 	_ko_mix = value
@@ -115,8 +304,8 @@ func _set_ko_mix(value: float) -> void:
 	if is_instance_valid(_outgoing):
 		_outgoing.pitch_scale = music_pitch
 	for player in _players:
-		if is_instance_valid(player) and _base_pitch.has(player):
-			player.pitch_scale = _base_pitch[player] * lerpf(1.0, 0.90, value)
+		if is_instance_valid(player) and player.sfx_id != "ui_click" and player.has_stream_playback():
+			player.pitch_scale = player.base_pitch * lerpf(1.0, 0.90, value)
 
 func play_skill_ready(is_domain: bool = false) -> void:
 	if is_domain:
@@ -133,16 +322,15 @@ func play_pickup(kind: String = "mp") -> void:
 		_play_sound("buff", -11.0, 0.0, 1.28 if kind == "ult" else 1.12)
 
 func play_projectile_clash() -> void:
-	if sfx_muted or _app_paused or _unfocused or not is_inside_tree():
+	if not _play_sound("hit_light", -3.0, 0.0, 1.36):
 		return
-	_play_sound("hit_light", -3.0, 0.0, 1.36)
 	_cancel_clash_echo()
 	_clash_echo = create_tween().set_ignore_time_scale(true)
 	_clash_echo.tween_callback(_play_sound.bind("shield", -5.0, 0.0, 1.26)).set_delay(0.038)
+	_clash_echo.finished.connect(func() -> void: _clash_echo = null)
 
 func _cancel_clash_echo() -> void:
-	if is_instance_valid(_clash_echo) and _clash_echo.is_valid():
-		_clash_echo.kill()
+	_kill_tween(_clash_echo)
 	_clash_echo = null
 
 func play_ui(kind: String) -> void:
@@ -162,7 +350,7 @@ func play_hit_combo(heavy: bool, combo_count: int) -> void:
 		bonus_db = 1.6
 	elif step >= 5:
 		bonus_db = 0.8
-	_play_sound("hit_heavy" if heavy else "hit_light", bonus_db, 0.0, pitch)
+	_play_sound("hit_heavy" if heavy else "hit_light", bonus_db, 0.012, pitch)
 
 func play_prop_hit(hp_ratio: float, is_core: bool = false) -> void:
 	var r := clampf(hp_ratio, 0.0, 1.0)
@@ -180,64 +368,122 @@ func play_prop_break(is_core: bool = false) -> void:
 	else:
 		_play_sound("pillar_break", -1.0, 0.0, 1.06)
 
+func _sfx_priority(sfx: String) -> int:
+	match sfx:
+		"ko", "skill_domain", "impact_domain", "ui_click":
+			return Priority.CRITICAL
+		"skill_supernova", "skill_whale", "skill_fengjin", "impact_whale", "impact_fengjin", "pickup_orb":
+			return Priority.SPECIAL
+		"whoosh_light", "whoosh_heavy", "climb_step", "mantle", "jump_pad":
+			return Priority.AMBIENT
+	return Priority.NORMAL
+
+func _acquire_voice(sfx: String) -> SfxVoice:
+	var rank := _sfx_priority(sfx)
+	var target: SfxVoice
+	var weakest: SfxVoice
+	var oldest_same: SfxVoice
+	var same_count := 0
+	var busy := 0
+	for voice in _players:
+		if not is_instance_valid(voice) or voice.is_queued_for_deletion():
+			continue
+		# 暂停中的播放也占声道，不能被菜单点击当成空位。
+		if not voice.has_stream_playback():
+			if target == null:
+				target = voice
+			continue
+		busy += 1
+		if voice.sfx_id == sfx:
+			same_count += 1
+			if oldest_same == null or voice.play_order < oldest_same.play_order:
+				oldest_same = voice
+		if weakest == null or voice.rank < weakest.rank or (
+				voice.rank == weakest.rank and voice.play_order < weakest.play_order):
+			weakest = voice
+	# 同一采样最多保留两条尾音。第三次重触发复用最旧的一条，不吞掉新的起音。
+	if same_count >= 2:
+		target = oldest_same
+	elif target == null and weakest != null and (rank > weakest.rank or rank == Priority.CRITICAL):
+		target = weakest
+	if target == null:
+		return null
+	target.stop()
+	_play_order += 1
+	target.play_order = _play_order
+	target.sfx_id = sfx
+	target.rank = rank
+	target.volume_db = -4.0 if same_count > 0 else 0.0
+	if rank < Priority.CRITICAL:
+		target.volume_db -= clampi(busy - 3, 0, 5) * 0.8
+	return target
+
 func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> bool:
-	var sound := _streams.get(sfx) as AudioStream
-	if sfx_muted or _app_paused or _unfocused or sound == null:
+	if sfx_muted or _app_paused or _unfocused or not is_inside_tree() or is_queued_for_deletion():
 		return false
-	if THROTTLED_SFX.has(sfx):
-		var now_ms := Time.get_ticks_msec()
-		if _last_sfx_ms.has(sfx) and now_ms - int(_last_sfx_ms[sfx]) < SFX_THROTTLE_MS:
-			return false
-	var target: AudioStreamPlayer = null
-	# 留出 UI 和 KO 声道，满池时不截断正在播放的波形。
-	var reserve := 0 if sfx in ["ui_click", "ko"] else 2
-	for i in range(_players.size() - reserve):
-		var p := _players[i]
-		if not p.playing:
-			target = p
-			break
+	var sound := _streams.get(sfx) as AudioStream
+	if sound == null or not is_finite(volume_db) or not is_finite(master_volume):
+		return false
+	var now_ms := Time.get_ticks_msec()
+	var interval := int(THROTTLED_SFX.get(sfx, 0))
+	if interval > 0 and now_ms - int(_last_sfx_ms.get(sfx, -interval)) < interval:
+		return false
+	var target := _acquire_voice(sfx)
 	if target == null:
 		return false
-	if THROTTLED_SFX.has(sfx):
-		_last_sfx_ms[sfx] = Time.get_ticks_msec()
 	target.process_mode = PROCESS_MODE_ALWAYS if sfx == "ui_click" else PROCESS_MODE_INHERIT
 	target.stream = sound
-	target.volume_db = volume_db + sfx_volume_db + linear_to_db(max(master_volume, 0.01))
-	if pitch_jitter > 0.0:
-		pitch = 1.0 + randf_range(-pitch_jitter, pitch_jitter)
-	if sfx == "ui_click":
-		_base_pitch.erase(target)
-		target.pitch_scale = pitch
-	else:
-		_base_pitch[target] = pitch
-		target.pitch_scale = pitch * lerpf(1.0, 0.90, _ko_mix)
+	target.volume_db += volume_db + float(SFX_TRIM_DB.get(sfx, 0.0)) + sfx_volume_db + linear_to_db(maxf(master_volume, 0.01))
+	# 围绕调用方的基准音高微调，显式 0 保持固定音高。独立随机源不消耗战斗随机数。
+	if pitch_jitter > 0.0 and is_finite(pitch_jitter):
+		var spread := minf(pitch_jitter, 0.03 if interval > 0 else 0.08)
+		pitch *= 1.0 + _pitch_rng.randf_range(-spread, spread)
+	target.base_pitch = maxf(pitch, 0.01) if is_finite(pitch) else 1.0
+	target.pitch_scale = target.base_pitch * (1.0 if sfx == "ui_click" else lerpf(1.0, 0.90, _ko_mix))
 	target.play()
+	if not target.has_stream_playback():
+		return false
+	if interval > 0:
+		_last_sfx_ms[sfx] = now_ms
 	return true
+
+func _stop_sfx() -> void:
+	_cancel_clash_echo()
+	_last_sfx_ms.clear()
+	for player in _players:
+		if is_instance_valid(player):
+			player.stop()
+			player.stream = null
 
 func set_sfx_muted(muted: bool) -> void:
 	sfx_muted = muted
 	if muted:
-		_cancel_clash_echo()
-		for player in _players:
-			player.stop()
+		_stop_sfx()
 
 func toggle_sfx_mute() -> bool:
 	set_sfx_muted(not sfx_muted)
 	return sfx_muted
 
 func set_sfx_volume_db(db: float) -> void:
+	if not is_finite(db):
+		return
 	var previous := sfx_volume_db
 	sfx_volume_db = clampf(db, -30.0, 6.0)
 	for player in _players:
-		if player.playing:
+		if is_instance_valid(player) and player.has_stream_playback():
 			player.volume_db += sfx_volume_db - previous
 
 func _setup_bgm() -> void:
 	bgm_player = AudioStreamPlayer.new()
 	_outgoing = AudioStreamPlayer.new()
-	add_child(bgm_player)
-	add_child(_outgoing)
-	for track in ["menu", "star_temple", "sky_islands", "cyber_tower", "frost_citadel", "bamboo_valley"]:
+	for player: AudioStreamPlayer in [bgm_player, _outgoing]:
+		# 先淡出再暂停。SceneTree 的暂停通知由管理器接收，播放器不抢先截断。
+		player.process_mode = PROCESS_MODE_ALWAYS
+		player.bus = _mix_bus
+		add_child(player)
+	_gate = 0.0 if _app_paused or _unfocused or bgm_muted or not can_process() else 1.0
+	# 舞台 BGM 清单由 GameState.STAGE_META 驱动：新增舞台放入 STAGE_META + 提供 bgm_<id>.wav 即自动加载。
+	for track in ["menu"] + GameState.STAGE_META.keys():
 		var path := "res://assets/audio/bgm_%s.wav" % track
 		if not ResourceLoader.exists(path):
 			continue
@@ -252,12 +498,47 @@ func _setup_bgm() -> void:
 	if _tracks.has("star_temple"):
 		_tracks.get_or_add("frost_citadel", _tracks["star_temple"])
 
-func _mix_bgm() -> void:
-	if bgm_player == null:
+func _bgm_ready() -> bool:
+	return not _released and is_inside_tree() and not is_queued_for_deletion() \
+			and is_instance_valid(bgm_player) and is_instance_valid(_outgoing)
+
+func _set_gate(value: float) -> void:
+	_gate = value
+	_mix_bgm()
+
+func _pause_music(paused: bool) -> void:
+	for player: AudioStreamPlayer in [bgm_player, _outgoing]:
+		if is_instance_valid(player) and player.has_stream_playback():
+			player.stream_paused = paused
+
+func _finish_gate() -> void:
+	_gate_tween = null
+	if _bgm_ready():
+		_pause_music(_app_paused or _unfocused or not can_process())
+
+func _update_bgm_gate() -> void:
+	if not _bgm_ready():
 		return
-	var level := -100.0 if bgm_muted or _app_paused or _unfocused else bgm_volume_db + _duck_factor
-	bgm_player.volume_db = level + linear_to_db(maxf(_gain, 0.00001))
-	_outgoing.volume_db = level + linear_to_db(maxf(_out_gain, 0.00001))
+	_kill_tween(_gate_tween)
+	# Android 的暂停与失焦可能分开到达，后台不能依赖下一帧才能静音。
+	var suspended := _app_paused or _unfocused
+	var goal := 0.0 if suspended or bgm_muted or not can_process() else 1.0
+	if suspended or is_equal_approx(_gate, goal) or (bgm_player.stream == null and _outgoing.stream == null):
+		_set_gate(goal)
+		_finish_gate()
+		return
+	if can_process():
+		_pause_music(false)
+	_gate_tween = _mix_tween()
+	_gate_tween.tween_method(_set_gate, _gate, goal, 0.08)
+	_gate_tween.tween_callback(_finish_gate)
+
+func _mix_bgm() -> void:
+	if not _bgm_ready():
+		return
+	var level := bgm_volume_db + _duck_factor
+	bgm_player.volume_db = level + linear_to_db(maxf(_gate * _gain, 0.00001))
+	_outgoing.volume_db = level + linear_to_db(maxf(_gate * _out_gain, 0.00001))
 
 func _set_gains(progress: float, initial: float, previous: float, goal: float) -> void:
 	_gain = lerpf(initial, goal, progress)
@@ -265,19 +546,50 @@ func _set_gains(progress: float, initial: float, previous: float, goal: float) -
 	_mix_bgm()
 
 func _finish_fade() -> void:
+	_fade = null
+	if not _bgm_ready():
+		return
 	_outgoing.stop()
+	_outgoing.stream = null
 	if current_bgm.is_empty():
 		bgm_player.stop()
+		bgm_player.stream = null
 
-func _fade_to(goal: float, seconds: float) -> void:
-	if _fade != null:
-		_fade.kill()
-	if seconds <= 0.0:
+func _start_current_track() -> void:
+	if not _bgm_ready() or not _tracks.has(current_bgm):
+		return
+	_swap_players()
+	bgm_player.stop()
+	bgm_player.stream = _tracks[current_bgm]
+	_gain = 0.0
+	_mix_bgm()
+	bgm_player.play()
+	bgm_player.stream_paused = _app_paused or _unfocused or not can_process()
+
+func _fade_to(goal: float, seconds: float, replace_track: bool = false) -> void:
+	_kill_tween(_fade)
+	_fade = null
+	if not is_finite(seconds) or seconds <= 0.0:
+		if replace_track:
+			_start_current_track()
 		_set_gains(1.0, _gain, _out_gain, goal)
 		_finish_fade()
 		return
-	_fade = create_tween()
-	_fade.tween_method(_set_gains.bind(_gain, _out_gain, goal), 0.0, 1.0, seconds)
+	if replace_track and _out_gain <= 0.0:
+		_start_current_track()
+		replace_track = false
+	_fade = _mix_tween()
+	var initial := _gain
+	var previous := _out_gain
+	if replace_track:
+		# A→B 途中请求 C，先将较轻一路平滑让给 C。过渡计入调用方的总时长。
+		var release_sec := minf(0.05, seconds * 0.25)
+		previous = _gain + _out_gain
+		_fade.tween_method(_set_gains.bind(_gain, _out_gain, previous), 0.0, 1.0, release_sec)
+		_fade.tween_callback(_start_current_track)
+		initial = 0.0
+		seconds -= release_sec
+	_fade.tween_method(_set_gains.bind(initial, previous, goal), 0.0, 1.0, seconds)
 	_fade.tween_callback(_finish_fade)
 
 func _swap_players() -> void:
@@ -290,41 +602,43 @@ func _swap_players() -> void:
 
 func play_bgm(track: String, fade_sec: float = 0.5) -> void:
 	var key := track.trim_prefix("bgm_").trim_suffix(".wav")
-	if key == "menu":
-		set_ko_slowmo(false)
 	var music := _tracks.get(key) as AudioStreamWAV
-	if music == null or not is_instance_valid(bgm_player):
+	if music == null or not _bgm_ready():
 		return
+	if key == "menu":
+		_cancel_clash_echo()
+		set_bgm_duck(false)
 	if _app_paused or _unfocused:
 		_pending_track = key
 		_pending_fade = fade_sec
 		return
-	if not current_bgm.is_empty() and bgm_player.playing and bgm_player.stream == music:
+	if _tracks.get(current_bgm) == music and bgm_player.has_stream_playback() and (
+			_gain >= 1.0 or (fade_sec > 0.0 and is_instance_valid(_fade) and _fade.is_valid())):
 		current_bgm = key
 		return
-	if _outgoing.playing and _outgoing.stream == music:
-		_swap_players()
-	elif not bgm_player.playing or bgm_player.stream != music:
-		if _gain >= _out_gain:
-			_swap_players()
-		bgm_player.stop()
-		bgm_player.stream = music
-		_gain = 0.0
-		_mix_bgm()
-		bgm_player.play()
 	current_bgm = key
+	if _outgoing.has_stream_playback() and _outgoing.stream == music:
+		_swap_players()
+	elif not bgm_player.has_stream_playback() or bgm_player.stream != music:
+		if _gain < _out_gain:
+			_swap_players()
+		_fade_to(1.0, fade_sec, true)
+		return
 	_fade_to(1.0, fade_sec)
 
 func stop_bgm(fade_sec: float = 0.4) -> void:
 	_pending_track = ""
-	if bgm_player == null:
+	_pending_fade = 0.0
+	if not _bgm_ready():
 		return
 	current_bgm = ""
 	_fade_to(0.0, fade_sec)
 
 func set_bgm_muted(muted: bool) -> void:
+	if muted == bgm_muted:
+		return
 	bgm_muted = muted
-	_mix_bgm()
+	_update_bgm_gate()
 
 func toggle_bgm_mute() -> bool:
 	set_bgm_muted(not bgm_muted)
@@ -337,6 +651,8 @@ func toggle_mute_all() -> bool:
 	return muted
 
 func set_bgm_volume_db(db: float) -> void:
+	if not is_finite(db):
+		return
 	bgm_volume_db = db
 	_mix_bgm()
 
@@ -346,25 +662,32 @@ func _set_duck(value: float) -> void:
 
 func set_bgm_duck(active: bool) -> void:
 	# ArenaMain 在 KO 结束和提前离场时都会解除压低。
+	if not _bgm_ready():
+		return
 	if not active:
 		set_ko_slowmo(false)
-	if _duck != null:
-		_duck.kill()
-	_duck = create_tween()
-	_duck.tween_method(_set_duck, _duck_factor, -7.0 if active else 0.0, 0.2)
+	_kill_tween(_duck)
+	_duck = null
+	var goal := -7.0 if active else 0.0
+	if is_equal_approx(_duck_factor, goal):
+		_set_duck(goal)
+		return
+	_duck = _mix_tween()
+	_duck.tween_method(_set_duck, _duck_factor, goal, 0.2)
+	_duck.finished.connect(func() -> void: _duck = null)
 
 func stop_all_audio() -> void:
 	_pending_track = ""
 	_cancel_clash_echo()
-	for tween in [_pitch_tween, _fade, _duck]:
+	for tween in [_pitch_tween, _fade, _duck, _gate_tween]:
 		if is_instance_valid(tween) and tween.is_valid():
 			tween.kill()
 	_pitch_tween = null
 	_fade = null
 	_duck = null
+	_gate_tween = null
 	_ko_active = false
 	_set_ko_mix(0.0)
-	_base_pitch.clear()
 	for player in _players:
 		if not is_instance_valid(player):
 			continue
@@ -382,12 +705,19 @@ func stop_all_audio() -> void:
 	_streams.clear()
 
 func _exit_tree() -> void:
+	_released = true
+	_device_watch_enabled = false
 	# 混音线程异步释放播放实例。只在仍有音频引用时等待，避免退出无限阻塞。
 	var pending: Array[WeakRef] = []
 	for stream in _tracks.values() + _streams.values():
 		if is_instance_valid(stream):
 			pending.append(weakref(stream))
 	stop_all_audio()
+	if not _mix_bus.is_empty():
+		var idx := AudioServer.get_bus_index(_mix_bus)
+		if idx > 0:
+			AudioServer.remove_bus(idx)
+		_mix_bus = &""
 	_players.clear()
 	bgm_player = null
 	_outgoing = null

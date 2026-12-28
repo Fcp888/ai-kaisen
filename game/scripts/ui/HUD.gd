@@ -1268,7 +1268,7 @@ class MinimapRadar:
 	const ALLY_COLOR := Color(0.24, 0.94, 0.55)
 	const ENEMY_COLOR := Color(1.0, 0.45, 0.42)
 
-	var arena_r: float = 25.5
+	var arena_r: float = GameState.ARENA_RADIUS
 	var domain_active: bool = false
 	var domain_center: Vector3 = Vector3.ZERO
 	var domain_radius: float = 0.0
@@ -1387,10 +1387,10 @@ class MinimapRadar:
 		# 4) 场心参考圈与领域标记均在角色层下方，偏心领域按真实圆心裁剪。
 		if domain_active and domain_radius > 0.0:
 			var dc := _map_world(domain_center.x, domain_center.z, -1.0)
-			if arena_r > 40.0:
-				draw_arc(c, MAP_R * 17.5 / arena_r, 0.0, TAU_F, 64, Color(0.78, 0.88, 1.0, 0.26), 0.8, true)
+			if GameState.is_giant_radius(arena_r):
+				draw_arc(c, MAP_R * GameState.DOMAIN_RADIUS_CLOSED / arena_r, 0.0, TAU_F, 64, Color(0.78, 0.88, 1.0, 0.26), 0.8, true)
 			_draw_domain(dc, domain_radius * MAP_R / arena_r)
-			if arena_r > 40.0 and dc.distance_to(c) <= MAP_R:
+			if GameState.is_giant_radius(arena_r) and dc.distance_to(c) <= MAP_R:
 				draw_circle(dc, 2.3, Color(0.02, 0.05, 0.10, 0.88), true, -1.0, true)
 				draw_circle(dc, 1.4, Color(1.0, 0.96, 0.78, 0.96), true, -1.0, true)
 
@@ -4565,8 +4565,8 @@ func update_minimap(arena_r: float, fighters: Array, local_f: Node, domain_info:
 			dom["color"] = col_v
 
 	_minimap.set_snapshot(safe_r, dom, dots, gems)
-	# 默认显示条件：超大场（半径 > 40m）或 4P 混战 / 2v2 多人模式；标准 1v1 保持隐藏
-	_minimap_should_show = arena_r > 40.0 or roster_count > 2 or GameState.match_format == GameState.MatchFormat.TEAM_2V2
+	# 默认显示条件：超大场（is_giant_radius）或 4P 混战 / 2v2 多人模式；标准 1v1 保持隐藏
+	_minimap_should_show = GameState.is_giant_radius(arena_r) or roster_count > 2 or GameState.match_format == GameState.MatchFormat.TEAM_2V2
 	_refresh_minimap_visibility()
 
 ## 雷达可见性：仅在满足显示条件且未被领域切入特写 / 结算卡遮挡时显示

@@ -420,6 +420,30 @@ func _layout_portrait(w: float, h: float, content_right: float, safe_r: float, c
 		_portrait_line_b.points = PackedVector2Array([Vector2(x0 + shear - 17.0, y0 + panel_h * 0.10), Vector2(x0 - 17.0, y0 + panel_h * 0.62)])
 		_portrait_line_b.default_color = Color(_portrait_sec.lerp(PORTRAIT_GOLD, 0.5), 0.70)
 
+## 未知/扩展角色兜底配色：内置 4 角色沿用 curated ACCENTS；其余优先 GameState.CHARACTERS 主题色，
+## 再回退领域 primary/secondary，最终优雅默认天蓝/暗金。所有值安全强转为 Color，绝不崩溃或空白。
+func _cutin_palette(char_id: String, d_info: Dictionary) -> Array:
+	if ACCENTS.has(char_id):
+		return ACCENTS[char_id]
+	var c: Dictionary = GameState.CHARACTERS.get(char_id, {})
+	var pri: Color = _as_color(c.get("cutin_primary", d_info.get("primary", Color.SKY_BLUE)), Color.SKY_BLUE)
+	var sec: Color = _as_color(c.get("cutin_secondary", d_info.get("secondary", Color.GOLD)), Color.GOLD)
+	return [pri, sec]
+
+## 未知/扩展角色兜底文案：内置沿用 curated RULES；其余读角色 domain_rule 或领域 rule/effect_tag，避免空白。
+func _cutin_rule(char_id: String, d_info: Dictionary) -> String:
+	if RULES.has(char_id):
+		return str(RULES[char_id])
+	var c: Dictionary = GameState.CHARACTERS.get(char_id, {})
+	return str(c.get("domain_rule", d_info.get("rule", d_info.get("effect_tag", ""))))
+
+static func _as_color(value: Variant, fallback: Color) -> Color:
+	if value is Color:
+		return value
+	if value is String and String(value).is_valid_html_color():
+		return Color(value)
+	return fallback
+
 static func resolve_cutin_path(char_id: String) -> String:
 	var fname := "%s_domain.ogv" % char_id
 	var res_path := "res://assets/cutins/%s" % fname
@@ -525,11 +549,11 @@ func _play_banner_cutin(char_id: String, clash_counter: bool = false) -> void:
 	_play_banner_sound(clash_counter)
 	var c_info: Dictionary = GameState.get_char(char_id)
 	var d_info: Dictionary = GameState.get_domain(char_id)
-	var palette: Array = ACCENTS.get(char_id, [d_info.get("primary", Color.SKY_BLUE), d_info.get("secondary", Color.GOLD)])
+	var palette: Array = _cutin_palette(char_id, d_info)
 	var pri: Color = palette[0]
 	var sec: Color = palette[1]
 	_apply_domain_mode_badge(clash_counter)
-	_banner_rule.text = str(RULES.get(char_id, ""))
+	_banner_rule.text = _cutin_rule(char_id, d_info)
 	_banner_rule.visible = not _banner_rule.text.is_empty()
 	_banner_rule.add_theme_color_override("font_color", sec.lerp(Color("#e4eafa"), 0.70))
 	for i in _brackets.size():

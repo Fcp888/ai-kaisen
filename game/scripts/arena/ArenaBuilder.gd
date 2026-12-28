@@ -172,7 +172,7 @@ func _stage_mode_for(stage_id: String) -> int:
 		_:
 			return 0
 
-# 超大场（4.5× 面积，线性 ~2.12×）半径换算；标准模式原样返回。
+# 超大场半径换算：比例统一取 GameState.get_giant_scale_ratio()（ARENA_RADIUS_GIANT / ARENA_RADIUS）；标准模式原样返回。
 func _effective_radius(base_r: float) -> float:
 	var big := false
 	var mode_val = GameState.get("arena_scale_mode")
@@ -180,9 +180,9 @@ func _effective_radius(base_r: float) -> float:
 		big = true
 	elif GameState.has_method("get_active_arena_radius"):
 		var active_r = GameState.call("get_active_arena_radius")
-		if active_r != null and float(active_r) > 40.0:
+		if active_r != null and GameState.is_giant_radius(float(active_r)):
 			big = true
-	return base_r * (53.0 / 25.0) if big else base_r
+	return base_r * GameState.get_giant_scale_ratio() if big else base_r
 
 func _scale_xz(v: Vector3, k: float) -> Vector3:
 	return Vector3(v.x * k, v.y, v.z * k)
@@ -327,11 +327,11 @@ class AtmosphereDecor extends Node3D:
 	var base_heights: Array[float] = []
 	var landmark_colors := {}
 	var _landmark_scale := 1.0
-	var _rim_radius := 25.5
+	var _rim_radius := GameState.ARENA_RADIUS
 
 	func setup(mode: int, radius: float) -> void:
-		_landmark_scale = (radius / GameState.ARENA_RADIUS) if radius > 40.0 else 1.0
-		_rim_radius = radius if radius > 40.0 else GameState.ARENA_RADIUS
+		_landmark_scale = (radius / GameState.ARENA_RADIUS) if GameState.is_giant_radius(radius) else 1.0
+		_rim_radius = radius if GameState.is_giant_radius(radius) else GameState.ARENA_RADIUS
 		name = ["StarDustDecor", "SkyMistDecor", "CyberRainDecor"][mode]
 		set_process(mode != 2)
 		var rain := mode == 2
@@ -966,7 +966,7 @@ class BambooDecor extends Node3D:
 		_batches.clear()
 
 	func _drift(radius: float = 27.5) -> void:
-		var ext_scale: float = (radius / 27.5) if radius > 40.0 else 1.0
+		var ext_scale: float = (radius / 27.5) if GameState.is_giant_radius(radius) else 1.0
 		var leaves := GPUParticles3D.new()
 		leaves.amount = 110
 		leaves.lifetime = 12.0
@@ -1416,7 +1416,7 @@ func build_stage(stage_id: String) -> void:
 		_expand_stage_layout(xy_scale)
 	_stadium.visible = _stage_mode != 4
 	# 旧场地沿用原始看台尺寸，竹谷的石环与结界贴合实际边界；超大场全部贴合新边界。
-	var visual_radius := arena_radius if (_stage_mode == 4 or arena_radius > 40.0) else GameState.ARENA_RADIUS
+	var visual_radius := arena_radius if (_stage_mode == 4 or GameState.is_giant_radius(arena_radius)) else GameState.ARENA_RADIUS
 	if _disc_mesh != null:
 		_disc_mesh.top_radius = visual_radius + 1.0
 		_disc_mesh.bottom_radius = visual_radius + 2.8
@@ -1440,7 +1440,7 @@ func build_stage(stage_id: String) -> void:
 	var accent: Color = stage_info.get("accent", Color(0.42, 0.78, 1.0))
 	_stage_dim_mats.clear()
 	_apply_stage_palette(_stage_mode, accent)
-	_adapt_stadium_layout(xy_scale if arena_radius > 40.0 else 1.0)
+	_adapt_stadium_layout(xy_scale if GameState.is_giant_radius(arena_radius) else 1.0)
 
 	if stage_root == null:
 		stage_root = Node3D.new()
@@ -1672,7 +1672,7 @@ func build_stage(stage_id: String) -> void:
 		prop.setup(d["pos"], float(d.get("radius", 1.0)), float(d.get("height", 3.4)), float(d.get("hp", 110.0)), str(d.get("kind", "crystal_pillar")), str(d.get("drop_kind", "mp")))
 		destructibles.append(prop)
 	# 5) 超大场专属视觉导引：外圈 12 座方位界碑细柱 + 地面领域参考细环
-	if arena_radius > 40.0:
+	if GameState.is_giant_radius(arena_radius):
 		_build_giant_boundary_steles(accent)
 		_build_giant_ground_guides()
 	set_domain_blend(_domain_blend)
@@ -2520,7 +2520,7 @@ func _make_ground_guide_material(tint: Color, alpha: float) -> StandardMaterial3
 
 
 func _build_giant_boundary_steles(accent: Color) -> void:
-	if arena_radius <= 40.0 or stage_root == null:
+	if not GameState.is_giant_radius(arena_radius) or stage_root == null:
 		return
 	var root := Node3D.new()
 	root.name = "OuterBoundarySteles"
@@ -2605,7 +2605,7 @@ func _build_giant_boundary_steles(accent: Color) -> void:
 
 
 func _build_giant_ground_guides() -> void:
-	if arena_radius <= 40.0 or stage_root == null:
+	if not GameState.is_giant_radius(arena_radius) or stage_root == null:
 		return
 	var root := Node3D.new()
 	root.name = "GroundGuideRings"
@@ -2614,14 +2614,14 @@ func _build_giant_ground_guides() -> void:
 	# 1) 封闭结界和中外环加刻度，保留开放领域的无刻度参考线。
 	var dark_gold := Color(0.60, 0.47, 0.22, 1.0)
 	var ref_mat := _make_ground_guide_material(dark_gold, 0.20)
-	var ref_radii: Array[float] = [17.5, 25.5, 35.0]
+	var ref_radii: Array[float] = [GameState.DOMAIN_RADIUS_CLOSED, GameState.DOMAIN_RADIUS_OPEN, 35.0]
 	var ref_names: Array[String] = ["ClosedDomainRefRing", "OpenDomainRefRing", "MidOuterRefRing"]
 	for idx in range(ref_radii.size()):
 		var rr: float = ref_radii[idx]
 		var st := SurfaceTool.new()
 		st.begin(Mesh.PRIMITIVE_TRIANGLES)
 		_flat_ring_strip(st, rr - 0.05, rr + 0.05, 192 if idx == 0 else 288)
-		if rr != 25.5:
+		if rr != GameState.DOMAIN_RADIUS_OPEN:
 			var ticks_per_sector := 4 if idx == 0 else 8
 			var ticks := 12 * ticks_per_sector
 			for k in range(ticks):
@@ -2668,7 +2668,7 @@ func _build_updraft_guides() -> void:
 				for v in [peak + lo, end + lo, end + hi, peak + lo, end + hi, peak + hi]:
 					st.add_vertex(v)
 
-	if arena_radius > 40.0:
+	if GameState.is_giant_radius(arena_radius):
 		st.set_uv(Vector2(4.0, 0.0))
 		_flat_ring_strip(st, 1.24, 1.30, 40)
 		for k in range(4):

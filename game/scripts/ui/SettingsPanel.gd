@@ -46,6 +46,8 @@ var _footer_label: Label = null
 var touch_opacity_btn: Button = null
 var touch_scale_btn: Button = null
 var touch_stick_mode_btn: Button = null
+var _output_device_btn: Button = null
+const OUTPUT_DEVICE_TIP := "点击循环切换：自动(耳机优先) → 跟随系统默认 → 各输出设备"
 
 func _enter_tree() -> void:
 	# 同一实例重新挂树时不会再次执行 _ready。
@@ -77,8 +79,9 @@ func _exit_tree() -> void:
 		GameState.haptics_changed.disconnect(_sync_haptics_btn)
 	if GameState.touch_mode_changed.is_connected(_on_touch_mode_changed):
 		GameState.touch_mode_changed.disconnect(_on_touch_mode_changed)
-	if GameState.touch_prefs_changed.is_connected(_on_touch_prefs_changed):
-		GameState.touch_prefs_changed.disconnect(_on_touch_prefs_changed)
+	# 与连接处对称：该信号是可选的，直接访问属性会在缺失时抛错。
+	if GameState.has_signal("touch_prefs_changed") and GameState.is_connected("touch_prefs_changed", _on_touch_prefs_changed):
+		GameState.disconnect("touch_prefs_changed", _on_touch_prefs_changed)
 	var viewport := get_viewport()
 	if viewport != null and viewport.size_changed.is_connected(_apply_safe_area):
 		viewport.size_changed.disconnect(_apply_safe_area)
@@ -112,12 +115,12 @@ func _build_ui() -> void:
 	var mg := MarginContainer.new()
 	mg.add_theme_constant_override("margin_left", 26)
 	mg.add_theme_constant_override("margin_right", 26)
-	mg.add_theme_constant_override("margin_top", 14)
-	mg.add_theme_constant_override("margin_bottom", 14)
+	mg.add_theme_constant_override("margin_top", 10)
+	mg.add_theme_constant_override("margin_bottom", 10)
 	panel.add_child(mg)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 6)
+	vb.add_theme_constant_override("separation", 3)
 	mg.add_child(vb)
 
 	var header := HBoxContainer.new()
@@ -134,6 +137,7 @@ func _build_ui() -> void:
 	sfx_slider = _make_slider(vb, "音效音量", "SfxVolumeSlider", 6.0, _on_sfx_volume_changed)
 	sfx_slider.drag_ended.connect(_on_sfx_drag_ended)
 	sfx_value_label = _make_readout(sfx_slider)
+	_output_device_btn = _make_output_device_button(vb)
 	glow_toggle = _make_toggle(vb, "辉光特效开关", "GlowToggle", _on_glow_toggled)
 	shake_toggle = _make_toggle(vb, "镜头震动", "ShakeToggle", _on_shake_toggled)
 	haptics_btn = _make_touch_sub_button(shake_toggle.get_parent() as Control, "HapticsButton", Vector2(130, 32), 14, "手机按键与战斗震动，不影响镜头震动")
@@ -202,6 +206,7 @@ func _request_menu() -> void:
 
 func open_panel() -> void:
 	_sync_controls()
+	_sync_output_device_btn()
 	if not visible:
 		visible = true
 		_play_ui("confirm")
@@ -484,6 +489,42 @@ func _make_touch_mode_button(parent: Control) -> Button:
 	touch_scale_btn = _make_touch_sub_button(row, "TouchScaleButton", Vector2(80, 32), 13, "摇杆与副按键大小：小 85% → 标准 100% → 大 115%")
 	touch_scale_btn.pressed.connect(_on_touch_scale_pressed)
 	return touch_mode_btn
+
+func _make_output_device_button(parent: Control) -> Button:
+	var row := _make_row(parent)
+	var title := _label("音频输出", 16, Color(0.95, 0.97, 1.0), true)
+	row.add_child(title)
+	var btn := Button.new()
+	btn.name = "OutputDeviceButton"
+	# 触控友好：高度不低于 40px；宽度占满剩余空间，过长设备名自动省略号而不撑破面板。
+	btn.custom_minimum_size = Vector2(0, 40)
+	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	btn.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	btn.clip_text = true
+	btn.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	btn.add_theme_font_size_override("font_size", 14)
+	btn.add_theme_color_override("font_color", Color(1.0, 0.88, 0.50))
+	btn.add_theme_color_override("font_hover_color", Color(1.0, 0.92, 0.62))
+	btn.add_theme_color_override("font_pressed_color", Color(1.0, 0.92, 0.62))
+	_style_button(btn, Color(0.10, 0.14, 0.24), Color(0.16, 0.21, 0.33), Color(0.95, 0.78, 0.34, 0.65), Color(1.0, 0.84, 0.40))
+	btn.tooltip_text = OUTPUT_DEVICE_TIP
+	btn.mouse_entered.connect(func():
+		if not btn.disabled:
+			_play_ui("hover")
+	)
+	btn.pressed.connect(_on_output_device_pressed)
+	row.add_child(btn)
+	return btn
+
+func _sync_output_device_btn() -> void:
+	if _output_device_btn == null:
+		return
+	_output_device_btn.text = "切换 ▸ %s" % AudioManager.get_output_device_label()
+
+func _on_output_device_pressed() -> void:
+	AudioManager.cycle_output_device()
+	_sync_output_device_btn()
+	_play_ui("confirm")
 
 func _make_touch_sub_button(parent: Control, id: String, min_size: Vector2, font_size: int, tip: String) -> Button:
 	var btn := Button.new()

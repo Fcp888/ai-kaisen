@@ -139,7 +139,8 @@ static func _cyber_tower() -> Dictionary:
 		"jump_pads": [
 			{"pos": Vector3(7.2, 0.05, -7.2), "radius": 1.65, "launch_velocity": 17.2, "color": Color(0.76, 0.42, 1.0)},
 			{"pos": Vector3(-7.2, 0.05, 7.2), "radius": 1.65, "launch_velocity": 17.2, "color": Color(0.76, 0.42, 1.0)},
-			{"pos": Vector3(0.0, 0.05, 12.0), "radius": 1.65, "launch_velocity": 16.0, "color": Color(0.28, 0.88, 1.0)},
+			# z=13.6：与 (0,0,10.5) 散热核保持 3.1m 间距（>1.65+1.05），避免风柱盘面嵌入晶柱底座。
+			{"pos": Vector3(0.0, 0.05, 13.6), "radius": 1.65, "launch_velocity": 16.0, "color": Color(0.28, 0.88, 1.0)},
 		],
 		"destructibles": [
 			{"pos": Vector3(-4.5, 0.0, 4.5), "radius": 1.05, "height": 2.9, "hp": 115.0, "kind": "cooling_core", "drop_kind": "ult"},

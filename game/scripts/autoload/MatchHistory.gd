@@ -9,6 +9,9 @@ const STAT_FIELDS := ["duration_sec", "max_combo", "damage_dealt", "domains"]
 const RANKS: Array[String] = ["S+", "S", "A", "B"]
 
 static func _number(value: Variant) -> float:
+	# bool 不是数值统计：true 会被当成 1 污染场次与伤害。
+	if value is bool:
+		return 0.0
 	if (value is float or value is int) and is_finite(float(value)) and value >= 0 and value <= 2147483647:
 		return float(value)
 	return 0.0
@@ -18,7 +21,8 @@ static func _normalize(entry: Dictionary) -> Dictionary:
 		return {}
 	var row := {"result": entry.result}
 	for key in TEXT_FIELDS:
-		row[key] = entry[key].left(128).strip_edges() if entry.get(key) is String else ""
+		# 先 strip 再截断，避免一堆前导空格把有效内容挤掉。
+		row[key] = entry[key].strip_edges().left(128) if entry.get(key) is String else ""
 	if not row.time_str.replace("T", " ").match("????-??-?? ??:??:??"):
 		row.time_str = ""
 	var rank_value: Variant = entry.get("rank", "")
@@ -94,6 +98,9 @@ static func _read() -> Dictionary:
 
 static func _save(data: Dictionary) -> Error:
 	var temp := PATH + ".tmp"
+	# 上次进程被杀可能残留 .tmp；WRITE 会截断，但先显式清理更稳。
+	if FileAccess.file_exists(temp):
+		DirAccess.remove_absolute(temp)
 	var file := FileAccess.open(temp, FileAccess.WRITE)
 	if file == null:
 		return FileAccess.get_open_error()

@@ -29,11 +29,11 @@ enum ArenaScaleMode { STANDARD, GIANT }
 enum TouchControlMode { AUTO, ALWAYS_ON, ALWAYS_OFF }
 
 const STAGE_META := {
-	"star_temple": {"id": "star_temple", "name": "星海神殿", "tag": "经典升级", "accent": Color(0.42, 0.78, 1.0)},
-	"sky_islands": {"id": "sky_islands", "name": "浮空仙岛", "tag": "凌霄栈道", "accent": Color(0.32, 0.94, 0.74)},
-	"cyber_tower": {"id": "cyber_tower", "name": "霓虹算力塔", "tag": "机房天台", "accent": Color(0.76, 0.42, 1.0)},
-	"frost_citadel": {"id": "frost_citadel", "name": "玄冰剑阁", "tag": "寒峰剑阵", "accent": Color(0.54, 0.88, 1.0)},
-	"bamboo_valley": {"id": "bamboo_valley", "name": "青竹林谷", "tag": "苍翠竹海 · 苔石古灯", "accent": Color(0.38, 0.88, 0.52)},
+	"star_temple": {"id": "star_temple", "name": "星海神殿", "tag": "经典升级", "accent": Color(0.42, 0.78, 1.0), "bgm_mood": "星海回响", "short_tag": "星晶掩体 · 星轨弹跳阵"},
+	"sky_islands": {"id": "sky_islands", "name": "浮空仙岛", "tag": "凌霄栈道", "accent": Color(0.32, 0.94, 0.74), "bgm_mood": "云海仙笛", "short_tag": "高空浮桥 · 4风柱"},
+	"cyber_tower": {"id": "cyber_tower", "name": "霓虹算力塔", "tag": "机房天台", "accent": Color(0.76, 0.42, 1.0), "bgm_mood": "算力脉冲", "short_tag": "散热核心爆炸 · 重力跃迁台"},
+	"frost_citadel": {"id": "frost_citadel", "name": "玄冰剑阁", "tag": "寒峰剑阵", "accent": Color(0.54, 0.88, 1.0), "bgm_mood": "寒阁霜鸣", "short_tag": "双层冰桥 · 寒风跃迁阵"},
+	"bamboo_valley": {"id": "bamboo_valley", "name": "青竹林谷", "tag": "苍翠竹海 · 苔石古灯", "accent": Color(0.38, 0.88, 0.52), "bgm_mood": "青竹晚风", "short_tag": "竹谷栈桥 · 5座攀爬高台"},
 }
 
 var mode: GameMode = GameMode.VS_AI
@@ -78,6 +78,10 @@ const CHARACTERS := {
 		"tag": "按量计费 / 巨鲸冲击",
 		"model": "res://assets/models/whale_adult.glb",
 		"portrait": "res://assets/portraits/whale_adult.png",
+		"playstyle": "控场 · 强拉扯",
+		"showcase_color": Color("#38B6FF"),
+		"portrait_crop_uv": Rect2(43.0/900.0, 60.0/1100.0, 720.0/900.0, 232.0/1100.0),
+		"spark_style": "steel",
 		"color": Color(0.16, 0.62, 0.98),
 		"accent": Color(0.28, 0.88, 0.78),
 		"domain": {
@@ -107,6 +111,10 @@ const CHARACTERS := {
 		"tag": "合规审查 / 封禁制裁",
 		"model": "res://assets/models/claude_adult.glb",
 		"portrait": "res://assets/portraits/claude_adult.png",
+		"playstyle": "封技 · 反打型",
+		"showcase_color": Color("#E8824A"),
+		"portrait_crop_uv": Rect2(90.0/900.0, 60.0/1100.0, 720.0/900.0, 216.0/1100.0),
+		"spark_style": "gold",
 		"color": Color(0.94, 0.32, 0.28),
 		"accent": Color(0.90, 0.68, 0.28),
 		"domain": {
@@ -136,6 +144,10 @@ const CHARACTERS := {
 		"tag": "算力碾压 / 领域展开",
 		"model": "res://assets/models/chatgpt_adult.glb",
 		"portrait": "res://assets/portraits/chatgpt_adult.png",
+		"playstyle": "突进 · 高韧性",
+		"showcase_color": Color("#2ED5A8"),
+		"portrait_crop_uv": Rect2(76.0/900.0, 60.0/1100.0, 720.0/900.0, 252.0/1100.0),
+		"spark_style": "gold",
 		"color": Color(0.82, 0.90, 1.0),
 		"accent": Color(0.32, 0.84, 1.0),
 		"domain": {
@@ -165,6 +177,10 @@ const CHARACTERS := {
 		"tag": "多模态星穹 / 超新星群",
 		"model": "res://assets/models/gemini.glb",
 		"portrait": "res://assets/portraits/gemini.png",
+		"playstyle": "高速 · 爆发型",
+		"showcase_color": Color("#9E7BFF"),
+		"portrait_crop_uv": Rect2(85.0/900.0, 60.0/1100.0, 720.0/900.0, 264.0/1100.0),
+		"spark_style": "steel",
 		"color": Color(0.58, 0.36, 1.0),
 		"accent": Color(0.92, 0.44, 0.82),
 		"domain": {
@@ -295,12 +311,42 @@ func get_touch_opacity_label() -> String:
 func get_active_arena_radius() -> float:
 	return ARENA_RADIUS_GIANT if arena_scale_mode == ArenaScaleMode.GIANT else ARENA_RADIUS
 
-func get_domain_radius(mode: int = -1) -> float:
-	var m := domain_barrier_mode if mode < 0 else mode
+# 场地 / 领域半径真源辅助：判定与换算统一走 GameState，场地脚本不再散落写死阈值。
+# 以实例方法承载（autoload 单例全局可达，调用形式 GameState.xxx 不变）：
+# GDScript 不允许 static 与实例同名函数共存，且实例调用 static 会触发 STATIC_CALLED_ON_INSTANCE 警告。
+func is_giant_radius(r: float) -> bool:
+	return r > (ARENA_RADIUS + ARENA_RADIUS_GIANT) * 0.5
+
+func get_giant_scale_ratio() -> float:
+	return ARENA_RADIUS_GIANT / ARENA_RADIUS
+
+# mode 兼容三种历史调用：无参（取当前模式）/ bool（closed?）/ 枚举 int，旧调用方零改动。
+func get_domain_radius(mode: Variant = -1) -> float:
+	var m := domain_barrier_mode
+	if mode is bool:
+		m = DomainBarrierMode.CLOSED if bool(mode) else DomainBarrierMode.OPEN
+	elif mode is int and int(mode) >= 0:
+		m = int(mode)
 	return DOMAIN_RADIUS_CLOSED if m == DomainBarrierMode.CLOSED else DOMAIN_RADIUS_OPEN
 
 func is_closed_domain() -> bool:
 	return domain_barrier_mode == DomainBarrierMode.CLOSED
+
+# 角色 / 舞台元数据安全读取：未知 id 返回默认结构，新增角色 / 舞台不崩溃。
+func get_character_meta(id: String) -> Dictionary:
+	if CHARACTERS.has(id):
+		return CHARACTERS[id]
+	return {
+		"id": id, "name": id, "short": id, "tag": "",
+		"playstyle": "全能型", "showcase_color": Color.WHITE,
+		"portrait_crop_uv": Rect2(), "spark_style": "steel",
+		"model": "", "portrait": "",
+	}
+
+func get_stage_meta(sid: String) -> Dictionary:
+	if STAGE_META.has(sid):
+		return STAGE_META[sid]
+	return {"id": sid, "name": sid, "tag": "", "accent": Color.WHITE, "bgm_mood": "", "short_tag": ""}
 
 func reset_round_scores() -> void:
 	round_wins_p1 = 0

@@ -36,7 +36,9 @@ func _ready() -> void:
 
 func _exit_tree() -> void:
 	_cancel_listen()
-	if visible and is_instance_valid(KeybindManager):
+	# 无条件归位：外部可能先隐藏再释放节点，此时 visible 已为 false，
+	# 但 is_rebind_open 仍为 true，会让战斗输入门禁永久锁死。
+	if is_instance_valid(KeybindManager):
 		KeybindManager.is_rebind_open = false
 	if is_instance_valid(KeybindManager) and KeybindManager.bindings_changed.is_connected(_rebuild_rows):
 		KeybindManager.bindings_changed.disconnect(_rebuild_rows)
@@ -293,11 +295,18 @@ func open_panel() -> void:
 	status_label.text = "点击任意键位开始修改（按 ESC 取消监听或关闭窗口）。"
 
 func close_panel() -> void:
+	# 已关闭时不再重复发信号；监听态仍需清理，所以先取消监听再判断。
+	var was_active := visible or listening_action != "" or listen_armed
+	_cancel_listen()
+	if not was_active:
+		if is_instance_valid(KeybindManager):
+			KeybindManager.is_rebind_open = false
+		return
 	if visible and AudioManager.has_method("play_ui"):
 		AudioManager.play_ui("cancel")
-	_cancel_listen()
 	visible = false
-	KeybindManager.is_rebind_open = false
+	if is_instance_valid(KeybindManager):
+		KeybindManager.is_rebind_open = false
 	closed.emit()
 
 func _cancel_listen() -> void:
@@ -314,6 +323,9 @@ func _abort_listen() -> void:
 
 func _start_listen(action: String, idx: int) -> void:
 	if not visible:
+		return
+	# 同一目标重复点击直接忽略，避免堆积多个 _arm_listen 延迟回调。
+	if listening_action == action and listening_idx == idx:
 		return
 	_reset_all.text = "取消监听"
 	listening_action = action

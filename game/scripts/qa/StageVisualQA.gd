@@ -9,7 +9,9 @@ var _finished: bool = false
 var _elapsed_total: float = 0.0
 var _initial_scale: int
 var _initial_barrier: int
+var _initial_touch: int
 
+const VisualQA = preload("res://scripts/qa/VisualQA.gd")
 const HistoryQA = preload("res://scripts/qa/UiSystemsQA.gd")
 const History = preload("res://scripts/autoload/MatchHistory.gd")
 const TIMEOUT_SEC: float = 120.0
@@ -17,6 +19,7 @@ const TIMEOUT_SEC: float = 120.0
 func _ready() -> void:
 	_initial_scale = GameState.arena_scale_mode
 	_initial_barrier = GameState.domain_barrier_mode
+	_initial_touch = GameState.touch_control_mode
 	process_mode = Node.PROCESS_MODE_ALWAYS  # 暂停截图期间保持看门狗运行
 	out_dir = ProjectSettings.globalize_path("res://../assets/qa/").simplify_path()
 	if not out_dir.ends_with("/"):
@@ -40,51 +43,60 @@ func _fail(msg: String) -> void:
 	if _failed or _finished:
 		return
 	_failed = true
-	_restore_stage_modes()
-	get_tree().paused = false
-	Engine.time_scale = 1.0
 	print("[STAGE_VQA] ERROR: ", msg)
-	get_tree().quit(1)
+	# 在当前截图/看门狗回调返回后再拆场，避免回调继续访问已销毁的控件。
+	_finish.call_deferred()
 
-func _restore_stage_modes() -> void:
-	var arena := cur_scene as ArenaMain
-	if is_instance_valid(arena) and is_instance_valid(arena.domain_overlay) and arena.domain_overlay.is_active:
-		arena.domain_overlay.cancel_all()
+func _finish() -> void:
+	if _finished:
+		return
+	_finished = true
+	set_process(false)
+	_free_cur_scene()
 	GameState.arena_scale_mode = _initial_scale
 	GameState.domain_barrier_mode = _initial_barrier
+	if GameState.touch_control_mode != _initial_touch:
+		GameState.set_touch_control_mode(_initial_touch)
+	GameState.mode = GameState.GameMode.VS_AI
+	GameState.match_format = GameState.MatchFormat.DUEL_1V1
+	GameState.selected_stage_id = "star_temple"
+	if not _failed:
+		print("[STAGE_VQA] DONE")
+	VisualQA.finish_qa(self, 1 if _failed else 0)
 
 func _free_cur_scene() -> void:
-	if obs_cam != null and is_instance_valid(obs_cam):
-		obs_cam.queue_free()
+	var old := cur_scene
+	cur_scene = null
+	VisualQA.release_scene(old)
+	# 正常机位随 Arena 递归释放。仅在相机未挂载或已被移出场景时单独回收。
+	if is_instance_valid(obs_cam):
+		obs_cam.free()
 	obs_cam = null
-	if cur_scene != null and is_instance_valid(cur_scene):
-		var old: Node = cur_scene
-		cur_scene = null
-		if old.get_parent() != null:
-			old.get_parent().remove_child(old)
-		old.queue_free()
+
+func _prepare_swap() -> void:
+	_free_cur_scene()
 	await get_tree().process_frame
 	await get_tree().process_frame
 	Engine.time_scale = 1.0
 
 func _swap_to_arena(stage_id: String, fmt: int, p1_id: String, p2_id: String) -> ArenaMain:
-	await _free_cur_scene()
+	await _prepare_swap()
+	if _failed:
+		return null
 	GameState.mode = GameState.GameMode.TRAINING
 	GameState.match_format = fmt as GameState.MatchFormat
 	GameState.selected_stage_id = stage_id
 	GameState.local_char_id = p1_id
 	GameState.remote_char_id = p2_id
-	var ps := load("res://scenes/Arena.tscn") as PackedScene
-	if ps == null:
-		_fail("无法加载 Arena.tscn")
+	cur_scene = VisualQA.open_scene(get_tree(), "res://scenes/Arena.tscn")
+	if cur_scene == null:
+		_fail("无法加载或挂载 Arena.tscn")
 		return null
-	cur_scene = ps.instantiate()
-	get_tree().root.add_child(cur_scene)
 	await get_tree().process_frame
 	await get_tree().physics_frame
 	await get_tree().process_frame
 	var arena := cur_scene as ArenaMain
-	if arena == null or arena.arena_builder == null or arena.p1 == null or arena.hud == null:
+	if arena == null or arena.arena_builder == null or arena.p1 == null or arena.p2 == null or arena.hud == null:
 		_fail("Arena 初始化失败（stage=%s）" % stage_id)
 		return null
 	if arena.arena_builder.current_stage_id != stage_id:
@@ -100,17 +112,17 @@ func _swap_to_arena(stage_id: String, fmt: int, p1_id: String, p2_id: String) ->
 	return arena
 
 func _swap_to_menu() -> Node:
-	await _free_cur_scene()
-	GameState.mode = GameState.GameMode.VS_AI
-	var ps := load("res://scenes/MainMenu.tscn") as PackedScene
-	if ps == null:
-		_fail("无法加载 MainMenu.tscn")
+	await _prepare_swap()
+	if _failed:
 		return null
-	cur_scene = ps.instantiate()
-	get_tree().root.add_child(cur_scene)
+	GameState.mode = GameState.GameMode.VS_AI
+	cur_scene = VisualQA.open_scene(get_tree(), "res://scenes/MainMenu.tscn")
+	if cur_scene == null:
+		_fail("无法加载或挂载 MainMenu.tscn")
+		return null
 	await get_tree().process_frame
 	await get_tree().process_frame
-	if not cur_scene.has_method("show_page"):
+	if not is_instance_valid(cur_scene) or not cur_scene.has_method("show_page"):
 		_fail("MainMenu 缺少 show_page 方法")
 		return null
 	return cur_scene
@@ -121,6 +133,8 @@ func _capture(fname: String) -> bool:
 	await get_tree().process_frame
 	await RenderingServer.frame_post_draw
 	await RenderingServer.frame_post_draw
+	if _failed:
+		return false
 	var img := get_viewport().get_texture().get_image()
 	if img == null or img.is_empty():
 		_fail("截图为空: " + fname)
@@ -198,6 +212,8 @@ func _run() -> void:
 	if _failed:
 		return
 	_setup_parkour_shot(arena4)
+	if _failed:
+		return
 	await get_tree().create_timer(0.62).timeout
 	if _failed:
 		return
@@ -353,6 +369,8 @@ func _run() -> void:
 		_fail("GIANT 超大场未按超大半径构建: %.2f" % giant.arena_builder.arena_radius)
 		return
 	_stage_domain_showcase(giant, "chatgpt")
+	if _failed:
+		return
 	obs_cam = Camera3D.new()
 	obs_cam.fov = 58.0
 	obs_cam.near = 0.1
@@ -374,6 +392,8 @@ func _run() -> void:
 	if closed == null or _failed:
 		return
 	_stage_domain_showcase(closed, "chatgpt")
+	if _failed:
+		return
 	obs_cam = Camera3D.new()
 	obs_cam.fov = 62.0
 	obs_cam.near = 0.1
@@ -447,15 +467,7 @@ func _run() -> void:
 	if not await _capture_star_vfx():
 		return
 
-	await _free_cur_scene()
-	NetworkManager.close_connection()
-	_restore_stage_modes()
-	GameState.mode = GameState.GameMode.VS_AI
-	GameState.match_format = GameState.MatchFormat.DUEL_1V1
-	GameState.selected_stage_id = "star_temple"
-	_finished = true
-	print("[STAGE_VQA] DONE")
-	get_tree().quit(0)
+	_finish.call_deferred()
 
 # 19) 用真实领域驱动 HUD 的雷达快照，右上角布局只用于本次取景。
 func _capture_offcenter_domain() -> bool:

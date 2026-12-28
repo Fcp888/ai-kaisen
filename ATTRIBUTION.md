@@ -119,3 +119,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## 附录：待审评估素材（尚未合入 game/）
+
+第三批候选素材位于 `_asset_eval/batch3/`（Juicee 特效、Kenney 素材、额外动作 `anims/`、着色器 `shaders/` 及 `godot-4-free-vfx` 副本），连同 `_asset_eval/` 内其他上游评估副本（Burstsmith、Godot VFX Library、VFX Sketchbook、RavioleLabs 样例等）仍处于用户预览筛选阶段，**尚未合入 `game/`**，不计入上文署名清单。待正式选用并合入后，再按各自许可补充作者署名、上游链接与协议声明。
+
+资产级速查署名另见 [game/assets/ATTRIBUTION.md](game/assets/ATTRIBUTION.md)。

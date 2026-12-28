@@ -3,6 +3,7 @@ extends Node
 const CombatFeelConfig = preload("res://scripts/combat/CombatFeelConfig.gd")
 const VfxLibrary = preload("res://scripts/combat/VfxLibrary.gd")
 const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
+const FighterSkeletonRig = preload("res://scripts/fighter/FighterSkeletonRig.gd")
 const CC0_CLIPS := [
 	&"cc0_spell_enter", &"cc0_spell_shoot", &"cc0_sword", &"cc0_jump_start",
 	&"cc0_jump_land", &"cc0_dodge_fwd", &"cc0_domain_raise", &"cc0_ninja_jump",
@@ -31,6 +32,8 @@ func _check(ok: bool, label: String) -> void:
 func _run() -> void:
 	_combat_feel()
 	_dynamic_character_profile()
+	_local_hitstop_config()
+	await _skeleton_rig_safety()
 	_combat_vfx_cache()
 	_scores()
 	NetworkManager.close_connection()
@@ -70,6 +73,9 @@ func _run() -> void:
 		_clash("giant_whale", "giant_whale", false, false)
 		_clash("orb", "orb", false, false, true)
 		_cc0_animations()
+		_cc0_root_fixed()
+		_vfx_custom_char_safety()
+		_domain_cutin_custom_char()
 	_cutin_touch_and_teardown()
 	arena.queue_free()
 	await get_tree().process_frame
@@ -439,3 +445,192 @@ func _clash(first: String, second: String, lose_first: bool, lose_second: bool, 
 	_check(b.is_queued_for_deletion() == lose_second, label + " second")
 	a.free()
 	b.free()
+
+# ---- Extra Round 2：局部顿帧配置 / 骨架无头安全 / CC0 root 固定 ----
+
+func _local_hitstop_config() -> void:
+	var max_stop: float = CombatFeelConfig.MAX_LOCAL_HITSTOP
+	var min_scale: float = CombatFeelConfig.MIN_LOCAL_TIME_SCALE
+	# 全部正式 profile 的局部顿帧返回值合法、无 NaN/负值，且落在硬限幅内。
+	var melee_ok := true
+	for step in range(1, 5):
+		var prof: Dictionary = CombatFeelConfig.get_local_hitstop_profile(CombatFeelConfig.get_melee_profile(step))
+		var stop: float = float(prof.get("local_hitstop", -1.0))
+		var scale: float = float(prof.get("local_time_scale", -1.0))
+		if not is_finite(stop) or stop < 0.0 or stop > max_stop or not is_finite(scale) \
+			or scale < min_scale or scale > 1.0 or not (prof.get("black_flash_crit") is bool):
+			melee_ok = false
+	_check(melee_ok, "melee local hitstop finite, non-negative and clamped")
+	var skill_ok := true
+	for cid: String in ["whale", "chatgpt", "claude", "gemini"]:
+		for slot: String in ["Q", "E", "R"]:
+			var prof: Dictionary = CombatFeelConfig.get_local_hitstop_profile(CombatFeelConfig.get_skill_profile(cid, slot))
+			var stop: float = float(prof.get("local_hitstop", -1.0))
+			var scale: float = float(prof.get("local_time_scale", -1.0))
+			if not is_finite(stop) or stop < 0.0 or stop > max_stop or not is_finite(scale) or scale < min_scale or scale > 1.0:
+				skill_ok = false
+	for generic: String in ["default_ranged", "domain_burst"]:
+		var prof: Dictionary = CombatFeelConfig.get_local_hitstop_profile(CombatFeelConfig.get_skill_profile("whale", generic))
+		var stop: float = float(prof.get("local_hitstop", -1.0))
+		var scale: float = float(prof.get("local_time_scale", -1.0))
+		if not is_finite(stop) or stop < 0.0 or stop > max_stop or not is_finite(scale) or scale < min_scale or scale > 1.0:
+			skill_ok = false
+	_check(skill_ok, "skill local hitstop finite, non-negative and clamped")
+	var proj_ok := true
+	for kind: String in CombatFeelConfig.PROJECTILE_PROFILES.keys():
+		var prof: Dictionary = CombatFeelConfig.get_local_hitstop_profile(CombatFeelConfig.get_projectile_profile(kind))
+		var stop: float = float(prof.get("local_hitstop", -1.0))
+		var scale: float = float(prof.get("local_time_scale", -1.0))
+		if not is_finite(stop) or stop < 0.0 or stop > max_stop or not is_finite(scale) or scale < min_scale or scale > 1.0:
+			proj_ok = false
+	_check(proj_ok, "projectile local hitstop finite, non-negative and clamped")
+	# 非法输入安全回退，绝不产生 NaN/负值/超界。
+	var safe: Dictionary = CombatFeelConfig.get_local_hitstop_profile({})
+	_check(is_zero_approx(float(safe["local_hitstop"])) and is_equal_approx(float(safe["local_time_scale"]), 1.0)
+		and safe["black_flash_crit"] == false, "empty profile falls back to no hitstop")
+	for bad: Dictionary in [
+		{"local_hitstop": NAN, "local_time_scale": 0.2},
+		{"local_hitstop": -0.05, "local_time_scale": 0.2},
+		{"local_hitstop": 0.0, "local_time_scale": 0.2},
+		{"local_hitstop": 0.05, "local_time_scale": NAN},
+		{"local_hitstop": 0.05, "local_time_scale": -0.3},
+	]:
+		var r: Dictionary = CombatFeelConfig.get_local_hitstop_profile(bad)
+		var stop: float = float(r["local_hitstop"])
+		var scale: float = float(r["local_time_scale"])
+		_check(is_finite(stop) and stop >= 0.0 and stop <= max_stop and is_finite(scale) and scale >= min_scale and scale <= 1.0,
+			"invalid local hitstop input sanitized")
+	# 旧字段兼容与硬限幅。
+	_check(is_equal_approx(float(CombatFeelConfig.get_local_hitstop_profile({"hitstop": 0.05})["local_hitstop"]), 0.05),
+		"legacy hitstop field honored")
+	_check(is_equal_approx(float(CombatFeelConfig.get_local_hitstop_profile({"hit_hitstop": 0.06})["local_hitstop"]), 0.06),
+		"legacy hit_hitstop field honored")
+	var capped: Dictionary = CombatFeelConfig.get_local_hitstop_profile({"local_hitstop": 5.0, "local_time_scale": 9.0})
+	_check(is_equal_approx(float(capped["local_hitstop"]), max_stop) and is_equal_approx(float(capped["local_time_scale"]), 1.0),
+		"over-range clamped to hard limits")
+	_check(is_equal_approx(float(CombatFeelConfig.get_local_hitstop_profile({"local_hitstop": 0.05, "local_time_scale": 0.0})["local_time_scale"]), min_scale),
+		"time scale floored to MIN_LOCAL_TIME_SCALE")
+	_check(CombatFeelConfig.get_local_hitstop_profile({"local_hitstop": 0.05, "black_flash_crit": "yes"})["black_flash_crit"] == false,
+		"non-bool crit rejected")
+	# 查询返回独立副本，外部修改不污染配置。
+	var copy: Dictionary = CombatFeelConfig.get_local_hitstop_profile(CombatFeelConfig.get_melee_profile(2))
+	copy["local_hitstop"] = 99.0
+	_check(float(CombatFeelConfig.get_local_hitstop_profile(CombatFeelConfig.get_melee_profile(2))["local_hitstop"]) <= max_stop,
+		"local hitstop query returns independent copy")
+	# 动态注册携带合法局部顿帧字段；越界注册被拒绝并保留默认。
+	# register_character_profile 返回 void：直接调用后经 get_accent_pair / get_skill_profile 验证生效。
+	# accent 必填 primary/core/rim 三色（与 ACCENTS 键一致）。
+	CombatFeelConfig.register_character_profile("qa_hitstop_hero",
+		{"primary": Color("#88CCFF"), "core": Color.WHITE, "rim": Color("#A3FF42")},
+		{"E": {"local_hitstop": 0.09, "local_time_scale": 0.12, "black_flash_crit": true}})
+	var hero: Dictionary = CombatFeelConfig.get_skill_profile("qa_hitstop_hero", "E")
+	var hero_accent: Dictionary = CombatFeelConfig.get_accent_pair("qa_hitstop_hero")
+	_check(hero_accent.get("primary") == Color("#88CCFF") and is_equal_approx(float(hero["local_hitstop"]), 0.09)
+		and is_equal_approx(float(hero["local_time_scale"]), 0.12) and hero["black_flash_crit"] == true,
+		"registered character keeps valid local hitstop fields")
+	CombatFeelConfig.register_character_profile("qa_hitstop_bad",
+		{"primary": Color("#88CCFF"), "core": Color.WHITE, "rim": Color("#A3FF42")},
+		{"E": {"local_hitstop": 0.5}})
+	_check(CombatFeelConfig.get_accent_pair("qa_hitstop_bad") == CombatFeelConfig.ACCENTS["default"]
+		and CombatFeelConfig.get_skill_profile("qa_hitstop_bad", "E") == CombatFeelConfig.get_skill_profile("default", "E"),
+		"over-range local hitstop registration rejected")
+	CombatFeelConfig.unregister_character_profile("qa_hitstop_hero")
+	CombatFeelConfig.unregister_character_profile("qa_hitstop_bad")
+
+func _skeleton_rig_safety() -> void:
+	var rig := FighterSkeletonRig.new()
+	var model := Node3D.new()
+	model.name = "QARigModel"
+	add_child(model)
+	# 未绑定即 tick(null)/reset/dispose 安全（_skeleton 为空时提前返回，不解引用 fighter）。
+	rig.tick(null, STEP)
+	rig.reset_for_round()
+	rig.dispose()
+	# 空节点（无 Skeleton3D）与 null bind 均不产生子节点；headless 直接短路。
+	rig.bind(model)
+	rig.bind(null)
+	rig.tick(null, STEP)
+	rig.reset_for_round()
+	_check(not bool(rig.get("_built")) and model.get_child_count() == 0, "empty/headless bind creates no skeleton nodes")
+	# 反复 bind/dispose 不累积孤儿节点。
+	for _i in range(3):
+		rig.bind(model)
+		rig.tick(null, STEP)
+		rig.dispose()
+	rig.reset_for_round()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var skel: Variant = rig.get("_skeleton")
+	_check(model.get_child_count() == 0 and (skel == null or not is_instance_valid(skel)), "rig dispose leaves no orphan nodes")
+	_check(not bool(rig.get("_built")) and rig.get("_screen") == null and rig.get("_gaze_target") == null,
+		"rig state fully reset after dispose")
+	model.free()
+
+func _cc0_root_fixed() -> void:
+	var anim_player: AnimationPlayer = player.anim_player
+	if not is_instance_valid(anim_player) or not anim_player.has_animation_library(&"cc0"):
+		_check(false, "cc0 library installed for root-fixity check")
+		return
+	var library: AnimationLibrary = anim_player.get_animation_library(&"cc0")
+	for key in CC0_CLIPS:
+		if not library.has_animation(key):
+			_check(false, "%s present for root-fixity" % key)
+			continue
+		var clip: Animation = library.get_animation(key)
+		var root_track := -1
+		for i in range(clip.get_track_count()):
+			if clip.track_get_type(i) == Animation.TYPE_POSITION_3D and clip.track_get_path(i).get_subname(0) == &"root":
+				root_track = i
+		_check(root_track >= 0, "%s has root position track" % key)
+		if root_track < 0:
+			continue
+		_check(clip.track_get_key_count(root_track) == 1, "%s root track single key (fixed origin)" % key)
+		var base: Vector3 = clip.track_get_key_value(root_track, 0)
+		var fixed: bool = base.is_finite()
+		for f: float in [0.0, 0.25, 0.5, 0.75, 1.0]:
+			var sample: Vector3 = clip.position_track_interpolate(root_track, clip.length * f)
+			if not sample.is_finite() or not sample.is_equal_approx(base):
+				fixed = false
+		_check(fixed, "%s root stays fixed across clip (no lateral drift)" % key)
+
+func _vfx_custom_char_safety() -> void:
+	# 未知自定义角色：spawn_hit_spark 安全返回钢色火花，不报错。
+	var fx: Node3D = VfxLibrary.spawn_hit_spark(arena, Vector3.UP * 2.0, false, "kimi_custom")
+	_check(fx == null or is_instance_valid(fx), "unknown custom char hit spark returns safely")
+	if fx != null:
+		_check(fx.scene_file_path.ends_with("hit_spark_steel.tscn"), "unknown char defaults to steel spark")
+		fx.queue_free()
+	# heavy 优先金火花（与角色数据无关）。
+	var heavy_fx: Node3D = VfxLibrary.spawn_hit_spark(arena, Vector3.UP * 2.0, true, "kimi_custom")
+	if heavy_fx != null:
+		_check(heavy_fx.scene_file_path.ends_with("hit_spark.tscn"), "heavy hit uses gold spark")
+		heavy_fx.queue_free()
+	# 反写死：内置角色由 GameState.spark_style 驱动，新角色通过 CombatFeelConfig 注册 spark_style=gold 即获金火花，无需改 VfxLibrary。
+	var claude_fx: Node3D = VfxLibrary.spawn_hit_spark(arena, Vector3.UP * 2.0, false, "claude")
+	var builtin_gold: bool = claude_fx != null and claude_fx.scene_file_path.ends_with("hit_spark.tscn")
+	if claude_fx != null:
+		claude_fx.queue_free()
+	CombatFeelConfig.register_character_profile(
+		"kimi_custom",
+		{"primary": Color("#F0C848"), "core": Color("#FFF4C2"), "rim": Color("#C27A18")},
+		{"E": {"spark_style": "gold"}}
+	)
+	var gold_fx: Node3D = VfxLibrary.spawn_hit_spark(arena, Vector3.UP * 2.0, false, "kimi_custom")
+	var data_driven: bool = builtin_gold and gold_fx != null and gold_fx.scene_file_path.ends_with("hit_spark.tscn")
+	if gold_fx != null:
+		gold_fx.queue_free()
+	CombatFeelConfig.unregister_character_profile("kimi_custom")
+	_check(data_driven, "spark style is data-driven from GameState/CombatFeelConfig (anti-hardcode)")
+
+func _domain_cutin_custom_char() -> void:
+	# 模拟第 5 个未知角色：验证 DomainCutin 篆印/配色/文案走优雅兜底，不崩溃不空白。
+	var dc := DomainCutin.new()
+	add_child(dc)
+	dc._play_banner_cutin("kimi_custom")
+	var ok: bool = dc._banner_active and not dc._banner_title.text.is_empty() \
+		and not dc._banner_sub.text.is_empty() and not dc._banner_rule.text.is_empty() \
+		and dc._seal != null and dc._banner_bar != null and is_finite(dc._banner_bar.pri.r)
+	dc.stop_cutin()
+	remove_child(dc)
+	dc.free()
+	_check(ok, "DomainCutin renders unknown custom char with safe fallback theme")

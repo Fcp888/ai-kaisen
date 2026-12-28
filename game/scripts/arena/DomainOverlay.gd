@@ -9,7 +9,7 @@ const SPARK_SECONDS := 0.50
 const TICK_SECONDS := 0.45
 const MERIDIANS := 12
 const NODE_RADIUS := 25.0
-const BASE_RADIUS := 25.5
+const BASE_RADIUS := GameState.DOMAIN_RADIUS_OPEN
 const LATITUDE_FRACTIONS := [0.22, 0.44, 0.64, 0.80]
 
 var arena_ref: ArenaBuilder = null
@@ -24,7 +24,7 @@ var duration_left: float = 0.0
 var total_duration: float = 6.0
 var active_char_id: String = "chatgpt"
 var challenger_char_id: String = ""
-var active_radius: float = 25.5
+var active_radius: float = GameState.DOMAIN_RADIUS_OPEN
 var is_closed_barrier: bool = true
 
 var domain_title: String = ""
@@ -49,6 +49,7 @@ var _pillars: MultiMeshInstance3D
 var _meridians: MultiMeshInstance3D
 var _lat_rings: MultiMeshInstance3D
 var _open_beam: MeshInstance3D
+var _barrier_sheen: MeshInstance3D
 var _halo_nodes: Array[MeshInstance3D] = []
 var _halo_base_radii: Array[float] = []
 var _halo_base_heights: Array[float] = []
@@ -386,6 +387,9 @@ void fragment() {
 		// 墨底透出石纹和接触阴影，笔画仍接近实色。
 		float coverage = max(echo,max(max(lines.x,lines.y),max(anchor,seam)));
 		float base_alpha = mix(0.95,0.68,smoothstep(0.62,0.95,u_expand));
+		// 完全展开后墨底缓慢呼吸（仅向下微调透明度，笔画覆盖率不变，绝不叠亮过曝）。
+		float breath = 1.0 - 0.06 * (0.5 + 0.5 * sin(u_time * 1.25)) * smoothstep(0.96, 1.0, u_expand);
+		base_alpha *= breath;
 		float opacity = mix(base_alpha,0.985,coverage);
 		ALPHA = edge*max(reveal*opacity,lead)*smoothstep(0.0,0.035,u_expand);
 	}
@@ -542,6 +546,28 @@ void fragment() {
 }
 """
 
+# 封闭结界专属：球面菲涅尔半透能量边缘。仅轮廓与赤道/顶冠细环发亮，中心全透，绝不泛白。
+const SHEEN := """
+void fragment() {
+	if (domain_pos.y < 0.02) { discard; }
+	float rise = smoothstep(0.30, 1.0, u_expand);
+	if (rise <= 0.0) { discard; }
+	vec3 n = normalize(NORMAL);
+	vec3 v = normalize(VIEW);
+	float fres = pow(1.0 - abs(dot(n, v)), 3.0);
+	bool b = side_b(domain_pos.xz);
+	vec3 primary = b ? u_primary_b.rgb : u_primary_a.rgb;
+	vec3 secondary = b ? u_secondary_b.rgb : u_secondary_a.rgb;
+	float h = domain_pos.y;
+	float equator = stroke(h - 0.35, 0.10, 0.06);
+	float crown = stroke(h - u_radius * 0.985, 0.12, 0.08);
+	float rim = max(fres * 0.85, max(equator, crown) * 0.5);
+	vec3 color = mix(primary, secondary, 0.30 + 0.25 * fres);
+	ALBEDO = min(color, vec3(0.88));
+	ALPHA = clamp(rim * 0.16 * rise, 0.0, 0.20);
+}
+"""
+
 func _build_motes() -> void:
 	var quad := QuadMesh.new()
 	quad.size = Vector2(0.22, 0.36)
@@ -575,6 +601,7 @@ func _ready() -> void:
 	_halo(halo_shader, 22.0, 11.5, 8, 0.095)
 	_halo(halo_shader, 16.0, 18.0, 6, -0.135)
 	_build_cage()
+	_build_barrier_sheen()
 	_build_sparks()
 	_build_curtain()
 	_build_motes()
@@ -741,6 +768,12 @@ func _apply_radius() -> void:
 		_lat_rings.visible = show_cage
 	if _open_beam != null:
 		_open_beam.visible = not is_closed_barrier
+	if _barrier_sheen != null:
+		var sphere := _barrier_sheen.mesh as SphereMesh
+		if sphere != null:
+			sphere.radius = active_radius
+			sphere.height = active_radius * 2.0
+		_barrier_sheen.visible = is_closed_barrier
 
 
 func _build_sparks() -> void:
@@ -826,6 +859,24 @@ func _build_open_beam() -> void:
 	_open_beam.material_override = _material(_shader(VERTEX_DOMAIN + BEAM, true))
 	_open_beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_canopy.add_child(_open_beam)
+
+
+func _build_barrier_sheen() -> void:
+	var sphere := SphereMesh.new()
+	sphere.radius = active_radius
+	sphere.height = active_radius * 2.0
+	sphere.radial_segments = 48
+	sphere.rings = 24
+	_barrier_sheen = MeshInstance3D.new()
+	_barrier_sheen.name = "BarrierSheen"
+	_barrier_sheen.mesh = sphere
+	var mat := _material(_shader(VERTEX_DOMAIN + DIAL + SHEEN, true))
+	# 先于经纬阵壁绘制，让阵柱/经线始终压在能量壳之上保持锐利。
+	mat.render_priority = -1
+	_barrier_sheen.material_override = mat
+	_barrier_sheen.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_barrier_sheen.visible = false
+	_canopy.add_child(_barrier_sheen)
 
 
 func _fighter_id(fighter: Node) -> String:
@@ -962,6 +1013,31 @@ func cancel_all() -> void:
 	center_pos = Vector3.ZERO
 	set_process(false)
 	if is_instance_valid(arena_ref):
+		arena_ref.set_domain_blend(0.0)
+
+
+func _exit_tree() -> void:
+	# 离树即停表并清空动态状态与外部节点引用，避免快速换场/释放时残留激活态或跨场引用。
+	# 本组件动画全部由 _process 驱动（无动态 Tween），停表即等价于杀掉所有补间。
+	set_process(false)
+	is_active = false
+	clash_active = false
+	clash_balance = 0.0
+	duration_left = 0.0
+	clash_duration_left = 0.0
+	expand = 0.0
+	_shatter = -1.0
+	_elapsed = 0.0
+	_tick_time = 0.0
+	owner_fighter = null
+	challenger_fighter = null
+	visible = false
+	if _sparks != null:
+		_sparks.visible = false
+	# 缓存的 ShaderMaterial 为 RefCounted 且与子网格 material_override 共享，随节点释放自动回收；
+	# 此处不手动清空 _materials，以免节点被重新挂载时 _begin 无法再推送 uniform。
+	# 仅复位外部世界着色，防止领域中途离树后场地仍残留领域色调（arena 已离树则跳过）。
+	if is_instance_valid(arena_ref) and arena_ref.is_inside_tree():
 		arena_ref.set_domain_blend(0.0)
 
 

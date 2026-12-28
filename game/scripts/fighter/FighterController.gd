@@ -55,11 +55,13 @@ var _shield_feedback_cd: float = 0.0
 var deep_think_timer: float = 0.0
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
+const SkeletonRig = preload("res://scripts/fighter/FighterSkeletonRig.gd")
 const SPELL_ENTER := "cc0/cc0_spell_enter"
 const SPELL_SHOOT := "cc0/cc0_spell_shoot"
 const LAND_FALLBACK := "cc0/cc0_jump_land"
 const DODGE_FALLBACK := "cc0/cc0_dodge_fwd"
 var _body_collider: CollisionShape3D
+var _skeleton_rig: SkeletonRig = SkeletonRig.new()
 var _surge_pending := false
 var dodge_dir: Vector3 = Vector3.ZERO
 var dodge_clip: String = "Dodge"
@@ -190,6 +192,9 @@ func _ready() -> void:
 	net_target_pos = global_position
 	net_target_yaw = rotation.y
 
+func _exit_tree() -> void:
+	_skeleton_rig.dispose()
+
 func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) -> void:
 	char_id = id
 	fighter_slot = slot
@@ -233,6 +238,7 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 				_configure_loop_anims()
 				Cc0Anims.install_on(anim_player)
 				_play_anim("Idle", 0.05)
+	_skeleton_rig.bind(model_root)
 
 	var ring: MeshInstance3D = MeshInstance3D.new()
 	var tm: TorusMesh = TorusMesh.new()
@@ -365,6 +371,7 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	reset_physics_interpolation()
 	anim_cur = ""
 	_play_anim("Idle", 0.0)
+	_skeleton_rig.reset_for_round()
 	_update_visual_status(0.0)
 	hp_changed.emit(hp, max_hp)
 	mp_changed.emit(mp, max_mp)
@@ -540,6 +547,7 @@ func _physics_process(delta: float) -> void:
 		move_and_slide()
 		_measure_motion(dt)
 		_update_procedural_body_lean(dt)
+		_skeleton_rig.tick(self, dt)
 		return
 
 	_tick_timers(dt)
@@ -560,6 +568,7 @@ func _physics_process(delta: float) -> void:
 		velocity = (global_position - old_pos) / dt
 		_measure_motion(dt)
 		_update_procedural_body_lean(dt)
+		_skeleton_rig.tick(self, dt)
 		return
 
 	var was_on_floor: bool = is_on_floor()
@@ -622,6 +631,7 @@ func _physics_process(delta: float) -> void:
 	_update_domain_billing(dt)
 	_measure_motion(dt)
 	_update_procedural_body_lean(dt)
+	_skeleton_rig.tick(self, dt)
 	_broadcast_net_state(dt)
 
 # 领域标签由 ArenaMain 按圈内范围刷新；若本帧角色物理先于 ArenaMain 执行，再向 ArenaMain 复核一次实时距离，
@@ -2182,6 +2192,7 @@ func _finish_ko() -> void:
 	state_name = "ko"
 	input_buffer.clear()
 	_reset_visual_pose()
+	_skeleton_rig.reset_for_round()
 	_play_anim("KO_Death", 0.08, 1.0)
 	AudioManager.play("ko", 3.0)
 	defeated.emit(self)
@@ -2194,6 +2205,7 @@ func play_victory() -> void:
 	state_name = "victory"
 	input_buffer.clear()
 	_reset_visual_pose()
+	_skeleton_rig.reset_for_round()
 	velocity.x = 0.0
 	velocity.z = 0.0
 	_play_anim("Victory", 0.12, 1.0)

@@ -74,6 +74,51 @@ func _check_giant_radar(arena: ArenaMain) -> void:
 	radar.draw.disconnect(on_draw)
 	arena.set_process(was_processing)
 
+func _check_giant_domain_badges(arena: ArenaMain) -> void:
+	var hud := arena.hud
+	# 暂停 ArenaMain 每帧领域同步，避免手动设置的徽章被无领域时的 clear 覆盖。
+	var was_processing := arena.is_processing()
+	arena.set_process(false)
+	var old_scale: int = int(GameState.arena_scale_mode)
+	var old_barrier: int = int(GameState.domain_barrier_mode)
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.GIANT
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	# 镜像 ArenaMain 生产文案：结界外「已脱离封闭结界范围」、阵主「【…·封闭结界】阵主」、barrier_tag「封闭」。
+	hud.set_domain_badge(arena.p1.fighter_slot, "【鲸潮·封闭结界】阵主", Color("#39C6FF"), 6.0, "封闭")
+	hud.set_domain_badge(arena.p2.fighter_slot, "已脱离封闭结界范围", Color(0.62, 0.68, 0.76), 6.0, "封闭")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var owner_badge := hud.p1_domain_badge
+	var outside_badge := hud.p2_domain_badge
+	var owner_text := owner_badge.get_node("DomainText") as Label
+	var outside_text := outside_badge.get_node("DomainText") as Label
+	_expect(owner_badge.visible and owner_text.text == "[封闭] 阵主 · 6.0s",
+		"GIANT 封闭阵主紧凑徽章文案 [封闭] 阵主")
+	_expect(outside_badge.visible and outside_text.text == "[封闭] 结界外 · 6.0s",
+		"GIANT 封闭结界外紧凑徽章文案 [封闭] 结界外")
+	# 角色名 Rect2 与徽章 Rect2 零重叠（FighterHeader 布局保证 NAME_GAP 或分行）。
+	var overlap_ok := true
+	for badge: PanelContainer in [owner_badge, outside_badge]:
+		var header := badge.get_parent() as HUD.FighterHeader
+		if header == null or header.title == null or header.size.x <= 0.0:
+			overlap_ok = false
+			continue
+		var name_rect: Rect2 = header.title.get_global_rect()
+		var badge_rect: Rect2 = badge.get_global_rect()
+		var text_rect: Rect2 = (badge.get_node("DomainText") as Label).get_global_rect()
+		if name_rect.intersects(badge_rect) or name_rect.intersects(text_rect):
+			overlap_ok = false
+	_expect(overlap_ok, "GIANT 封闭徽章与角色名 Rect2 零重叠")
+	# 开放领域出圈文案变体。
+	hud.set_domain_badge(arena.p2.fighter_slot, "已脱离开放领域范围", Color(0.62, 0.68, 0.76), 4.0, "开放")
+	await get_tree().process_frame
+	_expect(outside_text.text == "[开放] 领域外 · 4.0s", "开放领域外紧凑徽章文案 [开放] 领域外")
+	hud.clear_domain_badges()
+	_expect(not owner_badge.visible and not outside_badge.visible, "clear_domain_badges 隐藏双方领域徽章")
+	GameState.arena_scale_mode = old_scale
+	GameState.domain_barrier_mode = old_barrier
+	arena.set_process(was_processing)
+
 func _run() -> void:
 	await get_tree().process_frame
 
@@ -641,6 +686,7 @@ func _run() -> void:
 	p4.free()
 	_expect(suffix_ok, "四人侧卡显示 [封]，封禁解除后恢复原始标题")
 	await _check_giant_radar(arena)
+	await _check_giant_domain_badges(arena)
 
 	# 4.3 结算评级勋章（v0.11.5）：高战绩胜利 S+ 与低战绩败北 B 落章，结算卡与触控抑制联动
 	arena.p1.hp = arena.p1.max_hp

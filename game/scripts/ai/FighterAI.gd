@@ -1370,7 +1370,7 @@ func _think_chatgpt() -> void:
 func _think_gemini() -> void:
 	var rate: float = SKILL_RATE[difficulty]
 	# 超大开放场：用追踪弹覆盖重新接敌的 13~20m，给高位展开的 E 留出收束距离。
-	var giant_open := _arena_radius() > 40.0 and not GameState.is_closed_domain()
+	var giant_open := GameState.is_giant_radius(_arena_radius()) and not GameState.is_closed_domain()
 	var e_min := 7.0 if giant_open else float(E_RANGE_MIN[STYLE_GEMINI])
 	var e_max := 20.0 if giant_open else float(E_RANGE_MAX[STYLE_GEMINI])
 	if _can_cast("E") and _dist_flat > e_min and _dist_flat < e_max:
@@ -1394,7 +1394,7 @@ func _think_gemini() -> void:
 
 ## 超大场（arena_r > 40m）远距（>24m）判定
 func _giant_far_engage() -> bool:
-	return _arena_radius() > 40.0 and _dist_flat > 24.0
+	return GameState.is_giant_radius(_arena_radius()) and _dist_flat > 24.0
 
 ## 超大场追击时穿插预判 Q，优先用位移拉近距离。
 func _think_giant_far() -> void:

@@ -10,6 +10,17 @@ const FIGHTER_PLAYSTYLES := {
 	"chatgpt": "突进 · 高韧性",
 	"gemini": "高速 · 爆发型",
 }
+# 900×1100 原图的头顶均在 y≈83，按各自的脸部中线取景，保留头饰和肩部。
+# 最窄的取景比例 720/264 仍宽于紧凑卡的 120/47，等比铺满时只裁左右。
+const PORTRAIT_HEAD_REGIONS := {
+	"whale": Rect2(43, 60, 720, 232),
+	"claude": Rect2(90, 60, 720, 216),
+	"chatgpt": Rect2(76, 60, 720, 252),
+	"gemini": Rect2(85, 60, 720, 264),
+}
+# 分辨率无关的通用顶部头肩归一化裁剪（新角色缺失 portrait_crop_uv 时的兜底）。
+const GENERIC_PORTRAIT_UV := Rect2(0.08, 0.055, 0.80, 0.23)
+const PORTRAIT_BASE_SIZE := Vector2(900, 1100)
 const STAGE_BGM_MOODS := {
 	"star_temple": "星海回响",
 	"sky_islands": "云海仙笛",
@@ -560,7 +571,7 @@ func _refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
 	var info := GameState.get_char(char_id)
 	var col: Color = info.get("color", Color(0.4, 0.8, 1.0))
 	var acc: Color = info.get("accent", col)
-	_tint_showcase(SHOWCASE_COLORS.get(char_id, acc))
+	_tint_showcase(_showcase_color(char_id, acc))
 	if dust_mat:
 		dust_mat.albedo_color = acc.lightened(0.35)
 
@@ -784,10 +795,58 @@ func _style_button(btn: Button, bg: Color, hover_bg: Color, border: Color, hover
 	btn.add_theme_stylebox_override("disabled", d)
 
 func _load_portrait(cid: String) -> Texture2D:
-	var p := str(GameState.get_char(cid).get("portrait", ""))
-	if p != "" and ResourceLoader.exists(p):
-		return load(p) as Texture2D
-	return null
+	var info := GameState.get_char(cid)
+	var path := str(info.get("portrait", ""))
+	if path.is_empty() or not ResourceLoader.exists(path):
+		return null
+	var source := load(path) as Texture2D
+	if source == null:
+		return source
+	var size: Vector2 = source.get_size()
+	if size.x <= 0.0 or size.y <= 0.0:
+		return source
+	# 分辨率无关归一化 UV 裁剪：优先角色数据 portrait_crop_uv；内置角色回退到等价像素区
+	# （900×1100 下与原裁剪完全一致）；全新角色用通用顶部头肩默认。任意分辨率 PNG 自动居中露脸。
+	var uid := str(info.get("id", cid))
+	var uv: Rect2 = GENERIC_PORTRAIT_UV
+	var data_uv: Variant = GameState.CHARACTERS.get(uid, {}).get("portrait_crop_uv")
+	if data_uv is Rect2:
+		uv = data_uv
+	elif PORTRAIT_HEAD_REGIONS.has(uid):
+		var px: Rect2 = PORTRAIT_HEAD_REGIONS[uid]
+		uv = Rect2(px.position / PORTRAIT_BASE_SIZE, px.size / PORTRAIT_BASE_SIZE)
+	var region := Rect2(uv.position * size, uv.size * size)
+	# 安全 clamp 到纹理边界内，永不越界。
+	region.position.x = clampf(region.position.x, 0.0, size.x)
+	region.position.y = clampf(region.position.y, 0.0, size.y)
+	region.size.x = clampf(region.size.x, 0.0, size.x - region.position.x)
+	region.size.y = clampf(region.size.y, 0.0, size.y - region.position.y)
+	var thumbnail := AtlasTexture.new()
+	thumbnail.atlas = source
+	thumbnail.region = region
+	return thumbnail
+
+# ---- 单一真源读取助手：优先 GameState（并行写入安全 .get 回退），常量表仅作内置默认。 ----
+
+func _fighter_playstyle(info: Dictionary) -> String:
+	var uid := str(info.get("id", ""))
+	var fallback := str(FIGHTER_PLAYSTYLES.get(uid, info.get("tag", "均衡 · 全能型")))
+	return str(GameState.CHARACTERS.get(uid, {}).get("playstyle", fallback))
+
+func _showcase_color(char_id: String, fallback: Color) -> Color:
+	var data: Variant = GameState.CHARACTERS.get(char_id, {}).get("showcase_color")
+	if data is Color:
+		return data
+	if data is String and String(data).is_valid_html_color():
+		return Color(data)
+	return SHOWCASE_COLORS.get(char_id, fallback)
+
+func _stage_bgm_mood(sid: String) -> String:
+	return str(GameState.STAGE_META.get(sid, {}).get("bgm_mood", STAGE_BGM_MOODS.get(sid, "")))
+
+func _stage_short_tag(sid: String, fallback: String = "") -> String:
+	var default_tag := str(STAGE_SHORT_TAGS.get(sid, fallback))
+	return str(GameState.STAGE_META.get(sid, {}).get("short_tag", default_tag))
 
 # ====================== 构建全部 UI ======================
 func _build_ui() -> void:
@@ -1526,6 +1585,7 @@ func _build_page_home(root: Control) -> void:
 	cmg.add_child(chb)
 	home_cur_portrait = TextureRect.new()
 	home_cur_portrait.custom_minimum_size = Vector2(46, 46)
+	home_cur_portrait.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	home_cur_portrait.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	home_cur_portrait.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 	chb.add_child(home_cur_portrait)
@@ -1595,7 +1655,7 @@ func _make_stage_button(sid: String, height: int) -> Button:
 	var btn := Button.new()
 	var stage: Dictionary = GameState.STAGE_META.get(sid, {})
 	btn.text = stage.get("name", sid)
-	btn.tooltip_text = "%s · %s\n♪ 专属配乐：%s" % [btn.text, stage.get("tag", ""), STAGE_BGM_MOODS.get(sid, "")]
+	btn.tooltip_text = "%s · %s\n♪ 专属配乐：%s" % [btn.text, stage.get("tag", ""), _stage_bgm_mood(sid)]
 	btn.custom_minimum_size = Vector2(72, height)
 	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	btn.add_theme_font_size_override("font_size", 12)
@@ -1724,7 +1784,7 @@ func _update_domain_scale_hint() -> void:
 			if is_instance_valid(b) and b.has_meta("base_tip"):
 				b.tooltip_text = "%s\n当前组合：%s → %s\n%s" % [str(b.get_meta("base_tip")), info["head"], info["meaning"], info["tip"]]
 	if roster_stage_desc_label != null:
-		var tag := str(STAGE_SHORT_TAGS.get(GameState.selected_stage_id, ""))
+		var tag := _stage_short_tag(GameState.selected_stage_id)
 		roster_stage_desc_label.text = full_line + (" │ " + tag if tag != "" else "")
 		var stage_desc := str(roster_stage_desc_label.get_meta("stage_desc", ""))
 		roster_stage_desc_label.tooltip_text = (stage_desc + "\n" if stage_desc != "" else "") + full_line + "\n" + str(info["tip"])
@@ -1834,6 +1894,7 @@ func _build_page_roster(root: Control) -> void:
 	img.add_child(ivb)
 
 	var name_r := HBoxContainer.new()
+	name_r.add_theme_constant_override("separation", 12)
 	roster_hero_name = Label.new()
 	roster_hero_name.add_theme_font_size_override("font_size", 19)
 	roster_hero_name.add_theme_color_override("font_color", Color(0.96, 0.98, 1.0))
@@ -1842,8 +1903,7 @@ func _build_page_roster(root: Control) -> void:
 	roster_hero_tag = Label.new()
 	roster_hero_tag.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	roster_hero_tag.mouse_filter = Control.MOUSE_FILTER_PASS
-	roster_hero_tag.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	roster_hero_tag.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	roster_hero_tag.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	roster_hero_tag.add_theme_font_size_override("font_size", 12 if compact else 13)
 	roster_hero_tag.add_theme_color_override("font_color", Color(0.55, 0.88, 1.0))
 	name_r.add_child(roster_hero_tag)
@@ -2592,6 +2652,7 @@ func _make_mini_avatar_btn(cid: String, on_click: Callable) -> Button:
 
 	var tr := TextureRect.new()
 	tr.custom_minimum_size = Vector2(34, 34)
+	tr.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	tr.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 	tr.texture = _load_portrait(cid)
@@ -2770,8 +2831,8 @@ func _refresh_roster_info() -> void:
 		return
 	var info := GameState.get_char(GameState.local_char_id)
 	roster_hero_name.text = str(info["name"])
-	roster_hero_tag.text = "%s  |  %s" % [FIGHTER_PLAYSTYLES.get(GameState.local_char_id, ""), info["tag"]]
-	roster_hero_tag.tooltip_text = roster_hero_tag.text
+	roster_hero_tag.text = _fighter_playstyle(info)
+	roster_hero_tag.tooltip_text = str(info["tag"])
 	var played := 0
 	var wins := 0
 	for entry in HistoryStore.load_entries():
@@ -2865,7 +2926,7 @@ func _refresh_stage_fmt_btns() -> void:
 	if roster_stage_desc_label != null:
 		var st_desc_info: Dictionary = StageCatalog.get_stage(GameState.selected_stage_id)
 		roster_stage_desc_label.set_meta("stage_desc", str(st_desc_info.get("desc", "")))
-		roster_stage_desc_label.text = str(STAGE_SHORT_TAGS.get(st_desc_info.id, st_desc_info.get("desc", "")))
+		roster_stage_desc_label.text = _stage_short_tag(st_desc_info.id, str(st_desc_info.get("desc", "")))
 	_refresh_domain_scale_btns()
 	_refresh_lan_lobby()
 

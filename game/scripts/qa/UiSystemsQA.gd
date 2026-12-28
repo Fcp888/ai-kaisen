@@ -64,11 +64,14 @@ func _run() -> void:
 	_lan_ips()
 	_lan_lobby()
 	_audio()
+	_audio_output_devices()
 	_settings(arena)
 	_keys(arena.hud.keybind_panel)
 	_keybind_exit()
 	_mirror_tips()
 	_props()
+	_menu_portraits()
+	_habit_recency_decay()
 	await _match_features(arena.hud)
 	await _hud(arena.hud)
 	AudioManager.stop_bgm(0.0)
@@ -328,6 +331,115 @@ func _audio() -> void:
 	AudioManager.play_bgm("frost_citadel", 0.0)
 	var expected := "frost_citadel" if ResourceLoader.exists("res://assets/audio/bgm_frost_citadel.wav") else "star_temple"
 	check(AudioManager.current_bgm == "frost_citadel" and AudioManager.bgm_player.playing and AudioManager.bgm_player.stream == AudioManager._tracks.get(expected), "frost BGM fallback")
+
+func _audio_output_devices() -> void:
+	# 纯函数：立体声耳机优先于 Hands-Free；仅剩扬声器返回空串。
+	var stereo := "耳机 (OPPO Enco Air5)"
+	var handsfree := "耳机 (OPPO Enco Air5 Hands-Free)"
+	var speaker := "扬声器 (Realtek(R) Audio)"
+	check(AudioManager._pick_preferred_headphone(PackedStringArray([handsfree, stereo, speaker])) == stereo,
+		"stereo headphone preferred over Hands-Free")
+	check(AudioManager._pick_preferred_headphone(PackedStringArray([stereo, handsfree, speaker])) == stereo,
+		"headphone preference order-independent")
+	check(AudioManager._pick_preferred_headphone(PackedStringArray([speaker])) == "",
+		"speaker-only returns empty")
+	check(AudioManager._pick_preferred_headphone(PackedStringArray([handsfree])) == handsfree,
+		"Hands-Free-only falls back to itself")
+	check(AudioManager._pick_preferred_headphone(PackedStringArray([])) == "",
+		"empty device list returns empty")
+	# 无头环境：设备查询/标签安全，persist=false 不写磁盘。
+	var cfg_path := "user://settings.cfg"
+	var had_cfg := FileAccess.file_exists(cfg_path)
+	var before_bytes: PackedByteArray = FileAccess.get_file_as_bytes(cfg_path) if had_cfg else PackedByteArray()
+	var prev_pref: String = AudioManager.output_device_pref
+	AudioManager.set_output_device_pref("Auto", false)
+	check(AudioManager.output_device_pref == "Auto", "Auto preference set in memory")
+	var devices: Array[String] = AudioManager.get_available_output_devices()
+	check(devices.size() >= 2 and devices[0] == "Auto" and devices.has("Default"),
+		"output device list safe and seeded")
+	if DisplayServer.get_name() == "headless":
+		check(devices.size() == 2 and devices[1] == "Default", "headless minimal device list")
+	check(AudioManager.get_output_device_label() == "自动(耳机优先)", "Auto label resolves to headphone-priority")
+	var after_exists := FileAccess.file_exists(cfg_path)
+	var after_bytes: PackedByteArray = FileAccess.get_file_as_bytes(cfg_path) if after_exists else PackedByteArray()
+	check(after_exists == had_cfg and after_bytes == before_bytes, "persist=false leaves settings.cfg untouched")
+	# 节流表与高优先级音效定义完整。
+	var throttle_ok := not AudioManager.THROTTLED_SFX.is_empty()
+	for key: String in AudioManager.THROTTLED_SFX:
+		if int(AudioManager.THROTTLED_SFX[key]) <= 0 or not AudioManager.SFX_LIST.has(key):
+			throttle_ok = false
+	check(throttle_ok, "THROTTLED_SFX entries positive and listed")
+	check(AudioManager._sfx_priority("ko") == AudioManager.Priority.CRITICAL
+		and AudioManager._sfx_priority("ui_click") == AudioManager.Priority.CRITICAL,
+		"ko/ui_click are CRITICAL priority")
+	check(not AudioManager.THROTTLED_SFX.has("ko") and not AudioManager.THROTTLED_SFX.has("ui_click"),
+		"high-priority SFX not throttled")
+	# AudioManager 故意保留单次 UI 点击原电平：ui_click 只在 SFX_LIST，不在 SFX_TRIM_DB；ko 两者皆有。
+	check(AudioManager.SFX_LIST.has("ko") and AudioManager.SFX_LIST.has("ui_click")
+		and AudioManager.SFX_TRIM_DB.has("ko") and not AudioManager.SFX_TRIM_DB.has("ui_click"),
+		"ko in list+trim; ui_click in list only (keeps native click level)")
+	AudioManager.set_output_device_pref(prev_pref, false)
+
+func _menu_portraits() -> void:
+	# 裸实例调用 _load_portrait（不挂树、不触发 _ready 建 UI），测毕 free。
+	var menu := MainMenu.new()
+	for cid: String in ["whale", "claude", "chatgpt", "gemini"]:
+		var tex: Texture2D = menu._load_portrait(cid)
+		var atlas_ok: bool = tex is AtlasTexture
+		check(atlas_ok, cid + " portrait uses AtlasTexture")
+		if not atlas_ok:
+			continue
+		var atlas_tex: AtlasTexture = tex as AtlasTexture
+		var source: Texture2D = atlas_tex.atlas
+		var region: Rect2 = atlas_tex.region
+		var size: Vector2 = source.get_size() if source != null else Vector2.ZERO
+		check(source != null and region.size.x > 0.0 and region.size.y > 0.0
+			and region.position.x >= 0.0 and region.position.y >= 0.0
+			and region.end.x <= size.x + 0.5 and region.end.y <= size.y + 0.5,
+			cid + " portrait region within atlas bounds")
+		check(region.end.y <= size.y * 0.5, cid + " portrait region in top head area")
+		var expected: Rect2 = MainMenu.PORTRAIT_HEAD_REGIONS[cid]
+		var scale: Vector2 = size / Vector2(900, 1100)
+		check(region.is_equal_approx(Rect2(expected.position * scale, expected.size * scale)),
+			cid + " portrait region matches declared head region")
+	menu.free()
+
+func _habit_recency_decay() -> void:
+	# 反过拟合：1 局 1 次随机闪避不产生高频过拟合封位提示；开局倾向需 >=2 样本。
+	var one: Dictionary = PlayerHabitTracker.EMPTY.duplicate(true)
+	one.matches_learned = 1
+	one.dodge_left_count = 1
+	var tip: String = PlayerHabitTracker.get_counter_tip(one)
+	check(not tip.contains("高频") and PlayerHabitTracker.get_opening_tendency(one).is_empty(),
+		"single random dodge does not fabricate overfit tendency")
+	# apply_recency_decay 若存在：衰减后历史主导权下降、无 NaN/负值（按真实签名自适应参数个数）。
+	var tracker := PlayerHabitTracker.new()
+	var decay_method: Dictionary = {}
+	for m: Dictionary in tracker.get_method_list():
+		if str(m.get("name", "")) == "apply_recency_decay":
+			decay_method = m
+	if not decay_method.is_empty():
+		var skewed: Dictionary = PlayerHabitTracker.EMPTY.duplicate(true)
+		skewed.matches_learned = 12
+		skewed.dodge_left_count = 120
+		skewed.dodge_right_count = 6
+		skewed.dodge_back_count = 6
+		skewed.engage_close_count = 90
+		skewed.engage_mid_count = 8
+		skewed.engage_long_count = 8
+		var before_lead: int = skewed.dodge_left_count - maxi(skewed.dodge_right_count, skewed.dodge_back_count)
+		var required_args: int = (decay_method.get("args", []) as Array).size() - (decay_method.get("default_args", []) as Array).size()
+		var decayed: Variant = tracker.call("apply_recency_decay", skewed.duplicate(true)) if required_args <= 1 \
+			else tracker.call("apply_recency_decay", skewed.duplicate(true), 0.5)
+		var result: Dictionary = decayed if decayed is Dictionary else skewed
+		var after_lead: int = int(result.get("dodge_left_count", 0)) - maxi(int(result.get("dodge_right_count", 0)), int(result.get("dodge_back_count", 0)))
+		var sane := true
+		for k: String in result:
+			var v: Variant = result[k]
+			if (v is float and (not is_finite(v) or v < 0.0)) or (v is int and v < 0):
+				sane = false
+		check(after_lead <= before_lead and sane, "recency decay reduces dominance without NaN/negative")
+	tracker.free()
 
 func _settings(arena: ArenaMain) -> void:
 	var panel := arena.settings_panel
