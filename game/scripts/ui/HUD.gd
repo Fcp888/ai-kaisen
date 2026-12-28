@@ -1508,6 +1508,11 @@ var lock_badge: PanelContainer = null
 var lock_badge_label: Label = null
 var air_badge: PanelContainer = null
 var air_badge_label: Label = null
+var air_badge_style: StyleBoxFlat = null
+## AirChargeBadge 外框三态：回满清透蓝 / 仅剩空闪柔和青金 / 全部耗尽琥珀警示。
+const AIR_BORDER_FULL := Color(0.55, 0.88, 1.0, 0.52)
+const AIR_BORDER_DASH_ONLY := Color(0.45, 0.92, 0.80, 0.70)
+const AIR_BORDER_EMPTY := Color(1.0, 0.72, 0.28, 0.95)
 var keybind_btn: Button = null
 var melee_disc: SkillDisc = null
 var _hint_bg: PanelContainer = null
@@ -2057,9 +2062,11 @@ func set_cutin_dim(active: bool) -> void:
 		return
 	_cutin_dimmed = active
 	_refresh_air_badge_visibility()
+	# 切入暗场时收起旧横幅（防领域特写透字）；若暗场中途由 show_banner 触发新 KO 横幅则由 show_banner 点亮，暗场解除时统一恢复。
 	if banner_label != null:
 		banner_label.visible = not active
-	_event_feed.visible = not active
+	if _event_feed != null:
+		_event_feed.visible = not active
 	_refresh_minimap_visibility()
 	_refresh_touch_active()
 	if _cutin_fade:
@@ -2637,6 +2644,7 @@ func _build_ui() -> void:
 	ab_st.content_margin_left = 8; ab_st.content_margin_right = 8
 	ab_st.content_margin_top = 0; ab_st.content_margin_bottom = 0
 	air_badge.add_theme_stylebox_override("panel", ab_st)
+	air_badge_style = ab_st
 	air_badge_label = Label.new()
 	air_badge_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	air_badge_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -3824,6 +3832,10 @@ func _exit_tree() -> void:
 	if is_instance_valid(vp) and vp.size_changed.is_connected(_on_viewport_size_changed):
 		vp.size_changed.disconnect(_on_viewport_size_changed)
 	_hit_directions.clear()
+	# 复位三套遮罩状态位：HUD 被 remove_child 后若再次 add_child，不得带着旧暗场 / 特写 / 模态封锁重入。
+	_cutin_dimmed = false
+	_cinematic = false
+	_modal_blocked = false
 
 func _update_events() -> void:
 	# 用同一时钟驱动入场和过期，避免慢动作拉长提示或留下定时器。
@@ -3858,6 +3870,8 @@ func show_banner(txt: String, col: Color, dur: float) -> void:
 	elif txt.ends_with("退场！"):
 		push_event(txt, col)
 	banner_label.text = txt
+	# 横幅有新文本即点亮：cutin 暗场中途 KO / 对顶 banner 不得被上一次暗场钳制隐藏。
+	banner_label.visible = true
 	banner_label.add_theme_color_override("font_color", Color("#ffda78") if is_round else col)
 	_banner_tween = _pop_banner(banner_label, _banner_tween)
 	banner_timer = dur
@@ -3915,7 +3929,9 @@ func _update_result_mvp(stats: Dictionary) -> void:
 
 func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	_reset_touch_ult_ready()
+	# 结算卡是本局最终态：显式解除 KO 特写与领域暗场，避免技能圆盘残留半透明暗化 / 横幅被钳制。
 	set_cinematic_ko(false)
+	set_cutin_dim(false)
 	_help_card.hide()
 	_tip_card.hide()
 	set_spectator_hint("")
@@ -4025,6 +4041,14 @@ func update_air_charges(jumps_left: int, max_jumps: int, air_dashes_left: int, m
 		dash_dots += "●" if i < dl else "○"
 	air_badge_label.text = ("连跳 %s  空闪 %s" % [jump_dots, dash_dots]) if md > 0 else ("连跳 %s" % jump_dots)
 	air_badge_label.add_theme_color_override("font_color", Color(1.0, 0.82, 0.45) if jl == 0 else Color(0.80, 0.92, 1.0))
+	# 外框三态：全部耗尽琥珀警示 / 仅剩空闪柔和青金 / 其余（含回满）清透蓝。文本格式保持不变。
+	if air_badge_style != null:
+		var border := AIR_BORDER_FULL
+		if jl == 0 and dl == 0:
+			border = AIR_BORDER_EMPTY
+		elif jl == 0:
+			border = AIR_BORDER_DASH_ONLY
+		air_badge_style.border_color = border
 	_refresh_air_badge_visibility()
 
 ## 隐藏 HUD（KO 特写由 _combat 整体淡出）/ 结算卡 / 领域特写暗场时自动跟随隐藏。

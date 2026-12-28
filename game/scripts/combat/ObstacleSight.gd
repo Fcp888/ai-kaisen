@@ -97,7 +97,10 @@ static func evaluate_shot(world: World3D, from_pos: Vector3, target_pos: Vector3
 	var rid_v: Variant = hit.get("rid", RID())
 	var hit_rid: RID = rid_v if rid_v is RID else RID()
 
-	if is_ground_or_floor(collider, normal):
+	var is_main_floor: bool = _is_floor_footprint(get_obstacle_footprint(collider))
+	# 主场地地面永不阻挡；若是高台屋顶被由上向下打穿（目标藏在台下 >1.2m），按大型建筑规则走 1~2 身位擦边判定，绝不穿楼板直打。
+	var steep_roof_block: bool = (not is_main_floor) and normal.y > FLOOR_NORMAL_Y and (from_pos.y - target_pos.y) > 1.2
+	if is_ground_or_floor(collider, normal) and not steep_roof_block:
 		return _result(false, false, empty_rids, 0, hit_pos, false)
 	if is_small_cover(collider):
 		return _result(true, false, empty_rids, 0, hit_pos, true)
@@ -193,13 +196,13 @@ static func _is_floor_footprint(fp: Vector3) -> bool:
 
 
 static func _has_nan(v: Vector3) -> bool:
-	return is_nan(v.x) or is_nan(v.y) or is_nan(v.z)
+	return not v.is_finite()
 
 
 static func _to_rid_array(src: Array) -> Array[RID]:
 	var out: Array[RID] = []
 	for item in src:
-		if item is RID:
+		if item is RID and (item as RID).is_valid() and not out.has(item):
 			out.append(item)
 	return out
 

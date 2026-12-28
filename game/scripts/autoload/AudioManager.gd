@@ -296,6 +296,17 @@ func set_ko_slowmo(active: bool) -> void:
 	_pitch_tween.tween_method(_set_ko_mix, _ko_mix, 1.0 if active else 0.0, 0.14 if active else 0.15)
 	_pitch_tween.finished.connect(func() -> void: _pitch_tween = null)
 
+## 强制复位 KO 慢放：不依赖 Tween 走完，立即把 BGM / 过渡声道 / 全部 SFX 音高拉回基准。
+## 供快速重开、切回大厅与退树兜底调用，确保 pitch_scale 不会卡在 0.72。
+func reset_ko_slowmo() -> void:
+	_ko_active = false
+	_kill_tween(_pitch_tween)
+	_pitch_tween = null
+	_set_ko_mix(0.0)
+	for player in _players:
+		if is_instance_valid(player):
+			player.pitch_scale = player.base_pitch
+
 func _set_ko_mix(value: float) -> void:
 	_ko_mix = value
 	var music_pitch := lerpf(1.0, 0.72, value)
@@ -686,8 +697,8 @@ func stop_all_audio() -> void:
 	_fade = null
 	_duck = null
 	_gate_tween = null
-	_ko_active = false
-	_set_ko_mix(0.0)
+	# 音高立即归位，不依赖任何 Tween；之后清空声道，杜绝 0.72 残留到下一次开局。
+	reset_ko_slowmo()
 	for player in _players:
 		if not is_instance_valid(player):
 			continue
@@ -712,7 +723,17 @@ func _exit_tree() -> void:
 	for stream in _tracks.values() + _streams.values():
 		if is_instance_valid(stream):
 			pending.append(weakref(stream))
+	# stop_all_audio 已逐个 kill _pitch_tween / _fade / _duck / _gate_tween / _clash_echo，
+	# 并把 KO 音高复位到基准；此处再兜底置空，保证退树后不残留任何 Tween 引用。
 	stop_all_audio()
+	for tween in [_pitch_tween, _fade, _duck, _gate_tween, _clash_echo]:
+		_kill_tween(tween)
+	_pitch_tween = null
+	_fade = null
+	_duck = null
+	_gate_tween = null
+	_clash_echo = null
+	_pending_track = ""
 	if not _mix_bus.is_empty():
 		var idx := AudioServer.get_bus_index(_mix_bus)
 		if idx > 0:

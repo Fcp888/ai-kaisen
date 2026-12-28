@@ -1096,20 +1096,29 @@ func _update_arcs() -> void:
 		var lift := 1.4 if i == 0 else 2.2
 		var a_world: Vector3
 		var b_world: Vector3
-		if is_instance_valid(owner_fighter) and owner_fighter is Node3D and is_instance_valid(challenger_fighter) and challenger_fighter is Node3D:
+		# 双方均须有效且在树内：刚离树的角色 global_position 已不可信，回退阵心对称点。
+		if is_instance_valid(owner_fighter) and owner_fighter is Node3D and (owner_fighter as Node3D).is_inside_tree() \
+			and is_instance_valid(challenger_fighter) and challenger_fighter is Node3D and (challenger_fighter as Node3D).is_inside_tree():
 			a_world = (owner_fighter as Node3D).global_position + Vector3.UP * lift
 			b_world = (challenger_fighter as Node3D).global_position + Vector3.UP * lift
 		else:
 			a_world = center_pos + Vector3(-active_radius * 0.25, lift, 0.0)
 			b_world = center_pos + Vector3(active_radius * 0.25, lift, 0.0)
 		var d := b_world - a_world
+		if not d.is_finite():
+			arc.visible = false
+			continue
 		var dist := d.length()
 		if dist < 0.05:
 			arc.visible = false
 			continue
 		var x := d / dist
-		var y := x.cross(Vector3.UP).normalized() if absf(x.dot(Vector3.UP)) < 0.99 else Vector3.RIGHT
-		arc.global_transform = Transform3D(Basis(x * dist, y, x.cross(y)), (a_world + b_world) * 0.5)
+		# Gram-Schmidt 正交化：参考轴取与 x 夹角最大者，减去 x 方向投影后归一，
+		# 保证 y 恒为单位向量且与 x 正交（x 近竖直时旧写法直接取 RIGHT 会产生剪切退化）。
+		var ref := Vector3.UP if absf(x.dot(Vector3.UP)) < 0.99 else Vector3.RIGHT
+		var y := (ref - x * x.dot(ref)).normalized()
+		var z := x.cross(y)
+		arc.global_transform = Transform3D(Basis(x * dist, y, z), (a_world + b_world) * 0.5)
 
 
 func _reset_batch3() -> void:
@@ -1202,9 +1211,13 @@ func _begin(duration: float) -> void:
 	clash_balance = 0.0
 	_tick_time = 0.0
 	_shatter = -1.0
+	# 碎裂 → 立即重开竞态：无论地面材质是否就绪，先无条件清掉上轮碎裂残留
+	# （火花 / 法阵燃尽 / 结界球 / 冲击环 / 电弧及各计时器），随后再按本轮状态重建。
+	if _sparks != null:
+		_sparks.visible = false
+	_reset_batch3()
 	if _floor_mat == null:
 		return
-	_sparks.visible = false
 	_expiry_ring.scale = Vector3.ONE * (active_radius / NODE_RADIUS)
 	var a := GameState.get_domain(active_char_id)
 	var b := GameState.get_domain(challenger_char_id) if clash_active else a
@@ -1334,7 +1347,8 @@ func _update_visuals() -> void:
 		pulse = (0.55 + 0.25 * sin(_elapsed * 18.0)) * smoothstep(0.0, 0.12, closing)
 		var rim := _expiry_ring.material_override as StandardMaterial3D
 		rim.albedo_color = Color(0.95, 0.85, 0.58, pulse)
-	_floor_mat.set_shader_parameter("u_expiry", pulse)
+	if _floor_mat != null:
+		_floor_mat.set_shader_parameter("u_expiry", pulse)
 	for mat in _materials:
 		mat.set_shader_parameter("u_time", _elapsed)
 		mat.set_shader_parameter("u_expand", expand)
@@ -1350,7 +1364,8 @@ func _process(delta: float) -> void:
 			if _shatter >= 1.0:
 				cancel_all()
 			else:
-				_floor_mat.set_shader_parameter("u_shatter", _shatter)
+				if _floor_mat != null:
+					_floor_mat.set_shader_parameter("u_shatter", _shatter)
 				_update_sparks()
 				# 碎裂阶段：法阵从边缘向内燃尽，冲击环继续扩散。
 				if _magic_mat != null:
@@ -1406,9 +1421,11 @@ func _finish() -> void:
 	for arc in _arcs:
 		arc.visible = false
 	_shatter = 0.0
-	(_sparks.material_override as ShaderMaterial).set_shader_parameter("pigment", _accent)
+	if _sparks != null and _sparks.material_override is ShaderMaterial:
+		(_sparks.material_override as ShaderMaterial).set_shader_parameter("pigment", _accent)
 	_update_sparks()
-	_floor_mat.set_shader_parameter("u_shatter", _shatter)
+	if _floor_mat != null:
+		_floor_mat.set_shader_parameter("u_shatter", _shatter)
 	AudioManager.play("impact_domain", 2.0, 0.04)
 	var arena := get_parent()
 	if was_clash:

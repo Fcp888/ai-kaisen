@@ -53,6 +53,9 @@ func bind(model: Node3D) -> void:
 func tick(fighter: FighterController, dt: float) -> void:
 	if not is_instance_valid(_skeleton) or not is_instance_valid(_screen):
 		return
+	# 快速换场/重置瞬间根位置可能尚未写入有效值：跳过本帧，避免把 NaN 传进视线与弹簧。
+	if not fighter.global_position.is_finite():
+		return
 	var arena := fighter.arena_ref
 	var low_perf := is_instance_valid(arena) and arena.has_method("_is_low_perf") and bool(arena.call("_is_low_perf"))
 	if (low_perf or not _skeleton.is_visible_in_tree() or not _screen.is_on_screen()
@@ -157,7 +160,10 @@ func _update_gaze(fighter: FighterController, dt: float) -> void:
 	var tracking := _can_look(fighter)
 	if tracking:
 		var foe := fighter.opponent
-		var point := foe._skeleton_rig._head_position(foe.global_position + Vector3.UP * 1.45)
+		var point := foe.global_position + Vector3.UP * 1.45
+		# 对手骨架 rig 可能尚未构建或已 dispose：安全回退到胸口高度，绝不空引用。
+		if foe._skeleton_rig != null:
+			point = foe._skeleton_rig._head_position(point)
 		var local := fighter.to_local(point)
 		# 左右大角度切目标时，沿正前方转过去，避免直线插值穿过自己的头。
 		var yaw := clampf(atan2(local.x, -local.z), -HALF_FOV, HALF_FOV)
@@ -206,7 +212,11 @@ class SpringLimits:
 			var source := animated[i]
 			var result := skeleton.get_bone_pose_rotation(bones[i])
 			if not result.is_finite():
-				skeleton.set_bone_pose_rotation(bones[i], source)
+				# 模拟输出 NaN：回退到上一帧动画姿态；动画本身也 NaN 时回单位四元数，绝不写回 NaN。
+				skeleton.set_bone_pose_rotation(bones[i], source if source.is_finite() else Quaternion.IDENTITY)
+				continue
+			if not source.is_finite():
+				# 动画快照被污染而模拟结果有效：保留有效结果，不做 slerp 以免 NaN 扩散。
 				continue
 			var angle := source.angle_to(result)
 			var blend := minf(0.45, angles[i] / maxf(angle, 0.0001))

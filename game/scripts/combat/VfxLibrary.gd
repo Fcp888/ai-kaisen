@@ -104,7 +104,7 @@ static func _load_scene(key: String) -> PackedScene:
 		# 独立舞台测试也会生成拾取特效，但没有 ArenaMain._exit_tree()。
 		if _scene_cache.is_empty():
 			var tree := Engine.get_main_loop() as SceneTree
-			if tree != null and not tree.root.tree_exiting.is_connected(clear_cache):
+			if tree != null and is_instance_valid(tree.root) and not tree.root.tree_exiting.is_connected(clear_cache):
 				tree.root.tree_exiting.connect(clear_cache, Object.CONNECT_ONE_SHOT)
 		_scene_cache[path] = scene
 	return scene

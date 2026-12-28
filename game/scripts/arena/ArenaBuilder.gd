@@ -44,6 +44,10 @@ var _ring_mats: Array[StandardMaterial3D] = []
 var _star_orbit_mat: ShaderMaterial
 var _wind_mat: ShaderMaterial
 var _low_perf := false
+# 远景装饰阴影策略：注册纯装饰根节点，移动/低配时关闭其阴影投射（主战场高台与角色不受影响），
+# 切回桌面画质时按备份恢复各网面原始阴影模式（粒子/灯条等原本 OFF 的不会被误开）。
+var _far_decor_roots: Array[Node] = []
+var _decor_shadow_backup: Array[Dictionary] = []
 var _arch_gems: Array[MeshInstance3D] = []
 
 var pillars: Array[Node3D] = []
@@ -82,6 +86,7 @@ func _ready() -> void:
 	_build_stands_and_audience()
 	_build_sky_rings_and_rocks()
 	_build_ambient_dust()
+	_register_far_decor(_stadium)
 	stage_root = Node3D.new()
 	stage_root.name = "StagePropsRoot"
 	add_child(stage_root)
@@ -1306,6 +1311,7 @@ func _ensure_cyber_skyline() -> void:
 		holder.add_child(roof)
 		_cyber_skyline.add_child(holder)
 	add_child(_cyber_skyline)
+	_register_far_decor(_cyber_skyline)
 
 func _get_star_orbit_material() -> ShaderMaterial:
 	if current_stage_id != "star_temple":
@@ -1446,6 +1452,19 @@ func build_stage(stage_id: String) -> void:
 		stage_root = Node3D.new()
 		stage_root.name = "StagePropsRoot"
 		add_child(stage_root)
+	# BO3 切回合/训练重置反复重建：剔除即将随旧场地释放的装饰注册根与阴影备份，
+	# 仅保留常驻看台/天际线，杜绝悬垂引用与备份数组无限增长。
+	var kept_roots: Array[Node] = []
+	for root in _far_decor_roots:
+		if is_instance_valid(root) and not stage_root.is_ancestor_of(root):
+			kept_roots.append(root)
+	_far_decor_roots = kept_roots
+	var kept_backup: Array[Dictionary] = []
+	for entry in _decor_shadow_backup:
+		var gi: GeometryInstance3D = entry["node"]
+		if is_instance_valid(gi) and not stage_root.is_ancestor_of(gi):
+			kept_backup.append(entry)
+	_decor_shadow_backup = kept_backup
 	if _atmosphere != null:
 		stage_root.remove_child(_atmosphere)
 		_atmosphere.queue_free()
@@ -1471,6 +1490,7 @@ func build_stage(stage_id: String) -> void:
 		_bamboo_decor.name = "BambooDecor"
 		_bamboo_decor.setup(arena_radius)
 		stage_root.add_child(_bamboo_decor)
+		_register_far_decor(_bamboo_decor)
 	else:
 		var lamp := _make_rim_lamp_material()
 		_build_grand_arches(lamp)
@@ -1479,6 +1499,7 @@ func build_stage(stage_id: String) -> void:
 		_atmosphere = AtmosphereDecor.new()
 		_atmosphere.setup(_stage_mode, arena_radius)
 		stage_root.add_child(_atmosphere)
+		_register_far_decor(_atmosphere)
 	if _stage_mode == 0:
 		_build_banners()
 	if _stage_mode == 3:
@@ -1487,6 +1508,7 @@ func build_stage(stage_id: String) -> void:
 		_frost_decor.setup(arena_radius)
 		_register_dim_mat(_frost_decor.rune_mat)
 		stage_root.add_child(_frost_decor)
+		_register_far_decor(_frost_decor)
 
 	# 1) 可攀爬高台 / 浮空仙岛 / 机房天台
 	var stage_materials := {}
@@ -2287,6 +2309,7 @@ func _build_grand_arches(lamp: StandardMaterial3D) -> void:
 		arch.add_child(gem)
 
 		stage_root.add_child(arch)
+		_register_far_decor(arch)
 
 
 # ============================================================
@@ -2393,6 +2416,7 @@ func _build_torch_pillars(lamp: StandardMaterial3D) -> void:
 		holder.add_child(bowl)
 		stage_root.add_child(holder)
 		pillars.append(holder)
+		_register_far_decor(holder)
 
 		var base_y := bowl.position.y + 0.275
 		match _stage_mode:
@@ -2808,6 +2832,7 @@ func _spawn_banner(anchor: Vector3, face_ang: float, mat: ShaderMaterial) -> voi
 	b.rotation.y = face_ang
 	b.material_override = mat
 	stage_root.add_child(b)
+	_register_far_decor(b)
 
 
 func _build_banners() -> void:
@@ -3100,6 +3125,7 @@ func _process(delta: float) -> void:
 			_wind_mat.set_shader_parameter("low_perf", low_perf)
 			if _bamboo_decor != null:
 				_bamboo_decor.set_low_perf(low_perf)
+			_refresh_decor_shadow_policy()
 	if floor_mat:
 		floor_mat.set_shader_parameter("u_time", time_acc)
 	if sky_mat:
@@ -3121,3 +3147,45 @@ func _process(delta: float) -> void:
 		rocks[i].rotation.y += delta * rock_speed[i]
 		var ny: float = rock_base_y[i] + sin(time_acc * 0.35 + rock_phase[i]) * 0.8
 		rocks[i].position.y = ny
+
+
+# ============================================================
+# 远景装饰阴影策略（移动端 / 低配 GPU 减负）
+# ============================================================
+func _decor_lightweight() -> bool:
+	return OS.has_feature("mobile") or _low_perf
+
+
+## 注册纯远景装饰根节点，并按当前画质立即应用阴影策略。
+func _register_far_decor(root: Node) -> void:
+	if root == null:
+		return
+	_far_decor_roots.append(root)
+	if _decor_lightweight():
+		_set_decor_shadows_off(root)
+
+
+## 递归关闭装饰网面阴影（含根节点自身）；原本已 OFF 的（粒子/灯条/导引）不记录备份，避免恢复时误开。
+func _set_decor_shadows_off(root: Node) -> void:
+	if not is_instance_valid(root):
+		return
+	if root is GeometryInstance3D:
+		var self_gi := root as GeometryInstance3D
+		if self_gi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+			_decor_shadow_backup.append({"node": self_gi, "mode": self_gi.cast_shadow})
+			self_gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	for child in root.get_children():
+		_set_decor_shadows_off(child)
+
+
+## 画质切换时刷新：低配关闭全部注册装饰阴影；桌面按备份逐网面恢复原始模式。
+func _refresh_decor_shadow_policy() -> void:
+	if _decor_lightweight():
+		for root in _far_decor_roots:
+			_set_decor_shadows_off(root)
+	else:
+		for entry in _decor_shadow_backup:
+			var gi: GeometryInstance3D = entry["node"]
+			if is_instance_valid(gi):
+				gi.cast_shadow = int(entry["mode"])
+		_decor_shadow_backup.clear()

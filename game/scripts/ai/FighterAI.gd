@@ -1436,27 +1436,27 @@ func _think_claude() -> void:
 ## 白龙娘：游击压制 —— 多模态环起手 → 龙翼突进贴身 → 4 连击（保持原有逻辑）
 func _think_chatgpt() -> void:
 	var rate: float = SKILL_RATE[difficulty]
-	# E 基础位移约 5m，需本体接触。抓硬直时优先突进。
+	# E 基础位移约 5.5m，需本体接触。抓硬直与中距追击时积极突进贴脸。
 	var locked: bool = _opponent_locked()
 	var escape_speed: float = maxf(0.0, _op.velocity.dot(_dir))
-	var reach: float = 5.6 - minf(1.6, escape_speed * 0.35)
-	var can_surge: bool = _dist_flat >= 3.9 and _dist_flat <= reach and _op.invuln_timer <= 0.08 and _can_cast("E")
-	if can_surge and locked and randf() < 0.9 * rate:
+	var reach: float = 6.8 - minf(1.6, escape_speed * 0.32)
+	var can_surge: bool = _dist_flat >= 3.6 and _dist_flat <= reach and _op.invuln_timer <= 0.08 and _can_cast("E")
+	if can_surge and locked and randf() < 0.92 * rate:
 		if _cast("E", _aim_flat()):
 			return
 	# R 持续 5 秒，提前布环，贴身时优先连击。
-	if _can_cast("R") and fighter.orbit_timer <= 0.0 and _dist_flat >= 3.9 and _dist_flat < 20.0 and randf() < 0.9 * rate:
+	if _can_cast("R") and fighter.orbit_timer <= 0.0 and _dist_flat >= 3.6 and _dist_flat < 20.0 and randf() < 0.92 * rate:
 		if _cast("R"):
 			return
-	if can_surge and not locked and randf() < 0.8 * rate:
+	if can_surge and not locked and randf() < 0.85 * rate:
 		if _cast("E", _aim_flat()):
 			return
 	# 3) 贴身追击
-	if _dist_flat < 3.9 and randf() < 0.88:
+	if _dist_flat < 3.9 and randf() < 0.90:
 		_start_combo(4 if difficulty >= 1 else randi_range(2, 3))
 		return
 	# 4) 中远距追踪弹
-	if _can_cast("Q") and _dist_flat >= 3.9 and _dist_flat < 22.0 and randf() < 0.6 * rate:
+	if _can_cast("Q") and _dist_flat >= 3.2 and _dist_flat < 22.0 and randf() < 0.72 * rate:
 		_cast("Q", _aim_at_opponent(28.0))
 		return
 	_think_melee_and_space()

@@ -128,10 +128,12 @@ func _process(delta: float) -> void:
 	if _pulses.is_empty():
 		_hush()
 		return
-	# KO 慢动作（Engine.time_scale=0.22）不拉伸脉冲的真实时长。
-	var step: float = delta
+	# KO 慢动作（Engine.time_scale=0.22）不拉伸脉冲的真实时长；同时夹逼异常跳帧（如手机切后台恢复）避免脉冲瞬间跳空。
+	var safe_delta: float = delta if is_finite(delta) and delta > 0.0 else 0.0
+	var step: float = safe_delta
 	if Engine.time_scale > 0.01:
-		step = delta / Engine.time_scale
+		step = safe_delta / Engine.time_scale
+	step = minf(step, 0.25)
 	var render: bool = _render_allowed()
 	for key: String in _pulses.keys():
 		var p: Dictionary = _pulses[key]

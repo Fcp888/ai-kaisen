@@ -71,6 +71,117 @@ func _check_stage_drag(menu: MainMenu, start_x: float, should_rotate: bool) -> v
 		"MainMenu @ 1600x720 %s (x=%d, Δyaw=%.3f, released=%s)" % [
 			"右侧触控旋转" if should_rotate else "左侧不捕获触控", start_x, yaw_delta, released])
 
+## 等待 HUD 上指定 Tween 自然结束（仅按帧计数，不创建任何 SceneTreeTimer）。
+func _await_tweens_done(hud: HUD, max_frames: int = 90) -> void:
+	for i in range(max_frames):
+		var busy := false
+		for tween: Tween in [hud._ko_fade, hud._cutin_fade, hud._banner_tween, hud._result_tween, hud._result_rank_tween]:
+			if tween != null and tween.is_valid() and tween.is_running():
+				busy = true
+				break
+		if not busy:
+			return
+		await get_tree().process_frame
+
+## cutin 暗场中途 KO / 弹出结算卡：横幅可重新点亮、技能圆盘与计分点不留半透明暗化。
+func _check_hud_mask_interleave(hud: HUD) -> void:
+	# 5.1 cutin → 暗场中 KO 横幅 → KO 特写 → 逐层恢复
+	hud.set_cutin_dim(true)
+	hud.show_banner("K.O.!", Color(1.0, 0.45, 0.40), 99.0)
+	var banner_lit_in_dim: bool = hud.banner_label != null and hud.banner_label.visible \
+		and str(hud.banner_label.text) == "K.O.!"
+	hud.set_cinematic_ko(true)
+	await _await_tweens_done(hud)
+	var disc_dim: float = hud.melee_disc.modulate.a if hud.melee_disc != null else -1.0
+	hud.set_cinematic_ko(false)
+	hud.set_cutin_dim(false)
+	await _await_tweens_done(hud)
+	var pip_restored: bool = is_equal_approx(hud._pip_alpha, 1.0)
+	var disc_restored: bool = hud.melee_disc != null and is_equal_approx(hud.melee_disc.modulate.a, 1.0)
+	var combat_restored: bool = hud._combat != null and hud._combat.visible and is_equal_approx(hud._combat.modulate.a, 1.0)
+	var badge_restored: bool = hud.air_badge != null and hud.air_badge.visible
+	_expect(banner_lit_in_dim and disc_dim < 0.5 and hud.banner_label.visible and pip_restored
+		and disc_restored and combat_restored and badge_restored and not hud._cutin_dimmed and not hud._cinematic,
+		"HUD cutin→KO→恢复交错：暗场中 KO 横幅可见 (%s)，恢复后横幅/技能盘(α=%.2f)/计分点/触控徽章全部复位" % [
+			"是" if banner_lit_in_dim else "否", hud.melee_disc.modulate.a if hud.melee_disc else -1.0])
+
+	# 5.2 cutin 暗场未解除时直接弹出结算卡：必须自动解除暗场并恢复全部视觉态
+	hud.set_cutin_dim(true)
+	await _await_tweens_done(hud)
+	hud.show_result("VICTORY!", "交错回归", {"match_time": 1, "max_combo": 0, "damage_dealt": 0, "domain_count": 0})
+	await _await_tweens_done(hud)
+	var result_ok: bool = hud.result_panel != null and hud.result_panel.visible
+	var dim_cleared: bool = not hud._cutin_dimmed and not hud._cinematic
+	var disc_clear: bool = hud.melee_disc != null and is_equal_approx(hud.melee_disc.modulate.a, 1.0)
+	var banner_clear: bool = hud.banner_label != null and hud.banner_label.visible
+	_expect(result_ok and dim_cleared and disc_clear and banner_clear,
+		"HUD 暗场中直接 show_result：结算卡可见且自动解除暗场，技能盘 α=%.2f 横幅可见=%s" % [
+			hud.melee_disc.modulate.a if hud.melee_disc else -1.0, str(banner_clear)])
+
+## AudioManager.set_ko_slowmo(true→false) 音高必须回 1.0，reset_ko_slowmo 立即复位不依赖 Tween。
+func _check_audio_ko_pitch() -> void:
+	var am := AudioManager
+	if am == null or not is_instance_valid(am.bgm_player) or not is_instance_valid(am._outgoing):
+		_expect(false, "AudioManager BGM 播放器可用（KO 音高回归前提）")
+		return
+	am.set_ko_slowmo(false)
+	am.reset_ko_slowmo()
+	var base_ok: bool = is_equal_approx(am.bgm_player.pitch_scale, 1.0) and is_equal_approx(am._outgoing.pitch_scale, 1.0)
+	am.set_ko_slowmo(true)
+	for i in range(90):
+		if am._pitch_tween == null:
+			break
+		await get_tree().process_frame
+	var slow_ok: bool = am._ko_active and is_equal_approx(am.bgm_player.pitch_scale, 0.72) \
+		and is_equal_approx(am._outgoing.pitch_scale, 0.72)
+	am.set_ko_slowmo(false)
+	for i in range(90):
+		if am._pitch_tween == null:
+			break
+		await get_tree().process_frame
+	var restored: bool = not am._ko_active and is_equal_approx(am.bgm_player.pitch_scale, 1.0) \
+		and is_equal_approx(am._outgoing.pitch_scale, 1.0) and is_zero_approx(am._ko_mix)
+	am.set_ko_slowmo(true)
+	am.reset_ko_slowmo()
+	var force_ok: bool = not am._ko_active and am._pitch_tween == null \
+		and is_equal_approx(am.bgm_player.pitch_scale, 1.0) and is_equal_approx(am._outgoing.pitch_scale, 1.0)
+	_expect(base_ok and slow_ok and restored and force_ok,
+		"AudioManager KO 慢放 true→false 音高 1.0→0.72→1.0 恢复，reset_ko_slowmo 立即复位 (bgm=%.3f out=%.3f)" % [
+			am.bgm_player.pitch_scale, am._outgoing.pitch_scale])
+	am.reset_ko_slowmo()
+
+## HUD 退树：7 个 Tween 全部终止并置空，三套遮罩状态位复位，无 ObjectDB 残留。
+func _check_hud_exit_cleanup(arena: ArenaMain) -> void:
+	var hud: HUD = arena.hud
+	# 让 cutin / KO / banner / result / rank 五类 Tween 同时处于运行态。
+	hud.set_cutin_dim(true)
+	hud.set_cinematic_ko(true)
+	hud.show_banner("第 2 回合", Color(1.0, 0.86, 0.25), 99.0)
+	hud.set_cinematic_ko(false)
+	hud.show_result("K.O. — 退树清理", "零泄漏回归", {"match_time": 1, "max_combo": 0, "damage_dealt": 0, "domain_count": 0})
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var armed: bool = (hud._cutin_fade != null and hud._cutin_fade.is_running()) \
+		or (hud._ko_fade != null and hud._ko_fade.is_running()) \
+		or (hud._result_tween != null and hud._result_tween.is_running())
+	var cutin: Tween = hud._cutin_fade
+	var ko: Tween = hud._ko_fade
+	var result_tween: Tween = hud._result_tween
+	var rank_tween: Tween = hud._result_rank_tween
+	var banner_tween: Tween = hud._banner_tween
+	remove_child(arena)
+	var all_killed: bool = true
+	for tween: Tween in [cutin, ko, result_tween, rank_tween, banner_tween]:
+		# kill() 后 Tween 对象在本帧末才释放，is_valid() 仍为 true；以 is_running() 判定是否真正停止。
+		if tween != null and tween.is_running():
+			all_killed = false
+	var refs_null: bool = hud._ko_fade == null and hud._cutin_fade == null and hud._banner_tween == null \
+		and hud._result_tween == null and hud._result_rank_tween == null \
+		and hud._combo_tween == null and hud._combo_dmg_tween == null
+	var flags_reset: bool = not hud._cutin_dimmed and not hud._cinematic and not hud._modal_blocked
+	_expect(armed and all_killed and refs_null and flags_reset,
+		"HUD 退树：cutin/KO/banner/result/rank Tween 全部终止并置空，三套遮罩状态位复位")
+
 func _run() -> void:
 	await get_tree().process_frame
 	var orig_touch_mode: int = int(GameState.touch_control_mode)
@@ -233,6 +344,11 @@ func _run() -> void:
 	var shares := clash.get_share_percentages() if clash != null else Vector2i.ZERO
 	_expect(shares == Vector2i(65, 35), "DomainClashBar balance=0.30 占比 65/35 (实际=%s)" % shares)
 	arena.hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
+
+	# 5. Extra Round 2 聚焦回归：HUD 遮罩交错 / AudioManager KO 音高 / HUD 退树零泄漏清理。
+	await _check_hud_mask_interleave(arena.hud)
+	await _check_audio_ko_pitch()
+	await _check_hud_exit_cleanup(arena)
 
 	arena.queue_free()
 	await get_tree().process_frame

@@ -82,6 +82,8 @@ var cam_cur_look: Vector3 = Vector3(0.45, 0.96, 0.0)
 
 var is_dragging_stage: bool = false
 var _stage_touch_finger: int = -1
+## 场景切换防重入：change_scene_to_file 延迟到帧末生效，连点 / RPC 与按钮同帧触发时只放行首次。
+var _scene_change_requested: bool = false
 const STAGE_TAP_SLOP := 10.0
 const STAGE_DRAG_YAW := 0.011
 var _stage_press_pos := Vector2.ZERO
@@ -265,6 +267,17 @@ func _on_lobby_updated(_peers: Dictionary, _stage_id: String, _fmt: int) -> void
 func _disconnect_if_connected(source: Signal, callback: Callable) -> void:
 	if source.is_connected(callback):
 		source.disconnect(callback)
+
+## 统一进入 Arena：同一帧内连点 / 按钮与 RPC 同时触发时只执行一次 change_scene_to_file。
+func _launch_arena() -> void:
+	if _scene_change_requested:
+		return
+	_scene_change_requested = true
+	# 触控拖拽与预览动画不再需要；场景切换前先停手，避免帧末前继续响应输入。
+	_cancel_stage_drag()
+	var err := get_tree().change_scene_to_file("res://scenes/Arena.tscn")
+	if err != OK:
+		_scene_change_requested = false
 
 func _exit_tree() -> void:
 	_cancel_stage_drag()
@@ -1327,7 +1340,7 @@ func _train_from_history(entry: Dictionary) -> void:
 			break
 	GameState.set_best_of(1)
 	GameState.reset_round_scores()
-	get_tree().change_scene_to_file("res://scenes/Arena.tscn")
+	_launch_arena()
 
 func _toggle_guide() -> void:
 	AudioManager.play("ui_click", -1.5)
@@ -1603,7 +1616,7 @@ func _build_page_home(root: Control) -> void:
 	quick_btn.pressed.connect(func():
 		AudioManager.play("ui_click")
 		GameState.mode = GameState.GameMode.VS_AI
-		get_tree().change_scene_to_file("res://scenes/Arena.tscn")
+		_launch_arena()
 	)
 	chb.add_child(quick_btn)
 	vb.add_child(cur_card)
@@ -1817,7 +1830,7 @@ func _start_roster_match() -> void:
 	if roster_mode == GameState.GameMode.TRAINING or GameState.match_format == GameState.MatchFormat.FFA_4P:
 		GameState.set_best_of(1)
 	GameState.reset_round_scores()
-	get_tree().change_scene_to_file("res://scenes/Arena.tscn")
+	_launch_arena()
 
 func _build_page_roster(root: Control) -> void:
 	# 标准布局最小高度 669，加上顶部 80 和底部 28。
@@ -3153,6 +3166,11 @@ func _join_room(ip: String, port: int = GameState.DEFAULT_PORT) -> void:
 	else:
 		_set_lan_status(NetworkManager.last_error_msg, true)
 
+func _int_or(raw: Variant, fallback: int) -> int:
+	if typeof(raw) in [TYPE_INT, TYPE_FLOAT] and is_finite(float(raw)):
+		return int(raw)
+	return fallback
+
 func _make_lan_empty_label() -> Label:
 	var lbl := Label.new()
 	lbl.text = "正在扫描同 WiFi / 热点下的房间 .\n（暂未发现时，可让房主报出 IP 在下方直连）"
@@ -3181,7 +3199,19 @@ func _on_rooms_updated(rooms: Array) -> void:
 			lan_empty_label = null
 		lan_rooms_box.remove_child(c)
 		c.queue_free()
-	if rooms.is_empty():
+	var valid_rooms: Array[Dictionary] = []
+	for r in rooms:
+		# 畸形条目（非字典 / 缺 IP / 缺端口）单独跳过，不得让一条坏数据中断整批房间刷新。
+		if typeof(r) != TYPE_DICTIONARY or not r.has("ip") or not r.has("port"):
+			continue
+		var rip_raw: Variant = r["ip"]
+		var rport_raw: Variant = r["port"]
+		if typeof(rip_raw) != TYPE_STRING or not str(rip_raw).is_valid_ip_address():
+			continue
+		if typeof(rport_raw) not in [TYPE_INT, TYPE_FLOAT] or not is_finite(float(rport_raw)):
+			continue
+		valid_rooms.append(r)
+	if valid_rooms.is_empty():
 		if lan_empty_label == null or not is_instance_valid(lan_empty_label):
 			lan_empty_label = _make_lan_empty_label()
 		if lan_empty_label.get_parent() != lan_rooms_box:
@@ -3190,32 +3220,34 @@ func _on_rooms_updated(rooms: Array) -> void:
 		_lan_scan_step = -1
 		_update_lan_scan_dots()
 		return
-	for r in rooms:
+	for r in valid_rooms:
+		var rip_raw: String = str(r["ip"])
+		var rport_raw: int = int(r["port"])
 		var b := Button.new()
 		b.custom_minimum_size.y = 44
 		b.clip_text = true
 		b.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		b.add_theme_font_size_override("font_size", 14)
 		var stage: Dictionary = GameState.STAGE_META.get(r.get("stage", ""), {})
-		var title := str(r.name).replace("\n", " ").replace("\r", " ")
-		var fmt := int(r.get("format", GameState.MatchFormat.DUEL_1V1))
+		var title := str(r.get("name", "")).replace("\n", " ").replace("\r", " ")
+		var fmt := _int_or(r.get("format", GameState.MatchFormat.DUEL_1V1), GameState.MatchFormat.DUEL_1V1)
 		var format_text := "1v1"
 		if fmt == GameState.MatchFormat.TEAM_2V2:
 			format_text = "2v2"
 		elif fmt == GameState.MatchFormat.FFA_4P:
 			format_text = "4P"
-		var barrier := "开放" if int(r.get("barrier", 0)) == GameState.DomainBarrierMode.OPEN else "封闭"
-		var scale := "4.5×" if int(r.get("scale", 0)) == GameState.ArenaScaleMode.GIANT else "1×"
+		var barrier := "开放" if _int_or(r.get("barrier", 0), 0) == GameState.DomainBarrierMode.OPEN else "封闭"
+		var scale := "4.5×" if _int_or(r.get("scale", 0), 0) == GameState.ArenaScaleMode.GIANT else "1×"
 		var capacity := 2 if fmt == GameState.MatchFormat.DUEL_1V1 else 4
 		var details := "%s  %s  %s·%s  %d/%d人  %s" % [
 			stage.get("name", "未知场地"), format_text, barrier, scale,
-			r.get("players", 1), r.get("max_players", capacity), r.ip,
+			_int_or(r.get("players", 1), 1), _int_or(r.get("max_players", capacity), capacity), rip_raw,
 		]
 		var short_title := title if title.length() <= 10 else title.left(9) + "…"
 		b.text = "%s  %s" % [short_title, details]
-		b.tooltip_text = "%s  %s:%d" % [title, details, r.port]
+		b.tooltip_text = "%s  %s:%d" % [title, details, rport_raw]
 		_style_button(b, Color(0.08, 0.20, 0.16, 0.90), Color(0.12, 0.32, 0.24, 1.0), Color(0.38, 0.92, 0.66, 0.60), Color(0.70, 1.0, 0.85, 1.0), 6)
-		var rip: String = r["ip"]; var rport: int = r["port"]
+		var rip: String = rip_raw; var rport: int = int(rport_raw)
 		b.pressed.connect(func():
 			AudioManager.play("ui_click")
 			_join_room(rip, rport)
@@ -3256,4 +3288,4 @@ func _on_conn_failed() -> void:
 	_set_lan_status("连接失败：" + detail + "（可直接重试，或点上方【刷新房间】重新查找）", true)
 
 func _on_start_match_rpc(_p1: String, _p2: String) -> void:
-	get_tree().change_scene_to_file("res://scenes/Arena.tscn")
+	_launch_arena()
