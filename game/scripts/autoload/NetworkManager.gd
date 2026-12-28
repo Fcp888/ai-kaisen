@@ -20,6 +20,7 @@ var peer: ENetMultiplayerPeer = null
 const ROOM_TTL_MS := 3500
 const ROOM_NAME_MAX := 24
 const DISCOVERY_FIELD_MAX := 48
+const INVITE_TEXT_MAX := 4096  # 邀请口令/聊天粘贴的硬上限，超出直接拒绝
 const DISCOVERY_PACKETS_PER_FRAME := 24
 const MAX_FIGHTERS := 4
 const PING_MAX_MS := 9999
@@ -65,7 +66,9 @@ func _prune_rooms() -> bool:
 	for ip in discovered_rooms.keys():
 		var room: Variant = discovered_rooms[ip]
 		# 广播只写入受控字段，这里仍防御外部写入的畸形条目。
-		if not room is Dictionary or not ((room as Dictionary).get("time") is int or (room as Dictionary).get("time") is float):
+		# 缺 ip 的条目会被 MainMenu 直接读取 r["ip"]，必须和过期条目一样清掉。
+		if not room is Dictionary or not ((room as Dictionary).get("ip") is String) \
+				or not ((room as Dictionary).get("time") is int or (room as Dictionary).get("time") is float):
 			discovered_rooms.erase(ip)
 			continue
 		if now - int((room as Dictionary)["time"]) > ROOM_TTL_MS:
@@ -73,7 +76,12 @@ func _prune_rooms() -> bool:
 	return before != discovered_rooms.size()
 
 func get_discovered_rooms_sorted() -> Array:
-	var rooms := discovered_rooms.values()
+	var rooms: Array = []
+	# 外部写入或测试注入的条目可能缺 ip/time；排序前过滤，避免比较器抛脚本错误。
+	for room: Variant in discovered_rooms.values():
+		if room is Dictionary and (room as Dictionary).get("ip") is String \
+				and ((room as Dictionary).get("time") is int or (room as Dictionary).get("time") is float):
+			rooms.append(room)
 	rooms.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
 		if a["time"] == b["time"]:
 			return a["ip"] < b["ip"]
@@ -191,6 +199,9 @@ func get_firewall_help_text() -> String:
 
 static func parse_invite_endpoint(raw: String) -> Dictionary:
 	var fallback_port := DEFAULT_PORT
+	# 超长粘贴（整段聊天记录）没有可信的 IP 信息，直接拒绝，避免在主线程做大段正则扫描。
+	if raw.length() > INVITE_TEXT_MAX:
+		return {"ok": false, "ip": "", "port": fallback_port}
 	var text := raw.strip_edges()
 	if text.is_empty():
 		return {"ok": false, "ip": "", "port": fallback_port}
@@ -200,7 +211,7 @@ static func parse_invite_endpoint(raw: String) -> Dictionary:
 		return {"ok": false, "ip": "", "port": fallback_port}
 	for m in re.search_all(text):
 		var ip := m.get_string(1)
-		if not ip.is_valid_ip_address():
+		if not _is_canonical_ipv4(ip):
 			continue
 		var port_str := m.get_string(2)
 		var port := fallback_port
@@ -211,8 +222,20 @@ static func parse_invite_endpoint(raw: String) -> Dictionary:
 			port = port_str.to_int()
 			if port < 1 or port > 65535:
 				continue
+			# 广播端口只用于房间发现，不能作为 ENet 连接目标；带它的口令视为无效而不是"已识别"。
+			if port == GameState.DISCOVERY_PORT:
+				continue
 		return {"ok": true, "ip": ip, "port": port}
 	return {"ok": false, "ip": "", "port": fallback_port}
+
+## 只接受规范四段 IPv4：每段 0-255 且不允许多余前导零（如 192.168.1.025）。
+static func _is_canonical_ipv4(ip: String) -> bool:
+	if not ip.is_valid_ip_address() or ip.contains(":"):
+		return false
+	for part in ip.split("."):
+		if part.length() > 1 and part.begins_with("0"):
+			return false
+	return true
 
 static func save_recent_ip(ip: String) -> void:
 	var clean := ip.strip_edges()
@@ -236,13 +259,13 @@ func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 	if ip.is_empty():
 		ip = "127.0.0.1"
 	# 手动直连允许直接粘贴整段邀请口令，自动提取 IP 与可选端口。
-	if not ip.is_valid_ip_address():
+	if not _is_canonical_ipv4(ip):
 		var parsed := parse_invite_endpoint(ip)
 		if bool(parsed.get("ok", false)):
 			if port == GameState.DEFAULT_PORT and int(parsed["port"]) != DEFAULT_PORT:
 				port = int(parsed["port"])
 			ip = str(parsed["ip"])
-	if not ip.is_valid_ip_address():
+	if not _is_canonical_ipv4(ip):
 		last_error_msg = "没识别到有效 IP：请填写如 192.168.1.25 的房主 IP，或直接粘贴房主发来的邀请口令。"
 		return ERR_INVALID_PARAMETER
 	if port < 1 or port > 65535:
@@ -286,6 +309,10 @@ func close_connection() -> void:
 	peer_pings.clear()
 	_ping_sent.clear()
 	lobby_peers.clear()
+	# 联机模式随连接一起结束。只回收 LAN_* 标记，不覆盖单机 TRAINING 等玩家选择；
+	# 否则断线回大厅后 mode 残留会让依赖 mode == VS_AI 的单机逻辑被静默跳过。
+	if GameState.mode == GameState.GameMode.LAN_HOST or GameState.mode == GameState.GameMode.LAN_CLIENT:
+		GameState.mode = GameState.GameMode.VS_AI
 	if had_lobby:
 		GameState.sync_lan_peers(lobby_peers, 1)
 		_emit_lobby()

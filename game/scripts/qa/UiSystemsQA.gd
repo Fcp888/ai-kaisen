@@ -63,6 +63,7 @@ func _run() -> void:
 	check(with_empty_history(_match_history), "history fixture and cleanup")
 	_lan_ips()
 	_lan_lobby()
+	_lan_resilience()
 	_audio()
 	_audio_output_devices()
 	_settings(arena)
@@ -175,6 +176,165 @@ func _lan_lobby() -> void:
 	NetworkManager.is_client_connected = old_client
 	NetworkManager.is_hosting = old_host
 	GameState.match_format = old_format
+
+# 联机健壮性回归：断线复位、非法入参、邀请口令边界、真实 ENet 建房/关闭循环。
+# 不写 user://，不使用 create_timer；全部临时状态在函数末尾恢复。
+func _lan_resilience() -> void:
+	var nm := NetworkManager
+	var old_mode := GameState.mode
+	var old_format := GameState.match_format
+	var old_room_name: String = nm.room_name
+	var old_join_ip: String = nm.last_join_ip
+	var old_join_port: int = nm._last_join_port
+	var old_rooms: Dictionary = nm.discovered_rooms.duplicate(true)
+	var offline_peer := OfflineMultiplayerPeer.new()
+
+	# --- 1. join_host 拒绝非法输入，不触碰 multiplayer_peer，不残留 peer ---
+	nm.close_connection()
+	multiplayer.multiplayer_peer = offline_peer
+	var rejects := [
+		["not-an-ip", GameState.DEFAULT_PORT, "没识别到有效 IP"],
+		["999.999.999.999", GameState.DEFAULT_PORT, "没识别到有效 IP"],
+		["192.168.1.025", GameState.DEFAULT_PORT, "没识别到有效 IP"],
+		["::1", GameState.DEFAULT_PORT, "没识别到有效 IP"],
+		["192.168.1.25", 0, "房间端口无效"],
+		["192.168.1.25", 65536, "房间端口无效"],
+		["192.168.1.25", -1, "房间端口无效"],
+		["192.168.1.25", GameState.DISCOVERY_PORT, "该端口用于房间广播"],
+		["192.168.1.25:27891", GameState.DEFAULT_PORT, "没识别到有效 IP"],
+		["192.168.1.25：27891", GameState.DEFAULT_PORT, "没识别到有效 IP"],
+	]
+	var reject_ok := true
+	for item: Array in rejects:
+		var err: Error = nm.join_host(str(item[0]), int(item[1]))
+		var msg: String = nm.last_error_msg
+		if err != ERR_INVALID_PARAMETER or not msg.contains(str(item[2])) or nm.peer != null \
+				or multiplayer.multiplayer_peer != offline_peer:
+			reject_ok = false
+			push_error("join_host reject failed: %s:%d -> %s / %s" % [item[0], item[1], error_string(err), msg])
+	check(reject_ok, "join_host rejects invalid IP/port/broadcast port with clear Chinese errors")
+	check(not nm.last_error_msg.is_empty(), "last_error_msg is non-empty readable text")
+	nm.close_connection()
+	multiplayer.multiplayer_peer = offline_peer
+
+	# --- 2. parse_invite_endpoint 边界与恶意输入 ---
+	var ep_cases := [
+		["192.168.1.25", true, "192.168.1.25", NetworkManager.DEFAULT_PORT],
+		["192.168.1.25:27900", true, "192.168.1.25", 27900],
+		["192.168.1.25：27900", true, "192.168.1.25", 27900],
+		# 中文说明里的"端口 27900"不是 IP:端口 格式，按设计回落默认端口。
+		["【AI拟人乱斗房间】IP 192.168.1.25 端口 27900，速来！", true, "192.168.1.25", NetworkManager.DEFAULT_PORT],
+		["房间：同学房\nIP: 192.168.1.25\n端口: 27900\ncome", true, "192.168.1.25", NetworkManager.DEFAULT_PORT],
+		# 版本号里的 1.2.3.4 是首个合法候选，按"取第一个"规则命中。
+		["v1.2.3.4 192.168.1.25", true, "1.2.3.4", NetworkManager.DEFAULT_PORT],
+		["192.168.1.25:27890:27891", true, "192.168.1.25", 27890],
+		["10.0.0.1:1", true, "10.0.0.1", 1],
+		["10.0.0.1:65535", true, "10.0.0.1", 65535],
+		["192.168.1.25:0", false, "", NetworkManager.DEFAULT_PORT],
+		["192.168.1.25:65536", false, "", NetworkManager.DEFAULT_PORT],
+		["192.168.1.25:99999999999999999999", false, "", NetworkManager.DEFAULT_PORT],
+		["192.168.1.25:27891", false, "", NetworkManager.DEFAULT_PORT],
+		["192.168.1.25：27891", false, "", NetworkManager.DEFAULT_PORT],
+		["192.168.1.025", false, "", NetworkManager.DEFAULT_PORT],
+		["010.0.0.1", false, "", NetworkManager.DEFAULT_PORT],
+		["10.0.0.256", false, "", NetworkManager.DEFAULT_PORT],
+		["1.2.3.4.5", false, "", NetworkManager.DEFAULT_PORT],
+		["::1", false, "", NetworkManager.DEFAULT_PORT],
+		["[::1]:27890", false, "", NetworkManager.DEFAULT_PORT],
+		["fe80::1ff:fe23:4567:890a", false, "", NetworkManager.DEFAULT_PORT],
+		["192.168.1.25:abc", false, "", NetworkManager.DEFAULT_PORT],
+		["192.168.1.25:27890abc", false, "", NetworkManager.DEFAULT_PORT],
+		["", false, "", NetworkManager.DEFAULT_PORT],
+		["   ", false, "", NetworkManager.DEFAULT_PORT],
+		["没有IP的中文卡片", false, "", NetworkManager.DEFAULT_PORT],
+		["房间口令 " + "填充".repeat(3000), false, "", NetworkManager.DEFAULT_PORT],
+	]
+	var ep_ok := true
+	for item: Array in ep_cases:
+		var ep := NetworkManager.parse_invite_endpoint(str(item[0]))
+		var passed := bool(ep.get("ok", false)) == bool(item[1]) and str(ep.get("ip", "")) == str(item[2]) \
+			and int(ep.get("port", -1)) == int(item[3])
+		if not passed:
+			ep_ok = false
+			push_error("parse_invite_endpoint mismatch on [%s]: %s" % [str(item[0]).left(40), ep])
+	check(ep_ok, "parse_invite_endpoint handles full-width colon, multi-line cards and rejects invalid/broadcast/oversized input")
+
+	# --- 3. get_discovered_rooms_sorted 对畸形条目稳定 ---
+	nm.discovered_rooms = {
+		"b": {"ip": "2.2.2.2", "time": 5, "name": ""},
+		"a": {"ip": "1.1.1.1", "time": 5, "name": ""},
+		"c": {"ip": "3.3.3.3", "time": 9.0, "name": "x"},
+		"bad-int": 42,
+		"bad-str": "oops",
+		"no-ip": {"time": 9},
+		"no-time": {"ip": "4.4.4.4"},
+	}
+	var sorted_rooms := nm.get_discovered_rooms_sorted()
+	check(sorted_rooms.size() == 3 and sorted_rooms[0]["ip"] == "3.3.3.3" and sorted_rooms[1]["ip"] == "1.1.1.1"
+		and sorted_rooms[2]["ip"] == "2.2.2.2", "get_discovered_rooms_sorted skips malformed entries and orders by time then ip")
+	# 畸形条目必须被清掉；合法条目是否过期由下面独立用例覆盖（不依赖进程运行时长）。
+	check(nm._prune_rooms() and not nm.discovered_rooms.has("bad-int") and not nm.discovered_rooms.has("bad-str")
+		and not nm.discovered_rooms.has("no-ip") and not nm.discovered_rooms.has("no-time"), "_prune_rooms drops malformed entries")
+	var live_time := Time.get_ticks_msec()
+	nm.discovered_rooms = {
+		"keep": {"ip": "1.1.1.1", "time": live_time},
+		"stale": {"ip": "2.2.2.2", "time": live_time - NetworkManager.ROOM_TTL_MS - 1},
+		"edge": {"ip": "3.3.3.3", "time": live_time - NetworkManager.ROOM_TTL_MS + 50},
+		"bad": 42,
+	}
+	check(nm._prune_rooms() and nm.discovered_rooms.size() == 2 and nm.discovered_rooms.has("keep")
+		and nm.discovered_rooms.has("edge") and not nm.discovered_rooms.has("stale"), "_prune_rooms keeps live rooms and expires stale ones")
+	check(not nm._prune_rooms(), "_prune_rooms reports no change when nothing expires")
+
+	# --- 4. 真实 ENet 建房 + close_connection 循环 3 次：端口可复用、状态全复位 ---
+	for round in range(3):
+		var err := nm.start_host("QA复位房间%d" % round)
+		check(err == OK and nm.is_hosting and nm.peer != null and nm.is_lan_active()
+			and GameState.mode == GameState.GameMode.LAN_HOST and nm.lobby_peers.has(1),
+			"start_host round %d creates real ENet server" % round)
+		# 注入一局进行中的脏状态，模拟开赛后断线。
+		nm._match_started = true
+		nm._room_barrier = GameState.DomainBarrierMode.OPEN
+		nm._room_scale = GameState.ArenaScaleMode.GIANT
+		nm._first_remote_char = "claude"
+		nm.lobby_peers[7] = {"char": "claude", "slot": 1}
+		nm.peer_pings[7] = 42
+		nm._ping_sent[7] = 12345
+		nm.current_ping_ms = 42
+		nm.remote_peer_id = 7
+		nm.is_client_connected = true
+		nm._ping_timer = 0.5
+		nm._broadcast_timer = 0.5
+		nm.discovered_rooms["9.9.9.9"] = {"ip": "9.9.9.9", "time": Time.get_ticks_msec()}
+		nm.close_connection()
+		var clean := nm.peer == null and multiplayer.multiplayer_peer == null and not nm.is_hosting \
+			and not nm.is_client_connected and nm.remote_peer_id == 0 and nm.current_ping_ms == 0 \
+			and nm._first_remote_char.is_empty() and not nm._match_started and nm._room_barrier == -1 \
+			and nm._room_scale == -1 and nm.lobby_peers.is_empty() and nm.peer_pings.is_empty() \
+			and nm._ping_sent.is_empty() and is_zero_approx(nm._ping_timer) and is_zero_approx(nm._broadcast_timer) \
+			and not nm.is_lan_active() and GameState.mode == GameState.GameMode.VS_AI \
+			and not get_tree().paused
+		check(clean, "close_connection round %d resets all LAN state and mode" % round)
+		check(nm.get_ping_tier().bars == 0 and nm.get_ping_tier().label == "离线", "ping tier offline after close")
+	# 端口在循环中每次都被下一次 start_host 成功复用（上面三轮 OK 即证明）。
+	check(nm.start_host("QA端口复用") == OK, "port 27890 reusable immediately after three host/close cycles")
+	nm.close_connection()
+	# 单机 TRAINING 不能被 close_connection 覆盖。
+	GameState.mode = GameState.GameMode.TRAINING
+	nm.close_connection()
+	check(GameState.mode == GameState.GameMode.TRAINING, "close_connection keeps TRAINING mode")
+
+	# --- 恢复：退出前回到 OfflineMultiplayerPeer，不留下 LAN 残留 ---
+	multiplayer.multiplayer_peer = offline_peer
+	nm.room_name = old_room_name
+	nm.last_join_ip = old_join_ip
+	nm._last_join_port = old_join_port
+	nm.last_error_msg = ""
+	nm.discovered_rooms = old_rooms
+	GameState.match_format = old_format
+	GameState.mode = old_mode
+	check(multiplayer.multiplayer_peer == offline_peer and not nm.is_lan_active() and nm.peer == null,
+		"lan resilience restores offline peer and leaves no LAN residue")
 
 func _match_history() -> bool:
 	check(History.load_entries().is_empty(), "empty history on first run")

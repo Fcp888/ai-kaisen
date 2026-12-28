@@ -864,7 +864,8 @@ func _update_sparks() -> void:
 func _build_curtain() -> void:
 	_curtain_mesh = QuadMesh.new()
 	_curtain_mesh.size = Vector2(active_radius * 2.0, 14.0)
-	_curtain_mesh.subdivide_width = 191
+	# 移动端 GPU 顶点减负：幕墙横向细分 191 → 95；桌面保持原精度零视觉退化。
+	_curtain_mesh.subdivide_width = 95 if OS.has_feature("mobile") else 191
 	_curtain = MeshInstance3D.new()
 	_curtain.name = "Territory"
 	_curtain.mesh = _curtain_mesh
@@ -899,8 +900,9 @@ func _build_barrier_sheen() -> void:
 	var sphere := SphereMesh.new()
 	sphere.radius = active_radius
 	sphere.height = active_radius * 2.0
-	sphere.radial_segments = 48
-	sphere.rings = 24
+	# 移动端 GPU 顶点减负：球体细分 48×24 → 28×14（约 −55% 顶点）；桌面保持原精度。
+	sphere.radial_segments = 28 if OS.has_feature("mobile") else 48
+	sphere.rings = 14 if OS.has_feature("mobile") else 24
 	_barrier_sheen = MeshInstance3D.new()
 	_barrier_sheen.name = "BarrierSheen"
 	_barrier_sheen.mesh = sphere
@@ -951,8 +953,9 @@ func _build_batch3_layers() -> void:
 		_shield_mesh = SphereMesh.new()
 		_shield_mesh.radius = active_radius
 		_shield_mesh.height = active_radius * 2.0
-		_shield_mesh.radial_segments = 48
-		_shield_mesh.rings = 24
+		# 移动端 GPU 顶点减负：结界球细分 48×24 → 28×14（约 −55% 顶点）；桌面保持原精度。
+		_shield_mesh.radial_segments = 28 if OS.has_feature("mobile") else 48
+		_shield_mesh.rings = 14 if OS.has_feature("mobile") else 24
 		_shield_mat = ShaderMaterial.new()
 		_shield_mat.shader = shield_shader
 		# 防过曝红线：低填充 + 低强度 + 细蜂窝线。

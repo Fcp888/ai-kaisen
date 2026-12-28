@@ -7,18 +7,6 @@ class_name DomainCutin
 signal finished(char_id: String)
 
 const STREAK_OFFSETS := [0.0, 0.018, 0.17, 0.36, 0.39, 0.61, 0.78, 0.796]
-const RULES := {
-	"whale": "敌方动即扣血扣蓝 · 自身回蓝加速",
-	"claude": "全域合规沉默脉冲 · 强封对手技能",
-	"chatgpt": "高频算力过载领域 · 压制移速与节奏",
-	"gemini": "星轨矩阵自动落击 · 技能冷却大幅加快",
-}
-const ACCENTS := {
-	"whale": [Color("#37cce1"), Color("#e6ba56")],
-	"claude": [Color("#df374c"), Color("#e8b352")],
-	"chatgpt": [Color("#36cd95"), Color("#52d8e3")],
-	"gemini": [Color("#9862ed"), Color("#c6caff")],
-}
 const MAX_DURATION: float = 6.0
 const BAND_H := 140.0
 const STRIP_H := 130.0
@@ -420,20 +408,28 @@ func _layout_portrait(w: float, h: float, content_right: float, safe_r: float, c
 		_portrait_line_b.points = PackedVector2Array([Vector2(x0 + shear - 17.0, y0 + panel_h * 0.10), Vector2(x0 - 17.0, y0 + panel_h * 0.62)])
 		_portrait_line_b.default_color = Color(_portrait_sec.lerp(PORTRAIT_GOLD, 0.5), 0.70)
 
-## 未知/扩展角色兜底配色：内置 4 角色沿用 curated ACCENTS；其余优先 GameState.CHARACTERS 主题色，
-## 再回退领域 primary/secondary，最终优雅默认天蓝/暗金。所有值安全强转为 Color，绝不崩溃或空白。
+## 过场双色：统一读 GameState 领域数据的 cutin_accents（已注册角色，零本地写死表）；
+## 缺失时回退角色主题色 / 领域 primary/secondary，最终优雅默认天蓝/暗金。
+## 未知/自定义角色（如 kimi_custom）不在 CHARACTERS 注册表内，直接走安全兜底链。
+## 所有值安全强转为 Color，绝不崩溃或空白。
 func _cutin_palette(char_id: String, d_info: Dictionary) -> Array:
-	if ACCENTS.has(char_id):
-		return ACCENTS[char_id]
+	if GameState.CHARACTERS.has(char_id):
+		var accents: Variant = d_info.get("cutin_accents", null)
+		if accents is Array and (accents as Array).size() >= 2:
+			var pair: Array = accents
+			return [_as_color(pair[0], Color.SKY_BLUE), _as_color(pair[1], Color.GOLD)]
 	var c: Dictionary = GameState.CHARACTERS.get(char_id, {})
 	var pri: Color = _as_color(c.get("cutin_primary", d_info.get("primary", Color.SKY_BLUE)), Color.SKY_BLUE)
 	var sec: Color = _as_color(c.get("cutin_secondary", d_info.get("secondary", Color.GOLD)), Color.GOLD)
 	return [pri, sec]
 
-## 未知/扩展角色兜底文案：内置沿用 curated RULES；其余读角色 domain_rule 或领域 rule/effect_tag，避免空白。
+## 过场文案：已注册角色统一读 GameState 领域数据的 cutin_rule；缺失时回退角色 domain_rule
+## 或领域 rule/effect_tag。未知/自定义角色走同一安全兜底，避免空白。
 func _cutin_rule(char_id: String, d_info: Dictionary) -> String:
-	if RULES.has(char_id):
-		return str(RULES[char_id])
+	if GameState.CHARACTERS.has(char_id):
+		var rule: String = str(d_info.get("cutin_rule", ""))
+		if not rule.is_empty():
+			return rule
 	var c: Dictionary = GameState.CHARACTERS.get(char_id, {})
 	return str(c.get("domain_rule", d_info.get("rule", d_info.get("effect_tag", ""))))
 
