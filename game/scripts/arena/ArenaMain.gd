@@ -31,6 +31,7 @@ const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 var _push := Vector3.ZERO
 var _push_time := 0
 var hitstop_timer: float = 0.0
+const MAX_IMPACT_HITSTOP := 0.035
 const FOV_RELEASE_MS := 180
 var _fov_punch := 0.0
 var _fov_peak := 0.0
@@ -163,6 +164,8 @@ func _ready() -> void:
 	# 第三批全屏屏效层（layer=35，闲时 0 开销）；低配探针指向 SettingsPanel.perf_mode_enabled。
 	screen_fx = ScreenFxLayer.new()
 	screen_fx.low_perf_probe = _is_low_perf
+	# 屏效按 delta / Engine.time_scale 计时。先消费本帧 delta，再由竞技场切换下一帧的倍率。
+	screen_fx.process_priority = process_priority - 1
 	add_child(screen_fx)
 	_update_camera(0.0, true)
 	if hud.has_signal("rematch_requested"):
@@ -677,13 +680,9 @@ func _process(delta: float) -> void:
 			_orbit_winner(delta)
 		_update_fx(delta)
 		return
-	elif hitstop_timer > 0.0:
-		hitstop_timer -= delta / maxf(Engine.time_scale, 0.0001)
-		Engine.time_scale = 0.08
-		if hitstop_timer <= 0.0:
-			Engine.time_scale = 1.0
-	else:
-		Engine.time_scale = 1.0
+	elif hitstop_timer > 0.0 and _allows_global_slowmo():
+		hitstop_timer = maxf(0.0, hitstop_timer - delta / maxf(Engine.time_scale, 0.0001))
+		Engine.time_scale = 0.08 if hitstop_timer > 0.0 else 1.0
 
 	if match_state == "intro":
 		intro_timer -= delta
@@ -746,8 +745,6 @@ func _physics_process(_delta: float) -> void:
 		hud.push_training_frame(p1.get_training_frame_state(), p2.get_training_frame_state())
 
 func _setup_training() -> void:
-	# 在双方完成本帧的动作和受击结算后采样。
-	process_physics_priority = 1
 	if hud.has_method("set_training_visible"):
 		hud.set_training_visible(true)
 	if hud.has_signal("training_toggle_changed"):
@@ -1190,38 +1187,19 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 			_reticle_ring.rotate_z(-delta * 0.75)
 
 # ====================== 技能与特效工厂 ======================
-# 只在招牌弹实际扣血后顿帧，避开无敌、闪避、致死慢镜头和普通重击。
-class SignatureProjectile extends Projectile:
-	func _on_hit(target: Node) -> void:
-		if not _node_available(target):
-			return
-		var before: float = target.hp
-		super._on_hit(target)
-		if is_queued_for_deletion() or not _node_available(target) or not _node_available(arena_ref):
-			return
-		if target.hp >= before or arena_ref.match_state != "fighting":
-			return
-		if proj_type in ["giant_whale", "fengjin", "gemini_super_star"]:
-			arena_ref.trigger_fov_punch(-3.2)
-		elif proj_type == "dragon_surge":
-			arena_ref.spawn_dragon_surge_hit(target.global_position + Vector3.UP, direction)
-		if GameState.mode != GameState.GameMode.TRAINING:
-			arena_ref.trigger_hitstop(0.07)
-
 func spawn_projectile(params: Dictionary) -> Projectile:
 	if not _arena_live():
 		return null
 	var owner_node: Variant = params.get("owner")
 	if not is_same(owner_node, null) and not _live(owner_node):
 		return null
-	var signature: bool = params.get("type", "") in ["giant_whale", "fengjin", "dragon_surge", "gemini_super_star"]
 	var caster := owner_node as Node3D
 	match params.get("type", ""):
 		"giant_whale":
 			spawn_skill_cast_burst(caster, "whale", "E")
 		"fengjin":
 			spawn_skill_cast_burst(caster, "claude", "E")
-	var p: Projectile = SignatureProjectile.new() if signature else Projectile.new()
+	var p := Projectile.new()
 	add_child(p)
 	if not p.is_inside_tree():
 		p.free()
@@ -1819,15 +1797,6 @@ func _update_rain(delta: float) -> void:
 					})
 			rain_timers.remove_at(i)
 
-func get_incoming_threat(target: FighterController) -> Vector3:
-	if not _arena_live() or not _live(target):
-		return Vector3.ZERO
-	for child in get_children():
-		if child is Projectile and not child.is_queued_for_deletion() and child.owner_fighter != target:
-			var d: float = child.global_position.distance_to(target.global_position)
-			if d < 10.5 and child.direction.dot((target.global_position - child.global_position).normalized()) > 0.65:
-				return child.direction.cross(Vector3.UP).normalized() * (1.0 if randf() > 0.5 else -1.0)
-	return Vector3.ZERO
 func trigger_camera_punch(dir: Vector3, strength: float, fov_kick: float = 0.0) -> void:
 	if not _live(camera) or not AudioManager.camera_shake_enabled or match_state == "ko":
 		return
@@ -1859,9 +1828,8 @@ func spawn_skill_cast_burst(caster: Node3D, char_id: String, slot: String) -> vo
 		p.cast_ring_scale, p.cast_ring_count, p.cast_spark_count, p.ground_ripple)
 	trigger_camera_punch(dir, p.cast_shake, p.cast_fov_kick)
 
-func spawn_dragon_surge_hit(pos: Vector3, dir: Vector3) -> void:
-	var p := Feel.get_skill_profile("chatgpt", "E")
-	spawn_combat_burst(pos, dir, Feel.get_accent_pair("chatgpt").rim, Color.WHITE, p.hit_ring_scale, 2, p.hit_spark_count, true)
+func spawn_dragon_surge_hit(pos: Vector3, dir: Vector3, p: Dictionary) -> void:
+	spawn_combat_burst(pos, dir, Feel.get_accent_pair("chatgpt").rim, p.core_color, p.hit_ring_scale, p.cast_ring_count, p.hit_spark_count, p.ground_ripple)
 	trigger_camera_punch(dir, p.hit_shake, p.cast_fov_kick)
 
 func spawn_combat_burst(pos: Vector3, dir: Vector3, primary: Color, core: Color, ring_scale: float, ring_count: int, spark_count: int, ground_ripple: bool = false) -> void:
@@ -2176,13 +2144,40 @@ func on_fighter_perfect_dodge(f: FighterController) -> void:
 	if not _arena_live() or not _live(f):
 		return
 	var human_duel := GameState.match_format == GameState.MatchFormat.DUEL_1V1 and not f.is_ai
-	if not NetworkManager.is_lan_active() and (f.is_local_player or human_duel):
+	if f.is_local_player or human_duel:
 		trigger_hitstop(0.055)
 	if is_instance_valid(hud):
 		hud.push_event("⚡ %s 触发极限闪避！" % GameState.get_char(f.char_id)["short"], Color("#78F2FF"))
 
+func _allows_global_slowmo() -> bool:
+	return fighters.size() == 2 and GameState.match_format == GameState.MatchFormat.DUEL_1V1 and not NetworkManager.is_lan_active()
+
 func trigger_hitstop(dur: float) -> void:
-	hitstop_timer = maxf(hitstop_timer, dur)
+	if _allows_global_slowmo() and is_finite(dur) and dur > 0.0:
+		hitstop_timer = maxf(hitstop_timer, dur)
+
+func trigger_local_hitstop(attacker: FighterController, victim: FighterController, profile: Dictionary) -> void:
+	if not is_match_running():
+		return
+	var local := Feel.get_local_hitstop_profile(profile)
+	var duration := float(local.local_hitstop)
+	if duration <= 0.0:
+		return
+	var attacker_alive := _live(attacker) and not attacker.is_dead and attacker.hp > 0.0
+	var victim_alive := _live(victim) and not victim.is_dead and victim.hp > 0.0
+	if not attacker_alive and not victim_alive:
+		return
+	var rate := float(local.local_time_scale)
+	var crit := bool(local.black_flash_crit)
+	if attacker_alive:
+		attacker.apply_local_hitstop(duration, rate, crit)
+	if victim_alive and victim != attacker:
+		victim.apply_local_hitstop(duration, rate, crit)
+	if crit:
+		if is_instance_valid(screen_fx) and not screen_fx.is_queued_for_deletion():
+			screen_fx.trigger_chromatic(4.8, 0.14)
+		if GameState.mode != GameState.GameMode.TRAINING:
+			trigger_hitstop(minf(duration, MAX_IMPACT_HITSTOP))
 
 func _on_shake_changed(enabled: bool) -> void:
 	# 设置面板打开时战斗可能已暂停，立即撤销镜头效果。
@@ -2322,9 +2317,10 @@ func _on_fighter_defeated(loser: FighterController) -> void:
 	match_state = "ko"
 	AudioManager.play_ko_impact()
 	_ko_started = Time.get_ticks_msec()
-	hitstop_timer = 0.0
-	Engine.time_scale = 0.22
-	AudioManager.set_ko_slowmo(true)
+	if _allows_global_slowmo():
+		hitstop_timer = 0.0
+		Engine.time_scale = 0.22
+		AudioManager.set_ko_slowmo(true)
 	_duck_bgm(true)
 	add_screen_shake(0.45)
 	trigger_fov_punch(-5.5)
@@ -2366,7 +2362,9 @@ func _sync_score() -> void:
 		hud.set_stage_label(stage.get("name", arena_builder.current_stage_id), "2v2  %d : %d" % [GameState.round_wins_p1, GameState.round_wins_p2])
 
 func _restore_normal_speed() -> void:
-	Engine.time_scale = 1.0
+	if _allows_global_slowmo():
+		hitstop_timer = 0.0
+		Engine.time_scale = 1.0
 	if _live(AudioManager):
 		AudioManager.set_ko_slowmo(false)
 
@@ -2392,7 +2390,6 @@ func _reset_field() -> void:
 	clash_tick_timer = 0.0
 	gemini_node_timer = 0.0
 	claude_pulse_timer = 0.0
-	hitstop_timer = 0.0
 	_on_shake_changed(false)
 	_restore_normal_speed()
 	# build_stage 将旧场地留到帧末删除，重建前即停收旧掩体的破坏信号。
@@ -2422,7 +2419,8 @@ func _reset_field() -> void:
 func _tick_ko() -> void:
 	var elapsed := Time.get_ticks_msec() - _ko_started
 	if elapsed < 1100:
-		Engine.time_scale = lerpf(0.22, 1.0, smoothstep(950.0, 1100.0, float(elapsed)))
+		if _allows_global_slowmo():
+			Engine.time_scale = lerpf(0.22, 1.0, smoothstep(950.0, 1100.0, float(elapsed)))
 		return
 	_restore_normal_speed()
 	_duck_bgm(false)
@@ -2565,6 +2563,7 @@ func _disconnect_match_signals() -> void:
 
 func _exit_tree() -> void:
 	_exiting = true
+	_restore_normal_speed()
 	_disconnect_match_signals()
 	if _entry_fade != null and _entry_fade.is_valid():
 		_entry_fade.kill()
@@ -2610,7 +2609,6 @@ func _exit_tree() -> void:
 	settings_panel = null
 	hud = null
 	clear_combat_caches()
-	_restore_normal_speed()
 	_duck_bgm(false)
 	if is_inside_tree():
 		get_tree().paused = false

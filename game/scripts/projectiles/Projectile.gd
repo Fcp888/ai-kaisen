@@ -15,7 +15,7 @@ const IMPACT_PALETTES := {
 }
 const LIGHT_BOLTS := ["water", "page", "dragon", "gemini_star", "orb", "blade"]
 const HEAVY_BOLTS := ["giant_whale", "fengjin"]
-# 重击打击感判定专用（含超新星）：不参与弹体分组或对撞销毁判定，不影响原有对撞规则。
+# 超新星有重击反馈，但不参与重弹对撞和穿透判定。
 const HEAVY_IMPACT_TYPES := ["giant_whale", "fengjin", "gemini_super_star"]
 var _heavy_bolt := false
 
@@ -36,14 +36,11 @@ var homing_strength: float = 0.0
 var visual_root: Node3D = null
 var anim_player: AnimationPlayer = null
 var age: float = 0.0
-var trail_timer: float = 0.0
 var tint_color: Color = Color(0.3, 0.8, 1.0)
 var arena_ref: Node = null
 
 # 防穿模状态：grace_rids 为允许平滑穿过的大型建筑 RID（1~2 身位擦边放行）。
 var grace_rids: Array[RID] = []
-var _prev_pos: Vector3 = Vector3.ZERO
-var _has_prev_pos := false
 var _sight_evaluated := false
 
 # 打磨版附加节点引用
@@ -176,7 +173,7 @@ func setup(params: Dictionary) -> void:
 	_build_visual()
 	_build_wake()
 	_orient_to_dir()
-	if proj_type in ["giant_whale", "fengjin", "gemini_super_star"]:
+	if proj_type in HEAVY_IMPACT_TYPES:
 		_build_ground_ring()
 		_build_speed_streaks()
 
@@ -746,8 +743,7 @@ func _resolve_clashes() -> void:
 		var second := other._primary if other._primary != _primary else other._accent
 		if _heavy_bolt or other._heavy_bolt:
 			var heavy := self if _heavy_bolt else other
-			heavy._impact(contact, false, true)
-			heavy._request_hitstop(0.045)
+			heavy._impact(contact, null, true)
 		else:
 			StageProps.spawn_ring(get_parent(), contact, Color(_primary, 0.86), 0.28, 1.85, 0.26)
 			StageProps.spawn_ring(get_parent(), contact, Color(second, 0.86), 0.28, 1.65, 0.24, Vector3(PI / 2.0, 0, 0))
@@ -803,8 +799,6 @@ func _process(delta: float) -> void:
 		_orient_to_dir()
 
 	var prev: Vector3 = global_position
-	_prev_pos = prev
-	_has_prev_pos = true
 	global_position += direction * speed * delta
 	if _ground_ring != null:
 		_sync_ground_ring()
@@ -882,20 +876,18 @@ func _process(delta: float) -> void:
 			return
 
 	# 防穿模：prev -> 当前位置实时扫掠。被实体大墙或小掩体完全挡住时碰撞爆散，绝不穿墙。
-	if _has_prev_pos:
-		var sight_world: World3D = get_world_3d()
-		if sight_world != null and _sweep_obstacle(sight_world, _prev_pos):
-			return
+	var sight_world: World3D = get_world_3d()
+	if sight_world != null and _sweep_obstacle(sight_world, prev):
+		return
 
 	# 命中判定（支持 2v2 友伤免疫与 4 人混战）
 	if _node_available(arena_ref) and arena_ref.has_method("get_fighters"):
 		for f in arena_ref.get_fighters():
-			if not _node_available(f) or f == owner_fighter or f in hit_targets:
+			if not _node_available(f) or not f is FighterController or f == owner_fighter or f in hit_targets:
 				continue
-			if owner_fighter is FighterController and f is FighterController:
-				if GameState.are_allies((owner_fighter as FighterController).team_id, (f as FighterController).team_id, GameState.match_format):
-					continue
-			if f.is_dead or f.invuln_timer > 0.0:
+			if owner_fighter is FighterController and GameState.are_allies(owner_fighter.team_id, f.team_id, GameState.match_format):
+				continue
+			if f.is_dead or f.hp <= 0.0 or f.invuln_timer > 0.0:
 				continue
 			var f_center: Vector3 = f.global_position + Vector3(0, 0.95, 0)
 			if global_position.distance_to(f_center) <= radius + 0.72:
@@ -936,7 +928,7 @@ func _auto_eval_sight() -> void:
 
 # 防穿模：prev -> 当前位置扫掠。命中实体大墙（未放行）或小掩体时碰撞爆散并返回 true。
 func _sweep_obstacle(world: World3D, prev: Vector3) -> bool:
-	if not _node_available(self) or is_queued_for_deletion():
+	if not _node_available(self):
 		return false
 	var delta_vec: Vector3 = global_position - prev
 	if delta_vec.length_squared() < 0.00000001:
@@ -965,15 +957,17 @@ func _sweep_obstacle(world: World3D, prev: Vector3) -> bool:
 	if ObstacleSight.is_small_cover(collider) or ObstacleSight.is_large_structure(collider):
 		var hit_pos: Vector3 = hit["position"]
 		global_position = hit_pos
-		_impact(hit_pos, false)
+		_impact(hit_pos)
 		queue_free()
 		return true
 	return false
 
 
-func _impact(pos: Vector3, fighter_hit: bool = false, heavy_clash: bool = false) -> void:
+func _impact(pos: Vector3, victim: FighterController = null, heavy_clash: bool = false) -> void:
 	if not _node_available(self) or not _node_available(arena_ref):
 		return
+	# 对撞、掩体和到期爆散没有受击角色，只播放场景特效。
+	var fighter_hit := _node_available(victim)
 	var p := Feel.get_projectile_profile(proj_type)
 	var id: String = IMPACT_PALETTES.get(proj_type, "default")
 	var palette := Feel.get_accent_pair(id)
@@ -1003,23 +997,25 @@ func _impact(pos: Vector3, fighter_hit: bool = false, heavy_clash: bool = false)
 		arena_ref.trigger_camera_punch(hit_dir, p.shake, skill.cast_fov_kick)
 	elif arena_ref.has_method("add_screen_shake"):
 		arena_ref.add_screen_shake(p.shake)
-	_request_hitstop(p.hitstop)
+	if heavy and arena_ref.get("match_state") == "fighting" and arena_ref.has_method("trigger_fov_punch"):
+		arena_ref.trigger_fov_punch(-3.2)
+	if arena_ref.has_method("trigger_local_hitstop"):
+		arena_ref.trigger_local_hitstop(owner_fighter as FighterController, victim, p)
 	if proj_type == "fengjin" and not low:
 		_spawn_fengjin_cross(pos)
 
-func _on_hit(target: Node) -> void:
+func _on_hit(target: FighterController) -> void:
 	if not _node_available(self) or not _node_available(target) or _lost_context():
 		return
 	var hit_pos: Vector3 = target.global_position
 	var kb_dir := Vector3(direction.x, 0.0, direction.z).normalized()
 	if kb_dir.length_squared() < 0.01:
 		kb_dir = Vector3.FORWARD
-	var hp_before: float = float(target.get("hp")) if target.get("hp") != null else -1.0
-	target.take_hit(damage, kb_dir * knockback + Vector3(0, knockup, 0), proj_type in ["giant_whale", "fengjin", "gemini_super_star"], owner_fighter, silence_duration)
-	if not _node_available(self) or not _node_available(arena_ref) or not _node_available(target):
+	var impulse := kb_dir * knockback + Vector3.UP * knockup
+	if not target.take_hit(damage, impulse, proj_type in HEAVY_IMPACT_TYPES, owner_fighter, silence_duration):
 		return
-	var hp_after: Variant = target.get("hp")
-	if hp_before >= 0.0 and hp_after != null and float(hp_after) >= hp_before:
+	# 扣血信号可同步触发 KO，场地会把正在执行的弹体标记删除。
+	if not _node_available(self) or not _node_available(target) or _lost_context():
 		return
 	match proj_type:
 		"giant_whale":
@@ -1029,17 +1025,7 @@ func _on_hit(target: Node) -> void:
 		"gemini_super_star":
 			AudioManager.play("hit_heavy", 1.5)
 	var height := 1.2 if proj_type in HEAVY_BOLTS else 1.0
-	_impact(hit_pos + Vector3.UP * height, true)
-
-# 干净的命中止帧参数传递：单一 float 时长参数传给 trigger_hitstop，非战斗状态与训练场安全跳过。
-func _request_hitstop(duration: float) -> void:
-	if duration <= 0.0 or GameState.mode == GameState.GameMode.TRAINING:
-		return
-	if not _node_available(arena_ref) or not arena_ref.has_method("trigger_hitstop"):
-		return
-	if str(arena_ref.get("match_state")) != "fighting":
-		return
-	arena_ref.trigger_hitstop(float(duration))
+	_impact(hit_pos + Vector3.UP * height, target)
 
 ## 封禁命中特效：面向相机的红色十字封条，瞬时展开后碎散
 func _spawn_fengjin_cross(pos: Vector3) -> void:

@@ -28,6 +28,8 @@ const EDGE_ASSIST_DURATION: float = MANTLE_DURATION * 0.68
 # 翻越先垂直抬升跨过台沿（前 55%），再水平跨入屋顶；胶囊擦到邻墙法线时沿上滑而不中断。
 const MANTLE_PHASE_RISE: float = 0.55
 const MANTLE_SLOP: float = 0.0001
+const MANTLE_CLEARANCE := 0.08
+const MANTLE_OVERRUN := 0.24  # 低帧率下给每步 0.36m 的限速留出追赶时间。
 
 var body: CharacterBody3D = null
 var stamina: float = MAX_STAMINA
@@ -50,10 +52,16 @@ func setup(target_body: CharacterBody3D) -> void:
 	stamina = MAX_STAMINA
 	cancel_traversal(0.0)
 
-# 受击和 KO 时角色会跳过 step_traversal，仍需清空蹬墙宽限期。
-func _physics_process(_delta: float) -> void:
+# 宿主在受击、出招和闪避期间跳过 step_traversal。翻越中切动作也必须交还移动权。
+func _physics_process(delta: float) -> void:
 	if _interrupted():
 		cancel_traversal(0.0)
+	elif is_instance_valid(body) and body.get("state_name") in ["attack", "cast", "dodge", "victory"]:
+		if is_climbing or is_mantling or is_edge_assist or _wall_grace > 0.0:
+			cancel_traversal(0.18)
+		else:
+			grab_cooldown = maxf(0.0, grab_cooldown - delta)
+			_wall_jump_anim_timer = 0.0
 
 func _interrupted() -> bool:
 	return is_instance_valid(body) and (body.get("is_dead") == true or ("hitstun_timer" in body and float(body.get("hitstun_timer")) > 0.0))
@@ -110,16 +118,31 @@ func _raycast(from: Vector3, to: Vector3) -> Dictionary:
 	q.collide_with_bodies = true
 	return world.direct_space_state.intersect_ray(q)
 
+func _is_climbable(collider: Object) -> bool:
+	var wall := collider as StaticBody3D
+	return is_instance_valid(wall) and not wall.is_queued_for_deletion() \
+		and wall.is_in_group("climbable") and not wall.is_in_group("destructible")
+
 func _is_valid_climb_hit(hit: Dictionary) -> bool:
 	if hit.is_empty():
 		return false
 	var n: Vector3 = hit.get("normal", Vector3.UP)
 	if not n.is_finite() or n.length_squared() < 0.000001 or absf(n.normalized().y) > 0.28:
 		return false
-	var col = hit.get("collider", null)
-	if col is Node and (col as Node).is_in_group("climbable"):
-		return true
-	return false
+	return _is_climbable(hit.get("collider"))
+
+func _can_land_at(top: Vector3) -> bool:
+	if not top.is_finite():
+		return false
+	# 与宿主的场边钳制对齐，使用当前舞台实建半径，避免每帧被拉离目标。
+	var radius := float(body.call("_effective_arena_radius")) if body.has_method("_effective_arena_radius") else GameState.get_active_arena_radius()
+	var limit := maxf(1.0, radius - GameState.CHAR_FOOTPRINT * 0.5)
+	if not is_finite(radius) or Vector2(top.x, top.z).length_squared() > limit * limit:
+		return false
+	# 中心射线可从两障碍之间穿过，落脚还需容得下整个角色胶囊。
+	var landing := body.global_transform
+	landing.origin = top + Vector3.UP * MANTLE_CLEARANCE
+	return not body.test_move(landing, Vector3.ZERO, null, 0.001, true)
 
 func _probe_ledge_top(normal: Vector3, wall_hit_pos: Vector3) -> Dictionary:
 	return _probe_ledge_top_dir(normal, wall_hit_pos, Vector3.ZERO)
@@ -146,12 +169,12 @@ func _probe_ledge_top_dir(normal: Vector3, wall_hit_pos: Vector3, probe_dir: Vec
 		var over_x := wall_hit_pos.x + offset.x
 		var over_z := wall_hit_pos.z + offset.z
 		var top_from := Vector3(over_x, body.global_position.y + 2.45 + MANTLE_EXTRA_REACH, over_z)
-		var top_to := Vector3(over_x, body.global_position.y + 0.35, over_z)
+		var top_to := Vector3(over_x, body.global_position.y + EDGE_ASSIST_MIN_RISE * 0.5, over_z)
 		var top_hit := _raycast(top_from, top_to)
-		if top_hit.is_empty():
+		if top_hit.is_empty() or not _is_climbable(top_hit.get("collider")):
 			continue
 		var tn: Vector3 = top_hit.get("normal", Vector3.ZERO)
-		if not tn.is_finite() or tn.y < 0.72:
+		if not tn.is_finite() or tn.y < 0.72 or not _can_land_at(top_hit["position"]):
 			continue
 		return top_hit
 	return {}
@@ -207,7 +230,7 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 		_wall_jump_anim_timer = 0.36
 		body.velocity = Vector3(wall_normal.x * WALL_JUMP_AWAY, WALL_JUMP_UP, wall_normal.z * WALL_JUMP_AWAY)
 		body.rotation.y = atan2(-wall_normal.x, -wall_normal.z)
-		_refresh_body_air_charges(1)
+		refresh_air_charges(body, 1)
 		AudioManager.play("whoosh_light", -2.0)
 		if was_climbing:
 			climb_ended.emit()
@@ -219,6 +242,9 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 
 	# 2) 正在攀岩
 	if is_climbing:
+		if body.is_on_ceiling():
+			cancel_traversal()
+			return false
 		var into := Vector3(-wall_normal.x, 0.0, -wall_normal.z).normalized()
 		var check_from := body.global_position + Vector3(0, 1.02, 0)
 		var hit := _raycast(check_from, check_from + into * (WALL_CHECK_DIST + 0.35))
@@ -272,6 +298,9 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 		_begin_mantle(ledge["position"] as Vector3)
 		return true
 
+	# 只有脚踝碰到且没有安全落点时，下一帧胸口必然抓空。
+	if (hit["position"] as Vector3).y < body.global_position.y + PROBE_CHEST_HEIGHT - MANTLE_SLOP:
+		return false
 	wall_normal = wn
 	_wall_contact = hit["position"]
 	is_climbing = true
@@ -283,22 +312,24 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 # 统一启动翻越：默认时长 MANTLE_DURATION，边缘辅助登台用更短的 EDGE_ASSIST_DURATION。
 func _begin_mantle(top_pos: Vector3, short_mantle: bool = false) -> void:
 	is_climbing = false
+	_wall_grace = 0.0
+	_step_sfx_timer = 0.0
 	is_mantling = true
 	is_edge_assist = short_mantle
 	mantle_elapsed = 0.0
 	mantle_duration = EDGE_ASSIST_DURATION if short_mantle else MANTLE_DURATION
 	mantle_start = body.global_position
-	mantle_target = Vector3(top_pos.x, top_pos.y + 0.08, top_pos.z)
+	mantle_target = top_pos + Vector3.UP * MANTLE_CLEARANCE
 	body.velocity = Vector3.ZERO
 	AudioManager.play("mantle", -1.5)
 	mantle_started.emit()
 	_spawn_traversal_fx(false)
 
 # 翻越推进：前 55% 只做垂直抬升越过 mantle_target.y，之后才水平跨入屋顶。
-# 胶囊下缘擦到 90° 邻墙时，若剩余位移仍向上，则改为“向上 + 向落点”滑移而不是中断弹回。
+# 只沿碰撞面滑动一次。中途受阻时仍累计时间，超时交还重力，不补传送。
 func _step_mantle(dt: float) -> bool:
-	mantle_elapsed = minf(mantle_duration, mantle_elapsed + dt)
-	var t := mantle_elapsed / maxf(mantle_duration, 0.01)
+	mantle_elapsed += dt
+	var t := minf(1.0, mantle_elapsed / maxf(mantle_duration, 0.01))
 	var rise_p := smoothstep(0.0, MANTLE_PHASE_RISE, t)
 	var forward_p := smoothstep(MANTLE_PHASE_RISE, 1.0, t)
 	var next_pos := mantle_start.lerp(mantle_target, forward_p)
@@ -308,54 +339,44 @@ func _step_mantle(dt: float) -> bool:
 	var collision := body.move_and_collide(motion)
 	if collision != null:
 		var normal := collision.get_normal()
-		var remain: Vector3 = collision.get_remainder()
-		# 向上的剩余位移 + 垂直或迎面法线（邻墙/台沿侧壁）：向上并向落点滑移，绝不弹回角下。
-		if remain.y > MANTLE_SLOP and normal.y < 0.35:
-			var slide := Vector3.UP * remain.y + (mantle_target - body.global_position).normalized() * 0.06
-			slide = slide.limit_length(0.36)
-			if body.move_and_collide(slide) != null:
-				# 仍被顶板或正前方挡住：保留翻越状态，下一帧继续尝试，不取消。
-				return true
-		elif remain.length_squared() > MANTLE_SLOP * MANTLE_SLOP:
-			# 水平阶段擦到台沿外侧：向落点方向补走，再次阻挡才取消。
-			var lateral := (mantle_target - body.global_position)
-			lateral.y = 0.0
-			if lateral.length_squared() < 0.000001 or body.move_and_collide(lateral.limit_length(0.24)) != null:
-				if normal.y < -0.001 or normal.dot(wall_normal) > 0.0:
-					cancel_traversal()
-					return true
-				return true
+		if normal.y < -0.28:
+			cancel_traversal()
+			return false
+		var slide := collision.get_remainder().slide(normal)
+		if slide.dot(motion) > MANTLE_SLOP * MANTLE_SLOP:
+			body.move_and_collide(slide)
 	if t >= 1.0 and body.global_position.distance_squared_to(mantle_target) < 0.0009:
 		_finish_mantle()
+	elif mantle_elapsed >= mantle_duration + MANTLE_OVERRUN:
+		cancel_traversal()
+		return false
 	return true
 
 func _finish_mantle() -> void:
-	is_mantling = false
-	is_edge_assist = false
-	mantle_duration = MANTLE_DURATION
 	var away := Vector3(-wall_normal.x, 0.0, -wall_normal.z)
 	away = away.normalized() if away.length_squared() > 0.000001 else Vector3.FORWARD
+	cancel_traversal(0.0)
 	body.velocity = away * 3.5
-	_refresh_body_air_charges()
+	refresh_air_charges(body)
 
-# 翻越/蹬墙/边缘登台后刷新宿主的空中资源（存在时），让连跳与空闪立即回满。
+# 翻越、蹬墙和风柱共用同一次配额更新与 HUD 广播。
 # jumps<2 表示蹬墙反跳只补 1 次；空闪配额由宿主 _on_air_charges_refreshed 自行回满。
-func _refresh_body_air_charges(jumps: int = 2) -> void:
-	if not is_instance_valid(body):
+static func refresh_air_charges(target: CharacterBody3D, jumps: int = 2) -> void:
+	if not is_instance_valid(target):
 		return
-	if body.get("jumps_left") != null:
-		body.set("jumps_left", jumps)
-	if body.has_method("_on_air_charges_refreshed"):
-		body.call("_on_air_charges_refreshed")
-	elif body.has_method("_emit_air_charges"):
-		body.call("_emit_air_charges")
+	if target.get("jumps_left") != null:
+		target.set("jumps_left", jumps)
+	if target.has_method("_on_air_charges_refreshed"):
+		target.call("_on_air_charges_refreshed")
+	elif target.has_method("_emit_air_charges"):
+		target.call("_emit_air_charges")
 
 # 边缘辅助登台：跳跃 / 空中 Shift 闪现撞上建筑上沿或 90° 边角时自动顺滑登台。
 # 条件：空中或贴墙（含闪现撞墙），前方 0.95m 内命中墙面，屋顶仅高于脚底 0.05~0.95m，头顶净空 >= 1.72m。
 func try_edge_assist(wish_dir: Vector3, dt: float) -> bool:
 	if not is_instance_valid(body) or not body.is_inside_tree() or body.is_queued_for_deletion() or _interrupted():
 		return false
-	if is_mantling or is_climbing or is_edge_assist:
+	if grab_cooldown > 0.0 or is_mantling or is_climbing or is_edge_assist:
 		return false
 	if not is_finite(dt) or dt <= 0.0:
 		return false
@@ -369,7 +390,8 @@ func try_edge_assist(wish_dir: Vector3, dt: float) -> bool:
 	var feet := body.global_position
 	var best: Dictionary = {}
 	var best_rank: float = -INF
-	for height in [PROBE_ANKLE_HEIGHT, PROBE_CHEST_HEIGHT]:
+	# 胸口高于短翻越上限。贴脚探针覆盖 0.05m 到脚踝之间的台阶。
+	for height in [PROBE_ANKLE_HEIGHT, EDGE_ASSIST_MIN_RISE * 0.5]:
 		for angle in [0.0, PROBE_FAN_ANGLE, -PROBE_FAN_ANGLE]:
 			var dir := probe_dir.rotated(Vector3.UP, float(angle))
 			var origin := feet + Vector3(0, float(height), 0)
@@ -380,7 +402,7 @@ func try_edge_assist(wish_dir: Vector3, dt: float) -> bool:
 			var facing: float = probe_dir.dot(-wn)
 			if facing < 0.35:
 				continue
-			var rank: float = facing - absf(float(angle)) * 0.25 + (0.15 if float(height) >= PROBE_CHEST_HEIGHT else 0.0)
+			var rank: float = facing - absf(float(angle)) * 0.25
 			if rank <= best_rank:
 				continue
 			# 屋顶高度必须落在“脚尖刚好够到”的区间内，否则交给常规攀爬/翻越。
@@ -405,6 +427,8 @@ func try_edge_assist(wish_dir: Vector3, dt: float) -> bool:
 	# 柔和退出宿主的闪避（若正处于 dodge），由宿主状态机在下一物理帧接手 "mantle" 状态。
 	if body.get("state_name") != null and str(body.get("state_name")) == "dodge":
 		body.set("state_name", "jump")
+		if "state_timer" in body:
+			body.set("state_timer", 0.0)
 		body.set("dodge_elapsed", float(body.get("dodge_duration")) if body.get("dodge_duration") != null else 0.32)
 		body.set("velocity", Vector3.ZERO)
 	return true

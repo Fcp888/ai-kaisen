@@ -4,6 +4,10 @@ class_name StageProps
 
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 
+static func _live_character(body: Node3D) -> bool:
+	return is_instance_valid(body) and body is CharacterBody3D and body.is_inside_tree() \
+		and not body.is_queued_for_deletion() and body.get("is_dead") != true
+
 static func reset_all_props(root: Node = null) -> void:
 	var tree := Engine.get_main_loop() as SceneTree
 	for prop in tree.get_nodes_in_group("destructible"):
@@ -90,6 +94,7 @@ class UpdraftPad extends Area3D:
 	signal pad_launched(body: Node3D, pad_pos: Vector3)
 
 	const SURGE_TIME := 0.18
+	const LAUNCH_COOLDOWN := 0.60
 	var _surge_left := 0.0
 	var launch_velocity: float = 16.5
 	var pad_radius: float = 1.65
@@ -169,41 +174,42 @@ class UpdraftPad extends Area3D:
 		if _surge_left > 0.0:
 			_surge_left = maxf(0.0, _surge_left - delta)
 			_update_rings()
-		if _cooldowns.is_empty():
-			return
-		for k in _cooldowns.keys():
-			_cooldowns[k] = float(_cooldowns[k]) - delta
-			if float(_cooldowns[k]) <= 0.0:
-				_cooldowns.erase(k)
 
-	func _physics_process(_delta: float) -> void:
+	func _physics_process(delta: float) -> void:
 		if is_queued_for_deletion():
 			return
-		for body in get_overlapping_bodies():
+		var bodies := get_overlapping_bodies()
+		# 同一角色必须既离开风柱又过冷却才能再次触发，低顶下持续重叠只弹一次。
+		for k in _cooldowns.keys():
+			_cooldowns[k] = maxf(0.0, float(_cooldowns[k]) - delta)
+			if _cooldowns[k] <= 0.0 and not bodies.has(instance_from_id(k)):
+				_cooldowns.erase(k)
+		for body in bodies:
 			try_launch(body)
 
 	func _on_body_entered(body: Node3D) -> void:
 		try_launch(body)
 
 	func try_launch(body: Node3D) -> bool:
-		if is_queued_for_deletion() or not is_instance_valid(body) or body.is_queued_for_deletion():
-			return false
-		if not (body is CharacterBody3D):
+		if is_queued_for_deletion() or not is_inside_tree() or not StageProps._live_character(body):
 			return false
 		var bid := body.get_instance_id()
 		if _cooldowns.has(bid):
 			return false
-		_cooldowns[bid] = 0.60
+		_cooldowns[bid] = LAUNCH_COOLDOWN
 		var cb := body as CharacterBody3D
+		var parkour := cb.get("parkour") as ParkourController
+		if is_instance_valid(parkour) and (parkour.is_climbing or parkour.is_mantling):
+			parkour.cancel_traversal()
 		cb.velocity.y = maxf(cb.velocity.y, launch_velocity)
-		if cb.get("jumps_left") != null:
-			cb.set("jumps_left", 2)
+		ParkourController.refresh_air_charges(cb)
 		AudioManager.play("jump_pad", -1.5)
 		_surge_left = SURGE_TIME
 		_update_rings()
 		var tint := Color(pad_color, 0.82 * lerpf(1.0, 0.12, _domain_dim)).clamp(Color.TRANSPARENT, Color(0.92, 0.92, 0.92))
 		StageProps.spawn_ring(get_parent(), global_position + Vector3.UP * 0.15, tint, pad_radius, pad_radius * 1.65, 0.26, Vector3.ZERO, 2.25)
-		pad_launched.emit(body, global_position)
+		if StageProps._live_character(body):
+			pad_launched.emit(body, global_position)
 		return true
 
 
@@ -375,11 +381,9 @@ class EnergyPickup extends Area3D:
 		try_collect(body)
 
 	func try_collect(body: Node3D) -> bool:
-		if is_queued_for_deletion() or not is_instance_valid(body) or not (body is CharacterBody3D):
+		if is_queued_for_deletion() or not is_inside_tree() or not StageProps._live_character(body):
 			return false
-		if body.is_queued_for_deletion() or body.get("is_dead") == true:
-			return false
-		# Claim before callbacks can re-enter try_collect.
+		# 先占用，再回调。多人同帧进入、重叠轮询和回调重入共享同一删除标记。
 		queue_free()
 		if body.has_method("collect_pickup"):
 			body.call("collect_pickup", kind, amount)
@@ -400,7 +404,8 @@ class EnergyPickup extends Area3D:
 			StageProps.spawn_ring(get_parent(), _float_root.global_position, Color(_halo.albedo_color, 0.8 * _dim_factor), 0.52, 1.05, 0.22, Vector3.ZERO, 0.85)
 		if DisplayServer.get_name() != "headless" and is_instance_valid(AudioManager):
 			AudioManager.play_pickup(kind)
-		collected.emit(body, kind, amount)
+		if StageProps._live_character(body):
+			collected.emit(body, kind, amount)
 		return true
 
 
@@ -421,6 +426,8 @@ class DestructibleProp extends StaticBody3D:
 	var _shake: float = 0.0
 	var _base_pos: Vector3 = Vector3.ZERO
 	var _col_shape: CollisionShape3D = null
+	var _intact_layer: int
+	var _intact_mask: int
 	var _accent: StandardMaterial3D
 	var _domain_dim := 0.0
 	var _pulse := 0.0
@@ -518,6 +525,9 @@ class DestructibleProp extends StaticBody3D:
 			return
 		_clear_break_effects()
 		hp = max_hp
+		if is_broken:
+			collision_layer = _intact_layer
+			collision_mask = _intact_mask
 		is_broken = false
 		_shake = 0.0
 		_pulse = 0.0
@@ -924,7 +934,7 @@ class DestructibleProp extends StaticBody3D:
 			tween.chain().tween_callback(chip.queue_free)
 
 	func take_prop_damage(dmg: float, _hit_pos: Vector3 = Vector3.ZERO) -> bool:
-		if is_queued_for_deletion() or is_broken or dmg <= 0.0:
+		if is_queued_for_deletion() or is_broken or not is_finite(dmg) or dmg <= 0.0:
 			return false
 		var prev_hp := hp
 		hp = maxf(0.0, hp - dmg)
@@ -932,6 +942,11 @@ class DestructibleProp extends StaticBody3D:
 		_update_glow()
 		if hp <= 0.0:
 			is_broken = true
+			# 形状延迟禁用，先同步切断双向碰撞，破碎回调里的射线和移动立即放行。
+			_intact_layer = collision_layer
+			_intact_mask = collision_mask
+			collision_layer = 0
+			collision_mask = 0
 			_destroy_health_bar()
 			if _col_shape:
 				_col_shape.set_deferred("disabled", true)

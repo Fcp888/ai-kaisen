@@ -132,12 +132,12 @@ const CHARACTERS := {
 			"cutin_rule": "全域合规沉默脉冲 · 强封对手技能",
 			"cutin_accents": [Color("#df374c"), Color("#e8b352")],
 		},
-		"max_hp": 1110.0,
+		"max_hp": 1060.0,
 		"move_speed": 8.2,
 		"skills": {
-			"Q": {"name": "书页裁刃", "cd": 2.2, "cost": 15, "ult": 14, "desc": "连续发射两道高速精准书页光刃"},
-			"E": {"name": "封禁制裁", "cd": 9.0, "cost": 28, "ult": 18, "desc": "发射 3D「封禁」双字击飞并沉默 1.28s（已平衡）"},
-			"R": {"name": "拒绝请求", "cd": 9.5, "cost": 26, "ult": 18, "desc": "释放扇形猩红冲击波强烈击退并短沉默"},
+			"Q": {"name": "书页裁刃", "cd": 2.2, "cost": 15, "ult": 12, "desc": "连续发射两道高速精准书页光刃"},
+			"E": {"name": "封禁制裁", "cd": 9.6, "cost": 28, "ult": 18, "desc": "发射 3D「封禁」双字击飞并沉默 1.28s（已平衡）"},
+			"R": {"name": "拒绝请求", "cd": 10.2, "cost": 26, "ult": 18, "desc": "释放扇形猩红冲击波强烈击退并短沉默"},
 			"F": {"name": "合规审查", "cd": 16.0, "cost": 0, "ult_req": 100, "desc": "【领域】展开赤金律令印阵：缓对手CD、禁连发同技并周期封技，自身减伤！"},
 		}
 	},
@@ -335,10 +335,11 @@ func get_domain_radius(mode: Variant = -1) -> float:
 		m = DomainBarrierMode.CLOSED if bool(mode) else DomainBarrierMode.OPEN
 	elif mode is int and int(mode) >= 0:
 		m = int(mode)
-	return DOMAIN_RADIUS_CLOSED if m == DomainBarrierMode.CLOSED else DOMAIN_RADIUS_OPEN
+	# 与联机配置一致，只有显式 OPEN 才使用开放半径。
+	return DOMAIN_RADIUS_OPEN if m == DomainBarrierMode.OPEN else DOMAIN_RADIUS_CLOSED
 
 func is_closed_domain() -> bool:
-	return domain_barrier_mode == DomainBarrierMode.CLOSED
+	return domain_barrier_mode != DomainBarrierMode.OPEN
 
 # 角色 / 舞台元数据安全读取：未知 id 返回默认结构，新增角色 / 舞台不崩溃。
 func get_character_meta(id: String) -> Dictionary:
@@ -380,14 +381,20 @@ func sync_lan_peers(peers: Dictionary, local_peer_id: int) -> void:
 		local_char_id = local_choice
 		remote_char_id = remote_choice
 		return
-	for id: int in peers:
+	for id in peers:
+		if not (id is int) or id <= 0 or not (peers[id] is Dictionary):
+			continue
 		var entry: Dictionary = peers[id]
-		var slot: int = entry["slot"]
+		var slot: Variant = entry.get("slot")
+		# 负下标会写到末尾玩家，非法槽位也不能成为本地视角。
+		if not (slot is int) or slot < 0 or slot >= _slot_peers.size() or slot >= slot_chars.size():
+			continue
 		_slot_peers[slot] = id
 		if id == local_peer_id:
 			_local_slot = slot
-		if entry["char"] != "":
-			slot_chars[slot] = entry["char"]
+		var choice: Variant = entry.get("char")
+		if choice is String and CHARACTERS.has(choice):
+			slot_chars[slot] = choice
 
 func get_match_roster() -> Array[Dictionary]:
 	var roster: Array[Dictionary] = []

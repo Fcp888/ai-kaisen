@@ -56,6 +56,8 @@ func _enter_tree() -> void:
 		_sync_controls()
 
 func _ready() -> void:
+	if is_instance_valid(backdrop):
+		return # request_ready() 重新入树时已由 _enter_tree 同步，复用原控件。
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	layer = 30
 	visible = false
@@ -65,8 +67,9 @@ func _ready() -> void:
 
 func _bind_settings_signals() -> void:
 	_apply_safe_area()
-	if get_viewport() != null and not get_viewport().size_changed.is_connected(_apply_safe_area):
-		get_viewport().size_changed.connect(_apply_safe_area)
+	var viewport := get_viewport()
+	if viewport != null and not viewport.size_changed.is_connected(_apply_safe_area):
+		viewport.size_changed.connect(_apply_safe_area)
 	if not GameState.haptics_changed.is_connected(_sync_haptics_btn):
 		GameState.haptics_changed.connect(_sync_haptics_btn)
 	if not GameState.touch_mode_changed.is_connected(_on_touch_mode_changed):
@@ -161,21 +164,21 @@ func _build_ui() -> void:
 func _apply_safe_area() -> void:
 	if _safe_center == null or not is_inside_tree():
 		return
-	var win_sz := DisplayServer.window_get_size()
-	var safe := DisplayServer.get_display_safe_area()
-	var vp_sz := get_viewport().get_visible_rect().size
-	if win_sz.x <= 0 or win_sz.y <= 0 or safe.size.x <= 0 or safe.size.y <= 0 or vp_sz.x <= 0.0 or vp_sz.y <= 0.0:
-		_safe_center.offset_left = 0.0
-		_safe_center.offset_top = 0.0
-		_safe_center.offset_right = 0.0
-		_safe_center.offset_bottom = 0.0
-		return
-	var sx := vp_sz.x / float(win_sz.x)
-	var sy := vp_sz.y / float(win_sz.y)
-	_safe_center.offset_left = maxf(0.0, float(safe.position.x) * sx)
-	_safe_center.offset_top = maxf(0.0, float(safe.position.y) * sy)
-	_safe_center.offset_right = -maxf(0.0, float(win_sz.x - (safe.position.x + safe.size.x)) * sx)
-	_safe_center.offset_bottom = -maxf(0.0, float(win_sz.y - (safe.position.y + safe.size.y)) * sy)
+	# 屏幕安全区是物理屏幕坐标。桌面窗口、无头和独立 SubViewport 不继承手机内缩。
+	var inset := Vector4.ZERO
+	var viewport := get_viewport()
+	if OS.has_feature("mobile") and DisplayServer.get_name() != "headless" and viewport == get_tree().root:
+		var window_rect := Rect2i(DisplayServer.window_get_position(), DisplayServer.window_get_size())
+		var safe := window_rect.intersection(DisplayServer.get_display_safe_area())
+		if safe.has_area():
+			var ratio := viewport.get_visible_rect().size / Vector2(window_rect.size)
+			var start := Vector2(safe.position - window_rect.position) * ratio
+			var end := Vector2(safe.end - window_rect.end) * ratio
+			inset = Vector4(start.x, start.y, end.x, end.y)
+	_safe_center.offset_left = inset.x
+	_safe_center.offset_top = inset.y
+	_safe_center.offset_right = inset.z
+	_safe_center.offset_bottom = inset.w
 
 func set_in_match_mode(enabled: bool, is_lan_live: bool = false) -> void:
 	in_match_mode = enabled
@@ -205,9 +208,12 @@ func _request_menu() -> void:
 		return_menu_requested.emit()
 
 func open_panel() -> void:
+	_apply_safe_area()
 	_sync_controls()
-	_sync_output_device_btn()
 	if not visible:
+		if _safe_center != null:
+			_safe_center.scroll_horizontal = 0
+			_safe_center.scroll_vertical = 0
 		visible = true
 		_play_ui("confirm")
 
@@ -282,6 +288,7 @@ func save_settings() -> void:
 	cfg.set_value(CFG_SECTION, "sfx_muted", AudioManager.sfx_muted)
 	cfg.set_value(CFG_SECTION, "sfx_volume_db", AudioManager.sfx_volume_db)
 	cfg.set_value(CFG_SECTION, "camera_shake_enabled", AudioManager.camera_shake_enabled)
+	cfg.set_value(AudioManager.AUDIO_SETTINGS_SECTION, "output_device", AudioManager.output_device_pref)
 	if cfg.save(SAVE_PATH) != OK:
 		push_warning("设置保存失败")
 
@@ -299,6 +306,8 @@ func restore_defaults() -> void:
 	AudioManager.camera_shake_enabled = true
 	AudioManager.set_bgm_muted(false)
 	AudioManager.set_bgm_volume_db(DEFAULT_BGM_VOLUME_DB)
+	if AudioManager.output_device_pref != "Auto":
+		AudioManager.set_output_device_pref("Auto", false) # 交给下方 save_settings 一次写入
 	_sync_controls()
 	save_settings()
 	_play_ui("confirm")
@@ -322,6 +331,7 @@ func _sync_toggle(toggle: CheckButton, enabled: bool) -> void:
 func _sync_controls() -> void:
 	sync_bgm_from_audio()
 	_sync_touch_mode_btn()
+	_sync_output_device_btn()
 	if sfx_toggle == null:
 		return
 	_sync_toggle(sfx_toggle, not AudioManager.sfx_muted)
@@ -519,9 +529,19 @@ func _make_output_device_button(parent: Control) -> Button:
 func _sync_output_device_btn() -> void:
 	if _output_device_btn == null:
 		return
+	# 与 AudioManager 的设备监听条件一致，保留原行高和键位，避免无效切换写进配置。
+	var mobile := OS.has_feature("mobile")
+	_output_device_btn.disabled = mobile or DisplayServer.get_name() == "headless" or AudioServer.get_driver_name() == "Dummy"
+	if _output_device_btn.disabled:
+		_output_device_btn.text = "跟随系统，请在系统设置中切换" if mobile else "当前环境不支持切换输出设备"
+		_output_device_btn.tooltip_text = _output_device_btn.text
+		return
+	_output_device_btn.tooltip_text = OUTPUT_DEVICE_TIP
 	_output_device_btn.text = "切换 ▸ %s" % AudioManager.get_output_device_label()
 
 func _on_output_device_pressed() -> void:
+	if _output_device_btn == null or _output_device_btn.disabled:
+		return
 	AudioManager.cycle_output_device()
 	_sync_output_device_btn()
 	_play_ui("confirm")

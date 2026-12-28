@@ -1,6 +1,6 @@
 extends CharacterBody3D
 class_name FighterController
-## 动漫格斗角色控制器：二阶弹簧体感、三相位连击、闪避取消与 0.18s 全动作输入缓冲。
+## 动漫格斗角色控制器：二阶弹簧体感、三相位连击、闪避取消与全动作输入缓冲。
 
 signal hp_changed(hp: float, max_hp: float)
 signal mp_changed(mp: float, max_mp: float)
@@ -52,6 +52,9 @@ var state_name: String = "idle"
 var state_timer: float = 0.0
 var anim_cur: String = ""
 var _clip_start_speed := 1.0
+var _local_hitstop_until_usec := 0
+var _local_hitstop_scale := 1.0
+var _local_hitstop_base_anim_speed := 1.0
 var invuln_timer: float = 0.0
 var _dodge_invulnerable := false
 var _training_release_frame := -1
@@ -85,6 +88,7 @@ var total_damage_dealt: float = 0.0
 var domains_cast_count: int = 0
 var combo_decay: float = 0.0
 var flash_timer: float = 0.0
+var _flash_until_usec := 0
 var ghost_timer: float = 0.0
 const GHOST_LIFE := 0.24
 const GHOST_LIMIT := 3
@@ -114,8 +118,6 @@ var net_target_pos: Vector3 = Vector3.ZERO
 var net_target_yaw: float = 0.0
 var net_sync_timer: float = 0.0
 
-var cam_yaw: float = 0.0
-var cam_pitch: float = -0.22
 var lock_on: bool = true
 
 # 六类输入共享统一缓冲；同类新输入刷新旧输入，避免一次按键被执行两次。消费时按优先级排序。
@@ -193,6 +195,8 @@ var hit_direction: Vector3 = Vector3.ZERO
 var hitstun_duration: float = 0.0
 
 func _ready() -> void:
+	# 在 AnimationPlayer 本帧采样后恢复速度，短至 16ms 的星弹也能压住一帧。物理顺序不变。
+	process_priority = 1
 	collision_layer = 2
 	collision_mask = 1
 	# CharacterBody3D 抗卡边：更小的安全边距让胶囊贴近直角时不被提前顶开；
@@ -214,9 +218,11 @@ func _ready() -> void:
 	net_target_yaw = rotation.y
 
 func _exit_tree() -> void:
+	clear_local_hitstop()
 	_skeleton_rig.dispose()
 
 func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) -> void:
+	clear_local_hitstop()
 	char_id = id
 	fighter_slot = slot
 	is_local_player = local
@@ -322,6 +328,7 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	lock_changed.emit(lock_on)
 
 func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
+	clear_local_hitstop()
 	_training_release_frame = -1
 	is_dead = false
 	hp = max_hp
@@ -414,6 +421,7 @@ func _reset_feel_state() -> void:
 	brake_dust_done = false
 	_step_elapsed = 0.0
 	flash_timer = 0.0
+	_flash_until_usec = 0
 	if is_instance_valid(_hit_light):
 		_hit_light.visible = false
 	input_buffer.clear()
@@ -503,6 +511,41 @@ func _clip_length(clip: String) -> float:
 	var animation := anim_player.get_animation(clip)
 	return animation.length if animation != null else 0.0
 
+func is_local_hitstop_active() -> bool:
+	return _local_hitstop_until_usec > 0
+
+func clear_local_hitstop() -> void:
+	if is_local_hitstop_active() and is_instance_valid(anim_player):
+		anim_player.speed_scale = _local_hitstop_base_anim_speed
+	_local_hitstop_until_usec = 0
+	_local_hitstop_scale = 1.0
+	_local_hitstop_base_anim_speed = 1.0
+
+func apply_local_hitstop(duration: float, time_scale: float = 0.2, black_flash: bool = false) -> void:
+	if is_dead or hp <= 0.0 or is_queued_for_deletion():
+		return
+	if not is_finite(duration) or duration <= 0.0 or not is_finite(time_scale):
+		return
+	var now := Time.get_ticks_usec()
+	# 两次命中之间可能还没跑到 _process。过期的慢速不能带进下一次命中。
+	if is_local_hitstop_active() and now >= _local_hitstop_until_usec:
+		clear_local_hitstop()
+	if not is_local_hitstop_active() and is_instance_valid(anim_player):
+		_local_hitstop_base_anim_speed = anim_player.speed_scale
+	# 取较晚的绝对截止时间，等价于取最长剩余时间，不受全局变速和物理帧暂停影响。
+	var span := maxi(1, roundi(minf(duration, Feel.MAX_LOCAL_HITSTOP) * 1_000_000.0))
+	_local_hitstop_until_usec = maxi(_local_hitstop_until_usec, now + span)
+	_local_hitstop_scale = minf(_local_hitstop_scale, clampf(time_scale, Feel.MIN_LOCAL_TIME_SCALE, 1.0))
+	if is_instance_valid(anim_player):
+		anim_player.speed_scale = _local_hitstop_base_anim_speed * _local_hitstop_scale
+	if black_flash:
+		_flash_body(minf(duration, 0.045), Color.WHITE, 4.2)
+
+# 同片调速和切片都从未压速的倍率计算，恢复时跟随当前动作。
+func _set_base_anim_speed(base_speed: float) -> void:
+	_local_hitstop_base_anim_speed = base_speed
+	anim_player.speed_scale = base_speed * _local_hitstop_scale
+
 func _play_anim(aname: String, blend: float = 0.12, speed_s: float = 1.0, restart: bool = false) -> void:
 	if not is_instance_valid(anim_player):
 		return
@@ -531,12 +574,12 @@ func _play_anim(aname: String, blend: float = 0.12, speed_s: float = 1.0, restar
 	if same_clip and not restart:
 		# play 的片段倍率与全局倍率相乘。只补偿变速差，单次动作播完保持尾姿。
 		if anim_player.is_playing():
-			anim_player.speed_scale = rate / _clip_start_speed
+			_set_base_anim_speed(rate / _clip_start_speed)
 		return
 	var fade := _anim_blend(target, blend)
 	anim_cur = target
 	_clip_start_speed = rate
-	anim_player.speed_scale = 1.0
+	_set_base_anim_speed(1.0)
 	anim_player.play(target, fade, rate)
 	if same_clip or blend == 0.0:
 		anim_player.seek(0.0, blend == 0.0)
@@ -560,11 +603,6 @@ func _physics_process(delta: float) -> void:
 	var dt: float = minf(delta, 0.04)
 	if dt <= 0.0:
 		return
-	if flash_timer > 0.0:
-		flash_timer = maxf(0.0, flash_timer - dt)
-		if is_instance_valid(_hit_light):
-			_hit_light.light_energy *= flash_timer / (flash_timer + dt)
-			_hit_light.visible = flash_timer > 0.0
 	if is_dead:
 		if not is_on_floor():
 			velocity.y -= gravity * dt
@@ -1190,8 +1228,6 @@ func _update_hit_motion(dt: float) -> void:
 	state_name = "hit"
 	velocity.x = move_toward(velocity.x, 0.0, 18.0 * dt)
 	velocity.z = move_toward(velocity.z, 0.0, 18.0 * dt)
-	if hitstun_timer <= 0.0:
-		state_name = "idle"
 
 func _play_dodge_anim(p: float) -> void:
 	# 原生前闪 0.60 秒，侧闪/后闪 0.53 秒。仅短版 CC0 前闪使用较低倍率。
@@ -1251,8 +1287,18 @@ func _spawn_dodge_ghost() -> void:
 	ghost_count += 1
 	ghost_timer = GHOST_LIFE / GHOST_LIMIT
 
-# KO 时角色物理暂停，残影仍需淡出。
+# KO 时胜方物理暂停，动画、闪光与残影仍需恢复。
 func _process(delta: float) -> void:
+	if is_local_hitstop_active() or flash_timer > 0.0:
+		var now := Time.get_ticks_usec()
+		if is_local_hitstop_active() and now >= _local_hitstop_until_usec:
+			clear_local_hitstop()
+		if flash_timer > 0.0:
+			var left := clampf((_flash_until_usec - now) / 1_000_000.0, 0.0, flash_timer)
+			if is_instance_valid(_hit_light):
+				_hit_light.light_energy *= left / flash_timer
+				_hit_light.visible = left > 0.0
+			flash_timer = left
 	for ghost in _ghosts:
 		if ghost.visible:
 			var mat := ghost.material_override as StandardMaterial3D
@@ -1722,7 +1768,7 @@ func _character_accent() -> Color:
 	return col
 
 func _spawn_dust(pos: Vector3, col: Color, radius: float) -> void:
-	if arena_ref == null:
+	if not is_instance_valid(arena_ref):
 		return
 	if arena_ref.has_method("spawn_dust_ring"):
 		arena_ref.spawn_dust_ring(pos, col, radius)
@@ -1833,6 +1879,15 @@ func try_attack() -> bool:
 func _play_sfx(sound: String, pitch: float, volume_db: float) -> void:
 	AudioManager._play_sound(sound, volume_db, 0.0, pitch)
 
+func _combat_targets() -> Array:
+	if is_instance_valid(arena_ref) and arena_ref.has_method("get_fighters"):
+		return arena_ref.get_fighters()
+	return [opponent] if is_instance_valid(opponent) else []
+
+func _is_live_enemy(foe: FighterController) -> bool:
+	return (is_instance_valid(foe) and foe != self and not foe.is_queued_for_deletion()
+		and not foe.is_dead and foe.hp > 0.0 and not GameState.are_allies(team_id, foe.team_id, GameState.match_format))
+
 func _resolve_melee_hit() -> void:
 	_training_release_frame = Engine.get_physics_frames()
 	var reach: float = 3.45 if attack_step == 4 else 2.85
@@ -1842,34 +1897,34 @@ func _resolve_melee_hit() -> void:
 		dmg *= 1.3
 	if domain_buff_id == "whale":
 		dmg *= 1.20
-	if arena_ref != null and arena_ref.get("arena_builder") != null and arena_ref.arena_builder.has_method("query_hit_destructibles"):
-		arena_ref.arena_builder.query_hit_destructibles(global_position + fwd * 1.55 + Vector3(0, 1.0, 0), 1.85, dmg)
-	var targets: Array = arena_ref.get_fighters() if (arena_ref != null and arena_ref.has_method("get_fighters")) else ([opponent] if opponent != null else [])
+	var builder: Node = arena_ref.get("arena_builder") if is_instance_valid(arena_ref) else null
+	if is_instance_valid(builder) and builder.has_method("query_hit_destructibles"):
+		builder.query_hit_destructibles(global_position + fwd * 1.55 + Vector3(0, 1.0, 0), 1.85, dmg)
+		if is_dead or is_queued_for_deletion():
+			return
 	var hit_any := false
 	var p := Feel.get_melee_profile(attack_step)
 	var palette := Feel.get_accent_pair(char_id)
 	var my_chest: Vector3 = global_position + Vector3(0, 1.05, 0)
-	for cand in targets:
+	for cand in _combat_targets():
 		var foe := cand as FighterController
-		if foe == null or foe == self or not is_instance_valid(foe) or foe.is_dead:
+		if not _is_live_enemy(foe) or global_position.distance_squared_to(foe.global_position) > reach * reach:
 			continue
-		if GameState.are_allies(team_id, foe.team_id, GameState.match_format):
+		# 视线通过后再由 take_hit 统一判定闪避，隔墙挥空不给奖励。
+		if not _has_melee_los(my_chest, foe.global_position + Vector3(0, 1.05, 0), foe):
 			continue
-		var dist: float = global_position.distance_to(foe.global_position)
-		if dist <= reach and not foe._blocks_hit(self):
-			# 防穿模（解耦预留）：完全被墙/小掩体隔开时近战不再隔墙打人。ObstacleSight 缺失时按基线处理。
-			if not _has_melee_los(my_chest, foe.global_position + Vector3(0, 1.05, 0), foe):
-				continue
-			var kb: Vector3 = fwd * (4.5 if attack_step < 3 else (7.5 if attack_step == 3 else 13.5)) + Vector3(0, 1.0 if attack_step < 4 else 5.2, 0)
-			foe.take_hit(dmg, kb, attack_step >= 3, self, 0.0, p)
-			if arena_ref != null:
-				var hit_dir := Feel.safe_hit_dir(global_position, foe.global_position, fwd)
-				arena_ref.spawn_combat_burst(foe.global_position + Vector3.UP * 1.05, hit_dir,
-					palette.primary, palette.core, p.ring_scale, p.ring_count, p.spark_count, attack_step == 4)
-				if not hit_any:
-					arena_ref.trigger_camera_punch(hit_dir, p.shake, p.fov_kick)
-					arena_ref.trigger_hitstop(p.hitstop)
-			hit_any = true
+		var kb: Vector3 = fwd * (4.5 if attack_step < 3 else (7.5 if attack_step == 3 else 13.5)) + Vector3(0, 1.0 if attack_step < 4 else 5.2, 0)
+		if not foe.take_hit(dmg, kb, attack_step >= 3, self, 0.0, p):
+			continue
+		if is_instance_valid(arena_ref) and is_instance_valid(foe):
+			# 一次横扫只推一次镜头，每名被命中的对手都要顿帧。
+			arena_ref.trigger_local_hitstop(self, foe, p)
+			var hit_dir := Feel.safe_hit_dir(global_position, foe.global_position, fwd)
+			arena_ref.spawn_combat_burst(foe.global_position + Vector3.UP * 1.05, hit_dir,
+				palette.primary, palette.core, p.ring_scale, p.ring_count, p.spark_count, attack_step == 4)
+			if not hit_any:
+				arena_ref.trigger_camera_punch(hit_dir, p.shake, p.fov_kick)
+		hit_any = true
 	if hit_any:
 		ult = minf(max_ult, ult + (7.5 if attack_step < 4 else 14.0))
 		mp = minf(max_mp, mp + 6.0)
@@ -1883,27 +1938,26 @@ func _resolve_melee_hit() -> void:
 
 # 龙翼仅检测原胶囊与敌方的重叠，不触发伤害或完美闪避判定。
 func _check_surge_contact() -> void:
-	if not is_instance_valid(arena_ref):
+	if not is_inside_tree() or not is_instance_valid(arena_ref) or not is_instance_valid(_body_collider) or _body_collider.shape == null:
+		return
+	var world := get_world_3d()
+	if world == null or world.direct_space_state == null:
 		return
 	var query := PhysicsShapeQueryParameters3D.new()
 	query.shape = _body_collider.shape
 	query.transform = _body_collider.global_transform
 	query.collision_mask = 2
 	query.exclude = [get_rid()]
-	for contact in get_world_3d().direct_space_state.intersect_shape(query):
+	for contact in world.direct_space_state.intersect_shape(query):
 		var foe := contact.collider as FighterController
-		if foe == null or foe.is_dead or foe.invuln_timer > 0.0:
-			continue
-		if GameState.are_allies(team_id, foe.team_id, GameState.match_format):
+		if not _is_live_enemy(foe) or foe.invuln_timer > 0.0:
 			continue
 		_surge_pending = false
-		var p := Feel.get_skill_profile("chatgpt", "E")
+		var p := Feel.get_skill_profile(char_id, "E")
 		var hit_pos := foe.global_position + Vector3.UP
 		var hit_dir := Feel.safe_hit_dir(Vector3.ZERO, dodge_dir, -global_basis.z)
-		# ArenaMain 在爆发内部按同一配置调用 trigger_camera_punch。
-		arena_ref.spawn_dragon_surge_hit(hit_pos, hit_dir)
-		if GameState.mode != GameState.GameMode.TRAINING:
-			arena_ref.trigger_hitstop(p.hit_hitstop)
+		arena_ref.trigger_local_hitstop(self, foe, p)
+		arena_ref.spawn_dragon_surge_hit(hit_pos, hit_dir, p)
 		return
 
 func try_skill(slot: String) -> bool:
@@ -2016,23 +2070,19 @@ func _activate_domain() -> bool:
 	return true
 
 func _resolve_living_enemy() -> FighterController:
-	if opponent != null and is_instance_valid(opponent) and not opponent.is_dead:
+	if is_instance_valid(opponent) and _is_live_enemy(opponent):
 		return opponent
-	if arena_ref != null and arena_ref.has_method("get_fighters"):
-		var best: FighterController = null
-		var best_d := INF
-		for cand in arena_ref.get_fighters():
-			var foe := cand as FighterController
-			if foe == null or foe == self or not is_instance_valid(foe) or foe.is_dead:
-				continue
-			if GameState.are_allies(team_id, foe.team_id, GameState.match_format):
-				continue
-			var d := global_position.distance_squared_to(foe.global_position)
-			if d < best_d:
-				best_d = d
-				best = foe
-		return best
-	return null
+	var best: FighterController = null
+	var best_d := INF
+	for cand in _combat_targets():
+		var foe := cand as FighterController
+		if not _is_live_enemy(foe):
+			continue
+		var d := global_position.distance_squared_to(foe.global_position)
+		if d < best_d:
+			best_d = d
+			best = foe
+	return best
 
 func _execute_skill(slot: String, aim: Vector3) -> bool:
 	_training_release_frame = Engine.get_physics_frames()
@@ -2067,10 +2117,11 @@ func _execute_skill(slot: String, aim: Vector3) -> bool:
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.18, 0.72, 1.0), 7.5)
 					arena_ref.spawn_fx_burst(center + Vector3(0, 0.9, 0), Color(0.32, 0.88, 1.0), 22, 0.52, 0.65)
-				if target_w != null and not target_w._blocks_hit(self):
+				if target_w != null:
 					if _has_melee_los(global_position + Vector3(0, 1.05, 0), target_w.global_position + Vector3(0, 1.05, 0), target_w):
 						var pull: Vector3 = _unit_or(global_position - target_w.global_position, Vector3.ZERO) * 9.0 + Vector3(0, 4.5, 0)
-						target_w.take_hit(92.0 * dmg_mul, pull, true, self, 0.0)
+						if target_w.take_hit(92.0 * dmg_mul, pull, true, self) and is_instance_valid(arena_ref):
+							arena_ref.trigger_local_hitstop(self, target_w, Feel.get_skill_profile(char_id, slot))
 			elif slot == "F":
 				return _activate_domain()
 
@@ -2093,19 +2144,18 @@ func _execute_skill(slot: String, aim: Vector3) -> bool:
 				if arena_ref != null:
 					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.5, 0), Color(1.0, 0.15, 0.20), 8.5)
 					arena_ref.spawn_fx_burst(spawn_pos, Color(1.0, 0.22, 0.22), 20, 0.45, 0.5)
-				var r_targets: Array = arena_ref.get_fighters() if (arena_ref != null and arena_ref.has_method("get_fighters")) else ([opponent] if opponent != null else [])
-				for cand in r_targets:
+				var profile := Feel.get_skill_profile(char_id, slot)
+				for cand in _combat_targets():
 					var foe := cand as FighterController
-					if foe == null or foe == self or not is_instance_valid(foe) or foe.is_dead:
+					if not _is_live_enemy(foe):
 						continue
-					if GameState.are_allies(team_id, foe.team_id, GameState.match_format):
-						continue
-					if global_position.distance_to(foe.global_position) < 9.5 and not foe._blocks_hit(self):
+					if global_position.distance_to(foe.global_position) < 9.5:
 						if not _has_melee_los(global_position + Vector3(0, 1.05, 0), foe.global_position + Vector3(0, 1.05, 0), foe):
 							continue
 						var away := foe.global_position - global_position
 						var push_dir := away.normalized() if away.length_squared() > 0.01 else -global_transform.basis.z
-						foe.take_hit(108.0 * dmg_mul, push_dir * 18.0 + Vector3(0, 5.0, 0), true, self, 1.0)
+						if foe.take_hit(108.0 * dmg_mul, push_dir * 18.0 + Vector3(0, 5.0, 0), true, self, 1.0) and is_instance_valid(arena_ref):
+							arena_ref.trigger_local_hitstop(self, foe, profile)
 			elif slot == "F":
 				return _activate_domain()
 
@@ -2160,12 +2210,12 @@ func _execute_skill(slot: String, aim: Vector3) -> bool:
 	return true
 
 func _spawn_proj(type: String, pos: Vector3, dir: Vector3, spd: float, dmg: float, rad: float, life: float, kb: float, ku: float, sil: float, pierce: bool, col: Color, homing: float = 0.0) -> void:
-	if arena_ref == null or not arena_ref.has_method("spawn_projectile"):
+	if not is_instance_valid(arena_ref) or not arena_ref.has_method("spawn_projectile"):
 		return
 	var caster_chest: Vector3 = global_position + Vector3(0, 1.25, 0)
 	var foe_live := _resolve_living_enemy()
 	var target_chest: Vector3 = (foe_live.global_position + Vector3(0, 1.0, 0)) if foe_live != null else (caster_chest + dir * 22.0)
-	var sight: Dictionary = _evaluate_shot_sight(caster_chest, target_chest)
+	var sight: Dictionary = _evaluate_shot_sight(caster_chest, target_chest, foe_live)
 	var spawn_at: Vector3 = pos
 	# 若弹道被前方建筑/小掩体彻底挡住且出生点比墙还靠前，回拉到胸前避免直接刷进墙内穿模。
 	if bool(sight.get("blocked", false)):
@@ -2176,7 +2226,7 @@ func _spawn_proj(type: String, pos: Vector3, dir: Vector3, spd: float, dmg: floa
 		"type": type, "owner": self, "arena": arena_ref, "pos": spawn_at, "dir": dir,
 		"speed": spd, "damage": dmg, "radius": rad, "life": life, "knockback": kb,
 		"knockup": ku, "silence": sil, "pierce": pierce, "color": col,
-		"homing_target": opponent if homing > 0.0 else null, "homing_strength": homing,
+		"homing_target": foe_live if homing > 0.0 else null, "homing_strength": homing,
 	}
 	var grace_rids: Array[RID] = []
 	var raw_rids: Variant = sight.get("grace_rids", null)
@@ -2196,10 +2246,9 @@ func _has_melee_los(from_pos: Vector3, to_pos: Vector3, foe: FighterController) 
 	return ObstacleSight.has_melee_los(get_world_3d(), from_pos, to_pos, exclude)
 
 # 防穿模：由施法者胸口向目标评估整条弹道视线（大型建筑 1~2 身位擦边放行、完全遮挡与小型掩体严禁穿模）。
-func _evaluate_shot_sight(from_pos: Vector3, target_pos: Vector3) -> Dictionary:
+func _evaluate_shot_sight(from_pos: Vector3, target_pos: Vector3, foe_live: FighterController) -> Dictionary:
 	var exclude: Array[RID] = [get_rid()]
-	var foe_live := _resolve_living_enemy()
-	if foe_live != null and is_instance_valid(foe_live):
+	if is_instance_valid(foe_live):
 		exclude.append(foe_live.get_rid())
 	return ObstacleSight.evaluate_shot(get_world_3d(), from_pos, target_pos, exclude)
 
@@ -2240,10 +2289,7 @@ func _update_orbit_orbs(dt: float) -> void:
 		var dir: Vector3 = get_aim_direction()
 		_spawn_proj("orb", global_position + Vector3(0, 1.4, 0) + dir * 1.4, dir, 27.0, 39.0, 0.6, 2.2, 3.0, 0.8, 0.0, false, Color(0.82, 0.94, 1.0), 5.0)
 	if orbit_timer <= 0.0:
-		for orb in orbit_orbs:
-			if is_instance_valid(orb):
-				orb.queue_free()
-		orbit_orbs.clear()
+		_clear_orbit_orbs()
 
 func collect_pickup(kind: String, amount: float) -> void:
 	if is_dead:
@@ -2316,6 +2362,7 @@ func _vibrate_mobile(ms: int) -> void:
 
 func _flash_body(duration: float, tint: Color, energy: float) -> void:
 	flash_timer = duration
+	_flash_until_usec = Time.get_ticks_usec() + roundi(duration * 1_000_000.0)
 	if not is_instance_valid(_hit_light):
 		_hit_light = OmniLight3D.new()
 		_hit_light.position = Vector3(0, 1.1, -0.65)
@@ -2345,24 +2392,26 @@ func _spawn_directional_hit_sparks(impulse: Vector3, heavy: bool) -> void:
 			if fx_list[i] is Dictionary:
 				fx_list[i]["vel"] = spray_dir * randf_range(9.0, 15.0 if heavy else 11.0) + side * randf_range(-2.4, 2.4) + Vector3.UP * randf_range(0.6, 3.2)
 
-func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, silence_dur: float = 0.0, melee: Dictionary = {}) -> void:
+## 返回本次是否实际扣血。训练木桩可能在 hp_changed 回调中立即补满，不能事后比较血量。
+func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, silence_dur: float = 0.0, melee: Dictionary = {}) -> bool:
 	if is_dead:
-		return
+		return false
 	if attacker != null and attacker != self and attacker is FighterController:
 		if GameState.are_allies(team_id, (attacker as FighterController).team_id, GameState.match_format):
-			return
+			return false
 	if _blocks_hit(attacker):
-		return
+		return false
 	var damage_mul: float = 0.65 if domain_buff_id == "claude" else 1.0
 	if shield_timer > 0.0:
 		damage_mul = minf(damage_mul, 0.25)
 	var final_dmg: float = amount * damage_mul
-	if attacker != null and arena_ref != null and arena_ref.has_method("report_clash_damage"):
+	if is_instance_valid(attacker) and is_instance_valid(arena_ref) and arena_ref.has_method("report_clash_damage"):
 		arena_ref.report_clash_damage(attacker, final_dmg)
 	var hp_before := hp
 	hp = maxf(0.0, hp - final_dmg)
+	var damage_dealt := maxf(0.0, hp_before - hp)
 	if attacker is FighterController and attacker != self:
-		attacker.total_damage_dealt += maxf(0.0, hp_before - hp)
+		attacker.total_damage_dealt += damage_dealt
 	ult = minf(max_ult, ult + final_dmg * 0.09)
 	if silence_dur > 0.0:
 		silence_timer = maxf(silence_timer, silence_dur)
@@ -2392,7 +2441,7 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 		_spawn_directional_hit_sparks(impulse, heavy)
 	if heavy:
 		_vibrate_mobile(18)
-	if arena_ref != null and arena_ref.has_method("spawn_damage_text"):
+	if is_instance_valid(arena_ref) and arena_ref.has_method("spawn_damage_text"):
 		arena_ref.spawn_damage_text(global_position + Vector3(0, 2.05, 0), int(round(final_dmg)), heavy, silence_dur > 0.0)
 	hp_changed.emit(hp, max_hp)
 
@@ -2422,6 +2471,7 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 
 	if hp <= 0.0:
 		_finish_ko()
+	return damage_dealt > 0.0
 
 func take_domain_drain(hp_dmg: float, mp_loss: float) -> void:
 	if is_dead or invuln_timer > 0.0:
@@ -2445,6 +2495,7 @@ func take_domain_drain(hp_dmg: float, mp_loss: float) -> void:
 func _finish_ko() -> void:
 	if is_dead:
 		return
+	clear_local_hitstop()
 	is_dead = true
 	if parkour != null and (parkour.is_climbing or parkour.is_mantling):
 		parkour.cancel_traversal()

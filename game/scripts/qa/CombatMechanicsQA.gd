@@ -69,6 +69,7 @@ func _run() -> void:
 	_check(arena.arena_builder != null and arena.arena_builder.current_stage_id == "star_temple", "stage")
 	_check(player != null and dummy != null, "spawn both fighters")
 	if player != null and dummy != null:
+		await _local_hitstop_runtime()
 		arena.hitstop_timer = 0.0
 		_perfect_dodge(20.0, 15.0)
 		_check(player.is_local_player and arena.hitstop_timer >= 0.05 and player.mp == 38.0 and player.ult == 25.0,
@@ -96,7 +97,7 @@ func _run() -> void:
 	await get_tree().process_frame
 	AudioManager.stop_all_audio()
 	# Allow the headless audio mixer to release stopped WAV playbacks.
-	await get_tree().create_timer(0.5, true, false, true).timeout
+	await _wait_real_ms(500)
 	if _watchdog != null:
 		_watchdog.stop()
 	print("COMBAT_MECHANICS_QA=%s (checks=%d failures=%d)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
@@ -553,6 +554,164 @@ func _local_hitstop_config() -> void:
 		"over-range local hitstop registration rejected")
 	CombatFeelConfig.unregister_character_profile("qa_hitstop_hero")
 	CombatFeelConfig.unregister_character_profile("qa_hitstop_bad")
+
+func _wait_real_ms(ms: int) -> void:
+	var deadline := Time.get_ticks_usec() + ms * 1000
+	while Time.get_ticks_usec() < deadline:
+		await get_tree().process_frame
+	# process_frame 先于节点的 _process，确保跨过截止时间的这一帧也已执行。
+	await get_tree().process_frame
+
+func _local_hitstop_runtime() -> void:
+	var ready_for_test := is_instance_valid(player.anim_player) and is_instance_valid(dummy.anim_player) and is_instance_valid(arena.screen_fx)
+	_check(ready_for_test, "local hitstop has both animation players and the screen FX layer")
+	if not ready_for_test:
+		return
+	var old_mode := GameState.mode
+	var old_scale := Engine.time_scale
+	var old_player_pos := player.global_position
+	var old_dummy_pos := dummy.global_position
+	# 只暂停物理决策，保留真正的动画采样和 _process 恢复路径。
+	var resume_physics: Array[Node] = []
+	for node in [player, dummy, arena.p2_ai]:
+		if is_instance_valid(node) and node.is_physics_processing():
+			node.set_physics_process(false)
+			resume_physics.append(node)
+	GameState.mode = GameState.GameMode.VS_AI
+	var a := Vector3.UP * 8.0
+	var b := a + Vector3.RIGHT * 0.5
+	player.reset_for_new_round(a, b)
+	dummy.reset_for_new_round(b, a)
+	await get_tree().physics_frame
+	# 护盾减伤但不换受击片段，便于严格核对双方不同的原速。
+	player.anim_player.speed_scale = 1.25
+	dummy.anim_player.speed_scale = 0.75
+	dummy.shield_timer = 0.5
+	player.attack_step = 1
+	var light := CombatFeelConfig.get_melee_profile(1)
+	var rate := float(light.local_time_scale)
+	player._resolve_melee_hit()
+	_check(dummy.hp < dummy.max_hp and player.is_local_hitstop_active() and dummy.is_local_hitstop_active(),
+		"offline melee applies local hitstop to both fighters")
+	_check(rate < 1.0 and is_equal_approx(player.anim_player.speed_scale, 1.25 * rate)
+		and is_equal_approx(dummy.anim_player.speed_scale, 0.75 * rate) and arena.hitstop_timer == 0.0,
+		"light melee scales both original animation speeds without a global stop")
+	Engine.time_scale = 0.1
+	await _wait_real_ms(ceili(float(light.local_hitstop) * 2000.0))
+	_check(not player.is_local_hitstop_active() and not dummy.is_local_hitstop_active()
+		and player.anim_player.speed_scale == 1.25 and dummy.anim_player.speed_scale == 0.75 and is_equal_approx(Engine.time_scale, 0.1),
+		"real time restores both exact base speeds during global slow motion")
+	Engine.time_scale = 1.0
+	_check_hitstop_merge()
+	player.reset_for_new_round(a, b)
+	dummy.reset_for_new_round(b, a)
+	await get_tree().physics_frame
+	dummy._surge_pending = true
+	dummy._check_surge_contact()
+	_check(not dummy._surge_pending and player.hp == player.max_hp and player.is_local_hitstop_active()
+		and dummy.is_local_hitstop_active() and arena.hitstop_timer > 0.0 and arena.hitstop_timer <= 0.035,
+		"dragon surge contact has no damage and caps the offline heavy stop at 35ms")
+	# 按场景顺序推进 3 个 60Hz 帧，跨过全局微顿的开始和结束。
+	_check(arena.screen_fx.process_priority < arena.process_priority, "screen pulses consume delta before the arena changes time scale")
+	for _i in range(3):
+		var frame_delta := STEP * Engine.time_scale
+		arena.screen_fx._process(frame_delta)
+		arena._process(frame_delta)
+	_check(arena.hitstop_timer == 0.0 and Engine.time_scale == 1.0 and "chromatic" in arena.screen_fx.get_active_effects(),
+		"offline micro stop releases without cutting the chromatic pulse short")
+	player.reset_for_new_round(a, b)
+	dummy.reset_for_new_round(b, a)
+	arena.screen_fx.clear_all()
+	_check_multiplayer_hitstop()
+	player.reset_for_new_round(old_player_pos, old_dummy_pos)
+	dummy.reset_for_new_round(old_dummy_pos, old_player_pos)
+	_check(not player.is_local_hitstop_active() and not dummy.is_local_hitstop_active()
+		and player.anim_player.speed_scale == 1.0 and dummy.anim_player.speed_scale == 1.0
+		and player.flash_timer == 0.0 and dummy.flash_timer == 0.0, "round reset clears local hitstop and flash immediately")
+	GameState.mode = old_mode
+	Engine.time_scale = old_scale
+	var bolt := _bolt("giant_whale", player)
+	dummy.invuln_timer = 0.5
+	bolt._on_hit(dummy)
+	_check(not player.is_local_hitstop_active() and not dummy.is_local_hitstop_active()
+		and arena.screen_fx.get_active_effects().is_empty(), "invulnerable target does not trigger projectile feedback")
+	dummy.invuln_timer = 0.0
+	dummy.hp = 1.0
+	bolt._on_hit(dummy)
+	_check(dummy.hp == dummy.max_hp and player.is_local_hitstop_active() and dummy.is_local_hitstop_active()
+		and arena.hitstop_timer == 0.0, "signature projectile registers even when the training dummy immediately heals")
+	bolt.free()
+	arena.screen_fx.clear_all()
+	player.reset_for_new_round(old_player_pos, old_dummy_pos)
+	dummy.reset_for_new_round(old_dummy_pos, old_player_pos)
+	for node in resume_physics:
+		node.set_physics_process(true)
+
+func _check_hitstop_merge() -> void:
+	player.apply_local_hitstop(NAN)
+	dummy.apply_local_hitstop(0.05, NAN)
+	_check(not player.is_local_hitstop_active() and not dummy.is_local_hitstop_active()
+		and player.anim_player.speed_scale == 1.25 and dummy.anim_player.speed_scale == 0.75,
+		"non-finite direct requests do not poison the clock or animation speeds")
+	arena.trigger_local_hitstop(player, dummy, CombatFeelConfig.get_projectile_profile("vortex"))
+	_check(not player.is_local_hitstop_active() and not dummy.is_local_hitstop_active(), "zero-duration damage leaves both speeds alone")
+	arena.trigger_local_hitstop(player, dummy, {"local_hitstop": 0.09, "local_time_scale": 0.4})
+	var deadline := player._local_hitstop_until_usec
+	arena.trigger_local_hitstop(player, dummy, {"local_hitstop": 0.02, "local_time_scale": 0.125})
+	arena.trigger_local_hitstop(player, dummy, {"local_hitstop": 0.03, "local_time_scale": 0.5})
+	_check(player._local_hitstop_until_usec == deadline and is_equal_approx(player.anim_player.speed_scale, 1.25 * 0.125)
+		and is_equal_approx(dummy.anim_player.speed_scale, 0.75 * 0.125), "overlapping hits keep the latest deadline and lowest rate without stacking")
+	player._play_anim("Run", 0.0, 2.0, true)
+	_check(player.anim_player.speed_scale == 0.125, "new clip keeps local hitstop")
+	player._play_anim("Run", 0.0, 1.5)
+	_check(player.anim_player.speed_scale == 0.75 * 0.125, "same clip tempo change applies hitstop once")
+	player.clear_local_hitstop()
+	dummy.clear_local_hitstop()
+	_check(player.anim_player.speed_scale == 0.75 and dummy.anim_player.speed_scale == 0.75, "clear restores the current clip base")
+
+func _check_multiplayer_hitstop() -> void:
+	var spectator := FighterController.new()
+	arena.add_child(spectator)
+	spectator.anim_player = AnimationPlayer.new()
+	spectator.add_child(spectator.anim_player)
+	arena.fighters.append(spectator)
+	arena.trigger_local_hitstop(player, dummy, CombatFeelConfig.get_melee_profile(4))
+	_check(player.is_local_hitstop_active() and dummy.is_local_hitstop_active() and not spectator.is_local_hitstop_active()
+		and spectator.anim_player.speed_scale == 1.0 and arena.hitstop_timer == 0.0 and Engine.time_scale == 1.0,
+		"multiplayer critical only slows attacker and victim")
+	arena.trigger_hitstop(0.055)
+	_check(arena.hitstop_timer == 0.0 and Engine.time_scale == 1.0, "legacy global hitstop also respects multiplayer")
+	var fx := arena.screen_fx
+	_check("chromatic" in fx.get_active_effects() and player.flash_timer > 0.0 and dummy.flash_timer > 0.0,
+		"black flash triggers both body lights and chromatic pulse")
+	fx._process(0.12)
+	_check("chromatic" in fx.get_active_effects(), "critical pulse is still active at 120ms")
+	fx._process(0.03)
+	_check(fx.get_active_effects().is_empty() and not fx.visible, "critical pulse decays naturally by 150ms")
+	# 把旁观者放入同一次横扫的攻击范围，验证第二个目标也有顿帧，连击只算一次。
+	player.clear_local_hitstop()
+	dummy.clear_local_hitstop()
+	spectator.global_position = player.global_position + Vector3.RIGHT * 1.5
+	player.attack_step = 1
+	player._resolve_melee_hit()
+	_check(dummy.hp < dummy.max_hp and spectator.hp < spectator.max_hp and player.combo_count == 1
+		and player.is_local_hitstop_active() and dummy.is_local_hitstop_active() and spectator.is_local_hitstop_active()
+		and arena.hitstop_timer == 0.0 and Engine.time_scale == 1.0, "one melee swing slows every victim and awards one combo")
+	arena.fighters.erase(spectator)
+	spectator.apply_local_hitstop(0.04, 0.5)
+	var start := Time.get_ticks_usec()
+	spectator.apply_local_hitstop(5.0, 0.0)
+	var cap := roundi(CombatFeelConfig.MAX_LOCAL_HITSTOP * 1_000_000.0)
+	_check(spectator._local_hitstop_until_usec >= start + cap and spectator._local_hitstop_until_usec <= Time.get_ticks_usec() + cap
+		and is_equal_approx(spectator.anim_player.speed_scale, CombatFeelConfig.MIN_LOCAL_TIME_SCALE), "direct hitstop clamps duration and rate")
+	spectator._finish_ko()
+	spectator.apply_local_hitstop(0.1)
+	_check(not spectator.is_local_hitstop_active() and spectator.anim_player.speed_scale == 1.0, "KO clears hitstop and rejects reapplication")
+	spectator.reset_for_new_round(Vector3.ZERO, Vector3.RIGHT)
+	spectator.apply_local_hitstop(0.1)
+	arena.remove_child(spectator)
+	_check(not spectator.is_local_hitstop_active() and spectator.anim_player.speed_scale == 1.0, "exit tree immediately restores animation speed")
+	spectator.free()
 
 func _skeleton_rig_safety() -> void:
 	var rig := FighterSkeletonRig.new()

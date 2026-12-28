@@ -16,6 +16,114 @@ func _expect(cond: bool, msg: String) -> void:
 		push_error("[MOBILE_HUD_QA] FAIL  " + msg)
 		print("[MOBILE_HUD_QA] FAIL  ", msg)
 
+func _check_habit_boundaries() -> void:
+	# 只走纯函数，不写入或重置 user://ai_profile.json。
+	var raw := {
+		"matches_learned": 4, "dodge_left_count": NAN, "dodge_right_count": -1, "dodge_back_count": 1e30,
+		"engage_close_count": INF, "engage_mid_count": true, "engage_long_count": "90",
+		"combo_len_hist": [false, "4", 1e30, 2], "opening_skill_hist": {"Q": true, "E": "9", "R": INF, "melee": 1e30},
+		"domain_count": 0, "domain_hp_sum": 90.0, "extra": NAN,
+	}
+	var clean := PlayerHabitTracker._sanitize(raw)
+	_expect(clean.combo_len_hist == [0, 0, 0, 2] and clean.opening_skill_hist.values().max() == 0.0
+			and clean.domain_count == 0 and clean.domain_hp_sum == 0.0 and not clean.has("extra")
+			and PlayerHabitTracker.get_opening_tendency(raw).is_empty() and raw.combo_len_hist[1] == "4",
+			"镜影清洗混合类型直方图、孤立血量和未知键，保留有效项且不修改原档")
+	var sane := true
+	for hp in [true, "80", NAN, INF, -1.0, 201.0, 1e30]:
+		raw.domain_count = 2
+		raw.domain_hp_sum = hp
+		for factor: float in [0.85, 1.0, -1.0, NAN, INF, 1e30]:
+			var result := PlayerHabitTracker.apply_recency_decay(raw, factor)
+			var bias := PlayerHabitTracker.spacing_bias(result)
+			sane = sane and result.domain_count == 0 and result.domain_hp_sum == 0.0 \
+					and result.matches_learned == 4 and not result.has("extra") and is_finite(bias) and bias == 0.0 \
+					and PlayerHabitTracker.get_counter_tip(result).begins_with("暂无明显倾向")
+			for key in PlayerHabitTracker.DECAYED_COUNTS:
+				sane = sane and result[key] == 0.0
+	var missing := PlayerHabitTracker.apply_recency_decay({"matches_learned": NAN, "combo_len_hist": [INF], "opening_skill_hist": false}, 1.0)
+	_expect(sane and missing.matches_learned == 0 and missing.combo_len_hist == [0, 0, 0, 0]
+			and missing.opening_skill_hist.values().max() == 0.0 and PlayerHabitTracker.spacing_bias(raw) == 0.0
+			and PlayerHabitTracker.get_counter_tip(raw).begins_with("暂无明显倾向"),
+			"镜影缺键、异常衰减系数、越界领域血量均不产生非有限值、伪倾向或除零")
+	var burst := PlayerHabitTracker._merge_match({}, {"dodge_left_count": 30, "combo_len_hist": [0, 3, 0, 0]})
+	var next := PlayerHabitTracker._merge_match(burst, {"dodge_left_count": 1, "dodge_right_count": 3})
+	var old := PlayerHabitTracker._merge_match(next, {})
+	var recent := PlayerHabitTracker._merge_match(old, {"dodge_right_count": 4})
+	_expect(burst.dodge_left_count == 4.0 and next.dodge_left_count == 5.0 and next.dodge_right_count == 3.0
+			and recent.dodge_right_count > recent.dodge_left_count and recent.combo_len_hist[1] < 3
+			and recent.matches_learned == 4 and PlayerHabitTracker.get_counter_tip(recent).contains("右闪"),
+			"单局 30 次左闪限重，第四局右闪可反超，缺席的旧连击峰值继续消退")
+
+func _touch(tc: MobileTouchControls, finger: int, pos: Vector2, pressed: bool = true) -> void:
+	var event := InputEventScreenTouch.new()
+	event.index = finger
+	event.position = tc.get_global_transform_with_canvas() * pos
+	event.pressed = pressed
+	tc._input(event)
+
+func _drag(tc: MobileTouchControls, finger: int, pos: Vector2, delta: Vector2) -> void:
+	var event := InputEventScreenDrag.new()
+	event.index = finger
+	event.position = tc.get_global_transform_with_canvas() * (pos + delta)
+	event.relative = delta
+	tc._input(event)
+
+func _check_touch_interruptions(tc: MobileTouchControls, moves: Array[Vector2], acts: Array[String], drags: Array[Vector2]) -> void:
+	var initial := tc.size
+	var haptics := GameState.is_haptics_enabled()
+	GameState.apply_haptics_enabled(false)
+	var edge := Vector2(2.0, initial.y - 2.0)
+	var camera := initial * Vector2(0.68, 0.38)
+	var attack := Vector2(1158, 608)
+	var skill := Vector2(1034, 634)
+	for cause in ["resized", "后台暂停", "切换缩放"]:
+		GameState.set_touch_prefs(1, true, 1)
+		var old_drags := drags.size()
+		var old_actions := acts.size()
+		_touch(tc, 3, edge)
+		var neutral := tc.get_stick_vector() == Vector2.ZERO
+		_drag(tc, 3, edge, Vector2(64, -12))
+		# 旧逻辑会把 44%–50% 带内的第二指当成相机，导致真正的视角手指失效。
+		_touch(tc, 4, initial * Vector2(0.47, 0.7))
+		_touch(tc, 5, camera)
+		_touch(tc, 5, camera, false) # 留下首击，验证中断同时清除双击回正的时间窗
+		_touch(tc, 5, camera)
+		_touch(tc, 6, attack)
+		var releases_ok := true
+		for _tap in range(12):
+			_touch(tc, 7, skill)
+			_touch(tc, 7, Vector2(-1, -1), false)
+			releases_ok = releases_ok and not tc._button_fingers.has(7) and tc._button_fingers.get(6) == "attack"
+		_touch(tc, 7, skill)
+		_drag(tc, 5, camera, Vector2(44, -6))
+		GameState.set_touch_prefs(2, true, 1) # 只改透明度不能断触
+		var armed: bool = neutral and releases_ok and tc._stick_finger == 3 and tc.get_stick_vector().length() > 0.5 \
+				and tc._cam_finger == 5 and drags.size() == old_drags + 1 and acts.size() == old_actions + 14 \
+				and tc._button_fingers.get(6) == "attack" and tc._button_fingers.get(7) == "skill_q"
+		var old_moves := moves.size()
+		match cause:
+			"resized":
+				tc.size = initial + Vector2(36, 8)
+			"后台暂停":
+				tc.notification(NOTIFICATION_APPLICATION_PAUSED)
+				_touch(tc, 8, attack)
+				tc.notification(NOTIFICATION_APPLICATION_RESUMED)
+			"切换缩放":
+				GameState.set_touch_prefs(2, true, 2)
+		var cleared := tc._stick_finger == -1 and tc._cam_finger == -1 and tc._button_fingers.is_empty() \
+				and tc._action_pulses.is_empty() and tc._last_cam_tap_ms == 0 and tc._cam_drag_dist == 0.0 \
+				and tc._get_active_stick_center() == tc.get_stick_center() and tc.get_stick_vector() == Vector2.ZERO
+		for id in range(3, 8):
+			_drag(tc, id, camera, Vector2(60, 0))
+			_touch(tc, id, Vector2(-1, -1), false)
+		_expect(armed and cleared and moves.size() == old_moves + 1 and moves.back() == Vector2.ZERO
+				and acts.size() == old_actions + 14 and drags.size() == old_drags + 1
+				and tc.get_stick_vector() == Vector2.ZERO, cause + "中断浮动摇杆、多指连点与视角，仅归零一次，迟到拖动和松手无效")
+		tc.size = initial
+		tc.reset_touches()
+	GameState.apply_haptics_enabled(haptics)
+
 func _check_e_tooltips(hud: HUD) -> void:
 	var disc := hud.skill_cards.get("E", {}).get("disc") as HUD.SkillDisc
 	var fighter := hud._local_fighter
@@ -119,6 +227,48 @@ func _check_giant_domain_badges(arena: ArenaMain) -> void:
 	GameState.domain_barrier_mode = old_barrier
 	arena.set_process(was_processing)
 
+func _touch_circles_clear(tc: MobileTouchControls, safe: Rect2) -> bool:
+	if tc._aux_buttons.size() != 4 or tc._skill_hit_circles.size() != 5:
+		return false
+	var centers: Array[Vector2] = [tc.get_stick_center()]
+	var radii: Array[float] = [tc._stick_hit_radius()]
+	for btn in tc._aux_buttons:
+		if tc._hit_test_action(btn.center) != btn.action:
+			return false
+		centers.append(btn.center)
+		radii.append(btn.radius + MobileTouchControls.AUX_HIT_PADDING)
+	for key in tc._skill_hit_circles:
+		var disc: Dictionary = tc._skill_hit_circles[key]
+		if tc._hit_test_action(disc.center) != key:
+			return false
+		centers.append(disc.center)
+		radii.append(disc.radius)
+	for i in range(centers.size()):
+		var pad := Vector2.ONE * radii[i]
+		if not centers[i].is_finite() or not is_finite(radii[i]) or radii[i] <= 0.0 \
+				or not safe.encloses(Rect2(centers[i] - pad, pad * 2.0)):
+			return false
+		for j in range(i):
+			if centers[i].distance_to(centers[j]) <= radii[i] + radii[j]:
+				return false
+	return true
+
+func _check_wide_touch_layout(hud: HUD) -> void:
+	var tc := hud.touch_controls
+	var old_scale := GameState.touch_scale_level
+	var old_floating := GameState.touch_floating_stick
+	var old_cycle := tc._show_cycle_target
+	tc.set_target_switch_visible(true)
+	var safe := hud._safe_root.get_rect()
+	var screen := Rect2(Vector2.ZERO, Vector2(1600, 720))
+	for level in range(3):
+		GameState.set_touch_prefs(GameState.touch_opacity_level, false, level)
+		_expect(tc.size.is_equal_approx(screen.size) and screen.encloses(safe)
+				and is_equal_approx(tc._touch_scale, [0.85, 1.0, 1.15][level]) and _touch_circles_clear(tc, safe),
+				"1600×720 缩放档 %d 摇杆、4 个副按钮、5 个 HUD 技能盘热区均在安全区内，45 对圆无交叠" % level)
+	tc.set_target_switch_visible(old_cycle)
+	GameState.set_touch_prefs(GameState.touch_opacity_level, old_floating, old_scale)
+
 ## AirChargeBadge：豆点文案、双分辨率触控布局零重叠、特写/结算跟随隐藏。
 func _check_air_charge_badge(arena: ArenaMain) -> void:
 	var hud := arena.hud
@@ -158,6 +308,8 @@ func _check_air_charge_badge(arena: ArenaMain) -> void:
 				overlap = true
 		_expect(in_view and not overlap,
 			"%dx%d 触控 AirChargeBadge 在视口内且与锁定徽章/键位钮/雷达/左摇杆热区零重叠" % [res.x, res.y])
+		if res.x == 1600:
+			_check_wide_touch_layout(hud)
 	win.size = old_size
 	win.content_scale_size = old_scale_size
 	GameState.set_touch_control_mode(old_mode)
@@ -175,6 +327,7 @@ func _check_air_charge_badge(arena: ArenaMain) -> void:
 
 func _run() -> void:
 	await get_tree().process_frame
+	_check_habit_boundaries()
 
 	# 1. GameState 触控模式枚举与信号
 	var orig_mode: int = int(GameState.touch_control_mode)
@@ -198,6 +351,7 @@ func _run() -> void:
 	var had_cfg := FileAccess.file_exists(SettingsPanel.SAVE_PATH)
 	var cfg_backup := FileAccess.get_file_as_bytes(SettingsPanel.SAVE_PATH) if had_cfg else PackedByteArray()
 	var orig_haptics := GameState.is_haptics_enabled()
+	var orig_device := AudioManager.output_device_pref
 	GameState.apply_haptics_enabled(true)
 	var haptic_events: Array[bool] = []
 	var haptic_cb := func(enabled: bool): haptic_events.append(enabled)
@@ -262,12 +416,24 @@ func _run() -> void:
 			var s0_ok := int(GameState.touch_scale_level) == 0 and GameState.get_touch_scale_label() == "按键 小"
 			scale_btn_ok = s2_ok and s0_ok
 		_expect(scale_btn_ok, "SettingsPanel TouchScaleButton 循环 标准 -> 大 -> 小 并更新按钮标签")
+		var device_btn := sp.find_child("OutputDeviceButton", true, false) as Button
+		var unavailable := OS.has_feature("mobile") or DisplayServer.get_name() == "headless" or AudioServer.get_driver_name() == "Dummy"
+		var device_ok := device_btn != null and device_btn.disabled == unavailable and not device_btn.text.is_empty()
+		if unavailable and device_btn != null:
+			AudioManager.set_output_device_pref("Default", false)
+			device_btn.pressed.emit()
+			device_ok = device_ok and AudioManager.output_device_pref == "Default"
 		sp.restore_defaults()
 		_expect(GameState.is_haptics_enabled() and hbtn != null and hbtn.text == "触觉震动: 开", "恢复默认开启触觉震动")
 		var saved := ConfigFile.new()
 		_expect(saved.load(SettingsPanel.SAVE_PATH) == OK and saved.get_value(SettingsPanel.CFG_SECTION, "haptics_enabled", false) == true, "默认触觉震动状态已保存")
+		_expect(device_ok and AudioManager.output_device_pref == "Auto"
+				and saved.get_value(AudioManager.AUDIO_SETTINGS_SECTION, "output_device", "") == "Auto",
+				"输出设备按钮按平台启用，禁用时直接发信号也无效，恢复默认后内存和配置均为自动")
 		_expect(int(GameState.touch_control_mode) == int(GameState.TouchControlMode.AUTO) and int(GameState.touch_scale_level) == 1, "SettingsPanel restore_defaults 复位为 AUTO 且触控缩放为标准")
 		sp.close_panel()
+	if AudioManager.output_device_pref != orig_device:
+		AudioManager.set_output_device_pref(orig_device, false)
 	GameState.apply_haptics_enabled(orig_haptics)
 	sp.queue_free()
 	await get_tree().process_frame
@@ -417,6 +583,7 @@ func _run() -> void:
 		GameState.set_touch_prefs(orig_opacity, false, slv)
 		scale_sync_ok = scale_sync_ok and is_equal_approx(mtc._touch_scale, scale_factors[slv]) and is_equal_approx(mtc._stick_radius(), MobileTouchControls.STICK_RADIUS * scale_factors[slv])
 	_expect(scale_sync_ok, "触控缩放 3 档（85%/100%/115%）实时同步摇杆与副按键尺寸")
+	_check_touch_interruptions(mtc, moves, acts, drags)
 	GameState.set_touch_prefs(orig_opacity, orig_floating, orig_scale)
 	var prefs_restored: bool = int(GameState.touch_opacity_level) == orig_opacity and bool(GameState.touch_floating_stick) == orig_floating and int(GameState.touch_scale_level) == orig_scale and bool(mtc._floating_stick_enabled) == orig_floating and is_equal_approx(mtc.modulate.a, float(GameState.get_touch_opacity_alpha()))
 	_expect(drag_ok and zero_up and returned_home and prefs_restored, "浮动摇杆拖动输出有效方向、抬手立即归零并回位固定底盘，测后偏好复位")
