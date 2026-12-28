@@ -1764,10 +1764,24 @@ func spawn_gemini_supernova(caster: FighterController, aim: Vector3, count: int,
 	hud.show_banner("超新星 · 紫星风暴！", Color(0.82, 0.46, 1.0), 1.3)
 	var right := aim.cross(Vector3.UP).normalized()
 	if right.length_squared() < 0.01: right = Vector3.RIGHT
+	var caster_chest := caster.global_position + Vector3.UP * 1.25
+	var space := get_world_3d().direct_space_state if get_world_3d() != null else null
+	var caster_exc: Array[RID] = [caster.get_rid()]
 	for i in range(count):
 		var arc_ang := lerpf(-1.15, 1.15, float(i) / maxf(float(count - 1), 1.0))
 		var ring_off := right * sin(arc_ang) * 3.8 + Vector3.UP * (1.2 + cos(arc_ang) * 2.1 + (i % 3) * 0.55)
 		var start_p := caster.global_position + ring_off + aim * 1.6
+		# 贴墙释放时夹逼星辰出生点，杜绝外环星弹直接刷进建筑背面穿模。
+		if space != null and caster_chest.distance_squared_to(start_p) > 0.04:
+			var q := PhysicsRayQueryParameters3D.create(caster_chest, start_p)
+			q.collision_mask = 1
+			q.collide_with_bodies = true
+			q.collide_with_areas = false
+			q.exclude = caster_exc
+			var wall_hit := space.intersect_ray(q)
+			if not wall_hit.is_empty():
+				var hp_w: Vector3 = wall_hit.get("position", start_p)
+				start_p = hp_w.move_toward(caster_chest, 0.45)
 		var spread := right * sin(arc_ang) * 0.22 + Vector3.UP * randf_range(-0.08, 0.14)
 		var d: Vector3 = (aim + spread).normalized()
 		rain_timers.append({
@@ -2482,27 +2496,13 @@ func _queue_match_history(me: FighterController, result: String) -> void:
 	_history_queued = true
 	_save_match.call_deferred(entry)
 
-# 与 HUD._compute_result_rank 同一套权重和阈值，使用本局本地角色实时结算数据。
+# 复用 MatchHistory 单源评级公式，消除 ArenaMain 与 HUD 双份权重漂移。
 func _compute_history_rank(me: FighterController, result: String) -> String:
 	if not is_instance_valid(me):
 		return ""
 	var has_hp := me.max_hp > 0.0
 	var hp_ratio := clampf(me.hp / me.max_hp, 0.0, 1.0) if has_hp else 0.0
-	var score := 46.0 if result == "胜" else (30.0 if result == "平" else 22.0)
-	score += hp_ratio * 24.0 if has_hp else 16.0
-	score += clampf(float(maxi(me.max_combo_reached, 0)) / 12.0, 0.0, 1.0) * 15.0
-	score += clampf(float(roundi(me.total_damage_dealt)) / 800.0, 0.0, 1.0) * 10.0
-	score += clampf(float(maxi(me.domains_cast_count, 0)) / 2.0, 0.0, 1.0) * 5.0
-	var rank := "B"
-	if score >= 88.0:
-		rank = "S+"
-	elif score >= 74.0:
-		rank = "S"
-	elif score >= 58.0:
-		rank = "A"
-	if result in ["负", "平"] and rank in ["S+", "S"]:
-		rank = "A" if score >= 58.0 else "B"
-	return rank
+	return HistoryStore.compute_result_rank(result, has_hp, hp_ratio, me.max_combo_reached, float(roundi(me.total_damage_dealt)), me.domains_cast_count)
 
 func _history_rule_tag() -> String:
 	var domain_tag := "封闭" if GameState.domain_barrier_mode == GameState.DomainBarrierMode.CLOSED else "开放"

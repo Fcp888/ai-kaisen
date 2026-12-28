@@ -74,12 +74,12 @@ func play() -> void:
 		_start_light(light, id)
 	if is_looping():
 		return
-	await get_tree().create_timer(get_duration()).timeout
-	if id != _play_id or not is_inside_tree():
-		return
-	finished.emit()
-	if auto_free and not Engine.is_editor_hint():
-		queue_free()
+	_schedule_owned(get_duration(), func() -> void:
+		if id != _play_id or not is_inside_tree():
+			return
+		finished.emit()
+		if auto_free and not Engine.is_editor_hint():
+			queue_free())
 
 
 ## Stops emitting. Particles already alive finish naturally; lights fade out.
@@ -94,9 +94,9 @@ func stop() -> void:
 	for light: Light3D in _light_energy:
 		create_tween().tween_property(light, "light_energy", 0.0, 0.3)
 	if auto_free and not Engine.is_editor_hint():
-		await get_tree().create_timer(longest / time_scale).timeout
-		if id == _play_id and is_inside_tree():
-			queue_free()
+		_schedule_owned(longest / time_scale, func() -> void:
+			if id == _play_id and is_inside_tree():
+				queue_free())
 
 
 ## Plays a ripple on any shield-type mesh in this effect (materials with a hit_progress parameter).
@@ -142,9 +142,11 @@ func _start_layer(layer: GPUParticles3D, id: int) -> void:
 	layer.emitting = false
 	var delay: float = layer.get_meta(DELAY_META, 0.0)
 	if delay > 0.0:
-		await get_tree().create_timer(delay / time_scale).timeout
-		if id != _play_id or not is_inside_tree():
-			return
+		_schedule_owned(delay / time_scale, func() -> void:
+			if id != _play_id or not is_inside_tree() or not is_instance_valid(layer):
+				return
+			layer.restart())
+		return
 	layer.restart()
 
 
@@ -156,13 +158,30 @@ func _start_light(light: Light3D, id: int) -> void:
 		return
 	light.light_energy = 0.0
 	var delay: float = light.get_meta(DELAY_META, 0.0)
-	if delay > 0.0:
-		await get_tree().create_timer(delay / time_scale).timeout
-		if id != _play_id or not is_inside_tree():
+	var ignite := func() -> void:
+		if id != _play_id or not is_inside_tree() or not is_instance_valid(light):
 			return
-	light.light_energy = energy
-	create_tween().tween_property(light, "light_energy", 0.0, flash / time_scale) \
-			.set_trans(Tween.TRANS_EXPO).set_ease(Tween.EASE_OUT)
+		light.light_energy = energy
+		create_tween().tween_property(light, "light_energy", 0.0, flash / time_scale) \
+				.set_trans(Tween.TRANS_EXPO).set_ease(Tween.EASE_OUT)
+	if delay > 0.0:
+		_schedule_owned(delay / time_scale, ignite)
+	else:
+		ignite.call()
+
+
+## 挂在 self 下的一次性子 Timer（回调风格，不悬空协程）：节点提前退场或被释放时
+## Timer 随父节点自动销毁，零 SceneTreeTimer 泄漏；超时先自毁再校验存活后执行回调。
+func _schedule_owned(seconds: float, on_done: Callable) -> void:
+	var t := Timer.new()
+	t.one_shot = true
+	t.process_callback = Timer.TIMER_PROCESS_IDLE
+	add_child(t)
+	t.timeout.connect(func() -> void:
+		t.queue_free()
+		if is_inside_tree():
+			on_done.call())
+	t.start(maxf(seconds, 0.001))
 
 
 func _layers() -> Array[GPUParticles3D]:

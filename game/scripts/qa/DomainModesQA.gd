@@ -7,12 +7,22 @@ const TIMEOUT_SEC := 90.0
 var checks := 0
 var failures := 0
 var arena: ArenaMain = null
+var _watchdog: Timer = null
 
 func _ready() -> void:
-	get_tree().create_timer(TIMEOUT_SEC, true, false, true).timeout.connect(_timeout)
+	# 看门狗用挂在 self 下的子 Timer：随 QA 节点退出自动销毁，零 SceneTreeTimer 泄漏。
+	_watchdog = Timer.new()
+	_watchdog.one_shot = true
+	_watchdog.ignore_time_scale = true
+	_watchdog.process_mode = Node.PROCESS_MODE_ALWAYS
+	add_child(_watchdog)
+	_watchdog.timeout.connect(_timeout)
+	_watchdog.start(TIMEOUT_SEC)
 	_run.call_deferred()
 
 func _timeout() -> void:
+	if _watchdog != null:
+		_watchdog.stop()
 	_check(false, "suite timed out after %.0fs" % TIMEOUT_SEC)
 	_restore_defaults()
 	await _free_arena()
@@ -45,6 +55,8 @@ func _run() -> void:
 	AudioManager.stop_all_audio()
 	# 允许无头音频混音器释放已停止的 WAV 播放。
 	await get_tree().create_timer(0.5, true, false, true).timeout
+	if _watchdog != null:
+		_watchdog.stop()
 	print("DOMAIN_MODES_QA=%s (checks=%d failures=%d)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
 	get_tree().quit(0 if failures == 0 else 1)
 

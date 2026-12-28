@@ -69,6 +69,8 @@ const DIFF_MASTER: int = 4
 const DIFF_BOSS: int = 5
 const DIFF_MIRROR: int = 6
 const Habits = preload("res://scripts/ai/PlayerHabitTracker.gd")
+## 防穿模视线判定（纯静态几何：大型建筑完全遮挡 / 1~2 身位擦边放行 / 小掩体永久阻挡），零场地名写死。
+const ObstacleSight = preload("res://scripts/combat/ObstacleSight.gd")
 const BOSS_CD_TIME_MUL: float = 0.85
 const BOSS_MP_REGEN_BONUS: float = 0.20
 
@@ -173,6 +175,12 @@ var _stuck_pos := Vector3.ZERO      # 卡墙检测：上次采样位置
 var _stuck_timer := 0.0             # 卡墙检测：采样计时
 var _want_moving := false           # 本帧移动意图是否非零
 
+# —— 掩体视线感知（纯几何物理射线，零场景名/建筑名） ——
+var _obstacle_strafe_timer: float = 0.0   # 剩余侧移绕掩体时间（秒）
+var _obstacle_strafe_side: float = 1.0    # 侧移方向符号（+1 = _side 正向）
+var _sight_cache_frame: int = -1          # 视线缓存所属物理帧号
+var _sight_cache: Dictionary = {}         # 同一物理帧内复用的 evaluate_shot 结果
+
 # —— 领域对抗 ——
 var _last_skill_slot: String = ""     # 上一次成功释放的技能槽位（合规审查内主动错开连发）
 var _domain_kite_timer := 0.0
@@ -255,6 +263,10 @@ func reset_timers() -> void:
 	_stuck_pos = Vector3.ZERO
 	_stuck_timer = 0.0
 	_want_moving = false
+	_obstacle_strafe_timer = 0.0
+	_obstacle_strafe_side = 1.0
+	_sight_cache_frame = -1
+	_sight_cache.clear()
 	_last_skill_slot = ""
 	_domain_kite_timer = 0.0
 	_domain_roll_done = false
@@ -485,6 +497,7 @@ func _tick_timers(delta: float) -> void:
 	slide_timer = maxf(0.0, slide_timer - delta)
 	_dodge_lock = maxf(0.0, _dodge_lock - delta)
 	_counter_window = maxf(0.0, _counter_window - delta)
+	_obstacle_strafe_timer = maxf(0.0, _obstacle_strafe_timer - delta)
 	if strafe_timer <= 0.0:
 		strafe_timer = randf_range(0.9, 2.2)
 		strafe_dir = -1.0 if randf() < 0.5 else 1.0
@@ -504,6 +517,73 @@ func _update_geometry() -> void:
 		if _dir.length_squared() < 0.01:
 			_dir = Vector3.FORWARD
 	_side = _dir.cross(Vector3.UP).normalized()
+
+# ═══════════════════════ 掩体视线感知 ═══════════════════════
+## 施法者胸口 → 对手胸口的弹道视线；同一物理帧内只做一次真实射线，结果缓存复用。
+## 任一方不在树内 / 世界无效时返回 {"blocked": false}（按无遮挡处理，绝不因环境缺失而瘫痪 AI）。
+func _query_shot_sight() -> Dictionary:
+	var frame: int = Engine.get_physics_frames()
+	if frame == _sight_cache_frame:
+		return _sight_cache
+	var result: Dictionary = {"blocked": false}
+	if is_instance_valid(fighter) and is_instance_valid(_op) and fighter.is_inside_tree() and _op.is_inside_tree():
+		var world: World3D = fighter.get_world_3d()
+		if world != null:
+			var excludes: Array[RID] = [fighter.get_rid(), _op.get_rid()]
+			result = ObstacleSight.evaluate_shot(
+				world,
+				fighter.global_position + Vector3(0.0, 1.2, 0.0),
+				_op.global_position + Vector3(0.0, 1.0, 0.0),
+				excludes
+			)
+	_sight_cache_frame = frame
+	_sight_cache = result
+	return result
+
+## 该槽位是否依赖「直飞投射物 / 近中距直线」弹道（需要视线）。
+## F 领域以自身为中心、chatgpt E 为突进位移、chatgpt R 为环绕球、gemini R 为天降星雨，均不受水平墙阻挡。
+func _slot_needs_sight(slot: String) -> bool:
+	match slot:
+		"Q":
+			return true
+		"E":
+			return style != STYLE_CHATGPT
+		"R":
+			return style == STYLE_WHALE or style == STYLE_CLAUDE
+	return false
+
+## 视线被掩体彻底挡住：激活侧移绕掩体，并按几何真值选取滑出方向。
+## ObstacleSight 在 blocked 时 clear_side 恒为 0（只在擦边放行时非零），因此实际方向以障碍物命中点反侧为准；
+## 拿不到命中点时沿用 / 微调 strafe_dir，避免原地抖动换向。
+func _begin_obstacle_strafe(sight: Dictionary) -> void:
+	_obstacle_strafe_timer = 0.55
+	var side_hint: int = int(sight.get("clear_side", 0))
+	if side_hint != 0:
+		_obstacle_strafe_side = float(signf(float(side_hint)))
+		return
+	var hit_v: Variant = sight.get("hit_pos", Vector3.ZERO)
+	var chosen: float = _obstacle_strafe_side
+	var center_side: float = 1.0 if _side.dot(_center_dir()) >= 0.0 else -1.0
+	if _cornered():
+		# 贴边时强制朝场地中心一侧滑，避免越滑越出圈。
+		chosen = center_side
+	elif hit_v is Vector3:
+		var hit: Vector3 = hit_v
+		var to_hit: Vector3 = hit - fighter.global_position
+		var flat_len: float = Vector2(to_hit.x, to_hit.z).length()
+		if flat_len > 0.05:
+			var flat_hit: Vector3 = Vector3(to_hit.x, 0.0, to_hit.z) / flat_len
+			var lateral: float = flat_hit.dot(_side)
+			# 障碍物偏向哪一侧，就往反侧滑；几乎正对时取当前朝向的惯用侧。
+			if absf(lateral) > 0.12:
+				chosen = -signf(lateral)
+			else:
+				chosen = strafe_dir if strafe_dir != 0.0 else 1.0
+		else:
+			chosen = strafe_dir if strafe_dir != 0.0 else 1.0
+	else:
+		chosen = strafe_dir if strafe_dir != 0.0 else 1.0
+	_obstacle_strafe_side = chosen if chosen != 0.0 else 1.0
 
 func _match_running() -> bool:
 	var arena: Node = fighter.arena_ref
@@ -768,6 +848,13 @@ func _f_cd_ready() -> bool:
 func _cast(slot: String, aim: Vector3 = Vector3.ZERO) -> bool:
 	if slot in ["Q", "E", "R"] and slot == _last_skill_slot and _enemy_domain_id() == STYLE_CLAUDE:
 		return false
+	# 掩体视线门控：直飞投射物/直线技能被墙或小掩体彻底挡住时拒绝盲射（不扣蓝、不进 CD），转侧移绕出掩体。
+	# edge_grace（1~2 身位擦边放行）时 blocked == false，AI 正常出手享受放行。
+	if difficulty >= 1 and _slot_needs_sight(slot):
+		var sight: Dictionary = _query_shot_sight()
+		if bool(sight.get("blocked", false)):
+			_begin_obstacle_strafe(sight)
+			return false
 	var use_aim: bool = aim.length_squared() > 0.01
 	if use_aim:
 		fighter.aim_dir_override = aim
@@ -955,6 +1042,14 @@ func _continue_combo(delta: float) -> bool:
 	if _op.invuln_timer > 0.08:
 		combo_left = 0
 		return false
+	# 贴近出拳前确认视线：被柱子/小掩体彻底隔开时不隔柱空挥，转侧移绕出掩体再打。
+	if difficulty >= 1:
+		var sight: Dictionary = _query_shot_sight()
+		if bool(sight.get("blocked", false)):
+			combo_left = 0
+			combo_timeout = 0.0
+			_begin_obstacle_strafe(sight)
+			return false
 	if not fighter.try_attack():
 		return false
 	combo_left -= 1
@@ -1424,6 +1519,13 @@ func _think_melee_and_space() -> void:
 	if _enemy_domain_id() == STYLE_CHATGPT and not _enemy_closed_barrier_active():
 		return
 	if _dist_flat < REACH_LIGHT + ENGAGE_MARGIN + 0.5 and absf(_op.global_position.y - fighter.global_position.y) < 1.8:
+		# 起手前先看视线：隔柱/隔掩体不起连段，直接侧移绕出。
+		if difficulty >= 1:
+			var sight: Dictionary = _query_shot_sight()
+			if bool(sight.get("blocked", false)):
+				combo_left = 0
+				_begin_obstacle_strafe(sight)
+				return
 		var p: float = float(MELEE_DRIVE.get(style, 0.6)) * (0.75 if difficulty == 0 else 1.0)
 		# 对顶期间（clash）地狱难度抢攻压制，近身意愿拉满
 		if _clash_active() and difficulty >= 2:
@@ -1495,6 +1597,11 @@ func _apply_movement(delta: float, busy: bool) -> void:
 		want = evac_dir * spd
 		accel = 20.0
 		move_mode = "retreat"
+		anim = "Run"
+	elif _obstacle_strafe_timer > 0.0:
+		# 视线被掩体挡住：强侧移滑出掩体拿到干净射界（优先级仅低于开放领域撤离；尾部统一走防掉墙/避结界）。
+		want = (_side * _obstacle_strafe_side * 0.85 + _dir * 0.25).normalized() * spd
+		accel = 18.0
 		anim = "Run"
 	elif not spacing and not closed_inside and _domain_kite_timer > 0.0 and enemy_domain != "" and not _clash_active() and move_mode != "slide" and combo_left <= 0:
 		var retreat := _center_dir() if _cornered() else -_dir

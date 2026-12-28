@@ -70,8 +70,7 @@ const SPELL_ENTER := "cc0/cc0_spell_enter"
 const SPELL_SHOOT := "cc0/cc0_spell_shoot"
 const LAND_FALLBACK := "cc0/cc0_jump_land"
 const DODGE_FALLBACK := "cc0/cc0_dodge_fwd"
-# 防穿模（解耦预留）：ObstacleSight.gd 由其他任务写入，这里只做安全探测，不产生硬依赖。
-const OBSTACLE_SIGHT_PATH := "res://scripts/combat/ObstacleSight.gd"
+const ObstacleSight = preload("res://scripts/combat/ObstacleSight.gd")
 var _body_collider: CollisionShape3D
 var _skeleton_rig: SkeletonRig = SkeletonRig.new()
 var _surge_pending := false
@@ -2069,8 +2068,9 @@ func _execute_skill(slot: String, aim: Vector3) -> bool:
 					arena_ref.spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.18, 0.72, 1.0), 7.5)
 					arena_ref.spawn_fx_burst(center + Vector3(0, 0.9, 0), Color(0.32, 0.88, 1.0), 22, 0.52, 0.65)
 				if target_w != null and not target_w._blocks_hit(self):
-					var pull: Vector3 = _unit_or(global_position - target_w.global_position, Vector3.ZERO) * 9.0 + Vector3(0, 4.5, 0)
-					target_w.take_hit(92.0 * dmg_mul, pull, true, self, 0.0)
+					if _has_melee_los(global_position + Vector3(0, 1.05, 0), target_w.global_position + Vector3(0, 1.05, 0), target_w):
+						var pull: Vector3 = _unit_or(global_position - target_w.global_position, Vector3.ZERO) * 9.0 + Vector3(0, 4.5, 0)
+						target_w.take_hit(92.0 * dmg_mul, pull, true, self, 0.0)
 			elif slot == "F":
 				return _activate_domain()
 
@@ -2101,6 +2101,8 @@ func _execute_skill(slot: String, aim: Vector3) -> bool:
 					if GameState.are_allies(team_id, foe.team_id, GameState.match_format):
 						continue
 					if global_position.distance_to(foe.global_position) < 9.5 and not foe._blocks_hit(self):
+						if not _has_melee_los(global_position + Vector3(0, 1.05, 0), foe.global_position + Vector3(0, 1.05, 0), foe):
+							continue
 						var away := foe.global_position - global_position
 						var push_dir := away.normalized() if away.length_squared() > 0.01 else -global_transform.basis.z
 						foe.take_hit(108.0 * dmg_mul, push_dir * 18.0 + Vector3(0, 5.0, 0), true, self, 1.0)
@@ -2186,54 +2188,20 @@ func _spawn_proj(type: String, pos: Vector3, dir: Vector3, spd: float, dmg: floa
 		params["grace_rids"] = grace_rids
 	arena_ref.spawn_projectile(params)
 
-func _obstacle_sight() -> GDScript:
-	if not ResourceLoader.exists(OBSTACLE_SIGHT_PATH):
-		return null
-	var script = load(OBSTACLE_SIGHT_PATH)
-	if script == null or not (script is GDScript):
-		return null
-	return script as GDScript
-
-func _script_has_static(script: GDScript, method: String) -> bool:
-	if script == null:
-		return false
-	for m in script.get_script_method_list():
-		if str(m.get("name", "")) == method:
-			return true
-	return false
-
-# 防穿模（解耦预留）：近战视线检查。ObstacleSight.gd 不存在或签名不匹配时返回 true（基线行为）。
+# 防穿模：近战与近中距瞬发技能视线检查（静态预载直调，零运行时反射开销）。
 func _has_melee_los(from_pos: Vector3, to_pos: Vector3, foe: FighterController) -> bool:
-	var script: GDScript = _obstacle_sight()
-	if not _script_has_static(script, "has_melee_los"):
-		return true
 	var exclude: Array[RID] = [get_rid()]
 	if foe != null and is_instance_valid(foe):
 		exclude.append(foe.get_rid())
-	var result: Variant = script.call("has_melee_los", get_world_3d(), from_pos, to_pos, exclude)
-	return bool(result) if result is bool else true
+	return ObstacleSight.has_melee_los(get_world_3d(), from_pos, to_pos, exclude)
 
 # 防穿模：由施法者胸口向目标评估整条弹道视线（大型建筑 1~2 身位擦边放行、完全遮挡与小型掩体严禁穿模）。
 func _evaluate_shot_sight(from_pos: Vector3, target_pos: Vector3) -> Dictionary:
-	var script: GDScript = _obstacle_sight()
-	if not _script_has_static(script, "evaluate_shot"):
-		return {}
 	var exclude: Array[RID] = [get_rid()]
 	var foe_live := _resolve_living_enemy()
 	if foe_live != null and is_instance_valid(foe_live):
 		exclude.append(foe_live.get_rid())
-	var result: Variant = script.call("evaluate_shot", get_world_3d(), from_pos, target_pos, exclude)
-	return result as Dictionary if result is Dictionary else {}
-
-func _resolve_shot_grace(spawn_pos: Vector3, target_pos: Vector3) -> Array[RID]:
-	var out: Array[RID] = []
-	var sight: Dictionary = _evaluate_shot_sight(spawn_pos, target_pos)
-	var rids: Variant = sight.get("grace_rids", null)
-	if rids is Array:
-		for r in rids:
-			if r is RID:
-				out.append(r)
-	return out
+	return ObstacleSight.evaluate_shot(get_world_3d(), from_pos, target_pos, exclude)
 
 func _clear_orbit_orbs() -> void:
 	for orb in orbit_orbs:

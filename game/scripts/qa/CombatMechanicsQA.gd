@@ -15,12 +15,22 @@ var failures := 0
 var arena: ArenaMain
 var player: FighterController
 var dummy: FighterController
+var _watchdog: Timer = null
 
 func _ready() -> void:
-	get_tree().create_timer(60.0, true, false, true).timeout.connect(_timeout)
+	# 看门狗用挂在 self 下的子 Timer：随 QA 节点退出自动销毁，零 SceneTreeTimer 泄漏。
+	_watchdog = Timer.new()
+	_watchdog.one_shot = true
+	_watchdog.ignore_time_scale = true
+	_watchdog.process_mode = Node.PROCESS_MODE_ALWAYS
+	add_child(_watchdog)
+	_watchdog.timeout.connect(_timeout)
+	_watchdog.start(60.0)
 	_run.call_deferred()
 
 func _timeout() -> void:
+	if _watchdog != null:
+		_watchdog.stop()
 	_check(false, "suite timed out")
 	get_tree().quit(1)
 
@@ -87,6 +97,8 @@ func _run() -> void:
 	AudioManager.stop_all_audio()
 	# Allow the headless audio mixer to release stopped WAV playbacks.
 	await get_tree().create_timer(0.5, true, false, true).timeout
+	if _watchdog != null:
+		_watchdog.stop()
 	print("COMBAT_MECHANICS_QA=%s (checks=%d failures=%d)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
 	get_tree().quit(0 if failures == 0 else 1)
 
@@ -846,6 +858,39 @@ func _obstacle_occlusion_rules() -> void:
 	_check(wall_stopped, "projectile stops on fully occluding large building")
 	_check(grace_passed, "edge-graced projectile passes grazed large building cleanly")
 	_check(small_stopped, "even piercing signature projectile stops on small cover")
+	# 5) 瞬发 R 技能（whale R）隔大型建筑 / 小掩体绝不隔墙吸伤；AI 隔小掩体拒绝对墙盲射 Q 并触发侧移绕掩体。
+	var old_p_pos := player.global_position
+	var old_d_pos := dummy.global_position
+	player.reset_for_new_round(Vector3(-6.0, 0.05, 0.0), Vector3(6.0, 0.05, 0.0))
+	dummy.reset_for_new_round(Vector3(6.0, 0.05, 0.0), Vector3(-6.0, 0.05, 0.0))
+	player.opponent = dummy
+	dummy.opponent = player
+	dummy.invuln_timer = 0.0
+	var hp_behind_wall := dummy.hp
+	player._execute_skill("R", Vector3.RIGHT)
+	_check(is_equal_approx(dummy.hp, hp_behind_wall), "whale R instant AoE blocked by large building")
+	player.reset_for_new_round(Vector3(17.0, 0.05, 0.0), Vector3(23.0, 0.05, 0.0))
+	dummy.reset_for_new_round(Vector3(23.0, 0.05, 0.0), Vector3(17.0, 0.05, 0.0))
+	dummy.invuln_timer = 0.0
+	var hp_behind_cover := dummy.hp
+	player._execute_skill("R", Vector3.RIGHT)
+	_check(is_equal_approx(dummy.hp, hp_behind_cover), "whale R instant AoE blocked by small cover")
+	if is_instance_valid(arena.p2_ai):
+		var ai: FighterAI = arena.p2_ai
+		var old_diff := ai.difficulty
+		ai.difficulty = 1
+		ai.reset_timers()
+		ai._op = player
+		ai._update_geometry()
+		dummy.cooldowns["Q"] = 0.0
+		dummy.mp = dummy.max_mp
+		var ai_shot_ok: bool = ai._cast("Q", Vector3.LEFT)
+		_check(not ai_shot_ok and is_equal_approx(float(dummy.cooldowns["Q"]), 0.0) and ai._obstacle_strafe_timer > 0.0,
+			"FighterAI refuses blind Q through small cover and triggers obstacle strafe")
+		ai.difficulty = old_diff
+		ai.reset_timers()
+	player.reset_for_new_round(old_p_pos, old_d_pos)
+	dummy.reset_for_new_round(old_d_pos, old_p_pos)
 	for p in [p_wall, p_grace, p_small]:
 		if is_instance_valid(p) and not p.is_queued_for_deletion():
 			p.queue_free()
@@ -894,3 +939,17 @@ func _screen_fx_and_domain_ripple() -> void:
 	arena.domain_cutin.stop_cutin()
 	GameState.domain_barrier_mode = old_barrier
 	_check(closed_ok and open_ok, "barrier ripple safe in closed and open domains")
+	# 领域斩入暗场时隐藏背景 banner_label，结束后恢复，避免旧横幅透字；战绩评级走 MatchHistory 单源。
+	arena.hud.show_banner("领域测试横幅", Color.WHITE, 1.0)
+	arena.hud.set_cutin_dim(true)
+	var hidden_in_cutin: bool = not arena.hud.banner_label.visible
+	arena.hud.set_cutin_dim(false)
+	var restored_after_cutin: bool = arena.hud.banner_label.visible
+	arena.hud.banner_label.text = ""
+	arena.hud.banner_timer = 0.0
+	_check(hidden_in_cutin and restored_after_cutin, "HUD hides banner_label during DomainCutin and restores after")
+	var hist_script = preload("res://scripts/autoload/MatchHistory.gd")
+	_check(hist_script.compute_result_rank("胜", true, 1.0, 12, 900.0, 2) == "S+"
+		and hist_script.compute_result_rank("负", true, 1.0, 12, 900.0, 2) == "A"
+		and hist_script.compute_result_rank("负", true, 0.0, 0, 50.0, 0) == "B",
+		"MatchHistory single-source result rank matches S+/A/B thresholds")

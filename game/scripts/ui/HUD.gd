@@ -5,6 +5,7 @@ class_name HUD
 ## 圆形战术雷达小地图（超大场 4.5× / 4P 混战 / 2v2 自动显示）
 
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const HistoryStore = preload("res://scripts/autoload/MatchHistory.gd")
 
 signal rematch_requested()
 signal return_lobby_requested()
@@ -2056,6 +2057,8 @@ func set_cutin_dim(active: bool) -> void:
 		return
 	_cutin_dimmed = active
 	_refresh_air_badge_visibility()
+	if banner_label != null:
+		banner_label.visible = not active
 	_event_feed.visible = not active
 	_refresh_minimap_visibility()
 	_refresh_touch_active()
@@ -2628,8 +2631,8 @@ func _build_ui() -> void:
 	air_badge.offset_left = 318; air_badge.offset_top = -108; air_badge.offset_right = 434; air_badge.offset_bottom = -86
 	air_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var ab_st := StyleBoxFlat.new()
-	ab_st.bg_color = Color(0.03, 0.05, 0.09, 0.62)
-	ab_st.border_color = Color(0.55, 0.85, 1.0, 0.35)
+	ab_st.bg_color = Color(0.03, 0.06, 0.11, 0.78)
+	ab_st.border_color = Color(0.55, 0.88, 1.0, 0.52)
 	ab_st.set_border_width_all(1); ab_st.set_corner_radius_all(11)
 	ab_st.content_margin_left = 8; ab_st.content_margin_right = 8
 	ab_st.content_margin_top = 0; ab_st.content_margin_bottom = 0
@@ -3961,8 +3964,7 @@ func _parse_stat_number(raw: String) -> float:
 		return 0.0
 	return maxf(cleaned.to_float(), 0.0)
 
-## 综合战绩评级：胜利基础 46 / 平局 30 / 失败 22；剩余血量最高 24、最大连击最高 15（12 连）、
-## 累计伤害最高 10（800 伤害）、领域展开最高 5（2 次）。S+ ≥ 88，S ≥ 74，A ≥ 58，其余 B；失败/平局最高 A。
+## 综合战绩评级（委托 MatchHistory 单源公式，与战绩历史 100% 同口径）。
 func _compute_result_rank(title: String, sub: String, combo: int, damage: float, domains: int) -> String:
 	var s := sub.strip_edges().to_lower()
 	var t := title.strip_edges().to_lower()
@@ -3977,25 +3979,8 @@ func _compute_result_rank(title: String, sub: String, combo: int, damage: float,
 	if is_instance_valid(_local_fighter) and _local_fighter.max_hp > 0.0:
 		has_hp = true
 		hp_ratio = _meter_value(_local_fighter.hp, _local_fighter.max_hp) / _meter_max(_local_fighter.max_hp)
-	var score := 22.0
-	if not is_loss and not is_draw:
-		score = 46.0
-	elif is_draw:
-		score = 30.0
-	score += (hp_ratio * 24.0) if has_hp else 16.0
-	score += clampf(float(maxi(combo, 0)) / 12.0, 0.0, 1.0) * 15.0
-	score += clampf(maxf(damage, 0.0) / 800.0, 0.0, 1.0) * 10.0
-	score += clampf(float(maxi(domains, 0)) / 2.0, 0.0, 1.0) * 5.0
-	var rank := "B"
-	if score >= 88.0:
-		rank = "S+"
-	elif score >= 74.0:
-		rank = "S"
-	elif score >= 58.0:
-		rank = "A"
-	if (is_loss or is_draw) and (rank == "S+" or rank == "S"):
-		rank = "A" if score >= 58.0 else "B"
-	return rank
+	var outcome := "平" if is_draw else ("负" if is_loss else "胜")
+	return HistoryStore.compute_result_rank(outcome, has_hp, hp_ratio, combo, damage, domains)
 
 func _apply_result_rank(rank_key: String) -> void:
 	if _result_rank_stamp == null:

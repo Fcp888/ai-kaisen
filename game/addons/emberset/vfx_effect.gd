@@ -78,9 +78,17 @@ func play() -> void:
 		var delay: float = p.get_meta("delay", 0.0) / speed_scale
 		if delay > 0.0:
 			p.emitting = false
-			get_tree().create_timer(delay, false).timeout.connect(func() -> void:
-				if run == _run:
-					p.restart())
+			# 子 Timer 挂在 self 下：提前退场随父节点自动销毁，零 SceneTreeTimer 泄漏，
+			# 触发前校验播放代号与粒子节点存活，杜绝悬垂访问。
+			var timer := Timer.new()
+			timer.one_shot = true
+			timer.process_callback = Timer.TIMER_PROCESS_IDLE
+			add_child(timer)
+			timer.timeout.connect(func() -> void:
+				if run == _run and is_instance_valid(p) and p.is_inside_tree():
+					p.restart()
+				timer.queue_free())
+			timer.start(delay)
 		else:
 			p.restart()
 	_fade_to(1.0, 0.25 / speed_scale)

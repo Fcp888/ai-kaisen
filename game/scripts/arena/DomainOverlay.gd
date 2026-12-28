@@ -931,9 +931,10 @@ func _build_batch3_layers() -> void:
 		_magic_mat = ShaderMaterial.new()
 		_magic_mat.shader = magic_shader
 		# depth=0：角色站圈内绝不视觉穿地；backing=0.20 克制不过黑，保留原阵盘底图层次。
+		# brightness=0.85：符文线条锐利通透，圆心白光不吃掉圈内角色脚底轮廓。
 		_magic_mat.set_shader_parameter("depth", 0.0)
 		_magic_mat.set_shader_parameter("backing", 0.20)
-		_magic_mat.set_shader_parameter("brightness", 1.15)
+		_magic_mat.set_shader_parameter("brightness", 0.85)
 		_magic_mat.set_shader_parameter("spin_speed", 0.5)
 		_magic_mat.set_shader_parameter("progress", 0.0)
 		_magic_mat.set_shader_parameter("fade_out", 0.0)
@@ -1279,6 +1280,8 @@ func cancel_all() -> void:
 	_elapsed = 0.0
 	_tick_time = 0.0
 	_reset_batch3()
+	if _canopy != null:
+		_canopy.visible = false
 	visible = false
 	# 自然结束时等坍缩结算与碎裂动画都完成后再归零。
 	position = Vector3.ZERO

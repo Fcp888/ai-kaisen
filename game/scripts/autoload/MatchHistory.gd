@@ -196,3 +196,27 @@ static func format_share_summary() -> String:
 
 static func clear_history() -> Error:
 	return _save(_empty())
+
+## 单一真源综合战绩评级（ArenaMain 战绩归档与 HUD 结算徽章共用）：
+## outcome 取 "胜" / "平" / "负"；基础分 46/30/22，血量 24、连击 15（12 连满）、伤害 10（800 满）、领域 5（2 次满）。
+## S+ ≥ 88，S ≥ 74，A ≥ 58，其余 B；失败或平局最高 A。
+static func compute_result_rank(outcome: String, has_hp: bool, hp_ratio: float, combo: int, damage: float, domains: int) -> String:
+	var score := 22.0
+	if outcome == "胜":
+		score = 46.0
+	elif outcome == "平":
+		score = 30.0
+	score += (clampf(hp_ratio, 0.0, 1.0) * 24.0) if has_hp else 16.0
+	score += clampf(float(maxi(combo, 0)) / 12.0, 0.0, 1.0) * 15.0
+	score += clampf(maxf(damage, 0.0) / 800.0, 0.0, 1.0) * 10.0
+	score += clampf(float(maxi(domains, 0)) / 2.0, 0.0, 1.0) * 5.0
+	var rank := "B"
+	if score >= 88.0:
+		rank = "S+"
+	elif score >= 74.0:
+		rank = "S"
+	elif score >= 58.0:
+		rank = "A"
+	if outcome != "胜" and (rank == "S+" or rank == "S"):
+		rank = "A" if score >= 58.0 else "B"
+	return rank
