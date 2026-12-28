@@ -41,6 +41,7 @@ var current_page: Page = Page.HOME
 var roster_mode: GameState.GameMode = GameState.GameMode.VS_AI
 
 # ---- 3D 展示台 ----
+const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
 const SHOWCASE_COLORS := {
 	"whale": Color("#38B6FF"),
 	"claude": Color("#E8824A"),
@@ -56,6 +57,7 @@ var camera: Camera3D = null
 var turntable: Node3D = null
 var preview_node: Node3D = null
 var preview_ap: AnimationPlayer = null
+var _preview_char_id := ""
 var menu_sky_mat: ShaderMaterial = null
 var ped_mat: StandardMaterial3D = null
 var rune_mat: StandardMaterial3D = null
@@ -69,14 +71,37 @@ var cam_cur_look: Vector3 = Vector3(0.45, 0.96, 0.0)
 
 var is_dragging_stage: bool = false
 var _stage_touch_finger: int = -1
+const STAGE_TAP_SLOP := 10.0
+const STAGE_DRAG_YAW := 0.011
+var _stage_press_pos := Vector2.ZERO
+var _stage_tap_until := -1.0
 var drag_last_x: float = 0.0
 var drag_vel: float = 0.0
 var drag_idle_cooldown: float = 0.0
 
 # 轮播待机动作状态机
+const SHOWCASE_BLEND := 0.30
+const SHOWCASE_HOP_TIME := 0.60
+const SPELL_ENTER := "cc0/cc0_spell_enter"
+const SPELL_SHOOT := "cc0/cc0_spell_shoot"
+const DOMAIN_RAISE := "cc0/cc0_domain_raise"
+const NINJA_JUMP := "cc0/cc0_ninja_jump"
+const SHOWCASE_FALLBACKS := {
+	SPELL_ENTER: "Skill_Q",
+	SPELL_SHOOT: "Cast_Forward",
+	DOMAIN_RAISE: "Domain_Pose",
+	NINJA_JUMP: "Jump_Rise",
+}
 const SHOWCASE_NAMES := {
 	"Idle": "待机呼吸",
 	"Victory": "登场致意",
+	SPELL_ENTER: "施法起手",
+	SPELL_SHOOT: "术式释放",
+	DOMAIN_RAISE: "领域起势",
+	NINJA_JUMP: "凌空跃起",
+	"Jump_Rise": "凌空跃起",
+	"Jump_Land": "轻盈落地",
+	"Cast_Forward": "向前施法",
 	"Melee_1": "体术起手",
 	"Melee_2": "连段展示",
 	"Melee_3": "重击变招",
@@ -86,7 +111,9 @@ const SHOWCASE_NAMES := {
 	"Skill_R": "技能3 演示",
 	"Domain_Pose": "领域结印",
 }
-const SHOWCASE_REEL: Array[String] = ["Skill_R", "Melee_2", "Skill_Q", "Domain_Pose", "Victory", "Melee_3"]
+const SHOWCASE_REEL: Array[String] = [
+	SPELL_ENTER, DOMAIN_RAISE, "Melee_1", NINJA_JUMP, "Skill_R", "Melee_2", "Victory", "Melee_3",
+]
 var showcase_idx: int = 0
 var showcase_idle_left: float = 3.8
 var showcase_clip_left: float = 0.0
@@ -161,6 +188,7 @@ var stage_plaque: PanelContainer
 var stage_name_label: Label = null
 var stage_tag_label: Label = null
 var stage_anim_label: Label = null
+var stage_pose_btn: Button
 var stage_accent_bar: ColorRect = null
 
 var keybind_panel: KeybindPanel = null
@@ -229,6 +257,9 @@ func _disconnect_if_connected(source: Signal, callback: Callable) -> void:
 
 func _exit_tree() -> void:
 	_cancel_stage_drag()
+	_clear_preview()
+	# 已装到角色上的动画是独立副本，清理源片段不会中断战斗播放器。
+	Cc0Anims.clear_cache()
 	if accent_tween != null and accent_tween.is_valid():
 		accent_tween.kill()
 	accent_tween = null
@@ -276,31 +307,66 @@ func trigger_showcase_clip(clip_name: String = "") -> void:
 		target = SHOWCASE_REEL[showcase_idx % SHOWCASE_REEL.size()]
 		showcase_idx += 1
 	if not preview_ap.has_animation(target):
-		target = "Idle"
-	_play_showcase(target)
+		target = str(SHOWCASE_FALLBACKS.get(target, "Idle"))
+	_play_showcase(target if preview_ap.has_animation(target) else "Idle")
 
 func _showcase_ready() -> bool:
-	return is_instance_valid(preview_ap) and preview_ap.is_inside_tree() and not preview_ap.is_queued_for_deletion()
+	return (is_instance_valid(preview_node) and not preview_node.is_queued_for_deletion()
+		and is_instance_valid(preview_ap) and preview_ap.is_inside_tree()
+		and not preview_ap.is_queued_for_deletion() and preview_ap.has_animation("Idle"))
 
 func _play_showcase(clip_name: String) -> void:
 	if not _showcase_ready() or not preview_ap.has_animation(clip_name):
 		return
 	var anim := preview_ap.get_animation(clip_name)
-	if anim != null:
-		anim.loop_mode = Animation.LOOP_LINEAR if clip_name in ["Idle", "Run", "Jump_Air", "Victory"] else Animation.LOOP_NONE
+	if anim == null:
+		return
+	# 施法两段各只有 0.5 秒，稍放慢给手势留出时间。亮相只走一遍。
+	var speed := 1.0
+	if clip_name in [SPELL_ENTER, SPELL_SHOOT, "Melee_1", "Jump_Rise", "Jump_Land"]:
+		speed = 0.80
+	elif clip_name == "Victory":
+		speed = 1.15
+	var replay := preview_ap.current_animation == clip_name
+	preview_ap.play(clip_name, SHOWCASE_BLEND, speed)
+	if replay and clip_name != "Idle":
+		preview_ap.seek(0.0)
 	showcase_active_clip = clip_name
-	preview_ap.play(clip_name, 0.22, 1.0)
 	if clip_name == "Idle":
 		showcase_clip_left = 0.0
-		showcase_idle_left = 4.0
-	elif clip_name == "Victory":
-		showcase_clip_left = 2.4
-	elif anim != null:
-		showcase_clip_left = maxf(0.85, anim.length + 0.12)
+		showcase_idle_left = 3.6 + 0.4 * (showcase_idx % 3)
 	else:
-		showcase_clip_left = 1.6
+		# 在收势阶段就交接，避免短动作播完定在最后一帧。
+		showcase_clip_left = anim.length / speed - SHOWCASE_BLEND * 0.5
+		if clip_name == NINJA_JUMP:
+			showcase_clip_left = minf(showcase_clip_left, SHOWCASE_HOP_TIME)
 	if is_instance_valid(stage_anim_label):
 		stage_anim_label.text = "动作：%s" % str(SHOWCASE_NAMES.get(clip_name, clip_name))
+
+func _update_showcase(delta: float) -> void:
+	if not _showcase_ready():
+		return
+	if showcase_active_clip == "Idle":
+		if (is_dragging_stage or drag_idle_cooldown > 0.0 or is_instance_valid(history_overlay)
+				or (is_instance_valid(guide_overlay) and guide_overlay.visible)
+				or (is_instance_valid(keybind_panel) and keybind_panel.visible)
+				or (is_instance_valid(settings_panel) and settings_panel.visible)):
+			return
+		showcase_idle_left -= delta
+		if showcase_idle_left <= 0.0:
+			trigger_showcase_clip()
+		return
+
+	# 只根据当前动作接续。中途点其他动作时，旧动作没有延迟回调抢回播放权。
+	showcase_clip_left -= delta
+	if showcase_clip_left > 0.0 and preview_ap.is_playing():
+		return
+	if showcase_active_clip == SPELL_ENTER and preview_ap.has_animation(SPELL_SHOOT):
+		_play_showcase(SPELL_SHOOT)
+	elif showcase_active_clip in [NINJA_JUMP, "Jump_Rise"] and preview_ap.has_animation("Jump_Land"):
+		_play_showcase("Jump_Land")
+	else:
+		_play_showcase("Idle")
 
 # ====================== 3D 展示台 ======================
 func _build_3d_stage() -> void:
@@ -442,14 +508,45 @@ func _tint_showcase(tint: Color) -> void:
 		_gold_ring_mesh.scale = Vector3(1.045, 1.0, 1.045)
 		accent_tween.tween_property(_gold_ring_mesh, "scale", Vector3.ONE, 0.28).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 
+func _clear_preview() -> void:
+	if is_instance_valid(preview_ap):
+		preview_ap.stop(true)
+	preview_ap = null
+	if is_instance_valid(preview_node) and not preview_node.is_queued_for_deletion():
+		preview_node.hide()
+		preview_node.queue_free()
+	preview_node = null
+	_preview_char_id = ""
+	showcase_active_clip = "Idle"
+	showcase_clip_left = 0.0
+
+func _load_preview_model(char_id: String, path: String) -> void:
+	_clear_preview()
+	if path.is_empty() or not ResourceLoader.exists(path):
+		return
+	var sc := load(path) as PackedScene
+	var inst := sc.instantiate() if sc != null and sc.can_instantiate() else null
+	if inst == null:
+		return
+	preview_node = Node3D.new()
+	turntable.add_child(preview_node)
+	preview_node.add_child(inst)
+	_preview_char_id = char_id
+	preview_ap = _find_ap(inst)
+	if not _showcase_ready():
+		return
+	Cc0Anims.install_on(preview_ap)
+	# 只在当前播放器循环，避免改写与战斗角色共享的原生 Animation。
+	preview_ap.animation_set_next("Idle", "Idle")
+	_play_showcase("Idle")
+	preview_ap.advance(0.0)
+
 func _refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
 	if not is_instance_valid(turntable) or not turntable.is_inside_tree():
 		return
-	if is_instance_valid(preview_node):
-		preview_node.queue_free()
-	preview_node = Node3D.new()
-	turntable.add_child(preview_node)
-	preview_ap = null
+	_cancel_stage_drag()
+	drag_idle_cooldown = 0.0
+	showcase_idx = 0
 	var info := GameState.get_char(char_id)
 	var col: Color = info.get("color", Color(0.4, 0.8, 1.0))
 	var acc: Color = info.get("accent", col)
@@ -457,18 +554,20 @@ func _refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
 	if dust_mat:
 		dust_mat.albedo_color = acc.lightened(0.35)
 
-	var path: String = info["model"]
-	if ResourceLoader.exists(path):
-		var sc := load(path) as PackedScene
-		var inst := sc.instantiate() if sc != null and sc.can_instantiate() else null
-		if inst != null:
-			preview_node.add_child(inst)
-			preview_ap = _find_ap(inst)
-		if _showcase_ready():
-			_play_showcase("Idle" if quiet_idle or not preview_ap.has_animation("Victory") else "Victory")
-	showcase_idx = 0
-	if quiet_idle:
-		showcase_idle_left = 3.6
+	# 重复点当前角色只重播致意，不重新实例化模型和动作库。
+	if char_id != _preview_char_id or not _showcase_ready():
+		_load_preview_model(char_id, str(info.get("model", "")))
+		turntable.rotation.y = _stage_front_yaw() + (0.0 if quiet_idle else 0.28)
+	var ready_to_play := _showcase_ready()
+	if is_instance_valid(stage_pose_btn):
+		stage_pose_btn.disabled = not ready_to_play
+	if ready_to_play:
+		if not quiet_idle:
+			trigger_showcase_clip("Victory" if preview_ap.has_animation("Victory") else SPELL_ENTER)
+		elif showcase_active_clip != "Idle":
+			_play_showcase("Idle")
+	elif is_instance_valid(stage_anim_label):
+		stage_anim_label.text = "动作：暂无预览"
 
 	_refresh_home_badge()
 	_refresh_roster_cards()
@@ -493,6 +592,43 @@ func _find_ap(n: Node) -> AnimationPlayer:
 			return f
 	return null
 
+func _stage_front_yaw() -> float:
+	# 展示模型的正面为 +Z，镜头在转台左前方。
+	var to_camera := cam_cur_pos - turntable.position
+	return atan2(to_camera.x, to_camera.z)
+
+func _update_turntable(delta: float) -> void:
+	if not is_instance_valid(turntable):
+		return
+	# 轻微移重心，脚底仍贴着台面。腾跃原片只有收腿姿势，补一段原地小跳。
+	var breath := sin(menu_time * TAU / 3.2)
+	if is_instance_valid(preview_node):
+		preview_node.rotation.z = 0.005 * breath
+		if showcase_active_clip == NINJA_JUMP:
+			var t := clampf(showcase_clip_left / SHOWCASE_HOP_TIME, 0.0, 1.0)
+			preview_node.position.y = 0.16 * 4.0 * t * (1.0 - t)
+		else:
+			preview_node.position.y = move_toward(preview_node.position.y, 0.0, delta * 1.1)
+	if ped_mat:
+		ped_mat.emission_energy_multiplier = 0.35 + 0.035 * breath
+
+	if is_dragging_stage:
+		# 按住不动再松手时消掉上一次甩动的惯性。
+		drag_vel *= exp(-delta * 16.0)
+		return
+	drag_idle_cooldown = maxf(0.0, drag_idle_cooldown - delta)
+	if absf(drag_vel) > 0.002:
+		var decay := exp(-delta * 6.5)
+		turntable.rotation.y += drag_vel * (1.0 - decay) / 6.5
+		drag_vel *= decay
+	elif drag_idle_cooldown <= 0.0:
+		# 放手后留出观察时间，再缓慢回正。待机只小幅摆转，亮相始终面向镜头。
+		var idle := showcase_active_clip == "Idle"
+		var target := _stage_front_yaw() + (0.24 * sin(menu_time * 0.48) if idle else 0.0)
+		var follow := 1.0 - exp(-delta * (1.6 if idle else 7.0))
+		var step := angle_difference(turntable.rotation.y, target) * follow
+		turntable.rotation.y += clampf(step, -delta * 1.8, delta * 1.8)
+
 func _process(delta: float) -> void:
 	menu_time += delta
 	if menu_sky_mat:
@@ -506,53 +642,72 @@ func _process(delta: float) -> void:
 	if camera:
 		camera.look_at_from_position(cam_cur_pos, cam_cur_look, Vector3.UP)
 
-	# 转盘拖拽惯性 + 无操作时缓慢自转
-	if turntable:
-		if is_dragging_stage:
-			drag_idle_cooldown = 1.6
-		elif absf(drag_vel) > 0.002:
-			turntable.rotation.y += drag_vel * delta
-			drag_vel = lerpf(drag_vel, 0.0, minf(1.0, delta * 6.5))
-			drag_idle_cooldown = maxf(drag_idle_cooldown, 0.9)
-		else:
-			drag_idle_cooldown = maxf(0.0, drag_idle_cooldown - delta)
-			if drag_idle_cooldown <= 0.0:
-				turntable.rotation.y += delta * 0.28
-
-	# 展示动作自动轮播（Idle 停留几秒 -> 播放一段专属技能/连段/致意动作 -> 融合回 Idle）
-	if _showcase_ready() and not (is_instance_valid(keybind_panel) and keybind_panel.visible):
-		if showcase_active_clip == "Idle":
-			showcase_idle_left -= delta
-			if showcase_idle_left <= 0.0:
-				trigger_showcase_clip()
-		else:
-			showcase_clip_left -= delta
-			if showcase_clip_left <= 0.0:
-				_play_showcase("Idle")
+	_update_showcase(delta)
+	_update_turntable(delta)
 
 func _can_start_stage_drag(pos: Vector2) -> bool:
+	if not is_inside_tree() or not is_instance_valid(turntable) or not turntable.is_inside_tree():
+		return false
 	# 窄屏上展示区与滚动面板可能共用横坐标，优先让按钮和滚动区接收手势。
 	for panel in [page_home, page_roster, page_lan, top_bar, stage_plaque]:
 		if is_instance_valid(panel) and panel.visible and panel.get_global_rect().has_point(pos):
 			return false
-	var vp := get_viewport()
-	var vp_w := vp.get_visible_rect().size.x if vp != null else 1280.0
-	if vp_w <= 0.0:
-		vp_w = 1280.0
-	return pos.x >= maxf(540.0, vp_w * 0.44) and pos.y >= 72.0
+	var bounds := get_viewport().get_visible_rect()
+	return bounds.has_point(pos) and pos.x >= maxf(540.0, bounds.size.x * 0.44) and pos.y >= 72.0
+
+func _notification(what: int) -> void:
+	if what in [NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED,
+			NOTIFICATION_WM_WINDOW_FOCUS_OUT, NOTIFICATION_PAUSED]:
+		_cancel_stage_drag()
 
 func _cancel_stage_drag() -> void:
 	is_dragging_stage = false
 	_stage_touch_finger = -1
+	_stage_tap_until = -1.0
 	drag_vel = 0.0
 
-func _update_stage_drag(x: float) -> void:
-	var dx := x - drag_last_x
-	drag_last_x = x
-	var delta_yaw := dx * 0.011
-	if turntable:
-		turntable.rotation.y += delta_yaw
-	drag_vel = clampf(delta_yaw * 40.0, -4.5, 4.5)
+func _on_stage_action_pressed() -> void:
+	if not _showcase_ready():
+		return
+	AudioManager.play("ui_click", -2.0)
+	trigger_showcase_clip()
+
+func _stage_pointer(pos: Vector2, finger: int, pressed: bool, canceled: bool) -> void:
+	if pressed and not canceled:
+		if is_dragging_stage or not _can_start_stage_drag(pos):
+			return
+		is_dragging_stage = true
+		_stage_touch_finger = finger
+		_stage_press_pos = pos
+		_stage_tap_until = menu_time + 0.42
+		drag_last_x = pos.x
+		drag_vel = 0.0
+	elif not is_dragging_stage or finger != _stage_touch_finger:
+		return
+	elif canceled:
+		_cancel_stage_drag()
+	else:
+		var tap := (menu_time <= _stage_tap_until and pos.distance_to(_stage_press_pos) <= STAGE_TAP_SLOP
+			and _can_start_stage_drag(pos))
+		is_dragging_stage = false
+		_stage_touch_finger = -1
+		_stage_tap_until = -1.0
+		if tap:
+			_on_stage_action_pressed()
+		else:
+			drag_idle_cooldown = 2.4
+	get_viewport().set_input_as_handled()
+
+func _update_stage_drag(pos: Vector2, finger: int, velocity_x: float) -> void:
+	if not is_dragging_stage or finger != _stage_touch_finger or not is_instance_valid(turntable):
+		return
+	get_viewport().set_input_as_handled()
+	if _stage_tap_until >= 0.0 and pos.distance_to(_stage_press_pos) <= STAGE_TAP_SLOP:
+		return
+	_stage_tap_until = -1.0 # 拖回起点也不触发轻点
+	turntable.rotation.y += (pos.x - drag_last_x) * STAGE_DRAG_YAW
+	drag_last_x = pos.x
+	drag_vel = clampf(velocity_x * STAGE_DRAG_YAW, -4.5, 4.5)
 
 func _input(event: InputEvent) -> void:
 	if history_overlay != null:
@@ -584,32 +739,17 @@ func _input(event: InputEvent) -> void:
 			_switch_page(Page.HOME)
 			get_viewport().set_input_as_handled()
 			return
+	# 只处理真实指针，模拟鼠标事件仍交给 Control 处理按钮。
+	if event.device == InputEvent.DEVICE_ID_EMULATION:
+		return
 	if event is InputEventScreenTouch:
-		var te := event as InputEventScreenTouch
-		if te.pressed and _stage_touch_finger == -1 and not is_dragging_stage and _can_start_stage_drag(te.position):
-			_stage_touch_finger = te.index
-			is_dragging_stage = true
-			drag_last_x = te.position.x
-			drag_vel = 0.0
-		elif not te.pressed and te.index == _stage_touch_finger:
-			_stage_touch_finger = -1
-			is_dragging_stage = false
+		_stage_pointer(event.position, event.index, event.pressed, event.canceled)
 	elif event is InputEventScreenDrag:
-		var de := event as InputEventScreenDrag
-		if is_dragging_stage and de.index == _stage_touch_finger:
-			_update_stage_drag(de.position.x)
-			get_viewport().set_input_as_handled()
-	elif event is InputEventMouseButton and _stage_touch_finger == -1:
-		var mb := event as InputEventMouseButton
-		if mb.button_index == MOUSE_BUTTON_LEFT:
-			if mb.pressed and _can_start_stage_drag(mb.position):
-				is_dragging_stage = true
-				drag_last_x = mb.position.x
-				drag_vel = 0.0
-			elif not mb.pressed:
-				is_dragging_stage = false
-	elif event is InputEventMouseMotion and is_dragging_stage and _stage_touch_finger == -1:
-		_update_stage_drag(event.position.x)
+		_update_stage_drag(event.position, event.index, event.velocity.x)
+	elif event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		_stage_pointer(event.position, -1, event.pressed, event.canceled)
+	elif event is InputEventMouseMotion:
+		_update_stage_drag(event.position, -1, event.velocity.x)
 
 # ====================== UI 风格辅助 ======================
 func _style_box(bg: Color, border: Color, bw: int = 1, radius: int = 10, left_accent: int = 0) -> StyleBoxFlat:
@@ -1243,15 +1383,13 @@ func _build_stage_plaque(root: Control) -> void:
 	stage_name_label.add_theme_color_override("font_color", Color(0.97, 0.98, 1.0))
 	top_r.add_child(stage_name_label)
 	var pose_btn := Button.new()
+	stage_pose_btn = pose_btn
 	pose_btn.text = "切换动作"
 	pose_btn.custom_minimum_size = Vector2(88, 40)
 	pose_btn.add_theme_font_size_override("font_size", 13)
 	pose_btn.add_theme_color_override("font_color", Color(1.0, 0.90, 0.56))
 	_style_button(pose_btn, Color(0.14, 0.11, 0.04, 0.86), Color(0.26, 0.20, 0.06, 0.96), Color(0.95, 0.78, 0.34, 0.65), Color(1.0, 0.88, 0.45, 1.0), 6)
-	pose_btn.pressed.connect(func():
-		AudioManager.play("ui_click", -2.0)
-		trigger_showcase_clip()
-	)
+	pose_btn.pressed.connect(_on_stage_action_pressed)
 	top_r.add_child(pose_btn)
 	vb.add_child(top_r)
 
@@ -1264,11 +1402,12 @@ func _build_stage_plaque(root: Control) -> void:
 	stage_anim_label = Label.new()
 	stage_anim_label.text = "动作：待机呼吸"
 	stage_anim_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	stage_anim_label.clip_text = true
 	stage_anim_label.add_theme_font_size_override("font_size", 12)
 	stage_anim_label.add_theme_color_override("font_color", Color(0.95, 0.80, 0.42))
 	bot_r.add_child(stage_anim_label)
 	var drag_hint := Label.new()
-	drag_hint.text = "右侧拖拽 360° 旋转"
+	drag_hint.text = "轻点换动作 · 拖动旋转 360°"
 	drag_hint.add_theme_font_size_override("font_size", 12)
 	drag_hint.add_theme_color_override("font_color", Color(0.68, 0.74, 0.84, 0.80))
 	bot_r.add_child(drag_hint)

@@ -1420,6 +1420,8 @@ func build_stage(stage_id: String) -> void:
 
 	# 1) 可攀爬高台 / 浮空仙岛 / 机房天台
 	var stage_materials := {}
+	var climb_mat := StageProps.make_climb_material(accent)
+	_register_dim_mat(climb_mat)
 	var rock_m: StandardMaterial3D
 	var steel_m: StandardMaterial3D
 	var truss_m: StandardMaterial3D
@@ -1523,11 +1525,7 @@ func build_stage(stage_id: String) -> void:
 			sb.add_child(cornice2)
 
 		if climb:
-			var climb_mats = StageProps.tag_climbable(sb, sb, sz, accent)
-			if climb_mats is Array:
-				for cm_item in climb_mats:
-					if cm_item is StandardMaterial3D:
-						_register_dim_mat(cm_item)
+			StageProps.tag_climbable(sb, sb, sz, climb_mat, th)
 		stage_root.add_child(sb)
 		platform_bodies.append(sb)
 

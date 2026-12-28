@@ -41,6 +41,7 @@ var is_dead: bool = false
 var state_name: String = "idle"
 var state_timer: float = 0.0
 var anim_cur: String = ""
+var _clip_start_speed := 1.0
 var invuln_timer: float = 0.0
 var _dodge_invulnerable := false
 var _training_release_frame := -1
@@ -54,6 +55,8 @@ var _shield_feedback_cd: float = 0.0
 var deep_think_timer: float = 0.0
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
+const SPELL_ENTER := "cc0/cc0_spell_enter"
+const SPELL_SHOOT := "cc0/cc0_spell_shoot"
 var _body_collider: CollisionShape3D
 var _surge_pending := false
 var dodge_dir: Vector3 = Vector3.ZERO
@@ -125,6 +128,10 @@ var spring_stretch: float = 0.0
 var spring_stretch_vel: float = 0.0
 var spring_yaw: float = 0.0
 var spring_yaw_vel: float = 0.0
+var _breath_phase := 0.0
+var _spin_yaw := 0.0
+var _coast_left := 0.0
+var _coast_velocity := Vector3.ZERO
 
 # 起步 / 刹车 / 起跳 / 落地 / 闪避收势。
 var brake_timer: float = 0.0
@@ -132,9 +139,11 @@ var brake_duration: float = 0.28
 var brake_speed: float = 0.0
 var brake_dir: Vector3 = Vector3.ZERO
 var brake_dust_done: bool = false
+const TAKEOFF_TIME := 0.18
+const LANDING_TIME := 0.28
+const LANDING_SQUASH_TIME := 0.12
 var takeoff_timer: float = 0.0
 var landing_timer: float = 0.0
-var _squash_left: float = 0.0
 var _step_elapsed: float = 0.0
 var _hit_light: OmniLight3D
 var landing_impact: float = 0.0
@@ -362,6 +371,25 @@ func _reset_feel_state() -> void:
 	prev_flat_vel = Vector3.ZERO
 	measured_accel = Vector3.ZERO
 	yaw_velocity = 0.0
+	brake_timer = 0.0
+	brake_speed = 0.0
+	brake_dir = Vector3.ZERO
+	brake_dust_done = false
+	_step_elapsed = 0.0
+	flash_timer = 0.0
+	if is_instance_valid(_hit_light):
+		_hit_light.visible = false
+	input_buffer.clear()
+	_reset_visual_pose()
+
+# 结算和回合介绍期间物理帧可能暂停，不能等下一帧再回正。
+func _reset_visual_pose() -> void:
+	if is_instance_valid(model_root):
+		model_root.transform = Transform3D.IDENTITY
+	_breath_phase = float(fighter_slot) * 1.37
+	_spin_yaw = 0.0
+	_coast_left = 0.0
+	_coast_velocity = Vector3.ZERO
 	spring_pitch = 0.0
 	spring_pitch_vel = 0.0
 	spring_roll = 0.0
@@ -372,16 +400,10 @@ func _reset_feel_state() -> void:
 	spring_stretch_vel = 0.0
 	spring_yaw = 0.0
 	spring_yaw_vel = 0.0
-	brake_timer = 0.0
 	takeoff_timer = 0.0
 	landing_timer = 0.0
-	_squash_left = 0.0
-	_step_elapsed = 0.0
-	flash_timer = 0.0
-	if is_instance_valid(_hit_light):
-		_hit_light.visible = false
+	landing_impact = 0.0
 	dodge_recovery_timer = 0.0
-	input_buffer.clear()
 
 func set_lock_on(enabled: bool, play_sfx: bool = false) -> void:
 	if lock_on == enabled:
@@ -413,8 +435,29 @@ func _configure_loop_anims() -> void:
 			if animation != null:
 				animation.loop_mode = Animation.LOOP_LINEAR
 
-func _play_anim(aname: String, blend: float = 0.12, speed_s: float = 1.0) -> void:
-	if anim_player == null:
+func _anim_blend(target: String, requested: float) -> float:
+	if requested <= 0.0 or anim_cur.is_empty():
+		return 0.0
+	if target == "Run" and anim_cur == "Idle":
+		return 0.12
+	if target == "Idle" and anim_cur == "Run":
+		return 0.17
+	if target in ["Idle", "Run", "Jump_Air"]:
+		if anim_cur.begins_with("Hit_"):
+			return 0.12
+		return 0.14 if target == "Idle" else 0.11
+	if target.begins_with("Hit_"):
+		return 0.035
+	if target.begins_with("Melee_") or target.begins_with("Punch_") or target.begins_with("Kick_"):
+		return 0.085 if anim_cur.begins_with("Melee_") else 0.065
+	if target == SPELL_SHOOT:
+		return 0.05
+	if target == SPELL_ENTER or target.begins_with("Skill_"):
+		return 0.065
+	return requested
+
+func _play_anim(aname: String, blend: float = 0.12, speed_s: float = 1.0, restart: bool = false) -> void:
+	if not is_instance_valid(anim_player):
 		return
 	var target: String = aname
 	if aname == "Jump_Rise" and anim_player.has_animation("cc0/cc0_ninja_jump"):
@@ -429,11 +472,20 @@ func _play_anim(aname: String, blend: float = 0.12, speed_s: float = 1.0) -> voi
 				break
 	if not anim_player.has_animation(target):
 		return
-	if anim_cur != target or not anim_player.is_playing():
-		anim_cur = target
-		anim_player.play(target, blend, speed_s)
-	else:
-		anim_player.speed_scale = speed_s
+	var rate := clampf(speed_s, 0.05, 4.0) if is_finite(speed_s) else 1.0
+	var same_clip := anim_cur == target
+	if same_clip and not restart:
+		# play 的片段倍率与全局倍率相乘。只补偿变速差，单次动作播完保持尾姿。
+		if anim_player.is_playing():
+			anim_player.speed_scale = rate / _clip_start_speed
+		return
+	var fade := _anim_blend(target, blend)
+	anim_cur = target
+	_clip_start_speed = rate
+	anim_player.speed_scale = 1.0
+	anim_player.play(target, fade, rate)
+	if same_clip or blend == 0.0:
+		anim_player.seek(0.0, blend == 0.0)
 
 func is_training_dodge_frame() -> bool:
 	return state_name == "dodge" or (_dodge_invulnerable and invuln_timer > 0.0)
@@ -792,11 +844,10 @@ func _perform_jump() -> void:
 	state_name = "jump"
 	state_timer = 0.0
 	brake_timer = 0.0
-	takeoff_timer = 0.18
-	spring_stretch = minf(spring_stretch, -0.10)
-	spring_stretch_vel = 3.0
-	spring_y_vel = 1.2
-	_play_anim("Jump_Rise", 0.05, 1.25 if second_jump else 1.15)
+	landing_timer = 0.0
+	takeoff_timer = TAKEOFF_TIME
+	spring_y_vel = 0.55
+	_play_anim("Jump_Rise", 0.065, 1.25 if second_jump else 1.15, true)
 	_spawn_dust(global_position + Vector3(0, 0.08, 0), _character_accent(), 1.1 if second_jump else 0.8)
 	AudioManager.play("whoosh_light", -4.0)
 
@@ -835,8 +886,10 @@ func _update_locomotion(dt: float) -> void:
 		elif wish_dir.length_squared() > 0.01:
 			if old_speed < 0.65 and start_dust_cooldown <= 0.0 and is_on_floor():
 				start_dust_cooldown = 0.32
-				spring_pitch_vel -= 1.7
-				spring_stretch_vel -= 0.8
+				var launch := global_basis.transposed() * wish_dir
+				spring_pitch_vel += launch.z * 1.3
+				spring_roll_vel -= launch.x * 0.85
+				spring_stretch_vel -= 0.5
 				_spawn_dust(global_position + Vector3(0, 0.06, 0), _character_accent(), 0.65)
 			var target_vel: Vector3 = wish_dir * move_speed * spd_mul
 			flat = flat.move_toward(target_vel, 38.0 * spd_mul * dt)
@@ -849,6 +902,8 @@ func _update_locomotion(dt: float) -> void:
 		velocity.x = flat.x
 		velocity.z = flat.z
 
+	# 起跳首帧仍读到上次滑移的地面标志，保留 Jump_Rise，不改移动状态。
+	var launching := takeoff_timer > 0.0 and velocity.y > 0.0
 	if not is_on_floor():
 		state_name = "jump"
 		if velocity.y > 2.4:
@@ -857,13 +912,13 @@ func _update_locomotion(dt: float) -> void:
 			_play_anim("Jump_Air", 0.12, 1.0)
 	elif flat.length() > 0.35:
 		state_name = "run"
-		if not is_ai:
+		if not is_ai and not launching:
 			_play_anim("Run", 0.10, clampf(0.85 + flat.length() / maxf(move_speed, 1.0) * 0.48, 0.8, 1.55) * spd_mul)
 	else:
 		state_name = "idle"
-		if not is_ai:
-			if landing_timer > 0.06:
-				_play_anim("Jump_Land", 0.05, 1.25)
+		if not is_ai and not launching:
+			if landing_timer > 0.06 and anim_cur not in ["Idle", "Run"]:
+				_play_anim("Jump_Land", 0.055, 2.65 if anim_player != null and anim_player.has_animation("cc0/cc0_jump_land") else 1.25)
 			else:
 				_play_anim("Idle", 0.14, 1.0)
 
@@ -872,9 +927,12 @@ func _start_brake(from_velocity: Vector3) -> void:
 	brake_speed = from_velocity.length()
 	brake_dir = from_velocity.normalized()
 	brake_dust_done = false
-	spring_pitch_vel -= 3.0
-	spring_y_vel -= 1.7
-	spring_stretch_vel -= 1.5
+	var local_brake := global_basis.transposed() * brake_dir
+	var strength := _brake_strength(brake_speed)
+	spring_pitch_vel += local_brake.z * 3.0 * strength
+	spring_roll_vel -= local_brake.x * 1.8 * strength
+	spring_y_vel -= 0.50 * strength
+	spring_stretch_vel -= 0.85 * strength
 	_spawn_dust(global_position + Vector3(0, 0.07, 0), _character_accent(), 1.35)
 
 func _update_step_dust(dt: float) -> void:
@@ -889,12 +947,11 @@ func _update_step_dust(dt: float) -> void:
 
 func _on_landed(impact_speed: float) -> void:
 	landing_impact = clampf(impact_speed / 15.0, 0.18, 1.0)
-	landing_timer = 0.28
-	spring_stretch_vel -= 3.2 * landing_impact
-	spring_y_vel -= 2.0 * landing_impact
-	spring_pitch_vel -= 1.2 * landing_impact
+	takeoff_timer = 0.0
+	landing_timer = LANDING_TIME
+	spring_y_vel -= 0.65 * landing_impact
+	spring_pitch_vel -= 1.05 * landing_impact
 	if impact_speed >= 5.5:
-		_squash_left = 0.14
 		_spawn_dust(global_position, Color(0.80, 0.86, 0.95), 1.6)
 	else:
 		_spawn_dust(global_position + Vector3(0, 0.07, 0), _character_accent(), 0.9 + landing_impact * 1.6)
@@ -912,6 +969,14 @@ func _current_gravity_scale(dt: float) -> float:
 
 func _measure_motion(dt: float) -> void:
 	var flat: Vector3 = Vector3(velocity.x, 0.0, velocity.z)
+	# AI 和联机镜像不走玩家的制动分支。只记录收步姿态，不写制动计时或速度。
+	if is_ai or not is_local_player:
+		_coast_left = maxf(0.0, _coast_left - dt)
+		if anim_cur != "Idle":
+			_coast_left = 0.0
+		elif _coast_left <= 0.0 and prev_flat_vel.length() > 4.2 and prev_flat_vel.length() - flat.length() > 12.0 * dt:
+			_coast_velocity = prev_flat_vel
+			_coast_left = brake_duration
 	measured_accel = (flat - prev_flat_vel) / dt
 	yaw_velocity = wrapf(rotation.y - prev_yaw, -PI, PI) / dt
 	prev_flat_vel = flat
@@ -924,6 +989,13 @@ func _update_hit_motion(dt: float) -> void:
 	if hitstun_timer <= 0.0:
 		state_name = "idle"
 
+func _play_dodge_anim(p: float) -> void:
+	# 前闪 CC0 仅 0.375s，侧闪/后闪用较长的原生动作。龙翼沿用技能片段。
+	var rate := lerpf(1.65, 0.88, smoothstep(0.55, 1.0, p))
+	if dodge_clip == "cc0/cc0_dodge_fwd":
+		rate = lerpf(1.26, 0.76, smoothstep(0.42, 1.0, p))
+	_play_anim(dodge_clip, 0.055, rate, p == 0.0)
+
 func _update_dodge(dt: float) -> void:
 	dodge_elapsed += dt
 	state_timer = maxf(0.0, dodge_duration - dodge_elapsed)
@@ -931,13 +1003,14 @@ func _update_dodge(dt: float) -> void:
 	var dash_speed: float = move_speed * lerpf(2.65, 0.72, smoothstep(0.0, 1.0, p))
 	velocity.x = dodge_dir.x * dash_speed
 	velocity.z = dodge_dir.z * dash_speed
-	_play_anim(dodge_clip, 0.04, lerpf(1.65, 0.88, smoothstep(0.55, 1.0, p)))
+	_play_dodge_anim(p)
 	if p >= 1.0:
 		state_name = "idle"
 		state_timer = 0.0
 		dodge_recovery_timer = 0.22
-		spring_roll_vel += dodge_dir.dot(global_transform.basis.x) * 1.8
-		spring_yaw_vel += 1.1
+		var side := dodge_dir.dot(global_basis.x)
+		spring_roll_vel += side * 1.1
+		spring_yaw_vel += side * 0.8
 		velocity.x = dodge_dir.x * move_speed * 0.62
 		velocity.z = dodge_dir.z * move_speed * 0.62
 
@@ -966,7 +1039,9 @@ func _spawn_dodge_ghost() -> void:
 	if _perfect_trail > 0.0:
 		tint = Color("#30efff") if ghost_count % 2 == 0 else Color("#ffda65")
 	(echo.material_override as StandardMaterial3D).albedo_color = Color(tint, 0.38)
-	echo.global_position = global_position + Vector3.UP * 0.86
+	# 残影定格在生成时的视觉姿态，沿用原胶囊网格和淡出池。
+	var pose := model_root.global_transform if is_instance_valid(model_root) else global_transform
+	echo.global_transform = pose.translated_local(Vector3.UP * 0.86)
 	echo.show()
 	ghost_count += 1
 	ghost_timer = GHOST_LIFE / GHOST_LIMIT
@@ -1024,6 +1099,17 @@ func _attack_clip(step: int) -> String:
 		_:
 			return "Kick_Spinning" if char_id == "gemini" else "Kick_Roundhouse"
 
+# 四人的同段原片长度不同。仅调整骨骼播放速度，让挥击和伸腿靠近原判定帧。
+func _play_attack_anim(p: float) -> void:
+	var clip := _attack_clip(attack_step)
+	var tempo := 0.78 + 0.64 * smoothstep(0.10, 0.29, p) - 0.66 * smoothstep(0.35, 0.61, p)
+	if attack_step == 4:
+		# 鞭腿在原片中段才完全伸展，提早展开，落地留足收势。
+		tempo = 0.99 + 0.84 * smoothstep(0.04, 0.26, p) - 1.20 * smoothstep(0.27, 0.50, p)
+	if anim_player != null and anim_player.has_animation(clip):
+		tempo *= anim_player.get_animation(clip).length / maxf(attack_duration, 0.01)
+	_play_anim(clip, 0.065, tempo, p == 0.0)
+
 func _attack_lunge(step: int) -> float:
 	match step:
 		1:
@@ -1062,8 +1148,7 @@ func _update_attack(dt: float) -> void:
 		if not remote_action_only:
 			_resolve_melee_hit()
 
-	var anim_speed: float = 0.65 if p < 0.24 else (1.85 if p < 0.52 else 0.75)
-	_play_anim(_attack_clip(attack_step), 0.04, anim_speed)
+	_play_attack_anim(p)
 	if p >= 1.0:
 		state_name = "idle"
 		state_timer = 0.0
@@ -1084,8 +1169,8 @@ func _begin_attack_active() -> void:
 		arena_ref.spawn_slash_arc(global_position + Vector3(0, 1.05, 0) + fwd * 1.15, rotation.y, _character_accent(), attack_step >= 3)
 
 func _skill_clip(slot: String) -> String:
-	if slot == "Q" and anim_player != null and anim_player.has_animation("cc0/cc0_spell_enter"):
-		return "cc0/cc0_spell_enter"
+	if slot == "Q" and anim_player != null and anim_player.has_animation(SPELL_ENTER) and anim_player.has_animation(SPELL_SHOOT):
+		return SPELL_SHOOT if cast_slot == slot and cast_fired else SPELL_ENTER
 	if slot == "F":
 		if anim_player != null and anim_player.has_animation("cc0/cc0_domain_raise"):
 			return "cc0/cc0_domain_raise"
@@ -1131,15 +1216,19 @@ func _begin_cast(slot: String, aim: Vector3) -> void:
 			velocity.y = maxf(velocity.y, 1.6)
 	spring_pitch_vel += 1.0
 	spring_y_vel += 0.9 if slot == "F" else 0.35
-	_play_anim(_skill_clip(slot), 0.06, 1.05 if slot == "F" else 1.25)
+	_play_cast_anim()
 
-func _cast_anim_speed() -> float:
-	if not cast_fired:
-		return 1.05
-	var release_age := cast_elapsed - cast_release_at
-	if cast_slot == "R":
-		return lerpf(1.35, 0.92, smoothstep(0.16, 0.28, release_age))
-	return 1.35 if release_age < 0.22 else 0.92
+func _play_cast_anim() -> void:
+	var clip := _skill_clip(cast_slot)
+	var rate := 1.05
+	# Enter 尾姿与 Shoot 首姿相接。保留少量片尾给交叉淡出，释放只读 cast_fired。
+	if clip == SPELL_ENTER:
+		rate = anim_player.get_animation(clip).length * 0.90 / maxf(cast_release_at, 0.01)
+	elif clip == SPELL_SHOOT:
+		rate = anim_player.get_animation(clip).length * 0.96 / maxf(cast_duration - cast_release_at, 0.01)
+	elif cast_fired:
+		rate = lerpf(1.35, 0.92, smoothstep(0.16, 0.28, cast_elapsed - cast_release_at))
+	_play_anim(clip, 0.065, rate, cast_elapsed == 0.0)
 
 func _update_cast(dt: float) -> void:
 	cast_elapsed += dt
@@ -1163,7 +1252,7 @@ func _update_cast(dt: float) -> void:
 		velocity.x = move_toward(velocity.x, target.x, 22.0 * dt)
 		velocity.z = move_toward(velocity.z, target.z, 22.0 * dt)
 
-	_play_anim(_skill_clip(cast_slot), 0.05, _cast_anim_speed())
+	_play_cast_anim()
 	if cast_elapsed >= cast_duration:
 		state_name = "idle"
 		state_timer = 0.0
@@ -1180,8 +1269,7 @@ func _tick_remote_action(dt: float) -> void:
 			_begin_attack_active()
 		if p >= 0.34:
 			attack_hit_done = true
-		var anim_speed: float = 0.65 if p < 0.24 else (1.85 if p < 0.52 else 0.75)
-		_play_anim(_attack_clip(attack_step), 0.04, anim_speed)
+		_play_attack_anim(p)
 		if p >= 1.0:
 			state_name = "idle"
 			remote_action_only = false
@@ -1192,205 +1280,207 @@ func _tick_remote_action(dt: float) -> void:
 			cast_fired = true
 			_execute_skill(cast_slot, cast_aim)
 		if state_name == "cast":
-			_play_anim(_skill_clip(cast_slot), 0.05, _cast_anim_speed())
+			_play_cast_anim()
 		if state_name == "cast" and cast_elapsed >= cast_duration:
 			state_name = "idle"
 			remote_action_only = false
 	elif state_name == "dodge":
 		dodge_elapsed += dt
 		state_timer = maxf(0.0, dodge_duration - dodge_elapsed)
+		_play_dodge_anim(clampf(dodge_elapsed / maxf(dodge_duration, 0.01), 0.0, 1.0))
 		if dodge_elapsed >= dodge_duration:
 			state_name = "idle"
 			dodge_recovery_timer = 0.22
 
 func _spring_step(value: float, vel: float, target: float, frequency: float, damping: float, dt: float) -> Vector2:
-	var accel: float = frequency * frequency * (target - value) - 2.0 * damping * frequency * vel
-	vel += accel * dt
-	value += vel * dt
-	return Vector2(value, vel)
+	if not is_finite(value) or not is_finite(vel) or not is_finite(target):
+		return Vector2.ZERO
+	# 欠阻尼弹簧的解析解。低帧率、顿帧和慢放下都按实际 dt 推进。
+	var decay := frequency * damping
+	var omega := frequency * sqrt(1.0 - damping * damping)
+	var offset := value - target
+	var envelope := exp(-decay * dt)
+	var c := cos(omega * dt)
+	var s := sin(omega * dt) / omega
+	return Vector2(
+		target + envelope * (offset * c + (vel + decay * offset) * s),
+		envelope * (vel * c - (decay * vel + frequency * frequency * offset) * s)
+	)
+
+func _brake_strength(speed: float) -> float:
+	# 闪避自身已有收势，尾速触发的刹车只补少量惯性。
+	var weight := 1.0 - 0.7 * smoothstep(0.0, 0.10, dodge_recovery_timer)
+	return clampf(speed / maxf(move_speed, 1.0), 0.0, 1.05) * weight
 
 func _update_procedural_body_lean(dt: float) -> void:
-	if model_root == null or not is_instance_valid(model_root):
+	if not is_instance_valid(model_root) or is_dead or state_name in ["ko", "victory"]:
 		return
-	var now: float = Time.get_ticks_msec() * 0.001
-	var flat_v: Vector3 = Vector3(velocity.x, 0.0, velocity.z)
-	var speed_ratio: float = clampf(flat_v.length() / maxf(move_speed, 1.0), 0.0, 1.8)
-	var local_v: Vector3 = global_transform.basis.inverse() * flat_v
-	var local_accel: Vector3 = global_transform.basis.inverse() * measured_accel
+	if not is_finite(dt) or dt <= 0.0:
+		return
+	var to_local_space := global_basis.transposed()
+	var moving := state_name in ["idle", "run"]
+	var braking := moving and (brake_timer > 0.0 or _coast_left > 0.0)
+	var target_pitch := 0.0
+	var target_roll := 0.0
+	var target_yaw := 0.0
+	var target_y := 0.0
+	var target_stretch := 0.0
+	var spin_yaw := 0.0
+	_breath_phase = fposmod(_breath_phase + dt * 1.85, TAU)
 
-	var target_pitch: float = clampf(local_accel.z * 0.009, -0.17, 0.17)
-	target_pitch += -0.075 * clampf(-local_v.z / maxf(move_speed, 1.0), -1.0, 1.0)
-	var target_roll: float = clampf(-yaw_velocity * speed_ratio * 0.048 - local_accel.x * 0.006, -0.30, 0.30)
-	var target_yaw: float = 0.0
-	var target_y: float = 0.0
-	var target_stretch: float = 0.0
-	var spin_yaw: float = 0.0
-
-	if speed_ratio > 0.12 and is_on_floor():
-		target_y += absf(sin(now * 12.5)) * 0.075 * minf(speed_ratio, 1.2)
-	else:
-		target_y += sin(now * 2.8) * 0.025
-		target_stretch += sin(now * 2.8) * 0.012
-
-	if state_name == "dodge":
-		var p: float = clampf(dodge_elapsed / maxf(dodge_duration, 0.01), 0.0, 1.0)
-		target_pitch = lerpf(-0.43, -0.20, p)
-		target_roll += sin(p * PI) * 0.12
-		target_y = -0.08 + 0.04 * p
-		target_stretch = -0.08 + 0.12 * sin(p * PI)
-	elif state_name == "attack":
-		var p: float = clampf(attack_elapsed / maxf(attack_duration, 0.01), 0.0, 1.0)
-		var anticipation: float = smoothstep(0.0, 0.24, p)
-		var active: float = smoothstep(0.24, 0.52, p)
-		var recovery: float = smoothstep(0.52, 1.0, p)
-		match attack_step:
-			1:
-				if p < 0.24:
-					target_pitch = lerpf(0.0, 0.13, anticipation)
-					target_yaw = 0.30 * anticipation
-					target_stretch = -0.055 * anticipation
-				elif p < 0.52:
-					target_pitch = lerpf(0.13, -0.31, active)
-					target_yaw = lerpf(0.30, -0.43, active)
-					target_stretch = 0.07 * sin(active * PI)
-				else:
-					target_pitch = lerpf(-0.31, 0.035, recovery)
-					target_yaw = lerpf(-0.43, 0.0, recovery)
-			2:
-				if p < 0.24:
-					target_pitch = lerpf(0.0, 0.18, anticipation)
-					target_yaw = -0.43 * anticipation
-					target_stretch = -0.08 * anticipation
-					target_y = -0.06 * anticipation
-				elif p < 0.52:
-					target_pitch = lerpf(0.18, -0.39, active)
-					target_yaw = lerpf(-0.43, 0.52, active)
-					target_stretch = 0.09 * sin(active * PI)
-				else:
-					target_pitch = lerpf(-0.39, 0.045, recovery)
-					target_yaw = lerpf(0.52, 0.0, recovery)
-			3:
-				if p < 0.24:
-					target_pitch = 0.10 * anticipation
-					target_yaw = -0.82 * anticipation
-					target_roll += -0.16 * anticipation
-					target_stretch = -0.07 * anticipation
-				elif p < 0.52:
-					target_pitch = lerpf(0.10, -0.27, active)
-					target_yaw = lerpf(-0.82, 1.02, active)
-					target_roll += lerpf(-0.16, 0.25, active)
-				else:
-					target_pitch = lerpf(-0.27, 0.03, recovery)
-					target_yaw = lerpf(1.02, 0.0, recovery)
-					target_roll += 0.25 * (1.0 - recovery)
-			4:
-				spin_yaw = TAU * smoothstep(0.24, 0.65, p)
-				if p < 0.24:
-					target_pitch = 0.12 * anticipation
-					target_y = -0.17 * anticipation
-					target_stretch = -0.13 * anticipation
-				elif p < 0.65:
-					var spin_p: float = smoothstep(0.24, 0.65, p)
-					target_pitch = -0.28 * sin(spin_p * PI)
-					target_roll = 0.34 * sin(spin_p * PI)
-					target_y = 0.18 * sin(spin_p * PI)
-					target_stretch = 0.10 * sin(spin_p * PI)
-				else:
-					target_pitch = -0.12 * (1.0 - recovery)
-					target_y = -0.16 * (1.0 - recovery)
-					target_stretch = -0.12 * (1.0 - recovery)
-	elif state_name == "cast":
-		if not cast_fired:
-			var charge: float = clampf(cast_elapsed / maxf(cast_release_at, 0.01), 0.0, 1.0)
-			target_pitch = 0.22 * charge
-			target_y = (0.32 if cast_slot == "F" else 0.10) * sin(charge * PI * 0.5)
-			target_stretch = -0.055 * charge
-			target_yaw = -0.20 * charge
-		else:
-			var q: float = clampf((cast_elapsed - cast_release_at) / maxf(cast_duration - cast_release_at, 0.01), 0.0, 1.0)
-			target_pitch = lerpf(-0.34, 0.075, smoothstep(0.0, 1.0, q))
-			target_y = (0.25 if cast_slot == "F" else 0.06) * (1.0 - q) - 0.045 * sin(q * PI)
-			target_stretch = 0.075 * sin(q * PI)
-			target_yaw = lerpf(0.28, 0.0, q)
-	elif hitstun_timer > 0.0:
-		var local_hit: Vector3 = global_transform.basis.inverse() * hit_direction
-		target_pitch = clampf(0.22 + local_hit.z * 0.25, -0.38, 0.42)
-		target_roll = clampf(-local_hit.x * 0.32 + sin(now * 47.0) * 0.10, -0.42, 0.42)
-		target_yaw = sin(now * 38.0) * 0.07
-		target_stretch = -0.07
-	elif state_name == "ko":
-		target_pitch = 0.75
-		target_y = -0.25
-		target_stretch = -0.12
-
-	# 跑步急停：先弓背低重心，再由欠阻尼弹簧自然过冲回正。
-	if brake_timer > 0.0 and state_name in ["idle", "run", "jump"]:
-		var q: float = clampf(1.0 - brake_timer / brake_duration, 0.0, 1.0)
-		if q < 0.48:
-			var crouch: float = smoothstep(0.0, 0.48, q)
-			target_pitch = lerpf(target_pitch, -0.48, crouch)
-			target_y = lerpf(target_y, -0.19, crouch)
-			target_stretch = lerpf(target_stretch, -0.12, crouch)
-		else:
-			var recover: float = smoothstep(0.48, 1.0, q)
-			target_pitch = lerpf(-0.48, 0.065, recover)
-			target_y = lerpf(-0.19, 0.025, recover)
-			target_stretch = lerpf(-0.12, 0.025, recover)
-		if q > 0.42 and not brake_dust_done:
+	if braking:
+		# 刹车瞬间沿原速度前弓，隔离反向加速度，压低重心后才向反方向卸力。
+		var left := brake_timer if brake_timer > 0.0 else _coast_left
+		var motion := brake_dir * brake_speed if brake_timer > 0.0 else _coast_velocity
+		var direction := to_local_space * _unit_or(motion, Vector3.FORWARD)
+		var strength := _brake_strength(motion.length())
+		var q := clampf(1.0 - left / maxf(brake_duration, 0.01), 0.0, 1.0)
+		var release := smoothstep(0.38, 0.72, q)
+		var bow := smoothstep(0.0, 0.20, q) * (1.0 - release)
+		var rebound := release * (1.0 - smoothstep(0.72, 1.0, q))
+		var lean := (0.085 * (1.0 - release) + 0.215 * bow - 0.08 * rebound) * strength
+		target_pitch = direction.z * lean - absf(direction.x) * bow * 0.045 * strength
+		target_roll = -direction.x * lean * 0.68
+		target_y = -0.035 * bow * strength
+		target_stretch = (-0.095 * bow + 0.015 * rebound) * strength
+		if brake_timer > 0.0 and q > 0.42 and not brake_dust_done:
 			brake_dust_done = true
 			_spawn_dust(global_position + Vector3(0, 0.06, 0), _character_accent(), 0.85)
+	elif moving or state_name == "jump":
+		# 本地 -Z 向前，+X 向右。匀速横移也有侧倾，压弯随转速和跑速共同变化。
+		var local_v := (to_local_space * Vector3(velocity.x, 0.0, velocity.z) / maxf(move_speed, 1.0)).limit_length(1.25)
+		var accel := (to_local_space * measured_accel / 38.0).limit_length(1.25)
+		var speed := local_v.length()
+		var bank := clampf(yaw_velocity * 0.024, -0.15, 0.15) * smoothstep(0.08, 0.85, speed)
+		var weight := 1.0 if moving else 0.40
+		target_pitch = (local_v.z * 0.085 + accel.z * 0.095) * weight
+		target_roll = clampf(bank - local_v.x * 0.11 - accel.x * 0.065, -0.24, 0.24) * weight
+		if moving and speed < 0.25:
+			# 原跑步动画已有脚步起伏，额外呼吸只在静止时渐入。
+			var breath := sin(_breath_phase) * (1.0 - smoothstep(0.0, 0.25, speed))
+			target_y = breath * 0.003
+			target_stretch = breath * 0.004
+			target_pitch -= breath * 0.006
+	elif state_name == "dodge":
+		var p := clampf(dodge_elapsed / maxf(dodge_duration, 0.01), 0.0, 1.0)
+		var dash := to_local_space * dodge_dir
+		var drive := 1.0 - smoothstep(0.42, 1.0, p)
+		target_pitch = -0.055 + 0.215 * dash.z * drive
+		target_roll = -dash.x * 0.20 * drive
+		target_yaw = -dash.x * 0.14 * drive
+		target_y = -0.045 * drive
+		target_stretch = -0.075 * drive
+	elif state_name == "attack":
+		var p := clampf(attack_elapsed / maxf(attack_duration, 0.01), 0.0, 1.0)
+		# 弹簧有滞后，送肩和拧腰需略早于拳脚伸直。各段尾部均连续回到零。
+		var wind := smoothstep(0.0, 0.14, p) * (1.0 - smoothstep(0.14, 0.30, p))
+		var strike := smoothstep(0.14, 0.32, p) * (1.0 - smoothstep(0.42, 0.90, p))
+		target_stretch = -0.045 * wind + 0.025 * strike
+		match attack_step:
+			1:
+				target_pitch = 0.09 * wind - 0.21 * strike
+				target_yaw = 0.24 * wind - 0.32 * strike
+			2:
+				target_pitch = 0.12 * wind - 0.26 * strike
+				target_yaw = -0.31 * wind + 0.40 * strike
+				target_y = -0.035 * wind
+			3:
+				target_pitch = 0.08 * wind - 0.20 * strike
+				target_yaw = -0.60 * wind + 0.72 * strike
+				target_roll = -0.11 * wind + 0.16 * strike
+			4:
+				var turn := smoothstep(0.24, 0.65, p)
+				var lift := sin(turn * PI)
+				var settle := smoothstep(0.56, 0.72, p) * (1.0 - smoothstep(0.72, 1.0, p))
+				# Gemini 的 Melee_4 自带整圈旋踢。
+				if char_id != "gemini":
+					spin_yaw = TAU * turn
+				target_pitch = 0.10 * wind - 0.19 * lift - 0.09 * settle
+				target_roll = 0.21 * lift
+				target_y = -0.055 * wind + 0.10 * lift - 0.045 * settle
+				target_stretch = -0.08 * wind + 0.045 * lift - 0.075 * settle
+	elif state_name == "cast":
+		if not cast_fired:
+			var charge := smoothstep(0.0, maxf(cast_release_at, 0.01), cast_elapsed)
+			target_pitch = 0.15 * charge
+			target_y = (0.25 if cast_slot == "F" else 0.035) * charge
+			target_stretch = -0.04 * charge
+			target_yaw = -0.16 * charge
+		else:
+			var q := clampf((cast_elapsed - cast_release_at) / maxf(cast_duration - cast_release_at, 0.01), 0.0, 1.0)
+			var follow := 1.0 - smoothstep(0.08, 0.67, q)
+			var recoil := smoothstep(0.27, 0.65, q) * (1.0 - smoothstep(0.65, 1.0, q))
+			target_pitch = -0.24 * follow + 0.065 * recoil
+			target_y = (0.22 if cast_slot == "F" else 0.025) * (1.0 - smoothstep(0.0, 1.0, q))
+			target_stretch = 0.035 * follow
+			target_yaw = 0.19 * follow
+	elif hitstun_timer > 0.0:
+		var local_hit := to_local_space * hit_direction
+		var p := 1.0 - clampf(hitstun_timer / maxf(hitstun_duration, 0.01), 0.0, 1.0)
+		var recoil := (0.20 if hitstun_duration > 0.3 else 0.145) * (1.0 - smoothstep(0.04, 0.85, p))
+		target_pitch = (0.5 if local_hit.is_zero_approx() else local_hit.z) * recoil
+		target_roll = -local_hit.x * recoil
+		target_yaw = local_hit.x * recoil * 0.52
+		target_stretch = -0.045 * (1.0 - p)
 
-	if landing_timer > 0.0 and state_name in ["idle", "run", "jump"]:
-		var left: float = landing_timer / 0.28
-		target_y -= 0.17 * landing_impact * left
-		target_stretch -= 0.18 * landing_impact * left
-		target_pitch -= 0.16 * landing_impact * left
-	if takeoff_timer > 0.0 and state_name in ["idle", "run", "jump"]:
-		var jump_p: float = 1.0 - takeoff_timer / 0.18
-		target_stretch += -0.12 if jump_p < 0.24 else 0.13 * (1.0 - jump_p)
-	if dodge_recovery_timer > 0.0 and state_name in ["idle", "run"]:
-		var left: float = dodge_recovery_timer / 0.22
-		target_yaw += 0.20 * left
-		target_roll += 0.13 * left
-		target_pitch += 0.07 * left
-	if flash_timer > 0.0:
-		target_stretch -= 0.09 * clampf(flash_timer / 0.05, 0.0, 1.0)
-	# 面对面战斗视线偏向：仅锁定模式下，上身倾向微微追踪对手；自由朝向模式下保持纯粹手动朝向
-	if lock_on and state_name in ["idle", "run", "jump", "dodge"] and opponent != null and is_instance_valid(opponent):
-		var to_op_g: Vector3 = opponent.global_position - global_position
-		if to_op_g.length_squared() > 0.04:
-			var rel_ang: float = wrapf(atan2(-to_op_g.x, -to_op_g.z) - rotation.y, -PI, PI)
+	if moving and landing_timer > 0.0:
+		var absorb := landing_impact * smoothstep(0.08, LANDING_TIME, landing_timer)
+		target_pitch -= 0.10 * absorb
+		target_y -= 0.025 * absorb
+	if moving and dodge_recovery_timer > 0.0:
+		var dash := to_local_space * dodge_dir
+		var release := smoothstep(0.0, 0.22, dodge_recovery_timer)
+		target_yaw += dash.x * 0.12 * release
+		target_roll += dash.x * 0.08 * release
+		target_pitch -= dash.z * 0.06 * release
+	if lock_on and state_name in ["idle", "run", "jump", "dodge"] and is_instance_valid(opponent):
+		var to_op := opponent.global_position - global_position
+		if Vector2(to_op.x, to_op.z).length_squared() > 0.04:
+			var rel_ang := wrapf(atan2(-to_op.x, -to_op.z) - rotation.y, -PI, PI)
 			target_yaw += clampf(rel_ang * 0.45, -0.28, 0.28)
 
-	var damping: float = 0.50 if brake_timer > 0.0 or landing_timer > 0.0 else 0.68
-	var result: Vector2 = _spring_step(spring_pitch, spring_pitch_vel, target_pitch, 18.0, damping, dt)
-	spring_pitch = clampf(result.x, -0.65, 0.65)
+	# 旋踢被取消时，剩余转角交给弹簧回正，避免瞬间跳回正面。
+	if spin_yaw == 0.0 and _spin_yaw != 0.0:
+		spring_yaw += _spin_yaw
+	_spin_yaw = wrapf(spin_yaw, -PI, PI)
+	var damping := 0.62 if braking else 0.76
+	_apply_body_pose(Vector3(target_pitch, target_yaw, target_roll), target_y, target_stretch, damping, dt)
+
+func _apply_body_pose(angles: Vector3, lift: float, stretch: float, damping: float, dt: float) -> void:
+	var frequency := 24.0 if state_name in ["attack", "cast", "hit", "dodge"] else 18.0
+	var result := _spring_step(spring_pitch, spring_pitch_vel, angles.x, frequency, damping, dt)
+	spring_pitch = clampf(result.x, -0.45, 0.45)
 	spring_pitch_vel = result.y
-	result = _spring_step(spring_roll, spring_roll_vel, target_roll, 16.0, damping, dt)
-	spring_roll = clampf(result.x, -0.48, 0.48)
+	result = _spring_step(spring_roll, spring_roll_vel, angles.z, frequency, damping, dt)
+	spring_roll = clampf(result.x, -0.34, 0.34)
 	spring_roll_vel = result.y
-	result = _spring_step(spring_y, spring_y_vel, target_y, 20.0, damping, dt)
-	spring_y = clampf(result.x, -0.32, 0.42)
-	spring_y_vel = result.y
-	var stretch_freq: float = 27.0 if (flash_timer > 0.0 or hitstun_timer > 0.0) else 22.0
-	var stretch_damp: float = 0.82 if (flash_timer > 0.0 or hitstun_timer > 0.0) else damping
-	result = _spring_step(spring_stretch, spring_stretch_vel, target_stretch, stretch_freq, stretch_damp, dt)
-	spring_stretch = clampf(result.x, -0.24, 0.22)
-	spring_stretch_vel = result.y
-	result = _spring_step(spring_yaw, spring_yaw_vel, target_yaw, 18.0, 0.62, dt)
+	result = _spring_step(spring_yaw, spring_yaw_vel, angles.y, frequency, 0.78, dt)
 	spring_yaw = result.x
 	spring_yaw_vel = result.y
+	result = _spring_step(spring_y, spring_y_vel, lift, 22.0, damping, dt)
+	spring_y = clampf(result.x, -0.08, 0.32)
+	spring_y_vel = result.y
+	result = _spring_step(spring_stretch, spring_stretch_vel, stretch, 27.0, 0.80, dt)
+	spring_stretch = clampf(result.x, -0.12, 0.06)
+	spring_stretch_vel = result.y
 
-	model_root.rotation.x = spring_pitch
-	model_root.rotation.z = spring_roll
-	model_root.rotation.y = spin_yaw if state_name == "attack" and attack_step == 4 else spring_yaw
-	model_root.position.y = spring_y
-	var width: float = 1.0 - spring_stretch * 0.42
-	model_root.scale = Vector3(width, maxf(0.76, 1.0 + spring_stretch), width)
-	if _squash_left > 0.0:
-		var recovery: float = smoothstep(0.0, 0.14, 0.14 - _squash_left)
-		model_root.scale *= Vector3(1.09, 0.90, 1.09).lerp(Vector3.ONE, recovery)
-		_squash_left = maxf(0.0, _squash_left - dt)
+	# 跳跃和着地直接控制接触帧的比例，避免和受击弹簧相乘后过度压扁。
+	var shape := spring_stretch
+	if takeoff_timer > 0.0 and state_name in ["idle", "run", "jump"]:
+		shape = lerpf(shape, 0.06, smoothstep(0.04, TAKEOFF_TIME - 0.02, takeoff_timer))
+	elif landing_timer > LANDING_TIME - LANDING_SQUASH_TIME:
+		var age := LANDING_TIME - landing_timer
+		var impact := minf(1.0, landing_impact * 15.0 / 5.5)
+		var rebound := smoothstep(0.045, 0.09, age) * (1.0 - smoothstep(0.09, LANDING_SQUASH_TIME, age))
+		shape = lerpf(-0.12 * impact, shape, smoothstep(0.0, 0.09, age)) + 0.012 * impact * rebound
+	shape = clampf(shape, -0.12, 0.06)
+	var width := 1.0 - shape * (2.0 / 3.0)
+	var tilt := Basis.from_euler(Vector3(spring_pitch, spring_yaw + _spin_yaw, spring_roll))
+	var pose := Transform3D(tilt * Basis.from_scale(Vector3(width, 1.0 + shape, width)), Vector3.UP * spring_y)
+	if pose.is_finite():
+		model_root.transform = pose
+	else:
+		_reset_visual_pose()
 
 func _update_domain_billing(dt: float) -> void:
 	var flat_speed: float = Vector2(velocity.x, velocity.z).length()
@@ -1470,11 +1560,13 @@ func try_dodge(dir_hint: Vector3) -> bool:
 	brake_timer = 0.0
 	dodge_recovery_timer = 0.0
 	remote_action_only = false
-	spring_pitch_vel -= 2.2
-	spring_stretch_vel -= 1.2
+	var dash := global_basis.transposed() * dodge_dir
+	spring_pitch_vel += dash.z * 1.8
+	spring_roll_vel -= dash.x * 1.4
+	spring_stretch_vel -= 1.0
 	_spawn_dodge_ghost()
 	dodge_clip = _dodge_clip_for_dir(dodge_dir)
-	_play_anim(dodge_clip, 0.04, 1.65)
+	_play_dodge_anim(0.0)
 	AudioManager.play("dodge", -1.0)
 	if NetworkManager.is_lan_active() and is_local_player:
 		rpc("_rpc_anim_event", "dodge", global_position, rotation.y, dodge_dir)
@@ -1511,7 +1603,7 @@ func try_attack() -> bool:
 	velocity.x *= 0.55
 	velocity.z *= 0.55
 	spring_yaw_vel += -0.7 if attack_step % 2 == 1 else 0.7
-	_play_anim(_attack_clip(attack_step), 0.04, 0.65)
+	_play_attack_anim(0.0)
 	if NetworkManager.is_lan_active() and is_local_player:
 		rpc("_rpc_anim_event", "attack_%d" % attack_step, global_position, rotation.y, Vector3.ZERO)
 	if _is_domain_debuff_live("whale"):
@@ -2012,16 +2104,13 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 		cast_fired = true
 		brake_timer = 0.0
 		var recoil := float(melee.get("knockback_feedback", 1.5 if heavy else 1.0))
-		var local_hit := global_basis.inverse() * hit_direction
-		spring_pitch_vel += (1.2 + local_hit.z * 0.65) * recoil
-		spring_roll_vel -= local_hit.x * 1.3 * recoil
-		# 受击压扁：命中帧立即给出压缩量与压缩初速，随后由高阻尼弹簧快速回弹
-		spring_stretch = minf(spring_stretch, -0.15 if heavy else -0.09)
-		spring_stretch_vel = -4.2 if heavy else -2.4
-		if heavy:
-			_squash_left = 0.14
+		var local_hit := global_basis.transposed() * hit_direction
+		spring_pitch_vel = spring_pitch_vel * 0.25 + local_hit.z * 1.8 * recoil
+		spring_roll_vel = spring_roll_vel * 0.25 - local_hit.x * 1.5 * recoil
+		spring_stretch = minf(spring_stretch, -0.095 if heavy else -0.055)
+		spring_stretch_vel = -1.4 if heavy else -0.8
 		_spawn_dust(global_position + Vector3(0, 0.06, 0), _character_accent(), 1.2 if heavy else 0.65)
-		_play_anim("Hit_Heavy" if heavy else "Hit_Light", 0.04, 1.25)
+		_play_anim("Hit_Heavy" if heavy else "Hit_Light", 0.035, 1.55, true)
 
 	if hp <= 0.0:
 		_finish_ko()
@@ -2054,6 +2143,7 @@ func _finish_ko() -> void:
 	hitstun_timer = 0.0
 	state_name = "ko"
 	input_buffer.clear()
+	_reset_visual_pose()
 	_play_anim("KO_Death", 0.08, 1.0)
 	AudioManager.play("ko", 3.0)
 	defeated.emit(self)
@@ -2065,6 +2155,7 @@ func apply_overload(dur: float) -> void:
 func play_victory() -> void:
 	state_name = "victory"
 	input_buffer.clear()
+	_reset_visual_pose()
 	velocity.x = 0.0
 	velocity.z = 0.0
 	_play_anim("Victory", 0.12, 1.0)
@@ -2131,7 +2222,7 @@ func _rpc_anim_event(ev: String, pos: Vector3, yaw: float, _extra: Vector3) -> v
 		dodge_dir = _flat_dodge_direction(_extra if _extra.length_squared() > 0.01 else Vector3.ZERO)
 		dodge_clip = _dodge_clip_for_dir(dodge_dir)
 		_spawn_dodge_ghost()
-		_play_anim(dodge_clip, 0.04, 1.65)
+		_play_dodge_anim(0.0)
 		AudioManager.play("dodge", -1.0)
 	elif ev.begins_with("attack_"):
 		attack_step = int(ev.split("_")[1])
@@ -2141,7 +2232,7 @@ func _rpc_anim_event(ev: String, pos: Vector3, yaw: float, _extra: Vector3) -> v
 		attack_hit_done = false
 		attack_active_started = false
 		state_name = "attack"
-		_play_anim(_attack_clip(attack_step), 0.04, 0.65)
+		_play_attack_anim(0.0)
 
 @rpc("any_peer", "reliable")
 func _rpc_skill_event(slot: String, pos: Vector3, yaw: float, aim: Vector3) -> void:

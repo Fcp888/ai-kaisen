@@ -95,14 +95,31 @@ class UpdraftPad extends Area3D:
 	var pad_radius: float = 1.65
 	var pad_color: Color = Color(0.32, 0.88, 1.0)
 	var _cooldowns: Dictionary = {}
-	var _rings: Array[MeshInstance3D] = []
-	var _t := 0.0
-	var _wind: Node3D
-	var _ribbon_mat: StandardMaterial3D
-	var _wisp_mat: StandardMaterial3D
+	var _wind: MultiMesh
+	var _wind_index: int
 	var _domain_dim := 0.0
 
-	func setup(pos: Vector3, radius: float, vel: float, col: Color) -> void:
+	# 单位半径的金属底座和深色风口。全场共用两层表面，缩放只作用于网格的 XZ。
+	static func make_base_mesh() -> ArrayMesh:
+		var steel := SurfaceTool.new()
+		steel.begin(Mesh.PRIMITIVE_TRIANGLES)
+		steel.append_from(StageProps._cylinder(1.0, 1.09, 0.08, 32), 0, Transform3D(Basis.IDENTITY, Vector3.UP * 0.035))
+		var rim := StageProps._ring(0.86, 1.0)
+		rim.rings = 32
+		steel.append_from(rim, 0, Transform3D(Basis.from_scale(Vector3(1, 0.85, 1)), Vector3.UP * 0.075))
+		var vane := StageProps._box(Vector3(1.72, 0.018, 0.07))
+		for blade in range(2):
+			var axes := Basis(Vector3.UP, PI * 0.25 + blade * PI * 0.5)
+			steel.append_from(vane, 0, Transform3D(axes, Vector3.UP * 0.094))
+		steel.append_from(StageProps._cylinder(0.1, 0.14, 0.04, 12), 0, Transform3D(Basis.IDENTITY, Vector3.UP * 0.11))
+		steel.set_material(StageProps._material(Color(0.28, 0.34, 0.41), 0.78, 0.32))
+		var base := steel.commit()
+		var pit := SurfaceTool.new()
+		pit.append_from(StageProps._cylinder(0.91, 0.91, 0.012, 32), 0, Transform3D(Basis.IDENTITY, Vector3.UP * 0.077))
+		pit.set_material(StageProps._material(Color(0.025, 0.04, 0.065), 0.45, 0.58))
+		return pit.commit(base)
+
+	func setup(pos: Vector3, radius: float, vel: float, col: Color, base_mesh: Mesh = null) -> void:
 		position = pos
 		pad_radius = radius
 		launch_velocity = vel
@@ -239,21 +256,26 @@ class UpdraftPad extends Area3D:
 class EnergyPickup extends Area3D:
 	signal collected(body: Node3D, kind: String, amount: float)
 
+	const RELEASE_TIME := 0.32
+	const LIFETIME := 22.0
 	var kind: String = "mp"
 	var amount: float = 45.0
 	var _age: float = 0.0
+	var _release_offset := 0.0
 	var _orb: MeshInstance3D = null
 	var _float_root: Node3D
 	var _shell: StandardMaterial3D
 	var _core: StandardMaterial3D
 	var _halo: StandardMaterial3D
 	var _shaft: StandardMaterial3D
+	var _loot_beam: Node3D
 	var _pickup_ring: Node3D = null
 	var _pickup_ring_mat: StandardMaterial3D = null
 	var _dim_factor := 1.0
-	var _arena: Node
 
 	func _is_low_perf() -> bool:
+		if OS.has_feature("mobile"):
+			return true
 		var node := get_parent()
 		while node != null:
 			if node.has_method("_is_low_perf"):
@@ -261,16 +283,13 @@ class EnergyPickup extends Area3D:
 			node = node.get_parent()
 		return false
 
-	func setup(pos: Vector3, pickup_kind: String) -> void:
+	func setup(pos: Vector3, pickup_kind: String, release_offset := 0.0) -> void:
 		kind = pickup_kind
 		position = Vector3(pos.x, maxf(0.95, pos.y), pos.z)
-		var root := get_parent()
-		if root and root.get_parent() and "_domain_blend" in root.get_parent():
-			_arena = root.get_parent()
+		_release_offset = release_offset
 		var low_perf := _is_low_perf()
 		if not low_perf and is_inside_tree():
-			# VfxLibrary converts world coordinates to the parent's local space.
-			VfxLib.spawn_loot_beam(self, global_position, 0.72, low_perf)
+			_loot_beam = VfxLib.spawn_loot_beam(self, global_position, 0.72, low_perf)
 		add_to_group("pickup")
 		monitoring = true
 		monitorable = true
@@ -303,84 +322,93 @@ class EnergyPickup extends Area3D:
 		_orb = StageProps._part(_float_root, gem, _shell, Vector3.ZERO)
 		_orb.scale.y = 1.35
 		_core = StageProps._material(col.lightened(0.78), 0.0, 0.2, 1.65)
-		StageProps._part(_float_root, StageProps._sphere(0.16), _core, Vector3.ZERO)
+		var core := StageProps._part(_float_root, StageProps._sphere(0.16), _core, Vector3.ZERO)
+		core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		# 顶部下指浮标菱锥，与主体同步上下浮动，强化“悬浮可拾取”提示
-		StageProps._part(_float_root, StageProps._cylinder(0.14, 0.0, 0.28, 4), _core, Vector3.UP * 0.80)
-		_halo = StageProps._material(Color(col, 0.62), 0.1, 0.22, 0.85)
-		var orbit := StageProps._ring(0.58, 0.6)
-		for direction in [-1.0, 1.0]:
-			StageProps._part(_float_root, orbit, _halo, Vector3.ZERO).rotation = Vector3(0.52 * direction, 0, 0.29)
-		_shaft = StageProps._material(Color(col, 0.24), 0.0, 0.6, 0.8)
-		_shaft.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-		StageProps._part(self, StageProps._cylinder(0.03, 0.21, 3.6, 8), _shaft, Vector3.UP * 1.02)
-		# 脚下同色呼吸拾取光环（贴地 y=0.05，透明淡出，跟随领域压暗）
-		var ground_local_y: float = maxf(0.05 - position.y, -0.98)
-		_pickup_ring = Node3D.new()
-		_pickup_ring.name = "PickupHalo"
-		_pickup_ring.position = Vector3(0.0, ground_local_y, 0.0)
-		add_child(_pickup_ring)
+		var marker := StageProps._part(_float_root, StageProps._cylinder(0.14, 0.0, 0.28, 4), _core, Vector3.UP * 0.80)
+		marker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_halo = StageProps._material(Color(col, 0.62), 0.1, 0.22, 0.95)
+		var orbit := StageProps._ring(0.57, 0.60)
+		orbit.rings = 20 if low_perf else 32
+		orbit.ring_segments = 4
+		StageProps._part(_float_root, orbit, _halo, Vector3.ZERO).rotation = Vector3(-0.52, 0, 0.29)
+		if not low_perf:
+			StageProps._part(_float_root, orbit, _halo, Vector3.ZERO).rotation = Vector3(0.52, 0, 0.29)
+			_shaft = StageProps._material(Color(col, 0.24), 0.0, 0.6, 0.85)
+			_shaft.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+			StageProps._part(self, StageProps._cylinder(0.03, 0.21, 3.6, 8), _shaft, Vector3.UP * 1.02)
+		# 地面双环合为一层，低配只保留外圈。高台上略高于台面镶边。
+		var ground_local_y := maxf(0.05 - position.y, -0.93)
 		var ring_col := Color(minf(col.r, 0.88), minf(col.g, 0.88), minf(col.b, 0.88), 0.42)
-		_pickup_ring_mat = StageProps._material(ring_col, 0.0, 1.0, 0.0)
+		_pickup_ring_mat = StageProps._material(ring_col, 0.0, 1.0)
 		_pickup_ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		_pickup_ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		_pickup_ring_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-		var outer_band := StageProps._ring(0.56, 0.86)
-		outer_band.rings = 40
-		outer_band.ring_segments = 6
-		StageProps._part(_pickup_ring, outer_band, _pickup_ring_mat, Vector3.ZERO).scale = Vector3(1.0, 0.28, 1.0)
-		var inner_band := StageProps._ring(0.45, 0.50)
-		inner_band.rings = 36
-		inner_band.ring_segments = 4
-		StageProps._part(_pickup_ring, inner_band, _pickup_ring_mat, Vector3.ZERO).scale = Vector3(1.0, 0.42, 1.0)
-		set_domain_dim(float(_arena.get("_domain_blend")) if _arena else 0.0)
+		_pickup_ring = StageProps._part(self, _ground_halo(low_perf), _pickup_ring_mat, Vector3.UP * ground_local_y)
+		_pickup_ring.name = "PickupHalo"
+		_update_float()
 		body_entered.connect(_on_body_entered)
+
+	func _ground_halo(low_perf: bool) -> ArrayMesh:
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		var bands: Array[Vector2] = [Vector2(0.56, 0.86)]
+		if not low_perf:
+			bands.append(Vector2(0.45, 0.50))
+		var segments := 20 if low_perf else 32
+		var prev := Vector3.RIGHT
+		for i in range(1, segments + 1):
+			var angle := TAU * i / segments
+			var dir := Vector3(cos(angle), 0, sin(angle))
+			for band in bands:
+				st.add_vertex(prev * band.x)
+				st.add_vertex(prev * band.y)
+				st.add_vertex(dir * band.y)
+				st.add_vertex(dir * band.y)
+				st.add_vertex(dir * band.x)
+				st.add_vertex(prev * band.x)
+			prev = dir
+		st.index()
+		return st.commit()
 
 	func _process(delta: float) -> void:
 		_age += delta
-		if _age >= 22.0:
+		if _age >= LIFETIME:
 			queue_free()
 			return
-		if not _orb:
-			return
-		_float_root.position.y = sin(_age * 4.4) * 0.21 + sin(_age * 8.8) * 0.03
-		_float_root.rotation.y = _age * 2.2
-		_orb.rotation.x = sin(_age * 1.9) * 0.35
-		# ArenaBuilder 只向初始物件广播领域变化，掉落物需跟随当前混合值。
-		if _arena:
-			var blend := float(_arena.get("_domain_blend"))
-			if not is_equal_approx(_dim_factor, lerpf(1.0, 0.12, blend)):
-				set_domain_dim(blend)
-		_update_shaft()
-		_update_halo()
+		if _orb:
+			_update_float()
+
+	func _update_float() -> void:
+		# 跟碎片从同一点散开，晶石原地展开、轻弹，判定球始终固定。
+		var formed := smoothstep(0.0, RELEASE_TIME, _age)
+		var wave := sin(_age * TAU / 2.2)
+		_float_root.position.y = lerpf(_release_offset, 0.19 * wave, formed) + 0.48 * formed * (1.0 - formed)
+		_float_root.rotation.y = _age * 1.75 + 0.52 * formed
+		_float_root.scale = Vector3.ONE * (0.46 + 0.54 * formed + 0.035 * wave)
+		_orb.rotation.x = wave * 0.16
+		var fade := _dim_factor * formed * clampf((LIFETIME - _age) / 2.0, 0.0, 1.0)
+		if _shaft:
+			_shaft.albedo_color.a = (0.21 + 0.05 * wave) * fade
+		_pickup_ring_mat.albedo_color.a = (0.38 + 0.14 * wave) * fade
+		var s := 1.0 + 0.06 * wave
+		_pickup_ring.scale = Vector3(s, 1.0, s)
 
 	func set_domain_dim(b: float) -> void:
-		_dim_factor = lerpf(1.0, 0.12, clampf(b, 0.0, 1.0))
-		if not _shaft:
+		var factor := lerpf(1.0, 0.12, clampf(b, 0.0, 1.0))
+		if not _shell or is_equal_approx(factor, _dim_factor):
 			return
+		var ratio := factor / _dim_factor
+		_dim_factor = factor
 		_shell.emission_energy_multiplier = 1.05 * _dim_factor
 		_core.emission_energy_multiplier = 1.65 * _dim_factor
 		_halo.emission_energy_multiplier = 0.95 * _dim_factor
 		_halo.albedo_color.a = 0.62 * _dim_factor
-		_update_shaft()
-		_update_halo()
-
-	func _life_fade() -> float:
-		return clampf((22.0 - _age) / 2.0, 0.0, 1.0)
-
-	func _update_shaft() -> void:
-		if not _shaft:
-			return
-		var fade := _dim_factor * _life_fade()
-		_shaft.albedo_color.a = (0.22 + 0.06 * sin(_age * 5.2)) * fade
-		_shaft.emission_energy_multiplier = 0.85 * fade
-
-	func _update_halo() -> void:
-		if not _pickup_ring_mat or not _pickup_ring:
-			return
-		var breath := 0.5 + 0.5 * sin(_age * 2.4)
-		_pickup_ring_mat.albedo_color.a = (0.24 + 0.28 * breath) * _dim_factor * _life_fade()
-		var s := 0.94 + 0.12 * breath
-		_pickup_ring.scale = Vector3(s, 1.0, s)
+		_pickup_ring_mat.albedo_color.a *= ratio
+		if _shaft:
+			_shaft.albedo_color.a *= ratio
+			_shaft.emission_energy_multiplier = 0.85 * _dim_factor
+		if is_instance_valid(_loot_beam):
+			_loot_beam.visible = _dim_factor > 0.5
 
 	func _physics_process(_delta: float) -> void:
 		if is_queued_for_deletion():
@@ -675,6 +703,9 @@ class DestructibleProp extends StaticBody3D:
 	func set_domain_dim(b: float) -> void:
 		_domain_dim = clampf(b, 0.0, 1.0)
 		_update_glow()
+		# 破碎后仍由场地广播，掉落物无需逐帧查询祖先节点。
+		if is_instance_valid(_drop) and not _drop.is_queued_for_deletion():
+			_drop.set_domain_dim(_domain_dim)
 
 	func _set_ground_opacity(value: float) -> void:
 		_ground_opacity = value
@@ -925,16 +956,16 @@ class DestructibleProp extends StaticBody3D:
 			var remaining := _shake / RECOIL_TIME
 			_visual.rotation.z = 0.065 * remaining * sin(TAU * (1.0 - remaining))
 
-	func _scatter_crystal(parent: Node) -> void:
+	func _scatter_crystal(parent: Node, origin: Vector3) -> void:
 		var shard := StageProps._cylinder(0.0, 0.095, 0.54, 4)
 		for i in range(8):
 			var angle := TAU * i / 8.0
 			var dir := Vector3(sin(angle), 0.0, cos(angle))
-			var chip := StageProps._part(parent, shard, _mat if _bamboo and i % 2 else _accent, position + Vector3.UP * prop_height * 0.4)
+			var chip := StageProps._part(parent, shard, _mat if _bamboo and i % 2 else _accent, origin)
 			_chips.append(chip)
 			chip.rotation = Vector3(0.8, angle, 0.0)
 			var tween := chip.create_tween().set_parallel()
-			tween.tween_property(chip, "position", chip.position + dir * 1.6 + Vector3.UP * (0.3 + i % 3 * 0.35), 0.32).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+			tween.tween_property(chip, "position", chip.position + dir * 1.6 + Vector3.UP * (0.3 + i % 3 * 0.35), EnergyPickup.RELEASE_TIME).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
 			tween.tween_property(chip, "scale", Vector3.ZERO, 0.22).set_delay(0.1)
 			tween.chain().tween_callback(chip.queue_free)
 
@@ -963,10 +994,12 @@ class DestructibleProp extends StaticBody3D:
 				var orb := EnergyPickup.new()
 				_drop = orb
 				parent.add_child(orb)
-				orb.setup(position + Vector3.UP, drop_kind)
+				var origin := position + Vector3.UP * prop_height * 0.4
+				var pickup_pos := position + Vector3.UP
+				orb.setup(pickup_pos, drop_kind, origin.y - pickup_pos.y)
 				orb.set_domain_dim(_domain_dim)
 				if _frost or _bamboo:
-					_scatter_crystal(parent)
+					_scatter_crystal(parent, origin)
 			set_process(false)
 			prop_broken.emit(self, global_position, prop_kind, drop_kind)
 			return true
@@ -981,29 +1014,60 @@ class DestructibleProp extends StaticBody3D:
 		_ground_fade = null
 
 
-static func tag_climbable(body: StaticBody3D, visual_parent: Node3D, size: Vector3, accent: Color) -> Array[StandardMaterial3D]:
+static func make_climb_material(accent: Color) -> StandardMaterial3D:
+	var mat := _material(Color(accent.lightened(0.08), 0.78), 0.12, 0.48, 0.56)
+	mat.vertex_color_use_as_albedo = true
+	mat.disable_receive_shadows = true
+	return mat
+
+
+static func _climb_strip(st: SurfaceTool, face: Basis, center: Vector3, width: float, height: float, opacity: float, rise := 0.0) -> void:
+	var c := face * center
+	var x := (face.x * width + Vector3.UP * rise) * 0.5
+	var y := Vector3.UP * height * 0.5
+	st.set_color(Color(1.0, 1.0, 1.0, opacity))
+	st.add_vertex(c - x - y)
+	st.add_vertex(c - x + y)
+	st.add_vertex(c + x + y)
+	st.add_vertex(c + x + y)
+	st.add_vertex(c + x - y)
+	st.add_vertex(c - x - y)
+
+
+static func tag_climbable(body: StaticBody3D, visual_parent: Node3D, size: Vector3, mat: StandardMaterial3D, theme: String) -> void:
 	body.add_to_group("climbable")
-	var rail_mat := _material(Color(accent, 0.58), 0.45, 0.38, 0.28)
-	var rung_mat := _material(Color(accent, 0.58), 0.18, 0.34, 0.42)
-	var backing := _material(Color(0.06, 0.09, 0.13), 0.78, 0.4)
+	# 灯带贴在各主题挑檐的外侧，避免被玉石或大理石檐口遮住。
+	var lip := 0.07
+	var lip_y := size.y * 0.5 - 0.10
+	match theme:
+		"jade": lip = 0.23
+		"marble": lip = 0.19
+		"cyber": lip_y = size.y * 0.5 + 0.01
+		"frost": lip_y = size.y * 0.5 - 0.06
+	# 四面导轨、抓点和台沿共用一个静态表面，亮度差写入顶点透明度。
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var count := maxi(2, int(size.y / 0.85))
-	var grip := _box(Vector3(0.035, size.y * 0.94, 0.012))
-	var spine := _box(Vector3(0.085, size.y * 0.96, 0.009))
 	for side in range(4):
-		var face := Node3D.new()
+		var face := Basis(Vector3.UP, side * PI * 0.5)
+		st.set_normal(face.z)
 		var span := size.x if side % 2 == 0 else size.z
-		var depth := size.z if side % 2 == 0 else size.x
-		face.rotation.y = side * PI * 0.5
-		face.position = face.basis.z * depth * 0.5
-		visual_parent.add_child(face)
+		var wall := (size.z if side % 2 == 0 else size.x) * 0.5
+		var ledge := Vector3(0, lip_y, wall + lip + 0.012)
+		_climb_strip(st, face, ledge, span * 0.86, 0.11, 0.16)
+		_climb_strip(st, face, ledge, span * 0.86, 0.045, 0.75)
 		var width := minf(span * 0.52, 2.2)
-		var segment := _box(Vector3(width * 0.28, 0.045, 0.012))
 		for direction in [-1.0, 1.0]:
-			var edge: float = direction * (span * 0.5 - minf(0.085, span * 0.12))
-			_part(face, spine, backing, Vector3(edge, 0, 0.002))
-			_part(face, grip, rail_mat, Vector3(edge, 0, 0.008))
+			var edge: float = direction * (span * 0.5 - (0.32 if theme == "cyber" else 0.085))
+			var rail := Vector3(edge, 0, wall + 0.014)
+			_climb_strip(st, face, rail, 0.085, size.y * 0.96, 0.15)
+			_climb_strip(st, face, rail, 0.035, size.y * 0.94, 0.66)
 		for row in range(count):
 			var elevation := size.y * ((row + 0.5) / count - 0.5)
 			for index in range(-1, 2):
-				_part(face, segment, rung_mat, Vector3(index * width * 0.35, elevation, 0.008))
-	return [rail_mat, rung_mat]
+				# 最上一排两翼向上收拢，示意翻越方向。
+				var rise := -index * 0.15 if row == count - 1 else 0.0
+				var grip := Vector3(index * width * 0.35, elevation - absf(rise) * 0.5, wall + 0.014)
+				_climb_strip(st, face, grip, width * 0.28, 0.045, 0.65 if row < count - 1 else 1.0, rise)
+	st.index()
+	_part(visual_parent, st.commit(), mat, Vector3.ZERO)
