@@ -52,9 +52,14 @@ static func _live(node: Node) -> bool:
 static func _after(inst: Node3D, seconds: float, action: Callable) -> void:
 	var timer := Timer.new()
 	timer.one_shot = true
+	timer.wait_time = maxf(seconds, 0.01)
+	timer.autostart = true
 	timer.timeout.connect(action, Object.CONNECT_ONE_SHOT)
+	# 门停止发射后仍会淡出，已触发的计时器无需等到整组特效销毁。
+	timer.timeout.connect(timer.queue_free, Object.CONNECT_ONE_SHOT)
 	inst.add_child(timer)
-	timer.start(maxf(seconds, 0.01))
+	if timer.get_parent() == null:
+		timer.free()
 
 
 static func _attach_and_auto_free(parent: Node, inst: Node3D, max_life: float) -> Node3D:
@@ -87,6 +92,11 @@ static func _load_scene(key: String) -> PackedScene:
 		scene = ResourceLoader.load(path, "PackedScene") as PackedScene
 		if scene == null:
 			return null
+		# 独立舞台测试也会生成拾取特效，但没有 ArenaMain._exit_tree()。
+		if _scene_cache.is_empty():
+			var tree := Engine.get_main_loop() as SceneTree
+			if tree != null and not tree.root.tree_exiting.is_connected(clear_cache):
+				tree.root.tree_exiting.connect(clear_cache, Object.CONNECT_ONE_SHOT)
 		_scene_cache[path] = scene
 	return scene
 
@@ -105,8 +115,10 @@ static func _spawn(key: String, parent: Node, pos: Vector3, yaw: float, factor: 
 	var fx := root as Node3D
 	if key == "lightning":
 		# Emberset caches peak energy in _ready() before starting the flash.
-		for light in fx.find_children("*", "OmniLight3D", true, false):
-			(light as OmniLight3D).light_energy *= 0.55
+		for child in fx.find_children("*", "OmniLight3D", true, false):
+			var light := child as OmniLight3D
+			light.light_energy *= 0.20
+			light.light_specular *= 0.12
 	# Place before _ready so autoplay particles start at the correct origin.
 	var s := maxf(factor, 0.05)
 	if key in ["lightning", "portal", "loot", "impact"]:
@@ -121,6 +133,14 @@ static func _spawn(key: String, parent: Node, pos: Vector3, yaw: float, factor: 
 	if _attach_and_auto_free(parent, fx, life) == null:
 		return null
 	match key:
+		"lightning":
+			# Emberset 在 _ready() 中复制材质。只压低落点叠加光，保留 Bolt / Forks。
+			for path in [^"Flash", ^"Afterglow"]:
+				var layer := fx.get_node_or_null(path) as GPUParticles3D
+				if layer != null and layer.material_override is ShaderMaterial:
+					var mat := layer.material_override as ShaderMaterial
+					mat.set_shader_parameter(&"emission", 0.70)
+					mat.set_shader_parameter(&"hot", 0.18)
 		"azure":
 			fx.call(&"slash", false)
 		"steel":
@@ -151,7 +171,7 @@ static func spawn_pickup_sparkle(parent: Node, pos: Vector3, low_perf: bool = fa
 	return _spawn("pickup", parent, pos, 0.0, 1.0, 3.0)
 
 
-static func spawn_lightning_strike(parent: Node, pos: Vector3, scale_val: float = 1.0, low_perf: bool = false, max_scale: float = 0.72) -> Node3D:
+static func spawn_lightning_strike(parent: Node, pos: Vector3, scale_val: float = 1.0, low_perf: bool = false, max_scale: float = 0.48) -> Node3D:
 	if low_perf:
 		return null
 	return _spawn("lightning", parent, pos, 0.0, minf(scale_val, max_scale), 1.8)

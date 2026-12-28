@@ -288,8 +288,17 @@ func _adapt_stadium_layout(s: float) -> void:
 			var bs: Vector3 = c.get_meta("base_scale")
 			if mi.mesh is TorusMesh:
 				var tm := mi.mesh as TorusMesh
-				tm.inner_radius = float(c.get_meta("base_inner")) * s
-				tm.outer_radius = float(c.get_meta("base_outer")) * s
+				if mi == ring_ornaments[0] and current_stage_id == "star_temple" and s > 1.001:
+					# 超大场灯带对齐场界，管径固定，避免俯视时把管径也放大 2.12 倍。
+					tm.inner_radius = arena_radius - 0.13
+					tm.outer_radius = arena_radius + 0.13
+					var halo := StageProps._material(Color(_ring_mats[0].albedo_color, 0.46), 0.0, 0.82, 0.38)
+					halo.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
+					mi.material_override = halo
+					_register_dim_mat(halo)
+				else:
+					tm.inner_radius = float(c.get_meta("base_inner")) * s
+					tm.outer_radius = float(c.get_meta("base_outer")) * s
 				mi.position = bp
 				mi.scale = bs
 			else:
@@ -699,6 +708,8 @@ class BambooDecor extends Node3D:
 	var _leaf: StandardMaterial3D
 	var _reeds: MultiMesh
 	var _roots: Array[Transform3D] = []
+	var _frames := MultiMesh.new()
+	var _frame_count := 0
 	var _flies := MultiMesh.new()
 	var _fly_origins: Array[Vector3] = []
 	var _wind_time := 0.0
@@ -765,6 +776,64 @@ class BambooDecor extends Node3D:
 		add_child(hills)
 		_build_fireflies(radius)
 		_build_reeds(radius, blades)
+
+	func _frame_bar(wall: Transform3D, x: float, y: float, width: float, height: float, depth: float) -> Transform3D:
+		return wall * Transform3D(Basis.from_scale(Vector3(width, height, depth)), Vector3(x, y, 0))
+
+	func build_platform_frames(platforms: Array, low_perf: bool) -> void:
+		# 直接使用扩场后的台体尺寸。面中央留给抓点，四角留给攀爬导轨。
+		var stone: Array[Transform3D] = []
+		var timber: Array[Transform3D] = []
+		var slats: Array[Transform3D] = []
+		for pd in platforms:
+			var pos: Vector3 = pd["pos"]
+			var size: Vector3 = pd["size"]
+			var bottom := -size.y * 0.5 + 0.29
+			var top := size.y * 0.5 - 0.37
+			var rail := lerpf(bottom, top, 0.38)
+			for side in range(4):
+				var face := Basis(Vector3.UP, side * PI * 0.5)
+				var span := size.x if side % 2 == 0 else size.z
+				var radius := (size.z if side % 2 == 0 else size.x) * 0.5
+				var wall := Transform3D(face, pos + face.z * radius)
+				stone.append(_frame_bar(wall, 0, bottom - 0.12, span - 0.36, 0.24, 0.14))
+				timber.append(_frame_bar(wall, 0, top + 0.055, span - 0.36, 0.11, 0.14))
+				var inner := 1.25
+				var outer := span * 0.5 - 0.26
+				var bays := ceili((outer - inner) / 0.85)
+				for direction in [-1.0, 1.0]:
+					for post in [inner, outer]:
+						timber.append(_frame_bar(wall, direction * post, (bottom + top) * 0.5, 0.14, top - bottom, 0.12))
+					timber.append(_frame_bar(wall, direction * (inner + outer) * 0.5, rail, outer - inner, 0.09, 0.10))
+					for j in range(1, bays):
+						var x := lerpf(inner, outer, float(j) / bays)
+						slats.append(_frame_bar(wall, direction * x, (rail + top) * 0.5, 0.065, top - rail, 0.07))
+
+		# 一批不投影的静态方条，细格栅排在末尾，切画质只改可见数量。
+		var mat := StageProps._material(Color.WHITE, 0.0, 0.82)
+		mat.vertex_color_use_as_albedo = true
+		mat.vertex_color_is_srgb = true
+		_tints[mat] = mat.albedo_color
+		_frame_count = stone.size() + timber.size()
+		var parts := stone + timber + slats
+		_frames.transform_format = MultiMesh.TRANSFORM_3D
+		_frames.use_colors = true
+		_frames.mesh = StageProps._box(Vector3.ONE)
+		_frames.instance_count = parts.size()
+		for i in range(parts.size()):
+			_frames.set_instance_transform(i, parts[i])
+			var tint := Color(0.38, 0.46, 0.42) if i < stone.size() else Color(0.50, 0.29, 0.14)
+			_frames.set_instance_color(i, tint if i < _frame_count else Color(0.63, 0.43, 0.22))
+		set_low_perf(low_perf)
+		var frames := MultiMeshInstance3D.new()
+		frames.name = "PlatformFrames"
+		frames.multimesh = _frames
+		frames.material_override = mat
+		frames.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(frames)
+
+	func set_low_perf(enabled: bool) -> void:
+		_frames.visible_instance_count = _frame_count if enabled else -1
 
 	func _build_fireflies(radius: float) -> void:
 		var mote := SphereMesh.new()
@@ -1313,9 +1382,8 @@ func _apply_stage_palette(stage_mode: int, accent: Color) -> void:
 	var orbit_mat: Material = _get_star_orbit_material()
 	for i in range(_ring_mats.size()):
 		var rm: StandardMaterial3D = _ring_mats[i]
-		# 保留首条灯带，双层星轨共用 GDQuest4 星光，切场时恢复原材质。
-		if i > 0:
-			ring_ornaments[i].material_override = orbit_mat if orbit_mat != null else rm
+		# 切场时也还原首条灯带，只有双层星轨共用 GDQuest4 星光。
+		ring_ornaments[i].material_override = orbit_mat if i > 0 and orbit_mat != null else rm
 		var rc: Color = accent if i % 2 == 0 else (Color(0.95, 0.88, 0.62) if stage_mode == 1 else (Color(0.28, 0.86, 1.0) if stage_mode in [2, 3] else Color(0.85, 0.45, 1.0)))
 		rm.albedo_color = rc
 		rm.emission = rc
@@ -1428,6 +1496,8 @@ func build_stage(stage_id: String) -> void:
 	var steel_m: StandardMaterial3D
 	var truss_m: StandardMaterial3D
 	var plats: Array = stage_info.get("platforms", [])
+	if _bamboo_decor != null:
+		_bamboo_decor.build_platform_frames(plats, _low_perf)
 	for pd in plats:
 		var pos: Vector3 = pd["pos"]
 		var sz: Vector3 = pd["size"]
@@ -3028,6 +3098,8 @@ func _process(delta: float) -> void:
 		if low_perf != _low_perf:
 			_low_perf = low_perf
 			_wind_mat.set_shader_parameter("low_perf", low_perf)
+			if _bamboo_decor != null:
+				_bamboo_decor.set_low_perf(low_perf)
 	if floor_mat:
 		floor_mat.set_shader_parameter("u_time", time_acc)
 	if sky_mat:

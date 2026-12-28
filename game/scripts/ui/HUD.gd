@@ -1784,7 +1784,8 @@ func _make_slanted_meter(fill_col: Color, right_side: bool, sweep_enabled: bool)
 	var bar := SlantedMeterBar.new()
 	bar.is_right_side = right_side
 	bar.sweep_enabled = sweep_enabled
-	bar.custom_minimum_size = Vector2(180, 13)
+	# 最小宽度由同列的 FighterHeader 保证，避免 P1 两条副槽在窄屏联机时强占 366px。
+	bar.custom_minimum_size = Vector2(0, 13)
 	bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	bar.min_value = 0.0
 	bar.max_value = 100.0
@@ -1833,6 +1834,114 @@ func _stack_hp_bar(ghost: ProgressBar, main: ProgressBar) -> Control:
 	wrap.add_child(main)
 	return wrap
 
+## 只占血条上方分给文字的空间。按钮仍由外层 HBox 按原来的最小宽度排布。
+class FighterHeader extends Container:
+	const NAME_GAP := 18.0
+	const BADGE_GAP := 6.0
+	const NAME_SIZE := 22
+	const SMALL_NAME_SIZE := 16
+	const DOMAIN_MAX_WIDTH := 176.0
+	const STATUS_MAX_WIDTH := 212.0
+	var title := Label.new()
+	var domain: PanelContainer
+	var status: PanelContainer
+	var right_side: bool
+
+	func _init(is_right: bool, domain_badge: PanelContainer, status_badge: PanelContainer) -> void:
+		right_side = is_right
+		domain = domain_badge
+		status = status_badge
+		size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		# 留出结界和一项附加状态的宽度，文字本身不能撑大血条。
+		custom_minimum_size = Vector2(232, 30)
+		title.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		title.clip_text = true
+		title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		title.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT if right_side else HORIZONTAL_ALIGNMENT_LEFT
+		title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		title.add_theme_font_size_override("font_size", NAME_SIZE)
+		add_child(title)
+		add_child(domain)
+		add_child(status)
+		sort_children.connect(_layout)
+
+	func _width(label: Label, points: int) -> float:
+		var font := label.get_theme_font("font")
+		if font == null:
+			return float(label.text.length() * points)
+		return ceilf(font.get_string_size(label.text, HORIZONTAL_ALIGNMENT_LEFT, -1, points).x) + 4.0
+
+	func _badge_width(badge: PanelContainer, limit: float) -> float:
+		if not badge.visible or badge.get_child_count() == 0:
+			return 0.0
+		var label := badge.get_child(0) as Label
+		if label == null:
+			return 0.0
+		var padding := badge.get_theme_stylebox("panel").get_minimum_size().x
+		return minf(limit, _width(label, label.get_theme_font_size("font_size")) + padding)
+
+	# 坐标从两侧各自的外沿向计时器计算。
+	func _place(item: Control, x: float, y: float, w: float, h: float) -> void:
+		item.size = Vector2(w, h)
+		item.position = Vector2(size.x - x - w if right_side else x, floorf(y))
+
+	func _layout() -> void:
+		if size.x <= 0.0 or not (is_instance_valid(title) and is_instance_valid(domain) and is_instance_valid(status)):
+			return
+		var domain_w := _badge_width(domain, DOMAIN_MAX_WIDTH)
+		var status_w := _badge_width(status, STATUS_MAX_WIDTH)
+		var gap := BADGE_GAP if domain_w > 0.0 and status_w > 0.0 else 0.0
+		var badges_w := domain_w + gap + status_w
+		var room := size.x - (NAME_GAP + badges_w if badges_w > 0.0 else 0.0)
+		var points := NAME_SIZE
+		var name_w := minf(224.0, _width(title, points))
+		if room < name_w and name_w > 0.0:
+			points = clampi(floori(NAME_SIZE * room / name_w), SMALL_NAME_SIZE, NAME_SIZE)
+			name_w = _width(title, points)
+		var wrap := badges_w > 0.0 and room < name_w
+		if wrap:
+			points = SMALL_NAME_SIZE
+		if title.get_theme_font_size("font_size") != points:
+			title.add_theme_font_size_override("font_size", points)
+		var domain_h := domain.get_combined_minimum_size().y if domain_w > 0.0 else 0.0
+		var status_h := status.get_combined_minimum_size().y if status_w > 0.0 else 0.0
+		var name_h := title.get_combined_minimum_size().y
+		var badge_h := maxf(domain_h, status_h)
+		# 顶栏在安全区内有 20px 上边距。双行最多借用 16px，给高字形回退字体留余量。
+		custom_minimum_size.y = maxf(30.0, name_h + 4.0 + badge_h - 16.0 if wrap else name_h)
+		var top := size.y - badge_h - 4.0 - name_h if wrap else 0.0
+		_place(title, 0.0, top, minf(size.x, name_w), name_h if wrap else size.y)
+		# 双徽章放不下时，尝试让其中一个和姓名同排，另一项独占下一行。
+		if badges_w > size.x:
+			var beside := name_w + NAME_GAP
+			if beside + domain_w <= size.x:
+				_place(domain, beside, top, domain_w, domain_h)
+				_place(status, 0.0, size.y - status_h, status_w, status_h)
+				return
+			if beside + status_w <= size.x:
+				_place(status, beside, top, status_w, status_h)
+				_place(domain, 0.0, size.y - domain_h, domain_w, domain_h)
+				return
+		var x := 0.0 if wrap else name_w + NAME_GAP
+		var cy := size.y - badge_h * 0.5 if wrap else size.y * 0.5
+		if domain_w > 0.0:
+			_place(domain, x, cy - domain_h * 0.5, domain_w, domain_h)
+		if status_w > 0.0:
+			x += domain_w + gap
+			_place(status, x, cy - status_h * 0.5, minf(status_w, size.x - x), status_h)
+
+func _set_header_text(label: Label, value: String) -> void:
+	if not is_instance_valid(label) or label.text == value:
+		return
+	label.text = value
+	# clip_text 允许缩窄，文字变化未必会改变最小宽度。
+	var header := label.get_parent()
+	if header is PanelContainer:
+		header = header.get_parent()
+	if header is FighterHeader:
+		header.queue_sort()
+
 func _make_domain_badge() -> PanelContainer:
 	var badge := PanelContainer.new()
 	badge.visible = false
@@ -1844,14 +1953,17 @@ func _make_domain_badge() -> PanelContainer:
 	st.border_color = Color(0.88, 0.73, 0.34, 0.95)
 	st.set_border_width_all(1)
 	st.set_corner_radius_all(3)
-	st.content_margin_left = 8
-	st.content_margin_right = 8
+	st.content_margin_left = 6
+	st.content_margin_right = 6
 	st.content_margin_top = 1
 	st.content_margin_bottom = 1
 	badge.add_theme_stylebox_override("panel", st)
 	var lb := Label.new()
 	lb.name = "DomainText"
 	lb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	lb.clip_text = true
+	lb.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	lb.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	lb.add_theme_font_size_override("font_size", 13)
 	lb.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
 	lb.add_theme_constant_override("outline_size", 3)
@@ -1873,6 +1985,8 @@ func _update_status_badges() -> void:
 	_update_status_badge(p2_status_badge, p2)
 
 func _update_status_badge(badge: PanelContainer, fighter: FighterController) -> void:
+	if not is_instance_valid(badge):
+		return
 	if not is_instance_valid(fighter) or fighter.is_dead or fighter.hp <= 0.0:
 		badge.hide()
 		return
@@ -1894,12 +2008,13 @@ func _update_status_badge(badge: PanelContainer, fighter: FighterController) -> 
 		accent = Color("#FF697B")
 	elif overload:
 		accent = Color("#52D6FF")
-	var label := badge.get_node("StatusText") as Label
-	var countdown := " · ".join(parts)
-	if label.text != countdown:
-		label.text = countdown
+	var label := badge.get_node_or_null("StatusText") as Label
+	if label == null:
+		badge.hide()
+		return
+	_set_header_text(label, " · ".join(parts))
 	var style := badge.get_theme_stylebox("panel") as StyleBoxFlat
-	if style.border_color != accent:
+	if style != null and style.border_color != accent:
 		style.border_color = accent
 		label.add_theme_color_override("font_color", accent)
 	if not badge.visible:
@@ -2253,21 +2368,12 @@ func _build_ui() -> void:
 	# P1 信息（主血条立即缩短 + 暖黄残影延迟追上）
 	var left_box := VBoxContainer.new()
 	left_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var p1_name_row := HBoxContainer.new()
-	p1_name_row.add_theme_constant_override("separation", 10)
-	p1_name = Label.new()
-	p1_name.add_theme_font_size_override("font_size", 22)
-	p1_name.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
-	p1_name_row.add_child(p1_name)
 	p1_domain_badge = _make_domain_badge()
-	p1_name_row.add_child(p1_domain_badge)
 	p1_status_badge = _make_status_badge()
-	p1_name_row.add_child(p1_status_badge)
-	var p1_name_spacer := Control.new()
-	p1_name_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	p1_name_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	p1_name_row.add_child(p1_name_spacer)
-	left_box.add_child(p1_name_row)
+	var left_header := FighterHeader.new(false, p1_domain_badge, p1_status_badge)
+	p1_name = left_header.title
+	p1_name.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
+	left_box.add_child(left_header)
 	# 兼容字段：旧残影条隐藏保留（真实残影由 CombatHealthBar 内部三层残影精确绘制）
 	p1_hp_ghost = _make_ghost_bar(Color(1.0, 0.82, 0.35, 0.85))
 	p1_hp_ghost.visible = false
@@ -2315,19 +2421,12 @@ func _build_ui() -> void:
 	right_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var p2_name_row := HBoxContainer.new()
 	p2_name_row.add_theme_constant_override("separation", 10)
-	var p2_name_spacer := Control.new()
-	p2_name_spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	p2_name_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	p2_name_row.add_child(p2_name_spacer)
-	p2_status_badge = _make_status_badge()
-	p2_name_row.add_child(p2_status_badge)
 	p2_domain_badge = _make_domain_badge()
-	p2_name_row.add_child(p2_domain_badge)
-	p2_name = Label.new()
-	p2_name.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	p2_name.add_theme_font_size_override("font_size", 22)
+	p2_status_badge = _make_status_badge()
+	var right_header := FighterHeader.new(true, p2_domain_badge, p2_status_badge)
+	p2_name = right_header.title
 	p2_name.add_theme_color_override("font_color", Color(1.0, 0.94, 0.94))
-	p2_name_row.add_child(p2_name)
+	p2_name_row.add_child(right_header)
 	var p2_btn_gap := Control.new()
 	p2_btn_gap.custom_minimum_size = Vector2(12, 0)
 	p2_btn_gap.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -2870,7 +2969,7 @@ func _fighter_title(f: FighterController) -> String:
 	return "P%d %s%s" % [f.fighter_slot + 1, info["short"], team]
 
 func _bind_top_bar(f: FighterController, label: Label, hp: ProgressBar) -> void:
-	label.text = _fighter_title(f)
+	_set_header_text(label, _fighter_title(f))
 	var color := _fighter_color(f)
 	if all_fighters.size() <= 2:
 		color = Color(0.22, 0.82, 1.0) if f == p1 else Color(1.0, 0.34, 0.38)
@@ -3921,8 +4020,22 @@ func update_domain_clash(active: bool, p1_name_txt: String, p2_name_txt: String,
 		domain_clash_bar.set_state(p1_name_txt, p2_name_txt, p1_col, p2_col, balance, time_left)
 
 func clear_domain_badges() -> void:
-	p1_domain_badge.hide()
-	p2_domain_badge.hide()
+	if is_instance_valid(p1_domain_badge):
+		p1_domain_badge.hide()
+	if is_instance_valid(p2_domain_badge):
+		p2_domain_badge.hide()
+
+## ArenaMain 同时传入结界类型和长描述。对顶时只有领域名，原样保留。
+func _compact_domain_text(text: String) -> String:
+	match text:
+		"已脱离封闭结界范围":
+			return "结界外"
+		"已脱离开放领域范围":
+			return "领域外"
+	if text.begins_with("【") and text.ends_with("】阵主"):
+		return "阵主"
+	# 圈内提示只留实际效果，例如「算力碾压 · 过载缓速」。
+	return text.get_slice(" · ", 1) if text.contains(" · ") else text
 
 ## 按真实槽位匹配顶部两名角色，兼容联机视角和重新排序的 HUD。
 func set_domain_badge(slot: int, text: String, col: Color, time_left: float = -1.0, barrier_tag: String = "") -> void:
@@ -3933,7 +4046,10 @@ func set_domain_badge(slot: int, text: String, col: Color, time_left: float = -1
 		badge = p2_domain_badge
 	else:
 		return
-	if text.is_empty():
+	if not is_instance_valid(badge):
+		return
+	var lb := badge.get_node_or_null("DomainText") as Label
+	if text.is_empty() or lb == null:
 		badge.visible = false
 		return
 	var urgent := time_left > 0.0 and time_left <= 1.25
@@ -3945,18 +4061,15 @@ func set_domain_badge(slot: int, text: String, col: Color, time_left: float = -1
 			st.bg_color = bg
 		if st.border_color != border:
 			st.border_color = border
-	var lb := badge.get_node_or_null("DomainText") as Label
-	if lb != null:
-		var display := text
-		if not barrier_tag.is_empty():
-			display = "[%s] " % barrier_tag + display
-		if time_left >= 0.0:
-			display += " · %.1fs" % maxf(0.0, time_left)
-		if lb.text != display:
-			lb.text = display
-		var font_color := Color("#FFE3A3") if urgent else col.lightened(0.58)
-		if lb.get_theme_color("font_color") != font_color:
-			lb.add_theme_color_override("font_color", font_color)
+	var display := text
+	if not barrier_tag.is_empty():
+		display = "[%s] %s" % [barrier_tag, _compact_domain_text(text)]
+	if time_left >= 0.0:
+		display += " · %.1fs" % maxf(0.0, time_left)
+	_set_header_text(lb, display)
+	var font_color := Color("#FFE3A3") if urgent else col.lightened(0.58)
+	if lb.get_theme_color("font_color") != font_color:
+		lb.add_theme_color_override("font_color", font_color)
 	badge.visible = true
 
 ## 全屏氛围暗角（供主场景调用，均为低光污染边缘效果）：

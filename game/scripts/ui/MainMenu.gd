@@ -80,7 +80,7 @@ var drag_vel: float = 0.0
 var drag_idle_cooldown: float = 0.0
 
 # 轮播待机动作状态机
-const SHOWCASE_BLEND := 0.30
+const SHOWCASE_BLEND := 0.32
 const SHOWCASE_HOP_TIME := 0.60
 const SPELL_ENTER := "cc0/cc0_spell_enter"
 const SPELL_SHOOT := "cc0/cc0_spell_shoot"
@@ -112,7 +112,7 @@ const SHOWCASE_NAMES := {
 	"Domain_Pose": "领域结印",
 }
 const SHOWCASE_REEL: Array[String] = [
-	SPELL_ENTER, DOMAIN_RAISE, "Melee_1", NINJA_JUMP, "Skill_R", "Melee_2", "Victory", "Melee_3",
+	"Domain_Pose", "Melee_1", "Skill_Q", "Jump_Rise", "Skill_R", "Melee_2", "Victory", "Melee_3",
 ]
 var showcase_idx: int = 0
 var showcase_idle_left: float = 3.8
@@ -327,8 +327,19 @@ func _play_showcase(clip_name: String) -> void:
 		speed = 0.80
 	elif clip_name == "Victory":
 		speed = 1.15
+	# 短动作的淡入、淡出各最多占三成，给起跳和落地留出完整姿态。
+	var duration := anim.length / speed
+	var fade := minf(SHOWCASE_BLEND, duration * 0.30)
+	var blend := fade
+	if showcase_active_clip != "Idle":
+		# 按上一段的剩余时间收尾。掉帧越过片尾时只保留短过渡。
+		var remaining := 0.0
+		var playing_speed := preview_ap.get_playing_speed()
+		if playing_speed > 0.0:
+			remaining = (preview_ap.current_animation_length - preview_ap.current_animation_position) / playing_speed
+		blend = minf(blend, maxf(0.08, remaining))
 	var replay := preview_ap.current_animation == clip_name
-	preview_ap.play(clip_name, SHOWCASE_BLEND, speed)
+	preview_ap.play(clip_name, blend, speed)
 	if replay and clip_name != "Idle":
 		preview_ap.seek(0.0)
 	showcase_active_clip = clip_name
@@ -336,8 +347,7 @@ func _play_showcase(clip_name: String) -> void:
 		showcase_clip_left = 0.0
 		showcase_idle_left = 3.6 + 0.4 * (showcase_idx % 3)
 	else:
-		# 在收势阶段就交接，避免短动作播完定在最后一帧。
-		showcase_clip_left = anim.length / speed - SHOWCASE_BLEND * 0.5
+		showcase_clip_left = duration - fade
 		if clip_name == NINJA_JUMP:
 			showcase_clip_left = minf(showcase_clip_left, SHOWCASE_HOP_TIME)
 	if is_instance_valid(stage_anim_label):

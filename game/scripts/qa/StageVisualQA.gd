@@ -506,17 +506,17 @@ func _capture_star_vfx() -> bool:
 		return false
 	if is_instance_valid(arena.p2_ai):
 		arena.p2_ai.set_physics_process(false)
-	arena.p1.global_position = Vector3(2, 0, -13)
-	arena.p2.global_position = Vector3(-5, 0, -13)
+	arena.p1.global_position = Vector3(2, 0, -8)
+	arena.p2.global_position = Vector3(-5, 0, -8)
 	arena.p1.opponent = arena.p2
 	arena.p1.set_lock_on(true, false)
 	obs_cam = Camera3D.new()
 	obs_cam.fov = 58.0
 	arena.add_child(obs_cam)
-	obs_cam.global_position = Vector3(0, 0.65, -20)
-	obs_cam.look_at(Vector3(0, 2.45, -13), Vector3.UP)
+	obs_cam.global_position = Vector3(0, 0.65, -15)
+	obs_cam.look_at(Vector3(0, 2.45, -8), Vector3.UP)
 	obs_cam.current = true
-	var portal := ArenaMain.VfxLib.spawn_arcane_portal(arena, Vector3(-1.8, 0, -12), PI, 1.3)
+	var portal := ArenaMain.VfxLib.spawn_arcane_portal(arena, Vector3(-1.8, 0, -7), PI, 1.3)
 	if portal == null:
 		_fail("紫白漩涡门未生成")
 		return false

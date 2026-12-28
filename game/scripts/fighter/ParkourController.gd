@@ -140,16 +140,22 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 	if is_mantling:
 		mantle_elapsed = minf(MANTLE_DURATION, mantle_elapsed + dt)
 		var t := mantle_elapsed / MANTLE_DURATION
-		# 先抬升再前移，避免掉帧时斜穿台沿。
-		var raised := Vector3(mantle_start.x, mantle_target.y, mantle_start.z)
-		var next_pos := mantle_start.lerp(raised, minf(t * 2.0, 1.0))
-		if t > 0.5 and body.global_position.y >= raised.y - 0.001:
-			next_pos = raised.lerp(mantle_target, t * 2.0 - 1.0)
+		# 抬升先行，前跨与抬升在 28%～65% 之间重叠。
+		var next_pos := mantle_start.lerp(mantle_target, smoothstep(0.28, 1.0, t))
+		next_pos.y = lerpf(mantle_start.y, mantle_target.y, smoothstep(0.0, 0.65, t))
 		body.velocity = Vector3.ZERO
 		var motion := (next_pos - body.global_position).limit_length(0.36)
-		if body.move_and_collide(motion) != null:
-			cancel_traversal()
-			return true
+		var collision := body.move_and_collide(motion)
+		if collision != null:
+			# 贴墙起步时胶囊下缘可能仍抵着台沿。仅补走未完成的上升量，顶板或前方阻挡仍中断。
+			var normal := collision.get_normal()
+			var rise_left := collision.get_remainder().y
+			if rise_left <= 0.0 or normal.y < -0.001 or normal.dot(wall_normal) <= 0.0:
+				cancel_traversal()
+				return true
+			if body.move_and_collide(Vector3.UP * rise_left) != null:
+				cancel_traversal()
+				return true
 		if t >= 1.0 and body.global_position.distance_squared_to(mantle_target) < 0.000001:
 			is_mantling = false
 			body.velocity = Vector3(-wall_normal.x, 0.0, -wall_normal.z).normalized() * 3.5
