@@ -85,8 +85,10 @@ func _await_tweens_done(hud: HUD, max_frames: int = 90) -> void:
 
 ## cutin 暗场中途 KO / 弹出结算卡：横幅可重新点亮、技能圆盘与计分点不留半透明暗化。
 func _check_hud_mask_interleave(hud: HUD) -> void:
-	# 5.1 cutin → 暗场中 KO 横幅 → KO 特写 → 逐层恢复
+	# 5.1 cutin → 暗场中普通领域横幅须压制（防叠字），紧急 KO 横幅可点亮 → KO 特写 → 逐层恢复
 	hud.set_cutin_dim(true)
+	hud.show_banner("阵法对顶 · 双领域展开！", Color(1.0, 0.85, 0.3), 2.0)
+	var clash_suppressed: bool = hud.banner_label != null and not hud.banner_label.visible
 	hud.show_banner("K.O.!", Color(1.0, 0.45, 0.40), 99.0)
 	var banner_lit_in_dim: bool = hud.banner_label != null and hud.banner_label.visible \
 		and str(hud.banner_label.text) == "K.O.!"
@@ -100,10 +102,10 @@ func _check_hud_mask_interleave(hud: HUD) -> void:
 	var disc_restored: bool = hud.melee_disc != null and is_equal_approx(hud.melee_disc.modulate.a, 1.0)
 	var combat_restored: bool = hud._combat != null and hud._combat.visible and is_equal_approx(hud._combat.modulate.a, 1.0)
 	var badge_restored: bool = hud.air_badge != null and hud.air_badge.visible
-	_expect(banner_lit_in_dim and disc_dim < 0.5 and hud.banner_label.visible and pip_restored
+	_expect(clash_suppressed and banner_lit_in_dim and disc_dim < 0.5 and hud.banner_label.visible and pip_restored
 		and disc_restored and combat_restored and badge_restored and not hud._cutin_dimmed and not hud._cinematic,
-		"HUD cutin→KO→恢复交错：暗场中 KO 横幅可见 (%s)，恢复后横幅/技能盘(α=%.2f)/计分点/触控徽章全部复位" % [
-			"是" if banner_lit_in_dim else "否", hud.melee_disc.modulate.a if hud.melee_disc else -1.0])
+		"HUD cutin→KO→恢复交错：暗场压制普通播报(%s)且放行KO横幅(%s)，恢复后横幅/技能盘(α=%.2f)/计分点/触控徽章全部复位" % [
+			"是" if clash_suppressed else "否", "是" if banner_lit_in_dim else "否", hud.melee_disc.modulate.a if hud.melee_disc else -1.0])
 
 	# 5.2 cutin 暗场未解除时直接弹出结算卡：必须自动解除暗场并恢复全部视觉态
 	hud.set_cutin_dim(true)

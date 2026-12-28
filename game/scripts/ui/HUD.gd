@@ -3869,9 +3869,10 @@ func show_banner(txt: String, col: Color, dur: float) -> void:
 			push_event(txt, col)
 	elif txt.ends_with("退场！"):
 		push_event(txt, col)
+	var is_urgent := is_round or caption.contains("K.O") or caption.contains("KO") or caption.contains("VICTORY") or caption.contains("DEFEAT") or caption.contains("平局") or caption.contains("胜") or caption.contains("败")
 	banner_label.text = txt
-	# 横幅有新文本即点亮：cutin 暗场中途 KO / 对顶 banner 不得被上一次暗场钳制隐藏。
-	banner_label.visible = true
+	# 领域特写暗场中压制普通领域播报（防与大招切入标题叠字透字），仅放行 KO/回合/胜负紧急横幅；暗场解除时统一恢复。
+	banner_label.visible = (not _cutin_dimmed) or is_urgent
 	banner_label.add_theme_color_override("font_color", Color("#ffda78") if is_round else col)
 	_banner_tween = _pop_banner(banner_label, _banner_tween)
 	banner_timer = dur
@@ -3943,7 +3944,8 @@ func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	_stat_values[1].text = str(stats.get("max_combo", _peak_combo))
 	# HP signals lack attacker attribution. Never credit other players' damage in group fights.
 	var estimate := "≈%d" % roundi(_duel_damage) if is_instance_valid(_duel_target) else "—"
-	_stat_values[2].text = str(stats.get("damage_dealt", stats.get("total_damage", estimate)))
+	var raw_dmg: Variant = stats.get("damage_dealt", stats.get("total_damage", estimate))
+	_stat_values[2].text = str(roundi(float(raw_dmg))) if typeof(raw_dmg) in [TYPE_INT, TYPE_FLOAT] and is_finite(float(raw_dmg)) else str(raw_dmg)
 	_stat_values[2].tooltip_text = "按对手累计掉血估算，含环境伤害" if _stat_values[2].text.begins_with("≈") else ""
 	_stat_values[3].text = str(stats.get("domain_count", stats.get("domain_casts", _domain_count)))
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE

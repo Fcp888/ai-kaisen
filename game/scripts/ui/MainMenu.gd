@@ -1113,7 +1113,7 @@ func _open_history() -> void:
 	summary.add_theme_constant_override("separation", 10)
 	body.add_child(summary)
 	var titles := ["总场次", "胜场", "胜率", "最高连击", "单局最高伤害"]
-	var values := [str(stats.total), str(stats.wins), "%.1f%%" % stats.win_rate, str(stats.best_combo), "%.1f" % stats.best_damage]
+	var values := [str(stats.total), str(stats.wins), "%.1f%%" % stats.win_rate, str(stats.best_combo), "%d" % roundi(stats.best_damage)]
 	for i in titles.size():
 		var tile := PanelContainer.new()
 		tile.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -1310,7 +1310,7 @@ func _history_row(rows: Control, entry: Dictionary) -> void:
 	row.add_child(stats_col)
 	var seconds := int(entry.get("duration_sec", 0))
 	_guide_label(stats_col, "%02d:%02d  ·  连击 %d" % [floori(seconds / 60.0), seconds % 60, int(entry.get("max_combo", 0))], 13, ink)
-	_guide_label(stats_col, "伤害 %.1f  ·  领域 %d" % [float(entry.get("damage_dealt", 0.0)), int(entry.get("domains", 0))], 13, ink)
+	_guide_label(stats_col, "伤害 %d  ·  领域 %d" % [roundi(float(entry.get("damage_dealt", 0.0))), int(entry.get("domains", 0))], 13, ink)
 
 	var practice := _history_button(row, "练招", 56, _train_from_history.bind(entry), 22)
 	practice.custom_minimum_size.y = 30
@@ -1539,7 +1539,7 @@ func _build_page_home(root: Control) -> void:
 	t_box.add_child(sub_row)
 
 	var slogan := Label.new()
-	slogan.text = "3 立体舞台 · 攀岩破掩体 · 2v2/4人混战 · 局域网联机"
+	slogan.text = "%d 立体舞台 · 攀岩破掩体 · 2v2/4人混战 · 局域网联机" % GameState.STAGE_META.size()
 	slogan.add_theme_font_size_override("font_size", 13)
 	slogan.add_theme_color_override("font_color", Color(0.82, 0.92, 1.0))
 	slogan.add_theme_color_override("font_outline_color", Color(0.02, 0.04, 0.12, 0.88))

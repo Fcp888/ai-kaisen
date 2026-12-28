@@ -18,8 +18,8 @@ const SEAL_GAP := 16.0
 const TEXT_BLOCK_W := 500.0
 const BRACKET_PAD_X := 26.0
 const BRACKET_HALF_H := 59.0
-const PORTRAIT_COLS := 5
-const PORTRAIT_ROWS := 8
+const PORTRAIT_COLS := 8
+const PORTRAIT_ROWS := 10
 const PORTRAIT_GOLD := Color(0.82, 0.64, 0.32)
 
 var _player: VideoStreamPlayer = null
@@ -386,7 +386,10 @@ func _layout_portrait(w: float, h: float, content_right: float, safe_r: float, c
 			uvs.append(Vector2(u * tw, v * th))
 			var tint := _portrait_pri.lerp(warm, clampf(u * 1.25, 0.0, 1.0))
 			var shade := tint.lerp(deep, vv * 0.55)
-			var alpha := lerpf(0.95, 0.16, vv) * lerpf(0.90, 1.0, clampf(u * 1.6, 0.0, 1.0))
+			var left_fade := smoothstep(0.0, 0.28, u)
+			var top_fade := smoothstep(0.0, 0.12, v)
+			var right_fade := smoothstep(0.0, 0.08, 1.0 - u)
+			var alpha := lerpf(0.96, 0.0, vv) * left_fade * lerpf(0.45, 1.0, top_fade) * lerpf(0.55, 1.0, right_fade)
 			cols.append(Color(shade.r, shade.g, shade.b, alpha))
 	for r in PORTRAIT_ROWS:
 		for c in PORTRAIT_COLS:
