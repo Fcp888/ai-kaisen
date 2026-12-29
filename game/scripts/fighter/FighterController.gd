@@ -2,6 +2,9 @@ extends CharacterBody3D
 class_name FighterController
 ## 动漫格斗角色控制器：二阶弹簧体感、三相位连击、闪避取消与全动作输入缓冲。
 
+const CombatIds = preload("res://scripts/combat/CombatIds.gd")
+const SkillKits = preload("res://scripts/fighter/SkillKits.gd")
+
 signal hp_changed(hp: float, max_hp: float)
 signal mp_changed(mp: float, max_mp: float)
 signal ult_changed(ult: float, max_ult: float)
@@ -13,7 +16,7 @@ signal defeated(fighter: FighterController)
 signal air_charges_changed(jumps_left: int, max_jumps: int, air_dashes_left: int, max_air_dashes: int)
 
 @export var fighter_slot: int = 0
-@export var char_id: String = "whale"
+@export var char_id: String = CombatIds.CHAR_WHALE
 @export var is_local_player: bool = true
 @export var is_ai: bool = false
 var team_id: int = 0
@@ -105,7 +108,7 @@ var last_cast_slot: String = ""
 var domain_billing_acc: float = 0.0
 var domain_status_text: String = ""
 
-var cooldowns: Dictionary = {"Q": 0.0, "E": 0.0, "R": 0.0, "F": 0.0}
+var cooldowns: Dictionary = {}
 var char_info: Dictionary = {}
 var _fighter_ring: MeshInstance3D
 var shield_mesh: MeshInstance3D = null
@@ -195,11 +198,15 @@ var _pre_domain_dodge := false
 var hit_direction: Vector3 = Vector3.ZERO
 var hitstun_duration: float = 0.0
 
+func _init() -> void:
+	for slot in CombatIds.ALL_SLOTS:
+		cooldowns[slot] = 0.0
+
 func _ready() -> void:
 	# 在 AnimationPlayer 本帧采样后恢复速度，短至 16ms 的星弹也能压住一帧。物理顺序不变。
 	process_priority = 1
-	collision_layer = 2
-	collision_mask = 1
+	collision_layer = CombatIds.LAYER_FIGHTER
+	collision_mask = CombatIds.LAYER_WORLD
 	# CharacterBody3D 抗卡边：更小的安全边距让胶囊贴近直角时不被提前顶开；
 	# 低滑移角 + 更大的可站立坡角 + 不在斜坡上急停，共同消除 90° 边角"吸住"与半空急停。
 	safe_margin = 0.04
@@ -743,27 +750,27 @@ func _is_domain_debuff_live(cid: String) -> bool:
 
 func _tick_timers(dt: float) -> void:
 	var cooldown_rate: float = 1.0
-	if _is_domain_debuff_live("claude"):
+	if _is_domain_debuff_live(CombatIds.CHAR_CLAUDE):
 		cooldown_rate *= 0.58
-	if domain_buff_id == "gemini":
+	if domain_buff_id == CombatIds.CHAR_GEMINI:
 		cooldown_rate *= 1.60
 	var training := is_local_player and GameState.mode == GameState.GameMode.TRAINING
 	var zero_cd: bool = training and GameState.training_zero_cd
-	var e_was_cooling := float(cooldowns["E"]) > 0.0
+	var e_was_cooling := float(cooldowns[CombatIds.SLOT_E]) > 0.0
 	for key in cooldowns:
 		cooldowns[key] = 0.0 if zero_cd else maxf(0.0, float(cooldowns[key]) - dt * cooldown_rate)
 	if training and GameState.training_infinite_mp:
 		mp = max_mp
 		ult = max_ult
 	else:
-		var mp_regen: float = 26.0 if domain_buff_id == "whale" else 11.5
+		var mp_regen: float = 26.0 if domain_buff_id == CombatIds.CHAR_WHALE else 11.5
 		mp = minf(max_mp, mp + dt * mp_regen)
 
 	_domain_ready_guard = maxf(0.0, _domain_ready_guard - dt)
 	var ult_full := ult >= max_ult
 	if is_local_player and not is_ai and not zero_cd and not is_dead and hp > 0.0 and state_name not in ["ko", "victory"]:
 		if not (arena_ref is ArenaMain and arena_ref.match_state in ["ko", "over"]):
-			if e_was_cooling and float(cooldowns["E"]) <= 0.0:
+			if e_was_cooling and float(cooldowns[CombatIds.SLOT_E]) <= 0.0:
 				AudioManager.play_skill_ready(false)
 			if ult_full and _pending_cast_refund.is_empty() and not _ult_was_full and _domain_ready_guard <= 0.0:
 				_domain_ready_guard = 2.0
@@ -817,13 +824,13 @@ func _update_visual_status(dt: float) -> void:
 		think_ring.rotation.y += dt * 5.2
 	domain_status_text = ""
 	match domain_debuff_id:
-		"whale":
+		CombatIds.CHAR_WHALE:
 			domain_status_text = "按量计费中"
-		"claude":
+		CombatIds.CHAR_CLAUDE:
 			domain_status_text = "合规审查中"
-		"chatgpt":
+		CombatIds.CHAR_CHATGPT:
 			domain_status_text = "算力碾压中"
-		"gemini":
+		CombatIds.CHAR_GEMINI:
 			domain_status_text = "多模态星穹中"
 	if silence_label != null:
 		if silence_timer > 0.0:
@@ -964,13 +971,13 @@ func _consume_input_buffer() -> bool:
 			"attack":
 				succeeded = try_attack()
 			"skill_q":
-				succeeded = try_skill("Q")
+				succeeded = try_skill(CombatIds.SLOT_Q)
 			"skill_e":
-				succeeded = try_skill("E")
+				succeeded = try_skill(CombatIds.SLOT_E)
 			"skill_r":
-				succeeded = try_skill("R")
+				succeeded = try_skill(CombatIds.SLOT_R)
 			"skill_f":
-				succeeded = try_skill("F")
+				succeeded = try_skill(CombatIds.SLOT_F)
 		if succeeded:
 			# 领域扣费可能同步 KO 并清空整个缓冲。
 			input_buffer.erase(entry)
@@ -1099,9 +1106,9 @@ func _update_locomotion(dt: float) -> void:
 		state_name = "idle"
 	var flat: Vector3 = Vector3(velocity.x, 0.0, velocity.z)
 	var spd_mul: float = 0.40 if overload_timer > 0.0 else 1.0
-	if domain_buff_id == "chatgpt":
+	if domain_buff_id == CombatIds.CHAR_CHATGPT:
 		spd_mul *= 1.12
-	if domain_buff_id == "gemini":
+	if domain_buff_id == CombatIds.CHAR_GEMINI:
 		spd_mul *= 1.25
 
 	if is_local_player and not is_ai:
@@ -1208,7 +1215,7 @@ func _current_gravity_scale(dt: float) -> float:
 		if p >= 0.34 and p <= 0.60:
 			velocity.y = move_toward(velocity.y, 0.0, 13.0 * dt)
 			return 0.16
-	if state_name == "cast" and cast_slot == "F" and not cast_fired:
+	if state_name == "cast" and cast_slot == CombatIds.SLOT_F and not cast_fired:
 		velocity.y = move_toward(velocity.y, 0.0, 12.0 * dt)
 		return 0.20
 	# 丝滑空中重力曲线：
@@ -1371,7 +1378,7 @@ func _attack_clip(step: int) -> String:
 		3:
 			return "Punch_Hook"
 		_:
-			return "Kick_Spinning" if char_id == "gemini" else "Kick_Roundhouse"
+			return "Kick_Spinning" if char_id == CombatIds.CHAR_GEMINI else "Kick_Roundhouse"
 
 # 用原片长度归一化节奏，命中判定仍由攻击计时器驱动。
 func _play_attack_anim(p: float) -> void:
@@ -1448,7 +1455,7 @@ func _begin_attack_active() -> void:
 		arena_ref.spawn_slash_arc(global_position + Vector3(0, 1.05, 0) + fwd * 1.15, rotation.y, _character_accent(), attack_step >= 3)
 
 func _skill_clip(slot: String) -> String:
-	if slot == "F":
+	if slot == CombatIds.SLOT_F:
 		if _has_anim("Domain_Custom"):
 			return "Domain_Custom"
 		if not _has_anim("Domain_Pose") and _has_anim("cc0/cc0_domain_raise"):
@@ -1457,13 +1464,13 @@ func _skill_clip(slot: String) -> String:
 	var custom := "Skill_%s" % slot
 	if _has_anim(custom):
 		return custom
-	if slot == "Q" and _has_anim(SPELL_ENTER) and _has_anim(SPELL_SHOOT):
+	if slot == CombatIds.SLOT_Q and _has_anim(SPELL_ENTER) and _has_anim(SPELL_SHOOT):
 		return SPELL_SHOOT if cast_slot == slot and cast_fired else SPELL_ENTER
-	if slot == "Q" and char_id == "claude":
+	if slot == CombatIds.SLOT_Q and char_id == CombatIds.CHAR_CLAUDE:
 		return "Punch_Cross"
-	if slot == "E" and char_id == "chatgpt":
+	if slot == CombatIds.SLOT_E and char_id == CombatIds.CHAR_CHATGPT:
 		return "Dodge"
-	if slot == "R" and char_id in ["chatgpt", "gemini"]:
+	if slot == CombatIds.SLOT_R and char_id in [CombatIds.CHAR_CHATGPT, CombatIds.CHAR_GEMINI]:
 		return "Domain_Pose"
 	return "Cast_Forward"
 
@@ -1473,13 +1480,13 @@ func _begin_cast(slot: String, aim: Vector3) -> void:
 	cast_aim = _unit_or(aim, -global_transform.basis.z)
 	cast_elapsed = 0.0
 	match slot:
-		"F":
+		CombatIds.SLOT_F:
 			cast_release_at = 0.24
 			cast_duration = 0.96
-		"E":
-			cast_release_at = 0.11 if char_id == "chatgpt" else 0.22
-			cast_duration = 0.62 if char_id == "chatgpt" else 0.72
-		"R":
+		CombatIds.SLOT_E:
+			cast_release_at = 0.11 if char_id == CombatIds.CHAR_CHATGPT else 0.22
+			cast_duration = 0.62 if char_id == CombatIds.CHAR_CHATGPT else 0.72
+		CombatIds.SLOT_R:
 			cast_release_at = 0.20
 			cast_duration = 0.66
 		_:
@@ -1489,7 +1496,7 @@ func _begin_cast(slot: String, aim: Vector3) -> void:
 	state_name = "cast"
 	state_timer = cast_duration
 	brake_timer = 0.0
-	if slot == "F":
+	if slot == CombatIds.SLOT_F:
 		_pre_domain_invuln = invuln_timer
 		_pre_domain_dodge = _dodge_invulnerable
 		_dodge_invulnerable = false
@@ -1497,17 +1504,17 @@ func _begin_cast(slot: String, aim: Vector3) -> void:
 		if is_on_floor() and not remote_action_only:
 			velocity.y = maxf(velocity.y, 1.6)
 	spring_pitch_vel += 0.50
-	spring_y_vel += 0.25 if slot == "F" else 0.18
+	spring_y_vel += 0.25 if slot == CombatIds.SLOT_F else 0.18
 	_play_cast_anim()
 
 func _play_cast_anim() -> void:
 	var clip := _skill_clip(cast_slot)
 	var rate := 1.05
-	if clip == "Skill_Q" or (cast_slot == "F" and clip == "Domain_Pose"):
+	if clip == "Skill_Q" or (cast_slot == CombatIds.SLOT_F and clip == "Domain_Pose"):
 		# 原生片连续播至收势，释放帧只由 cast_elapsed 判定。
 		var duration := maxf(cast_duration, 0.01)
 		rate = _clip_length(clip) / duration
-		if clip == "Skill_Q" and char_id in ["whale", "gemini"]:
+		if clip == "Skill_Q" and char_id in [CombatIds.CHAR_WHALE, CombatIds.CHAR_GEMINI]:
 			# 连射首击在原片 7/28 处，比另两人的 8/26、9/29 早，放缓起手后平滑追齐。
 			rate *= lerpf(0.80, 1.10, smoothstep(0.22, 0.44, cast_elapsed / duration))
 	elif clip == SPELL_ENTER:
@@ -1516,7 +1523,7 @@ func _play_cast_anim() -> void:
 		rate = _clip_length(clip) * 0.96 / maxf(cast_duration - cast_release_at, 0.01)
 	elif cast_fired:
 		rate = lerpf(1.35, 0.92, smoothstep(0.16, 0.28, cast_elapsed - cast_release_at))
-	if cast_slot == "Q":
+	if cast_slot == CombatIds.SLOT_Q:
 		rate = minf(rate, 2.30)
 	_play_anim(clip, 0.065, rate, cast_elapsed == 0.0)
 
@@ -1532,7 +1539,7 @@ func _fire_cast() -> bool:
 	return true
 
 func _abort_cast(show_tip: bool = true) -> void:
-	if cast_slot == "F":
+	if cast_slot == CombatIds.SLOT_F:
 		# 对顶或友方抢先展开时，只退掉本次 F 临时赋予的无敌。
 		invuln_timer = maxf(0.0, _pre_domain_invuln - cast_elapsed)
 		_dodge_invulnerable = _pre_domain_dodge and invuln_timer > 0.0
@@ -1559,14 +1566,14 @@ func _update_cast(dt: float) -> void:
 		if cast_elapsed >= cast_release_at:
 			if not _fire_cast():
 				return
-			spring_pitch_vel -= 1.50 if cast_slot == "F" else 1.0
+			spring_pitch_vel -= 1.50 if cast_slot == CombatIds.SLOT_F else 1.0
 			spring_stretch_vel += 1.20
 			if state_name != "cast":
 				return
 	else:
 		var release_age: float = cast_elapsed - cast_release_at
 		var push: Vector3 = flat_aim * (2.4 if release_age < 0.09 else 0.0)
-		var recoil: Vector3 = -flat_aim * (3.0 if cast_slot == "F" else 1.35)
+		var recoil: Vector3 = -flat_aim * (3.0 if cast_slot == CombatIds.SLOT_F else 1.35)
 		var target: Vector3 = push + recoil * clampf(release_age / 0.20, 0.0, 1.0)
 		velocity.x = move_toward(velocity.x, target.x, 22.0 * dt)
 		velocity.z = move_toward(velocity.z, target.z, 22.0 * dt)
@@ -1717,7 +1724,7 @@ func _update_procedural_body_lean(dt: float) -> void:
 				var lift := sin(turn * PI)
 				var settle := smoothstep(0.56, 0.72, p) * (1.0 - smoothstep(0.72, 1.0, p))
 				# 原片已转胯，根节点仅随出腿小幅摆动。Gemini 自带旋踢。
-				if char_id != "gemini":
+				if char_id != CombatIds.CHAR_GEMINI:
 					target_yaw = 0.22 * strike
 				target_pitch = 0.10 * wind - 0.19 * lift - 0.09 * settle
 				target_roll = 0.21 * lift
@@ -1727,7 +1734,7 @@ func _update_procedural_body_lean(dt: float) -> void:
 		if not cast_fired:
 			var charge := smoothstep(0.0, maxf(cast_release_at, 0.01), cast_elapsed)
 			target_pitch = 0.07 * charge
-			target_y = (0.055 if cast_slot == "F" else 0.02) * charge
+			target_y = (0.055 if cast_slot == CombatIds.SLOT_F else 0.02) * charge
 			target_stretch = -0.02 * charge
 			target_yaw = -0.09 * charge
 		else:
@@ -1735,7 +1742,7 @@ func _update_procedural_body_lean(dt: float) -> void:
 			var follow := 1.0 - smoothstep(0.08, 0.67, q)
 			var recoil := smoothstep(0.27, 0.65, q) * (1.0 - smoothstep(0.65, 1.0, q))
 			target_pitch = -0.12 * follow + 0.035 * recoil
-			target_y = (0.045 if cast_slot == "F" else 0.02) * (1.0 - smoothstep(0.0, 1.0, q))
+			target_y = (0.045 if cast_slot == CombatIds.SLOT_F else 0.02) * (1.0 - smoothstep(0.0, 1.0, q))
 			target_stretch = 0.018 * follow
 			target_yaw = 0.11 * follow
 	elif hitstun_timer > 0.0:
@@ -1804,7 +1811,7 @@ func _apply_body_pose(angles: Vector3, lift: float, stretch: float, damping: flo
 
 func _update_domain_billing(dt: float) -> void:
 	var flat_speed: float = Vector2(velocity.x, velocity.z).length()
-	if not _is_domain_debuff_live("whale") or flat_speed <= 0.8 or is_dead:
+	if not _is_domain_debuff_live(CombatIds.CHAR_WHALE) or flat_speed <= 0.8 or is_dead:
 		domain_billing_acc = 0.0
 		return
 	var speed_factor: float = flat_speed / maxf(move_speed, 0.01)
@@ -1930,7 +1937,7 @@ func try_attack() -> bool:
 	_play_attack_anim(0.0)
 	if NetworkManager.is_lan_active() and is_local_player:
 		rpc("_rpc_anim_event", "attack_%d" % attack_step, global_position, rotation.y, Vector3.ZERO)
-	if _is_domain_debuff_live("whale"):
+	if _is_domain_debuff_live(CombatIds.CHAR_WHALE):
 		take_domain_drain(6.0, 3.0)
 	return true
 
@@ -1953,7 +1960,7 @@ func _resolve_melee_hit() -> void:
 	var dmg: float = 42.0 if attack_step == 1 else (54.0 if attack_step == 2 else (68.0 if attack_step == 3 else 98.0))
 	if deep_think_timer > 0.0:
 		dmg *= 1.3
-	if domain_buff_id == "whale":
+	if domain_buff_id == CombatIds.CHAR_WHALE:
 		dmg *= 1.20
 	var builder: Node = arena_ref.get("arena_builder") if is_instance_valid(arena_ref) else null
 	if is_instance_valid(builder) and builder.has_method("query_hit_destructibles"):
@@ -2004,14 +2011,14 @@ func _check_surge_contact() -> void:
 	var query := PhysicsShapeQueryParameters3D.new()
 	query.shape = _body_collider.shape
 	query.transform = _body_collider.global_transform
-	query.collision_mask = 2
+	query.collision_mask = CombatIds.LAYER_FIGHTER
 	query.exclude = [get_rid()]
 	for contact in world.direct_space_state.intersect_shape(query):
 		var foe := contact.collider as FighterController
 		if not _is_live_enemy(foe) or foe.invuln_timer > 0.0:
 			continue
 		_surge_pending = false
-		var p := Feel.get_skill_profile(char_id, "E")
+		var p := Feel.get_skill_profile(char_id, CombatIds.SLOT_E)
 		var hit_pos := foe.global_position + Vector3.UP
 		var hit_dir := Feel.safe_hit_dir(Vector3.ZERO, dodge_dir, -global_basis.z)
 		arena_ref.trigger_local_hitstop(self, foe, p)
@@ -2035,12 +2042,12 @@ func try_skill(slot: String) -> bool:
 		return false
 	if mp < cost:
 		return false
-	if _is_domain_debuff_live("claude") and slot != "F" and slot == last_cast_slot:
+	if _is_domain_debuff_live(CombatIds.CHAR_CLAUDE) and slot != CombatIds.SLOT_F and slot == last_cast_slot:
 		silence_timer = maxf(silence_timer, 1.05)
 		show_combat_status("封禁!", Color("#ff3455"))
 		state_badge_changed.emit("违规连发！封禁 1.0s", Color(1.0, 0.16, 0.22))
 		return false
-	if slot == "F":
+	if slot == CombatIds.SLOT_F:
 		if arena_ref.has_method("is_clash_active") and arena_ref.is_clash_active():
 			show_combat_status("阵法对顶中!", Color("#ffda65"))
 			return false
@@ -2080,7 +2087,7 @@ func try_skill(slot: String) -> bool:
 	_begin_cast(slot, aim)
 	if NetworkManager.is_lan_active() and is_local_player:
 		rpc("_rpc_skill_event", slot, global_position, rotation.y, aim)
-	if _is_domain_debuff_live("whale") and slot != "F":
+	if _is_domain_debuff_live(CombatIds.CHAR_WHALE) and slot != CombatIds.SLOT_F:
 		take_domain_drain(16.0, 8.0)
 	return true
 
@@ -2117,7 +2124,7 @@ func _activate_domain() -> bool:
 	cast_duration = maxf(cast_duration, cast_elapsed + 0.72)
 	_dodge_invulnerable = false
 	invuln_timer = maxf(invuln_timer, 1.1)
-	_play_anim(_skill_clip("F"), 0.05, 1.0)
+	_play_anim(_skill_clip(CombatIds.SLOT_F), 0.05, 1.0)
 	AudioManager.play("skill_domain", 4.0)
 	_vibrate_mobile(40)
 	return true
@@ -2140,124 +2147,9 @@ func _resolve_living_enemy() -> FighterController:
 func _execute_skill(slot: String, aim: Vector3) -> bool:
 	if not _has_cast_context() or not aim.is_finite() or not global_position.is_finite():
 		return false
-	if slot == "F":
+	if slot == CombatIds.SLOT_F:
 		return _activate_domain()
-	if slot not in ["Q", "E", "R"]:
-		return false
-	var dmg_mul: float = 1.20 if domain_buff_id == "whale" else 1.0
-	if deep_think_timer > 0.0:
-		dmg_mul *= 1.65
-	var spawn_pos: Vector3 = global_position + Vector3(0, 1.25, 0) + aim * 1.5
-	var emitted := false
-
-	if slot == "R" and is_instance_valid(arena_ref) and arena_ref.has_method("spawn_skill_cast_burst"):
-		arena_ref.spawn_skill_cast_burst(self, char_id, "R")
-
-	match char_id:
-		"whale":
-			if slot == "Q":
-				AudioManager.play("whoosh_light", 0.5)
-				for i in range(-1, 2):
-					var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 7.5))
-					emitted = _spawn_proj("orb", spawn_pos, d, 29.0, 52.0 * dmg_mul, 0.72, 2.2, 5.5, 1.2, 0.0, false, Color(0.22, 0.85, 1.0)) or emitted
-			elif slot == "E":
-				AudioManager.play("skill_whale", 3.5)
-				var w_pos: Vector3 = global_position + Vector3(0, 2.0, 0) + aim * 3.1
-				if not _spawn_proj("giant_whale", w_pos, aim, 23.0, 114.0 * dmg_mul, 2.15, 2.4, 14.0, 5.5, 0.0, true, Color(0.25, 0.86, 1.0), 2.2):
-					return false
-				if arena_ref != null:
-					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(0.22, 0.85, 1.0), 8.0)
-					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
-						arena_ref.hud.set_screen_fx("ult_flash", 0.30)
-			elif slot == "R":
-				AudioManager.play("impact_whale", -2.0)
-				var target_w := _resolve_living_enemy()
-				var center: Vector3 = target_w.global_position if target_w != null else (global_position + Vector3(aim.x, 0.0, aim.z).normalized() * 8.0)
-				if arena_ref != null:
-					arena_ref.spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.18, 0.72, 1.0), 7.5)
-					arena_ref.spawn_fx_burst(center + Vector3(0, 0.9, 0), Color(0.32, 0.88, 1.0), 22, 0.52, 0.65)
-				if target_w != null:
-					if _has_melee_los(global_position + Vector3(0, 1.05, 0), target_w.global_position + Vector3(0, 1.05, 0), target_w):
-						var pull: Vector3 = _unit_or(global_position - target_w.global_position, Vector3.ZERO) * 9.0 + Vector3(0, 4.5, 0)
-						if target_w.take_hit(92.0 * dmg_mul, pull, true, self) and is_instance_valid(arena_ref):
-							arena_ref.trigger_local_hitstop(self, target_w, Feel.get_skill_profile(char_id, slot))
-		"claude":
-			if slot == "Q":
-				AudioManager.play("whoosh_heavy", 0.5)
-				for i in [-1, 1]:
-					var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 4.0))
-					emitted = _spawn_proj("blade", spawn_pos + Vector3(0, float(i) * 0.15, 0), d, 32.0, 62.0 * dmg_mul, 0.9, 2.0, 6.5, 1.0, 0.0, false, Color(1.0, 0.42, 0.30)) or emitted
-			elif slot == "E":
-				AudioManager.play("skill_fengjin", 3.5)
-				var fj_pos: Vector3 = global_position + Vector3(0, 2.0, 0) + aim * 3.0
-				if not _spawn_proj("fengjin", fj_pos, aim, 24.5, 118.0 * dmg_mul, 2.15, 2.4, 14.5, 4.5, 1.28, true, Color(1.0, 0.12, 0.16), 2.0):
-					return false
-				if arena_ref != null:
-					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(1.0, 0.10, 0.16), 8.2)
-					if is_local_player and arena_ref.get("hud") != null and arena_ref.hud.has_method("set_screen_fx"):
-						arena_ref.hud.set_screen_fx("ult_flash", 0.30)
-			elif slot == "R":
-				AudioManager.play("skill_fengjin", -3.0)
-				if arena_ref != null:
-					arena_ref.spawn_shockwave(global_position + Vector3(0, 0.5, 0), Color(1.0, 0.15, 0.20), 8.5)
-					arena_ref.spawn_fx_burst(spawn_pos, Color(1.0, 0.22, 0.22), 20, 0.45, 0.5)
-				var profile := Feel.get_skill_profile(char_id, slot)
-				for cand in _combat_targets():
-					var foe := cand as FighterController
-					if not _is_live_enemy(foe):
-						continue
-					if global_position.distance_to(foe.global_position) < 9.5:
-						if not _has_melee_los(global_position + Vector3(0, 1.05, 0), foe.global_position + Vector3(0, 1.05, 0), foe):
-							continue
-						var away := foe.global_position - global_position
-						var push_dir := away.normalized() if away.length_squared() > 0.01 else -global_transform.basis.z
-						if foe.take_hit(108.0 * dmg_mul, push_dir * 18.0 + Vector3(0, 5.0, 0), true, self, 1.0) and is_instance_valid(arena_ref):
-							arena_ref.trigger_local_hitstop(self, foe, profile)
-		"chatgpt":
-			if slot == "Q":
-				AudioManager.play("whoosh_light", 1.0)
-				emitted = _spawn_proj("orb", spawn_pos, aim, 28.0, 112.0 * dmg_mul, 0.85, 2.5, 7.0, 2.0, 0.0, false, Color(0.86, 0.94, 1.0), 4.5)
-			elif slot == "E":
-				dodge_clip = _skill_clip("E")
-				_play_anim(dodge_clip, 0.04, 1.35)
-				AudioManager.play("dodge", 2.0)
-				state_name = "dodge"
-				dodge_duration = 0.36
-				dodge_elapsed = 0.0
-				state_timer = dodge_duration
-				_dodge_invulnerable = true
-				invuln_timer = 0.42
-				ghost_count = 0
-				ghost_timer = 0.0
-				dodge_dir = _flat_dodge_direction(aim)
-				_spawn_dodge_ghost()
-				_surge_pending = true
-				arena_ref.spawn_skill_cast_burst(self, char_id, "E")
-			elif slot == "R":
-				AudioManager.play("shield", 1.5)
-				_spawn_orbit_orbs()
-		"gemini":
-			if slot == "Q":
-				AudioManager.play("skill_star", 1.5)
-				for i in range(-2, 3):
-					var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 6.5))
-					emitted = _spawn_proj("gemini_star", spawn_pos + Vector3(0, absi(i) * 0.08, 0), d, 31.0, 40.0 * dmg_mul, 0.65, 2.2, 4.0, 0.8, 0.0, false, Color(0.76, 0.42, 1.0), 2.8) or emitted
-			elif slot == "E":
-				AudioManager.play("skill_supernova", 3.5)
-				if not arena_ref.spawn_gemini_supernova(self, aim, 7, 21.0 * dmg_mul):
-					return false
-				arena_ref.spawn_shockwave(global_position + Vector3(0, 0.3, 0), Color(0.78, 0.42, 1.0), 7.5)
-				if is_local_player and is_instance_valid(arena_ref.get("hud")):
-					arena_ref.hud.set_screen_fx("ult_flash", 0.30)
-			elif slot == "R":
-				AudioManager.play("skill_supernova", 0.5)
-				var target_g := _resolve_living_enemy()
-				var rain_center: Vector3 = target_g.global_position if target_g != null else (global_position + Vector3(aim.x, 0.0, aim.z).normalized() * 8.0)
-				return arena_ref.spawn_star_rain(self, rain_center, 11, 36.0 * dmg_mul)
-		_:
-			return false
-	# 多发技能只要成功生成一发就已出手。落空、撞墙、被闪避均不返还。
-	return slot != "Q" or emitted
+	return SkillKits.execute(self, slot, aim)
 
 func _spawn_proj(type: String, pos: Vector3, dir: Vector3, spd: float, dmg: float, rad: float, life: float, kb: float, ku: float, sil: float, pierce: bool, col: Color, homing: float = 0.0) -> bool:
 	if not is_instance_valid(arena_ref) or not arena_ref.has_method("spawn_projectile"):
@@ -2441,7 +2333,7 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 			return false
 	if _blocks_hit(attacker):
 		return false
-	var damage_mul: float = 0.65 if domain_buff_id == "claude" else 1.0
+	var damage_mul: float = 0.65 if domain_buff_id == CombatIds.CHAR_CLAUDE else 1.0
 	if shield_timer > 0.0:
 		damage_mul = minf(damage_mul, 0.25)
 	var final_dmg: float = amount * damage_mul
@@ -2458,7 +2350,7 @@ func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, sile
 		show_combat_status("封禁!", Color("#ff3455"))
 		state_badge_changed.emit("封禁中！", Color(1.0, 0.16, 0.22))
 	# 弹体只传递施法者和原始伤害，使用领域落星的同一常量区分普通星弹。
-	elif attacker is FighterController and attacker.char_id == "gemini" and is_equal_approx(amount, ArenaMain.GEMINI_DOMAIN_STAR_DAMAGE):
+	elif attacker is FighterController and attacker.char_id == CombatIds.CHAR_GEMINI and is_equal_approx(amount, ArenaMain.GEMINI_DOMAIN_STAR_DAMAGE):
 		show_combat_status("星阵落击!", Color("#c28aff"))
 	if shield_timer > 0.0 and final_dmg > 0.0:
 		_flash_body(0.11, Color(0.56, 0.95, 1.0), 1.55)

@@ -1,0 +1,344 @@
+extends Node3D
+## 星海、浮岛和赛博舞台的粒子、天际地标与环场动画。
+
+const StageThemes = preload("res://scripts/arena/builder/StageThemes.gd")
+
+var tint := StandardMaterial3D.new()
+var rings: StandardMaterial3D
+var elapsed := 0.0
+var opacity: float
+var orbits: Array[Node3D] = []
+var islets: Array[Node3D] = []
+var base_heights: Array[float] = []
+var landmark_colors := {}
+var _landmark_scale := 1.0
+var _rim_radius := GameState.ARENA_RADIUS
+
+func setup(mode: int, radius: float) -> void:
+	_landmark_scale = (radius / GameState.ARENA_RADIUS) if GameState.is_giant_radius(radius) else 1.0
+	_rim_radius = radius if GameState.is_giant_radius(radius) else GameState.ARENA_RADIUS
+	name = ["StarDustDecor", "SkyMistDecor", "CyberRainDecor"][mode]
+	set_process(mode != StageThemes.CYBER_TOWER)
+	var rain := mode == StageThemes.CYBER_TOWER
+	var particles := GPUParticles3D.new()
+	particles.amount = 130 if rain else 90
+	particles.lifetime = 2.6 if rain else 12.0
+	particles.preprocess = particles.lifetime
+	particles.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var bounds := Vector3(radius + 14.0, 20.0, radius + 14.0)
+	particles.visibility_aabb = AABB(-bounds, bounds * 2.0)
+
+	var drift := ParticleProcessMaterial.new()
+	drift.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	drift.gravity = Vector3.ZERO
+	drift.scale_min = 0.55
+	drift.scale_max = 1.0
+	var palette := GradientTexture1D.new()
+	palette.gradient = Gradient.new()
+	match mode:
+		StageThemes.STAR_TEMPLE:
+			particles.position.y = 5.0
+			drift.emission_box_extents = Vector3(radius, 4.5, radius)
+			drift.direction = Vector3(0.8, 0.3, 0.2).normalized()
+			drift.spread = 35.0
+			drift.initial_velocity_min = 0.14
+			drift.initial_velocity_max = 0.32
+			palette.gradient.colors = PackedColorArray([Color(0.96, 0.73, 0.32), Color(0.38, 0.9, 0.96)])
+			palette.gradient.interpolation_mode = Gradient.GRADIENT_INTERPOLATE_CONSTANT
+			palette.gradient.set_offset(1, 0.5)
+			_build_astrolabe()
+		StageThemes.SKY_ISLANDS:
+			particles.position.y = 0.5
+			drift.emission_box_extents = Vector3(radius + 3, 0.7, radius + 3)
+			drift.direction = Vector3.UP
+			drift.spread = 16.0
+			drift.initial_velocity_min = 0.55
+			drift.initial_velocity_max = 0.95
+			palette.gradient.colors = PackedColorArray([Color(0.12, 0.85, 0.48), Color(0.65, 0.96, 0.78)])
+			_build_lanterns(radius)
+			_build_islets()
+		StageThemes.CYBER_TOWER:
+			_build_billboards()
+			particles.position = Vector3(-3, 14, 0)
+			drift.emission_box_extents = Vector3(radius + 4, 1, radius + 4)
+			drift.direction = Vector3(0.36, -1.0, 0.12).normalized()
+			drift.spread = 2.0
+			drift.initial_velocity_min = 6.4
+			drift.initial_velocity_max = 7.6
+			drift.particle_flag_align_y = true
+			palette.gradient.colors = PackedColorArray([Color(0.12, 0.9, 0.96), Color(0.74, 0.36, 0.96)])
+	drift.color_initial_ramp = palette
+	particles.process_material = drift
+
+	var mesh := BoxMesh.new()
+	mesh.size = Vector3(0.025, 0.82, 0.025) if rain else Vector3.ONE * 0.085
+	tint.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	tint.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	tint.vertex_color_use_as_albedo = true
+	opacity = 0.24 if rain else 0.46
+	mesh.material = tint
+	particles.draw_pass_1 = mesh
+	add_child(particles)
+	_build_micro_atmosphere(mode)
+
+# 每场一批。局部 X 沿圆周，Z 朝外，顶点动画不逐帧回写实例。
+func _build_micro_atmosphere(mode: int) -> void:
+	var batch := MultiMesh.new()
+	batch.transform_format = MultiMesh.TRANSFORM_3D
+	batch.use_custom_data = true
+	var shader := Shader.new()
+	var rim := _rim_radius
+	match mode:
+		StageThemes.STAR_TEMPLE:
+			var fleck := BoxMesh.new()
+			fleck.size = Vector3(0.19, 0.046, 0.048)
+			batch.mesh = fleck
+			batch.instance_count = 28
+			shader.code = """
+shader_type spatial;
+render_mode unshaded, depth_draw_never;
+varying float glow;
+void vertex() {
+	float phase = INSTANCE_CUSTOM.x + TIME * 0.23;
+	VERTEX.x += 1.15 * sin(phase * 0.5);
+	VERTEX.y += 0.42 * sin(phase);
+	VERTEX.z += 0.38 * cos(phase);
+	glow = 0.50 + 0.18 * cos(phase);
+}
+void fragment() {
+	ALBEDO = vec3(0.85, 0.47, 0.12);
+	EMISSION = vec3(0.16, 0.075, 0.01);
+	ALPHA = glow;
+}
+"""
+		StageThemes.SKY_ISLANDS:
+			# 桥下的云尾伸出台沿，避免整片被实心场盘遮挡。
+			var cloud := PlaneMesh.new()
+			cloud.size = Vector2(16.0, 24.0)
+			cloud.subdivide_width = 3
+			cloud.subdivide_depth = 1
+			batch.mesh = cloud
+			batch.instance_count = 12
+			shader.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled, depth_draw_never;
+varying float phase;
+void vertex() {
+	phase = INSTANCE_CUSTOM.x + TIME * 0.12;
+	VERTEX.x += 2.0 * sin(phase);
+	VERTEX.y += 0.26 * sin(phase + VERTEX.x * 0.5) - 0.025 * VERTEX.z;
+}
+void fragment() {
+	vec2 p = UV * 2.0 - 1.0;
+	p.y += 0.10 * sin(6.0 * p.x + phase);
+	float veil = 1.0 - smoothstep(0.12, 0.81, dot(p, p));
+	ALBEDO = vec3(0.62, 0.87, 0.80);
+	ALPHA = (0.13 + 0.03 * sin(phase)) * veil;
+}
+"""
+		StageThemes.CYBER_TOWER:
+			var dash := BoxMesh.new()
+			dash.size = Vector3(1.08, 0.085, 0.10)
+			batch.mesh = dash
+			batch.instance_count = 96
+			shader.code = """
+shader_type spatial;
+render_mode unshaded;
+varying vec3 guide;
+varying float pulse;
+void vertex() {
+	guide = mix(vec3(0.03, 0.78, 0.90), vec3(0.90, 0.08, 0.62), INSTANCE_CUSTOM.y);
+	pulse = 0.32 + 0.16 * sin(INSTANCE_CUSTOM.x - TIME * 2.1);
+}
+void fragment() {
+	ALBEDO = guide * 0.52;
+	EMISSION = guide * pulse;
+}
+"""
+	for i in range(batch.instance_count):
+		var angle := TAU * (i + 0.5) / batch.instance_count
+		var phase := angle * 4.0
+		var r := rim
+		var y := 0.49
+		if mode == StageThemes.STAR_TEMPLE:
+			phase = angle * 3.0
+			r += 2.75 + 0.28 * cos(phase)
+			y = 2.3 + 0.95 * sin(phase)
+		elif mode == StageThemes.SKY_ISLANDS:
+			phase = angle * 5.0
+			r += 2.5
+			y = -1.8 + 0.42 * cos(angle * 6.0 + PI * 0.5)
+		var pos := Vector3(cos(angle) * r, y, sin(angle) * r)
+		batch.set_instance_transform(i, Transform3D(Basis(Vector3.UP, PI * 0.5 - angle), pos))
+		batch.set_instance_custom_data(i, Color(phase, float(i % 8 >= 4), 0.0, 1.0))
+
+	var layer := MultiMeshInstance3D.new()
+	layer.name = ["StarRibbon", "BridgeClouds", "RailGuides"][mode]
+	layer.multimesh = batch
+	layer.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	layer.extra_cull_margin = 2.5 if mode != StageThemes.CYBER_TOWER else 0.0
+	var mat := ShaderMaterial.new()
+	mat.shader = shader
+	layer.material_override = mat
+	add_child(layer)
+
+func _build_lanterns(radius: float) -> void:
+	rings = StandardMaterial3D.new()
+	rings.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	rings.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	var hoop := TorusMesh.new()
+	hoop.inner_radius = 0.49
+	hoop.outer_radius = 0.55
+	hoop.rings = 24
+	hoop.ring_segments = 6
+	hoop.material = rings
+	for i in range(12):
+		var angle := TAU * (i + 0.5) / 12.0
+		var ring := MeshInstance3D.new()
+		ring.mesh = hoop
+		ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		ring.position = Vector3(cos(angle), 0, sin(angle)) * (radius + 3.5)
+		ring.position.y = 3.8 + sin(angle * 3.0)
+		add_child(ring)
+
+func _landmark_material(color: Color, energy := 0.0) -> StandardMaterial3D:
+	var mat := StandardMaterial3D.new()
+	mat.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
+	mat.albedo_color = color * Color(0.24, 0.24, 0.24) if energy > 0.0 else color
+	mat.emission_enabled = energy > 0.0
+	mat.emission = color
+	mat.emission_energy_multiplier = energy
+	landmark_colors[mat] = color
+	return mat
+
+func _bars(parent: Node3D, mat: StandardMaterial3D, parts: Array[Transform3D]) -> void:
+	var batch := MultiMesh.new()
+	batch.transform_format = MultiMesh.TRANSFORM_3D
+	batch.mesh = BoxMesh.new()
+	batch.instance_count = parts.size()
+	for i in parts.size():
+		batch.set_instance_transform(i, parts[i])
+	var bars := MultiMeshInstance3D.new()
+	bars.multimesh = batch
+	bars.material_override = mat
+	bars.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(bars)
+
+func _build_astrolabe() -> void:
+	var slate := _landmark_material(Color(0.17, 0.19, 0.29))
+	var gold := _landmark_material(Color(1.0, 0.68, 0.25), 0.42)
+	var cyan := _landmark_material(Color(0.18, 0.84, 0.96), 0.36)
+	for i in 2:
+		var orbit := Node3D.new()
+		orbit.name = "Astrolabe%d" % i
+		orbit.position.y = 10.1 + i * 3.8
+		orbit.rotation.z = 0.043 if i == 0 else -0.04
+		add_child(orbit)
+		orbits.append(orbit)
+		var radius := (33.0 + i * 5.0) * _landmark_scale
+		var step := TAU / 144.0
+		var chord := 2.0 * radius * tan(step * 0.5)
+		var stones: Array[Transform3D] = []
+		var trim: Array[Transform3D] = []
+		var marks: Array[Transform3D] = []
+		for j in 144:
+			# Unequal breaks between the five engraved sectors.
+			if j % 29 >= 19 + floori(j / 29.0) % 5:
+				continue
+			var frame := Basis(Vector3.UP, step * (j + i * 11))
+			var center := frame.z * radius
+			stones.append(Transform3D(frame * Basis.from_scale(Vector3(chord * 0.97, 0.48, 0.58)), center))
+			trim.append(Transform3D(frame * Basis.from_scale(Vector3(chord, 0.09, 0.65)), center + Vector3.UP * 0.26))
+			var major := j % 5 == 0
+			var tick := Vector3(0.42, 0.94, 0.12) if major else Vector3(0.09, 0.23, 0.1)
+			var face := frame * Basis(Vector3.BACK, PI / 4.0) if major else frame
+			marks.append(Transform3D(face * Basis.from_scale(tick), center - frame.z * 0.34))
+		_bars(orbit, slate, stones)
+		_bars(orbit, gold, trim)
+		_bars(orbit, cyan if i == 0 else gold, marks)
+
+func _piece(parent: Node3D, mesh: Mesh, mat: StandardMaterial3D, offset: Vector3, size: Vector3) -> void:
+	var part := MeshInstance3D.new()
+	part.mesh = mesh
+	part.material_override = mat
+	part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	part.position = offset
+	part.scale = size
+	parent.add_child(part)
+
+func _build_islets() -> void:
+	var rock := _landmark_material(Color(0.12, 0.29, 0.32))
+	var jade := _landmark_material(Color(0.23, 0.59, 0.46))
+	var amber := _landmark_material(Color(1.0, 0.64, 0.24), 0.8)
+	var cliff := CylinderMesh.new()
+	cliff.radial_segments = 7
+	cliff.top_radius = 1.0
+	cliff.bottom_radius = 0.12
+	cliff.height = 1.0
+	var dot_mesh := SphereMesh.new()
+	dot_mesh.radial_segments = 8
+	dot_mesh.rings = 4
+	for i in 6:
+		var island := Node3D.new()
+		island.name = "JadeIslet%d" % i
+		var angle := i * TAU / 6.0 + 0.27 + sin(i * 2.0) * 0.15
+		island.rotation.y = angle
+		island.position = island.basis.z * ((37.0 + (i * 7) % 11) * _landmark_scale)
+		island.position.y = 2.5 + (i * 5) % 9
+		base_heights.append(island.position.y)
+		add_child(island)
+		islets.append(island)
+		var width := 2.6 + (i * 3) % 5 * 0.52
+		var depth := 4.5 + (i * 4) % 7
+		_piece(island, cliff, rock, Vector3.DOWN * depth * 0.5, Vector3(width, depth, width * 0.74))
+		_piece(island, cliff, jade, Vector3.ZERO, Vector3(width * 1.1, 0.86, width * 0.82))
+		for side in [-1.0, 1.0]:
+			var h: float = depth * (0.46 + side * 0.12)
+			var ledge := Vector3(width * side * 0.72, -0.42, -0.54)
+			_piece(island, cliff, rock, ledge + Vector3.DOWN * h * 0.5, Vector3(width * 0.48, h, 1.45))
+			_piece(island, cliff, jade, ledge, Vector3(width * 0.54, 0.64, 1.62))
+			_piece(island, dot_mesh, amber, ledge + Vector3(0, 0.69, -1.1), Vector3(0.28, 0.38, 0.28))
+		_piece(island, dot_mesh, amber, Vector3(0, 0.85, -width * 0.62), Vector3(0.38, 0.5, 0.38))
+
+func _build_billboards() -> void:
+	var cyan := _landmark_material(Color(0.04, 0.88, 1.0), 0.5)
+	var pink := _landmark_material(Color(1.0, 0.09, 0.63), 0.48)
+	for i in 3:
+		var sign := Node3D.new()
+		sign.name = "HoloRing%d" % i
+		sign.rotation.y = PI + i * TAU / 3.0
+		sign.position = sign.basis.z * ((35.0 + i * 3.0) * _landmark_scale)
+		sign.position.y = 12.4 + i * 0.6
+		add_child(sign)
+		var rim: Array[Transform3D] = []
+		var arrows: Array[Transform3D] = []
+		for j in 32:
+			var frame := Basis(Vector3.BACK, TAU * j / 32.0)
+			rim.append(Transform3D(frame * Basis.from_scale(Vector3(0.61, 0.105, 0.1)), frame.y * 3.0))
+			if j % 8 == 0:
+				for side in [-1.0, 1.0]:
+					var arm := frame * Basis(Vector3.BACK, side * 0.72)
+					arrows.append(Transform3D(arm * Basis.from_scale(Vector3(0.94, 0.16, 0.12)), frame * Vector3(side * 0.33, 2.32, 0)))
+		_bars(sign, pink if i == 1 else cyan, rim)
+		_bars(sign, cyan if i == 1 else pink, arrows)
+
+func _process(delta: float) -> void:
+	elapsed += delta
+	for i in orbits.size():
+		orbits[i].rotate_y(delta * (0.019 if i == 0 else -0.013))
+	if rings != null:
+		position.y = 0.32 * sin(elapsed * 0.8)
+		for i in islets.size():
+			islets[i].position.y = base_heights[i] + 0.46 * sin(elapsed * 0.37 + i * 2.4)
+
+func set_domain_dim(blend: float) -> void:
+	var dim := lerpf(1.0, 0.1, blend)
+	for mat: StandardMaterial3D in landmark_colors:
+		var base: Color = landmark_colors[mat]
+		var faded := base * Color(dim, dim, dim)
+		mat.albedo_color = faded * Color(0.24, 0.24, 0.24) if mat.emission_enabled else faded
+		if mat.emission_enabled:
+			mat.emission = faded
+	tint.albedo_color = Color(0.96, 0.96, 0.96, opacity * dim)
+	if rings != null:
+		rings.albedo_color = Color(0.32, 0.96, 0.71, 0.36 * dim)

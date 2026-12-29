@@ -2,6 +2,8 @@ extends Node3D
 class_name ArenaMain
 ## 主战斗场景：1:30 大圆形角斗场 + 双方角色 + 电影感镜头 + 全套特效/星雨/领域/局域网结算
 
+const CombatIds = preload("res://scripts/combat/CombatIds.gd")
+const SkillKits = preload("res://scripts/fighter/SkillKits.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
 const ScreenFxLayer = preload("res://scripts/combat/ScreenFxLayer.gd")
@@ -76,6 +78,11 @@ var _reticle_diamond: MeshInstance3D = null
 var _reticle_ring: MeshInstance3D = null
 var clash_tick_timer: float = 0.0
 const GEMINI_DOMAIN_STAR_DAMAGE := 24.0
+const DOMAIN_COLLAPSE_TITLES := {
+	CombatIds.CHAR_CHATGPT: "白洞坍缩！",
+	CombatIds.CHAR_WHALE: "账单结算！",
+	CombatIds.CHAR_CLAUDE: "终审封禁！",
+}
 var gemini_node_timer: float = 0.0
 var claude_pulse_timer: float = 0.0
 # 封闭结界：开圈瞬间被封的敌方 instance_id，以及撞壁反馈节流（按物理帧计 0.35s = 21 帧）。
@@ -150,7 +157,7 @@ func _ready() -> void:
 	lens.radius = CAMERA_SKIN
 	_camera_probe.shape = lens
 	_camera_probe.exclude = fighter_rids
-	_camera_probe.collision_mask = 1
+	_camera_probe.collision_mask = CombatIds.LAYER_WORLD
 	_shake_noise.frequency = 1.0
 	_shake_noise.fractal_type = FastNoiseLite.FRACTAL_NONE
 	_create_lock_reticle()
@@ -272,7 +279,7 @@ func _spawn_fighters() -> void:
 	for i in range(roster.size()):
 		var entry: Dictionary = roster[i]
 		var slot: int = int(entry.get("slot", i))
-		var cid: String = str(entry.get("char_id", GameState.CHAR_ORDER[slot % GameState.CHAR_ORDER.size()]))
+		var cid: String = str(entry.get("char_id", CombatIds.ALL_CHARS[slot % CombatIds.ALL_CHARS.size()]))
 		var team: int = int(entry.get("team", slot))
 		var peer_id: int = int(entry.get("peer_id", 0))
 		var is_local: bool = (peer_id == local_peer_id) if is_lan else (slot == 0)
@@ -632,7 +639,8 @@ func _sync_stage_fireflies() -> void:
 	if not _arena_live() or not _live(arena_builder):
 		return
 	var stage_id := arena_builder.current_stage_id
-	var target := stage_id if stage_id in ["bamboo_valley", "star_temple"] and not _is_low_perf() else ""
+	var has_fireflies: bool = stage_id in [CombatIds.STAGE_BAMBOO_VALLEY, CombatIds.STAGE_STAR_TEMPLE]
+	var target: String = stage_id if has_fireflies and not _is_low_perf() else ""
 	if target == _firefly_stage:
 		return
 	_firefly_stage = target
@@ -734,9 +742,9 @@ func _process(delta: float) -> void:
 				hud.set_screen_fx("ban", clampf(me.silence_timer * 0.45, 0.20, 0.72))
 			elif me.overload_timer > 0.0:
 				hud.set_screen_fx("overload", 0.55)
-			elif me.domain_debuff_id == "whale" and is_position_in_domain(me.global_position):
+			elif me.domain_debuff_id == CombatIds.CHAR_WHALE and is_position_in_domain(me.global_position):
 				hud.set_screen_fx("billing", 0.65)
-			elif me.domain_debuff_id == "claude" and is_position_in_domain(me.global_position):
+			elif me.domain_debuff_id == CombatIds.CHAR_CLAUDE and is_position_in_domain(me.global_position):
 				hud.set_screen_fx("audit", 0.65)
 			else:
 				hud.set_screen_fx("none", 0.0)
@@ -1233,9 +1241,9 @@ func spawn_projectile(params: Dictionary) -> Projectile:
 	var caster := owner_node as Node3D
 	match params.get("type", ""):
 		"giant_whale":
-			spawn_skill_cast_burst(caster, "whale", "E")
+			spawn_skill_cast_burst(caster, CombatIds.CHAR_WHALE, CombatIds.SLOT_E)
 		"fengjin":
-			spawn_skill_cast_burst(caster, "claude", "E")
+			spawn_skill_cast_burst(caster, CombatIds.CHAR_CLAUDE, CombatIds.SLOT_E)
 	var p := Projectile.new()
 	add_child(p)
 	if not p.is_inside_tree():
@@ -1639,7 +1647,7 @@ func _update_domain_gameplay(delta: float) -> void:
 			hud.set_domain_badge(owner_f.fighter_slot, "【%s·%s】阵主" % [str(dinfo.get("name", "")), mode_tag], p_col, time_left, barrier_tag)
 
 		# Gemini 阵法：对圈内全部存活敌方降下紫星（主锁定目标 2 颗、其余圈内敌方各 1 颗，1v1 保持 2 颗不变）。
-		if cid == "gemini":
+		if cid == CombatIds.CHAR_GEMINI:
 			if not in_domain_enemies.is_empty():
 				gemini_node_timer += delta
 				if gemini_node_timer >= 0.85:
@@ -1650,7 +1658,7 @@ func _update_domain_gameplay(delta: float) -> void:
 						if extra_foe != primary_enemy:
 							spawn_star_rain(owner_f, extra_foe.global_position, 1, GEMINI_DOMAIN_STAR_DAMAGE)
 		# Claude 阵法：周期合规脉冲击退 + 短暂封技 0.45s，覆盖圈内全部存活敌方。
-		elif cid == "claude":
+		elif cid == CombatIds.CHAR_CLAUDE:
 			if not in_domain_enemies.is_empty():
 				claude_pulse_timer += delta
 				if claude_pulse_timer >= 1.8:
@@ -1673,21 +1681,21 @@ func apply_domain_tick(caster: Node, char_id: String = "") -> void:
 		if f == null or not is_instance_valid(f) or f.is_dead or not is_enemy_affected_by_domain(caster, f):
 			continue
 		match cid:
-			"chatgpt":
+			CombatIds.CHAR_CHATGPT:
 				f.apply_overload(0.60)
 				_domain_overload_ids[f.get_instance_id()] = true
 				f.show_combat_status("过载减速!", Color("#ffb536"))
 				f.take_hit(28.0, Vector3(0, 0.4, 0), false, caster, 0.0)
 				spawn_fx_burst(f.global_position + Vector3(0, 1.2, 0), pcol, 4, 0.18, 0.3)
-			"whale":
+			CombatIds.CHAR_WHALE:
 				# 按量计费：除了行动扣费外，每周期稳定计收底费（仅限圈内）
 				if f.has_method("take_domain_drain"):
 					f.take_domain_drain(11.0, 4.0)
 				else:
 					f.take_hit(11.0, Vector3.ZERO, false, caster, 0.0)
-			"claude":
+			CombatIds.CHAR_CLAUDE:
 				f.take_hit(12.0, Vector3.ZERO, false, caster, 0.0)
-			"gemini":
+			CombatIds.CHAR_GEMINI:
 				pass  # Gemini 主要靠星阵周期落星精准轰炸
 
 func apply_domain_collapse(caster: Node, char_id: String = "") -> void:
@@ -1699,7 +1707,7 @@ func apply_domain_collapse(caster: Node, char_id: String = "") -> void:
 	var cid := char_id if char_id != "" else str(caster.get("char_id"))
 	var dinfo := GameState.get_domain(cid)
 	var collapse_dmg: float = float(dinfo.get("collapse_dmg", 115.0))
-	var title_txt := "白洞坍缩！" if cid == "chatgpt" else ("账单结算！" if cid == "whale" else ("终审封禁！" if cid == "claude" else "星穹归寂！"))
+	var title_txt: String = DOMAIN_COLLAPSE_TITLES.get(cid, "星穹归寂！")
 	hud.show_banner(title_txt, dinfo.get("secondary", Color.WHITE), 1.0)
 	add_screen_shake(0.62)
 	spawn_shockwave(center + Vector3(0, 0.3, 0), dinfo.get("primary", Color.CYAN), radius)
@@ -1712,7 +1720,7 @@ func apply_domain_collapse(caster: Node, char_id: String = "") -> void:
 		var away: Vector3 = f.global_position - center
 		away.y = 0.0
 		var push: Vector3 = (away.normalized() if away.length_squared() > 0.01 else Vector3.RIGHT) * 14.0 + Vector3(0, 7.0, 0)
-		var sil := 1.0 if cid == "claude" else 0.0
+		var sil := 1.0 if cid == CombatIds.CHAR_CLAUDE else 0.0
 		f.take_hit(collapse_dmg, push, true, caster, sil)
 	_clear_domain_trap_state()
 
@@ -1731,13 +1739,13 @@ func apply_domain_clash_result(defender: Node, challenger: Node, balance: float)
 		var d_win := GameState.get_domain(str(defender.get("char_id")))
 		hud.show_banner("阵法压制 · %s胜！" % str(d_win.get("name", "")), d_win.get("primary", Color.CYAN), 1.3)
 		var push: Vector3 = (challenger.global_position - defender.global_position).normalized() * 16.0 + Vector3(0, 8.0, 0)
-		challenger.take_hit(145.0, push, true, defender, 0.8 if str(defender.get("char_id")) == "claude" else 0.0)
+		challenger.take_hit(145.0, push, true, defender, 0.8 if str(defender.get("char_id")) == CombatIds.CHAR_CLAUDE else 0.0)
 		spawn_shockwave(challenger.global_position + Vector3(0, 0.3, 0), d_win.get("primary", Color.CYAN), 22.0)
 	elif balance <= -0.15 and _live(defender) and _live(challenger):
 		var c_win := GameState.get_domain(str(challenger.get("char_id")))
 		hud.show_banner("阵法反压 · %s胜！" % str(c_win.get("name", "")), c_win.get("primary", Color.RED), 1.3)
 		var push: Vector3 = (defender.global_position - challenger.global_position).normalized() * 16.0 + Vector3(0, 8.0, 0)
-		defender.take_hit(145.0, push, true, challenger, 0.8 if str(challenger.get("char_id")) == "claude" else 0.0)
+		defender.take_hit(145.0, push, true, challenger, 0.8 if str(challenger.get("char_id")) == CombatIds.CHAR_CLAUDE else 0.0)
 		spawn_shockwave(defender.global_position + Vector3(0, 0.3, 0), c_win.get("primary", Color.RED), 22.0)
 	else:
 		hud.show_banner("双阵抵消 · 崩解！", Color(1.0, 0.92, 0.55), 1.2)
@@ -1771,7 +1779,7 @@ func spawn_gemini_supernova(caster: FighterController, aim: Vector3, count: int,
 	if not caster.global_position.is_finite() or not aim.is_finite() or aim.is_zero_approx():
 		return false
 	aim = Feel.safe_hit_dir(Vector3.ZERO, aim)
-	spawn_skill_cast_burst(caster, caster.char_id, "E")
+	spawn_skill_cast_burst(caster, caster.char_id, CombatIds.SLOT_E)
 	hud.show_banner("超新星 · 紫星风暴！", Color(0.82, 0.46, 1.0), 1.3)
 	var right := aim.cross(Vector3.UP).normalized()
 	if right.length_squared() < 0.01: right = Vector3.RIGHT
@@ -1845,21 +1853,17 @@ func spawn_skill_cast_burst(caster: Node3D, char_id: String, slot: String) -> vo
 	var dir := -caster.global_basis.z
 	if caster is FighterController:
 		dir = Feel.safe_hit_dir(Vector3.ZERO, caster.cast_aim, dir)
-	var tint: Color = Feel.get_accent_pair(char_id).rim if char_id == "chatgpt" else p.cast_color
+	var tint: Color = Feel.get_accent_pair(char_id).rim if char_id == CombatIds.CHAR_CHATGPT else p.cast_color
 	var pos := caster.global_position
-	if slot == "E":
-		match char_id:
-			"chatgpt", "whale", "claude":
-				var forward := Vector3.FORWARD.rotated(Vector3.UP, caster.global_rotation.y)
-				VfxLib.spawn_lightning_strike(self, pos + forward * 2.4, 0.56, _is_low_perf())
-			"gemini":
-				VfxLib.spawn_dark_orb_impact(self, pos + Vector3.UP * 1.15, 0.85, _is_low_perf())
+	if slot == CombatIds.SLOT_E:
+		SkillKits.spawn_e_cast_fx(self, caster, char_id, _is_low_perf())
 	spawn_combat_burst(pos + Vector3.UP * 1.15, dir, tint, p.core_color,
 		p.cast_ring_scale, p.cast_ring_count, p.cast_spark_count, p.ground_ripple)
 	trigger_camera_punch(dir, p.cast_shake, p.cast_fov_kick)
 
 func spawn_dragon_surge_hit(pos: Vector3, dir: Vector3, p: Dictionary) -> void:
-	spawn_combat_burst(pos, dir, Feel.get_accent_pair("chatgpt").rim, p.core_color, p.hit_ring_scale, p.cast_ring_count, p.hit_spark_count, p.ground_ripple)
+	spawn_combat_burst(pos, dir, Feel.get_accent_pair(CombatIds.CHAR_CHATGPT).rim, p.core_color,
+		p.hit_ring_scale, p.cast_ring_count, p.hit_spark_count, p.ground_ripple)
 	trigger_camera_punch(dir, p.hit_shake, p.cast_fov_kick)
 
 func spawn_combat_burst(pos: Vector3, dir: Vector3, primary: Color, core: Color, ring_scale: float, ring_count: int, spark_count: int, ground_ripple: bool = false) -> void:
@@ -1909,10 +1913,10 @@ func spawn_fx_burst(pos: Vector3, color: Color, count: int, size_s: float = 0.35
 	# 龙翼突进仅在释放帧发出这次特效，无投射物。
 	if count == 18 and is_equal_approx(size_s, 0.42):
 		for f in fighters:
-			if not _live(f) or f.char_id != "chatgpt" or f.state_name != "dodge":
+			if not _live(f) or f.char_id != CombatIds.CHAR_CHATGPT or f.state_name != "dodge":
 				continue
-			if f.cast_slot == "E" and f.cast_fired and pos.is_equal_approx(f.global_position + Vector3.UP):
-				spawn_skill_cast_burst(f, "chatgpt", "E")
+			if f.cast_slot == CombatIds.SLOT_E and f.cast_fired and pos.is_equal_approx(f.global_position + Vector3.UP):
+				spawn_skill_cast_burst(f, CombatIds.CHAR_CHATGPT, CombatIds.SLOT_E)
 				return
 	for i in range(count):
 		var m := MeshInstance3D.new()

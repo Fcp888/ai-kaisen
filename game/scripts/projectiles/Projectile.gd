@@ -3,15 +3,25 @@ class_name Projectile
 ## 统一技能弹体系统（电影感打磨版）：巨型蓝鲸破浪水幕、3D 立体「封禁」大字 + 猩红电弧锁链、
 ## Gemini 紫蓝渐变四角星 + 十字星芒、弯弧新月书页光刃、通用能量球
 
+const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 # 防穿模：实时扫掠判定（大建筑擦边放行 / 小掩体永久阻挡）。
 const ObstacleSight = preload("res://scripts/combat/ObstacleSight.gd")
 const IMPACT_PALETTES := {
-	"giant_whale": "whale", "water": "whale", "whale": "whale", "vortex": "whale", "whirlpool": "whale",
-	"fengjin": "claude", "page": "claude", "blade": "claude", "claude": "claude",
-	"gemini_super_star": "gemini", "gemini_star": "gemini",
-	"dragon": "chatgpt", "chatgpt": "chatgpt",
+	"giant_whale": CombatIds.CHAR_WHALE,
+	"water": CombatIds.CHAR_WHALE,
+	CombatIds.CHAR_WHALE: CombatIds.CHAR_WHALE,
+	"vortex": CombatIds.CHAR_WHALE,
+	"whirlpool": CombatIds.CHAR_WHALE,
+	"fengjin": CombatIds.CHAR_CLAUDE,
+	"page": CombatIds.CHAR_CLAUDE,
+	"blade": CombatIds.CHAR_CLAUDE,
+	CombatIds.CHAR_CLAUDE: CombatIds.CHAR_CLAUDE,
+	"gemini_super_star": CombatIds.CHAR_GEMINI,
+	"gemini_star": CombatIds.CHAR_GEMINI,
+	"dragon": CombatIds.CHAR_CHATGPT,
+	CombatIds.CHAR_CHATGPT: CombatIds.CHAR_CHATGPT,
 }
 const LIGHT_BOLTS := ["water", "page", "dragon", "gemini_star", "orb", "blade"]
 const HEAVY_BOLTS := ["giant_whale", "fengjin"]
@@ -167,7 +177,7 @@ func setup(params: Dictionary) -> void:
 	_primary = _safe_color(tint_color)
 	_accent = _primary.lerp(Color(0.94, 0.88, 0.82), 0.52)
 	match proj_type:
-		"giant_whale", "water", "whale", "vortex", "whirlpool":
+		"giant_whale", "water", CombatIds.CHAR_WHALE, "vortex", "whirlpool":
 			_primary = Color(0.16, 0.68, 0.95)
 			_accent = Color(0.55, 0.92, 0.95)
 		"fengjin":
@@ -176,7 +186,7 @@ func setup(params: Dictionary) -> void:
 		"gemini_star", "gemini_super_star":
 			_primary = Color(0.65, 0.32, 0.95)
 			_accent = Color(0.24, 0.88, 0.95)
-		"dragon", "chatgpt":
+		"dragon", CombatIds.CHAR_CHATGPT:
 			_accent = Color(0.95, 0.49, 0.13)
 	_build_visual()
 	_build_wake()
@@ -341,14 +351,14 @@ func _build_bolt() -> void:
 	_piece(visual_root, cone, Color(_primary, 0.28), Vector3.BACK * r * 1.12).rotation.x = PI * 0.5
 	for side in [-1.0, 1.0]:
 		var x := float(side)
-		if proj_type in ["dragon", "chatgpt"]:
+		if proj_type in ["dragon", CombatIds.CHAR_CHATGPT]:
 			var flame := CylinderMesh.new()
 			flame.radial_segments = 5
 			flame.top_radius = 0.0
 			flame.bottom_radius = r * 0.24
 			flame.height = r * 2.2
 			_piece(visual_root, flame, Color(_accent, 0.8), Vector3(x * 0.48, 0, 0.54) * r).rotation = Vector3(PI * 0.5, x * 0.45, 0)
-		elif proj_type in ["water", "whale"]:
+		elif proj_type in ["water", CombatIds.CHAR_WHALE]:
 			_ball(visual_root, Vector3(x * 0.49, 0, 0.46) * r, Vector3(0.56, 0.56, 0.95) * r, Color(_primary, 0.78))
 
 func _build_seal() -> void:
@@ -668,7 +678,7 @@ void fragment() {
 			glow.omni_range = 7.0 if is_big else 3.5
 			visual_root.add_child(glow)
 
-		"blade", "page", "claude":
+		"blade", "page", CombatIds.CHAR_CLAUDE:
 			_build_bolt()
 			# Claude 书页光刃：弯弧新月能量刃造型（主刃弧 + 多片渐变拖尾弧片）
 			var main_blade := _make_arc_band(0.55, 1.12, 150.0, 18, Color(tint_color.r, tint_color.g, tint_color.b, 0.98))
@@ -863,7 +873,7 @@ func _process(delta: float) -> void:
 			whale_ring_mats[i].albedo_color.a = 0.44 * sin(phase * PI)
 		visual_root.rotation.y = sin(age * 8.0) * 0.09
 		visual_root.rotation.x = cos(age * 8.0) * 0.055
-	elif proj_type in ["blade", "page", "claude"]:
+	elif proj_type in ["blade", "page", CombatIds.CHAR_CLAUDE]:
 		# 新月能量刃绕飞行轴凌厉滚转
 		visual_root.rotation.z += delta * 9.0
 
@@ -954,11 +964,11 @@ func _impact(pos: Vector3, victim: FighterController = null, heavy_clash: bool =
 	var p := Feel.get_projectile_profile(proj_type)
 	var id: String = IMPACT_PALETTES.get(proj_type, "default")
 	var palette := Feel.get_accent_pair(id)
-	var primary: Color = palette.rim if id == "chatgpt" else palette.primary
-	var core: Color = palette.rim if id == "whale" else palette.core
+	var primary: Color = palette.rim if id == CombatIds.CHAR_CHATGPT else palette.primary
+	var core: Color = palette.rim if id == CombatIds.CHAR_WHALE else palette.core
 	var hit_dir := Feel.safe_hit_dir(Vector3.ZERO, direction)
 	var heavy := fighter_hit and proj_type in HEAVY_IMPACT_TYPES
-	var skill := Feel.get_skill_profile(id, "E" if heavy else "Q")
+	var skill := Feel.get_skill_profile(id, CombatIds.SLOT_E if heavy else CombatIds.SLOT_Q)
 	var low := _is_low_perf()
 	var ring_count: int = skill.cast_ring_count if heavy and not low else 1
 	# ArenaMain adds a white center and halves sparks in performance mode.
