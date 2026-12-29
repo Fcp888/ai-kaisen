@@ -61,10 +61,12 @@ func _build_lock_badge(root: Control) -> void:
 	lock_badge.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
 	lock_badge.offset_left = 24; lock_badge.offset_top = -108; lock_badge.offset_right = 204; lock_badge.offset_bottom = -78
 	lock_badge.mouse_filter = Control.MOUSE_FILTER_PASS
-	lock_badge.tooltip_text = "锁定视角：攻击始终朝向目标；自由朝向：按 WASD 自定义面朝方向（可随时按 Tab / 小9 切换）"
+	lock_badge.tooltip_text = "锁定视角：紧跟目标（滚轮 / G / 双击Tab 切人）；自由视角：鼠标自由转镜头，攻击与技能自动软锁镜头中对手（按住 Alt 呼出指针）"
 	var lbs := HudStyle.frame(Color(0.14, 0.10, 0.03, 0.88), Color(1.0, 0.84, 0.30, 0.88), 1, 6, 8)
 	lock_badge.add_theme_stylebox_override("panel", lbs)
 	lock_badge_label = _badge_label(0.85)
+	lock_badge_label.clip_text = true
+	lock_badge_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	lock_badge.add_child(lock_badge_label)
 	root.add_child(lock_badge)
 
@@ -138,19 +140,20 @@ static func update_air_charges(air_label: Label, style: StyleBoxFlat, jumps_left
 			border = AIR_BORDER_DASH_ONLY
 		style.border_color = border
 
-static func refresh_lock_badge(badge: PanelContainer, label: Label, locked: bool) -> void:
+static func refresh_lock_badge(badge: PanelContainer, label: Label, locked: bool, target_name: String = "") -> void:
 	if badge == null or label == null:
 		return
 	var k_txt := KeybindManager.format_action_compact("lock_toggle", 2)
 	var st: StyleBoxFlat = badge.get_theme_stylebox("panel") as StyleBoxFlat
+	var clean_name := target_name.strip_edges()
 	if locked:
-		label.text = "[%s] 已锁定对手" % k_txt
+		label.text = ("[%s] 锁定·%s" % [k_txt, clean_name]) if not clean_name.is_empty() else ("[%s] 已锁定对手" % k_txt)
 		label.add_theme_color_override("font_color", Color(1.0, 0.90, 0.45))
 		if st != null:
 			st.bg_color = Color(0.14, 0.10, 0.03, 0.92)
 			st.border_color = Color(1.0, 0.84, 0.30, 0.92)
 	else:
-		label.text = "[%s] 自由朝向" % k_txt
+		label.text = ("[%s] 自由·瞄准%s" % [k_txt, clean_name]) if not clean_name.is_empty() else ("[%s] 自由视角" % k_txt)
 		label.add_theme_color_override("font_color", Color(0.62, 0.94, 1.0))
 		if st != null:
 			st.bg_color = Color(0.04, 0.11, 0.16, 0.92)
@@ -166,7 +169,7 @@ static func fit_hint_bg(panel: PanelContainer, first: Label, second: Label) -> v
 
 static func refresh_key_labels(first: Label, second: Label) -> void:
 	if first:
-		first.text = "移动 %s%s%s%s · 跳/蹬墙 %s · 闪避 %s · 锁敌 %s · 切换 G/小+ · 视角 Alt+鼠标" % [
+		first.text = "移动 %s%s%s%s · 跳 %s · 闪 %s · 锁 %s · 切人 滚轮/G/双击Tab · 鼠标转视角(Alt指针)" % [
 			KeybindManager.format_action_compact("move_forward", 1),
 			KeybindManager.format_action_compact("move_left", 1),
 			KeybindManager.format_action_compact("move_back", 1),

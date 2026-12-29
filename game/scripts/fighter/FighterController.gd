@@ -854,12 +854,18 @@ func _action_pressed(action: String) -> bool:
 func _action_just_pressed(action: String) -> bool:
 	return InputMap.has_action(action) and Input.is_action_just_pressed(action)
 
+func _handle_lock_toggle_input() -> void:
+	if is_instance_valid(arena_ref) and arena_ref.has_method("handle_local_lock_toggle"):
+		arena_ref.handle_local_lock_toggle(self)
+	else:
+		set_lock_on(not lock_on, true)
+
 func _handle_player_input(_dt: float) -> void:
 	if KeybindManager.is_rebind_open or (arena_ref != null and arena_ref.has_method("is_match_running") and not arena_ref.is_match_running()):
 		wish_dir = Vector3.ZERO
 		return
 	if _action_just_pressed("lock_toggle"):
-		set_lock_on(not lock_on, true)
+		_handle_lock_toggle_input()
 	wish_dir = _read_wish_direction()
 	var dodge_hint: Vector3 = wish_dir
 	if dodge_hint.length_squared() < 0.01:
@@ -891,7 +897,7 @@ func trigger_virtual_action(action: String) -> void:
 		return
 	match action:
 		"lock_toggle":
-			set_lock_on(not lock_on, true)
+			_handle_lock_toggle_input()
 		"jump":
 			_parkour_jump_edge = true
 			_virtual_jump_pending = true
@@ -1839,6 +1845,19 @@ func _spawn_dust(pos: Vector3, col: Color, radius: float) -> void:
 func _face_free_input() -> void:
 	if wish_dir.length_squared() > 0.04:
 		rotation.y = atan2(-wish_dir.x, -wish_dir.z)
+	elif is_instance_valid(arena_ref) and arena_ref.has_method("get_camera_aim_direction"):
+		var cam_dir: Vector3 = arena_ref.get_camera_aim_direction(global_position + Vector3(0, 1.1, 0))
+		if cam_dir.is_finite() and not Vector2(cam_dir.x, cam_dir.z).is_zero_approx():
+			rotation.y = atan2(-cam_dir.x, -cam_dir.z)
+
+func _resolve_aim_target() -> FighterController:
+	if is_ai or lock_on:
+		return _resolve_living_enemy()
+	if is_instance_valid(arena_ref) and arena_ref.has_method("get_soft_lock_target"):
+		var soft: Variant = arena_ref.get_soft_lock_target(self)
+		if soft is FighterController and _is_live_enemy(soft as FighterController):
+			return soft as FighterController
+	return null
 
 func _unit_or(direction: Vector3, fallback: Vector3) -> Vector3:
 	if not direction.is_finite() or direction.is_zero_approx():
@@ -1855,11 +1874,15 @@ func _flat_dodge_direction(direction: Vector3) -> Vector3:
 func get_aim_direction() -> Vector3:
 	if aim_dir_override.is_finite() and aim_dir_override.length_squared() > 0.01:
 		return aim_dir_override.normalized()
-	var target := _resolve_living_enemy() if is_ai or lock_on else null
+	var target := _resolve_aim_target()
 	if target != null:
 		var to_op: Vector3 = (target.global_position + Vector3(0, 1.0, 0)) - (global_position + Vector3(0, 1.1, 0))
 		if to_op.is_finite() and not to_op.is_zero_approx():
 			return to_op.normalized()
+	if not is_ai and not lock_on and is_instance_valid(arena_ref) and arena_ref.has_method("get_camera_aim_direction"):
+		var cam_aim: Vector3 = arena_ref.get_camera_aim_direction(global_position + Vector3(0, 1.1, 0))
+		if cam_aim.is_finite() and not cam_aim.is_zero_approx():
+			return cam_aim.normalized()
 	return _unit_or(-global_transform.basis.z, Vector3.FORWARD)
 
 # 资源和取消窗口都通过后再交接移动权。短翻越可在状态名仍为 jump 时启动。
@@ -1912,11 +1935,15 @@ func try_attack() -> bool:
 	if not _can_cancel_into("attack"):
 		return false
 	_prepare_action()
-	if is_ai or lock_on:
-		if opponent != null and is_instance_valid(opponent):
-			var to_op: Vector3 = opponent.global_position - global_position
-			if to_op.length() <= 16.0 and not Vector2(to_op.x, to_op.z).is_zero_approx():
-				rotation.y = atan2(-to_op.x, -to_op.z)
+	var aim_target := _resolve_aim_target()
+	if aim_target != null:
+		var to_op: Vector3 = aim_target.global_position - global_position
+		if to_op.length() <= 16.0 and not Vector2(to_op.x, to_op.z).is_zero_approx():
+			rotation.y = atan2(-to_op.x, -to_op.z)
+			if not is_ai and not lock_on:
+				opponent = aim_target
+		elif not is_ai and not lock_on:
+			_face_free_input()
 	else:
 		_face_free_input()
 
@@ -2078,10 +2105,13 @@ func try_skill(slot: String) -> bool:
 		"ult_before": ult_before,
 		"prev_last_cast": prev_last_cast,
 	}
-	if not is_ai and not lock_on:
+	var aim_target := _resolve_aim_target()
+	if aim_target != null and not is_ai and not lock_on:
+		opponent = aim_target
+	elif not is_ai and not lock_on:
 		_face_free_input()
 	var aim: Vector3 = get_aim_direction()
-	if (is_ai or lock_on) and not Vector2(aim.x, aim.z).is_zero_approx():
+	if not Vector2(aim.x, aim.z).is_zero_approx():
 		rotation.y = atan2(-aim.x, -aim.z)
 	remote_action_only = false
 	_begin_cast(slot, aim)
@@ -2155,7 +2185,7 @@ func _spawn_proj(type: String, pos: Vector3, dir: Vector3, spd: float, dmg: floa
 	if not is_instance_valid(arena_ref) or not arena_ref.has_method("spawn_projectile"):
 		return false
 	var caster_chest := global_position + Vector3.UP * 1.25
-	var foe_live := _resolve_living_enemy()
+	var foe_live := _resolve_aim_target()
 	var target_chest := foe_live.global_position + Vector3.UP if foe_live != null else caster_chest + dir * 22.0
 	var excludes: Array[RID] = [get_rid()]
 	var world := get_world_3d()
@@ -2211,10 +2241,14 @@ func _update_orbit_orbs(dt: float) -> void:
 			continue
 		var ang: float = Time.get_ticks_msec() * 0.004 + float(i) * TAU / float(maxi(orbit_orbs.size(), 1))
 		orb.position = Vector3(cos(ang) * 1.65, 1.25 + sin(ang * 2.0) * 0.25, sin(ang) * 1.65)
-	if orbit_fire_timer <= 0.0 and _resolve_living_enemy() != null:
-		orbit_fire_timer = 0.85
-		var dir: Vector3 = get_aim_direction()
-		_spawn_proj("orb", global_position + Vector3(0, 1.4, 0) + dir * 1.4, dir, 27.0, 39.0, 0.6, 2.2, 3.0, 0.8, 0.0, false, Color(0.82, 0.94, 1.0), 5.0)
+	if orbit_fire_timer <= 0.0:
+		var orb_target := _resolve_aim_target()
+		if orb_target == null:
+			orb_target = _resolve_living_enemy()
+		if orb_target != null:
+			orbit_fire_timer = 0.85
+			var dir: Vector3 = get_aim_direction()
+			_spawn_proj("orb", global_position + Vector3(0, 1.4, 0) + dir * 1.4, dir, 27.0, 39.0, 0.6, 2.2, 3.0, 0.8, 0.0, false, Color(0.82, 0.94, 1.0), 5.0)
 	if orbit_timer <= 0.0:
 		_clear_orbit_orbs()
 

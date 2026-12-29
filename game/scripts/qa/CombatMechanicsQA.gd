@@ -93,6 +93,7 @@ func _run() -> void:
 		_cast_and_round_edges()
 		await _obstacle_occlusion_rules()
 		_screen_fx_and_domain_ripple()
+		await _ffa_targeting_and_mouse_camera()
 	_cutin_touch_and_teardown()
 	arena.queue_free()
 	await get_tree().process_frame
@@ -1351,3 +1352,121 @@ func _screen_fx_and_domain_ripple() -> void:
 		and hist_script.compute_result_rank("负", true, 1.0, 12, 900.0, 2) == "A"
 		and hist_script.compute_result_rank("负", true, 0.0, 0, 50.0, 0) == "B",
 		"MatchHistory single-source result rank matches S+/A/B thresholds")
+
+## 4P 混战切人（双击 Tab / 滚轮 / G）+ 鼠标自由镜头 + 镜头内软锁与技能自动锁定验收。
+func _ffa_targeting_and_mouse_camera() -> void:
+	var old_format := GameState.match_format
+	var old_mode := GameState.mode
+	var old_stage := GameState.selected_stage_id
+	var old_slots: Array[String] = GameState.slot_chars.duplicate()
+	GameState.match_format = GameState.MatchFormat.FFA_4P
+	GameState.mode = GameState.GameMode.VS_AI
+	GameState.selected_stage_id = "star_temple"
+	GameState.slot_chars = ["whale", "claude", "chatgpt", "gemini"]
+	var ffa: ArenaMain = ArenaMain.new()
+	get_tree().root.add_child(ffa)
+	await get_tree().process_frame
+	ffa.match_state = "fighting"
+	for f in ffa.fighters:
+		f.set_physics_process(false)
+	for ai in ffa.ai_controllers:
+		ai.set_physics_process(false)
+
+	var me: FighterController = ffa.get_local_fighter()
+	var e1: FighterController = ffa.fighters[1]
+	var e2: FighterController = ffa.fighters[2]
+	var e3: FighterController = ffa.fighters[3]
+	me.global_position = Vector3(0, 0.2, 0)
+	e1.global_position = Vector3(0, 0.2, -12)   # 正北 (-Z)
+	e2.global_position = Vector3(12, 0.2, 0)    # 正东 (+X)
+	e3.global_position = Vector3(-12, 0.2, 0)   # 正西 (-X)
+	me.opponent = e1
+	me.set_lock_on(true, false)
+	ffa._update_camera(0.0, true)
+
+	# 1. 4P 混战快速双击 Tab：不能锁回同一人，必须切到其他存活对手。
+	ffa.handle_local_lock_toggle(me)
+	_check(not me.lock_on, "4P FFA first Tab unlocks camera")
+	ffa.handle_local_lock_toggle(me)
+	_check(me.lock_on and me.opponent != e1, "4P FFA rapid double-Tab switches to a different enemy")
+
+	# 2. cycle_local_target 连续 3 次正向切换遍历全部 3 名对手，反向切换回到上一名。
+	var visited := {}
+	var start_opp := me.opponent
+	visited[start_opp.get_instance_id()] = true
+	for _i in range(2):
+		ffa.cycle_local_target(1)
+		visited[me.opponent.get_instance_id()] = true
+	_check(visited.size() == 3, "4P FFA cycle_local_target visits all 3 enemies without getting stuck")
+	var before_rev := me.opponent
+	ffa.cycle_local_target(-1)
+	_check(me.opponent != before_rev, "4P FFA reverse cycle switches target cleanly")
+
+	# 3. 自由镜头 + 鼠标转向镜头后，技能与普攻自动软锁镜头中的对手（e2 位于正东 +X）。
+	me.opponent = e1
+	me.set_lock_on(true, false)
+	ffa._update_camera(0.0, true)
+	me.set_lock_on(false, false)
+	ffa._update_camera(0.0, true)
+	# 自由视角原本朝正北 (-Z，_camera_yaw=0)，鼠标右移让镜头转到朝正东 (+X，_camera_yaw=-PI/2)。
+	var yaw_step := (PI * 0.5) / ffa.MOUSE_YAW_SENS
+	ffa.apply_mouse_camera_delta(Vector2(yaw_step, -60.0))
+	for _i in range(18):
+		ffa._update_camera(STEP)
+	var soft_e2 := ffa.get_soft_lock_target(me)
+	_check(soft_e2 == e2, "mouse panning free camera onto e2 soft-locks e2")
+	_check(ffa.lock_reticle.visible and not ffa._reticle_diamond.visible,
+		"free camera soft-lock shows cyan inner reticle without hard-lock diamond")
+	var aim_e2 := me.get_aim_direction()
+	var dir_to_e2 := (e2.global_position - me.global_position).normalized()
+	_check(Vector2(aim_e2.x, aim_e2.z).normalized().dot(Vector2(dir_to_e2.x, dir_to_e2.z).normalized()) > 0.96,
+		"free camera get_aim_direction auto-aims at in-camera soft-lock target e2")
+	me.mp = me.max_mp
+	me.cooldowns["Q"] = 0.0
+	var cast_ok := me.try_skill("Q")
+	var facing_e2 := -me.global_transform.basis.z
+	_check(cast_ok and Vector2(facing_e2.x, facing_e2.z).normalized().dot(Vector2(dir_to_e2.x, dir_to_e2.z).normalized()) > 0.95,
+		"free camera try_skill auto-faces and locks onto in-camera enemy e2")
+	me._refund_unfired_cast(false)
+	me.state_name = "idle"
+	me.state_timer = 0.0
+
+	# 4. 自由视角转向正西 (-X) 看向 e3 后再按 Tab 锁定，直接锁定镜头中的 e3。
+	ffa._last_unlock_ms = -100000
+	ffa.free_cam_yaw = PI * 0.5
+	ffa.cam_user_yaw = 0.0
+	ffa._update_camera(0.0, true)
+	_check(ffa.get_soft_lock_target(me) == e3, "panning camera to e3 switches soft-lock to e3")
+	ffa.handle_local_lock_toggle(me)
+	_check(me.lock_on and me.opponent == e3, "re-locking Tab locks onto enemy currently in camera view (e3)")
+
+	# 5. 自由视角转向正南 (+Z，无敌人方向) 时无软锁，且技能沿镜头前向瞄准。
+	me.set_lock_on(false, false)
+	ffa.free_cam_yaw = PI
+	ffa.cam_user_yaw = 0.0
+	ffa._update_camera(0.0, true)
+	_check(ffa.get_soft_lock_target(me) == null and not ffa.lock_reticle.visible,
+		"looking into empty direction clears soft-lock and hides reticle")
+	var free_aim := me.get_aim_direction()
+	var cam_aim := ffa.get_camera_aim_direction(me.global_position)
+	_check(free_aim.dot(cam_aim) > 0.98, "empty-view free camera aim follows camera forward direction")
+
+	# 6. 硬锁状态下鼠标微调偏航与俯仰生效且受限，静置后平滑回中。
+	me.set_lock_on(true, false)
+	ffa._update_camera(0.0, true)
+	ffa.apply_mouse_camera_delta(Vector2(180.0, -50.0))
+	var yaw_offset := ffa.cam_user_yaw
+	_check(absf(yaw_offset) > 0.1 and absf(yaw_offset) <= ffa.LOCK_CAM_YAW_LIMIT + 0.001,
+		"hard-lock mode allows bounded mouse yaw micro-orbit")
+	for _i in range(180):
+		ffa._update_camera(STEP)
+	_check(absf(ffa.cam_user_yaw) < absf(yaw_offset) * 0.25,
+		"hard-lock mouse yaw offset eases back to center after stillness")
+
+	ffa.queue_free()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	GameState.match_format = old_format
+	GameState.mode = old_mode
+	GameState.selected_stage_id = old_stage
+	GameState.slot_chars = old_slots

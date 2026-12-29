@@ -210,6 +210,7 @@ var keybind_btn: Button = null
 var melee_disc: SkillDisc = null
 var _hint_bg: PanelContainer = null
 var _is_locked_ui: bool = true
+var _lock_target_name_ui: String = ""
 var _melee_flash: float = 0.0
 var _melee_prev_state: String = ""
 var _melee_prev_step: int = 0
@@ -997,8 +998,9 @@ func set_domain_badge(slot: int, text: String, col: Color, time_left: float = -1
 		return
 	HudTopBar.update_domain_badge(badge, text, col, time_left, barrier_tag)
 
-func set_lock_mode(is_locked: bool) -> void:
+func set_lock_mode(is_locked: bool, target_name: String = "") -> void:
 	_is_locked_ui = is_locked
+	_lock_target_name_ui = target_name
 	if is_instance_valid(touch_controls):
 		touch_controls.set_lock_state(is_locked)
 	_refresh_lock_badge_text()
@@ -1017,7 +1019,7 @@ func _refresh_air_badge_visibility() -> void:
 	air_badge.visible = not _cutin_dimmed and not _cinematic and (result_panel == null or not result_panel.visible)
 
 func _refresh_lock_badge_text() -> void:
-	HudHints.refresh_lock_badge(lock_badge, lock_badge_label, _is_locked_ui)
+	HudHints.refresh_lock_badge(lock_badge, lock_badge_label, _is_locked_ui, _lock_target_name_ui)
 
 func show_stage_intro(stage_name: String, subtitle: String) -> void:
 	if _lab.visible:

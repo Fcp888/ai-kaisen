@@ -69,6 +69,16 @@ var _camera_yaw := 0.0
 var _was_locked: bool = true
 const CAMERA_MARGIN := 0.45
 const CAMERA_SKIN := 0.14
+const MOUSE_YAW_SENS := 0.0038
+const MOUSE_PITCH_SENS := 0.0030
+const LOCK_CAM_YAW_LIMIT := 0.78
+const LOCK_CAM_RECENTER_DELAY := 1.6
+const DOUBLE_TAB_SWITCH_MSEC := 650
+const WHEEL_SWITCH_DEBOUNCE_MSEC := 110
+const SOFT_LOCK_CONE_DEG := 38.0
+const SOFT_LOCK_MAX_DIST := 66.0
+const RETICLE_COLOR_HARD := Color(1.0, 0.84, 0.30, 0.92)
+const RETICLE_COLOR_SOFT := Color(0.36, 0.92, 1.0, 0.68)
 var _camera_probe := PhysicsShapeQueryParameters3D.new()
 var _camera_recovery: float = 0.0
 var _giant_cam_pull: float = 0.0
@@ -76,6 +86,15 @@ var _giant_cam_lift: float = 0.0
 var lock_reticle: Node3D = null
 var _reticle_diamond: MeshInstance3D = null
 var _reticle_ring: MeshInstance3D = null
+var _reticle_mat: StandardMaterial3D = null
+var soft_lock_target: FighterController = null
+var _last_unlock_ms: int = -100000
+var _last_unlocked_target: FighterController = null
+var _last_wheel_switch_ms: int = -100000
+var _cam_mouse_idle_time: float = 0.0
+var _window_focused: bool = true
+var _mouse_capture_armed: bool = true
+var _last_lock_hud_target: String = ""
 var clash_tick_timer: float = 0.0
 const GEMINI_DOMAIN_STAR_DAMAGE := 24.0
 const DOMAIN_COLLAPSE_TITLES := {
@@ -348,25 +367,177 @@ func _pick_initial_enemy(me: FighterController) -> FighterController:
 			best = cand
 	return best
 
-func cycle_local_target() -> void:
-	var me := get_local_fighter()
-	if me == null or not is_instance_valid(me):
-		return
+func _living_enemies(me: FighterController) -> Array[FighterController]:
 	var enemies: Array[FighterController] = []
+	if not _live(me):
+		return enemies
 	for cand in fighters:
 		if not _live(cand) or cand == me or cand.is_dead or cand.hp <= 0.0 or not cand.global_position.is_finite():
 			continue
 		if GameState.are_allies(me.team_id, cand.team_id, GameState.match_format):
 			continue
 		enemies.append(cand)
+	return enemies
+
+func _sorted_living_enemies(me: FighterController) -> Array[FighterController]:
+	var enemies := _living_enemies(me)
+	if enemies.size() <= 1:
+		return enemies
+	var origin := me.global_position
+	# 按围绕玩家的世界方位角排序（与镜头当前旋转无关），确保 4P 混战连续切换遍历所有对手不回弹。
+	enemies.sort_custom(func(a: FighterController, b: FighterController) -> bool:
+		var ang_a := atan2(a.global_position.x - origin.x, a.global_position.z - origin.z)
+		var ang_b := atan2(b.global_position.x - origin.x, b.global_position.z - origin.z)
+		if not is_equal_approx(ang_a, ang_b):
+			return ang_a < ang_b
+		return a.fighter_slot < b.fighter_slot)
+	return enemies
+
+func find_camera_target(me: FighterController, max_angle_deg: float = SOFT_LOCK_CONE_DEG, max_dist: float = SOFT_LOCK_MAX_DIST, exclude: FighterController = null, sticky_target: FighterController = null) -> FighterController:
+	if not _live(me) or not me.global_position.is_finite():
+		return null
+	var enemies := _living_enemies(me)
 	if enemies.is_empty():
+		return null
+	var cam_pos := me.global_position + Vector3(sin(_camera_yaw) * 8.0, 4.0, cos(_camera_yaw) * 8.0)
+	var cam_fwd := Vector3(-sin(_camera_yaw), 0.0, -cos(_camera_yaw)).normalized()
+	var use_camera := _live(camera) and camera.is_inside_tree() and camera.global_transform.is_finite()
+	if use_camera:
+		cam_pos = camera.global_position
+		var raw_fwd := -camera.global_transform.basis.z
+		if raw_fwd.is_finite() and raw_fwd.length_squared() > 0.0001:
+			cam_fwd = raw_fwd.normalized()
+	var world := get_world_3d()
+	var my_chest := me.global_position + Vector3.UP * 1.15
+	var best: FighterController = null
+	var best_score := INF
+	for cand in enemies:
+		if cand == exclude:
+			continue
+		var player_dist := me.global_position.distance_to(cand.global_position)
+		if not is_finite(player_dist) or player_dist > max_dist:
+			continue
+		var chest := cand.global_position + Vector3.UP * 1.10
+		if use_camera and max_angle_deg <= 89.0 and camera.is_position_behind(chest):
+			continue
+		var to_cand := chest - cam_pos
+		if to_cand.length_squared() < 0.0001:
+			continue
+		var ang_deg := rad_to_deg(acos(clampf(cam_fwd.dot(to_cand.normalized()), -1.0, 1.0)))
+		if ang_deg > max_angle_deg:
+			continue
+		var score := ang_deg * 1.65 + player_dist * 0.20
+		if cand == sticky_target:
+			score -= 5.0
+		if world != null and world.direct_space_state != null:
+			var excl: Array[RID] = [me.get_rid(), cand.get_rid()]
+			if Sight.has_melee_los(world, my_chest, chest, excl):
+				score -= 6.0
+		if score < best_score:
+			best_score = score
+			best = cand
+	return best
+
+func get_soft_lock_target(fighter: FighterController = null) -> FighterController:
+	var me := fighter if _live(fighter) else get_local_fighter()
+	if not _live(me) or me != get_local_fighter():
+		return null
+	var sticky := soft_lock_target if (_live(soft_lock_target) and not soft_lock_target.is_dead and soft_lock_target.hp > 0.0) else null
+	soft_lock_target = find_camera_target(me, SOFT_LOCK_CONE_DEG, SOFT_LOCK_MAX_DIST, null, sticky)
+	return soft_lock_target
+
+func get_camera_aim_direction(_from_pos: Vector3 = Vector3.ZERO) -> Vector3:
+	var flat_fwd := Vector3(-sin(_camera_yaw), 0.0, -cos(_camera_yaw))
+	if _live(camera) and camera.is_inside_tree() and camera.global_transform.is_finite():
+		var cf := -camera.global_transform.basis.z
+		cf.y = 0.0
+		if cf.length_squared() > 0.0001:
+			flat_fwd = cf.normalized()
+	if flat_fwd.length_squared() < 0.0001:
+		flat_fwd = Vector3.FORWARD
+	else:
+		flat_fwd = flat_fwd.normalized()
+	# 中性俯角 (-0.22) 对应水平平射，向上抬视角可瞄准屋顶/空中目标，避免平射时子弹扎地。
+	var rel_pitch := clampf(cam_user_pitch + 0.22, -0.35, 0.55)
+	var dir := (flat_fwd * cos(rel_pitch) + Vector3.UP * sin(rel_pitch)).normalized()
+	return dir if dir.is_finite() and dir.length_squared() > 0.0001 else Vector3.FORWARD
+
+func _fighter_short_name(f: FighterController) -> String:
+	if not _live(f):
+		return ""
+	var info: Dictionary = GameState.get_char(f.char_id)
+	return str(info.get("short", info.get("name", f.char_id)))
+
+func _notify_target_switched(target: FighterController) -> void:
+	if not _live(target):
 		return
-	var cur_idx := enemies.find(me.opponent)
-	var next_idx := (cur_idx + 1) % enemies.size()
-	me.opponent = enemies[next_idx]
+	spawn_shockwave(target.global_position + Vector3.UP * 0.08, Color(1.0, 0.78, 0.22), 2.4, 0.26)
+	if is_instance_valid(AudioManager):
+		AudioManager.play("ui_click", -3.0)
+
+func cycle_local_target(step: int = 1) -> bool:
+	var me := get_local_fighter()
+	if not _live(me):
+		return false
+	var enemies := _sorted_living_enemies(me)
+	if enemies.is_empty():
+		return false
+	var prev_opp := me.opponent
+	var next_target: FighterController = enemies[0]
+	if enemies.size() >= 2:
+		var cur_idx := enemies.find(me.opponent)
+		if cur_idx < 0:
+			var cam_foe := find_camera_target(me, 65.0, 100.0)
+			next_target = cam_foe if cam_foe != null else enemies[0]
+		else:
+			var delta_idx := 1 if step >= 0 else -1
+			next_target = enemies[posmod(cur_idx + delta_idx, enemies.size())]
+	me.opponent = next_target
+	cam_user_yaw = 0.0
+	_cam_mouse_idle_time = 0.0
+	soft_lock_target = null
+	me.set_lock_on(true, prev_opp == next_target)
+	if next_target != prev_opp:
+		_notify_target_switched(next_target)
+	return true
+
+func handle_local_lock_toggle(me: FighterController) -> void:
+	if not _live(me):
+		return
+	if me.lock_on:
+		_last_unlock_ms = Time.get_ticks_msec()
+		_last_unlocked_target = me.opponent
+		me.set_lock_on(false, true)
+		soft_lock_target = find_camera_target(me, SOFT_LOCK_CONE_DEG, SOFT_LOCK_MAX_DIST)
+		return
+	var now_ms := Time.get_ticks_msec()
+	var quick_double_tap := (now_ms - _last_unlock_ms) <= DOUBLE_TAB_SWITCH_MSEC
+	var enemies := _sorted_living_enemies(me)
+	var picked: FighterController = null
+	if enemies.size() >= 2:
+		var cam_foe := find_camera_target(me, 48.0, 95.0)
+		if quick_double_tap and (cam_foe == null or cam_foe == _last_unlocked_target):
+			var base_idx := enemies.find(_last_unlocked_target)
+			if base_idx < 0:
+				base_idx = enemies.find(me.opponent)
+			picked = enemies[(base_idx + 1) % enemies.size()] if base_idx >= 0 else enemies[0]
+		elif cam_foe != null:
+			picked = cam_foe
+		else:
+			picked = find_camera_target(me, 179.0, 140.0)
+			if picked == null:
+				picked = _pick_initial_enemy(me)
+	elif enemies.size() == 1:
+		picked = enemies[0]
+	var prev_opp := me.opponent
+	if picked != null:
+		me.opponent = picked
+	cam_user_yaw = 0.0
+	_cam_mouse_idle_time = 0.0
+	soft_lock_target = null
 	me.set_lock_on(true, true)
-	if next_idx != cur_idx and GameState.match_format in [GameState.MatchFormat.TEAM_2V2, GameState.MatchFormat.FFA_4P]:
-		spawn_shockwave(me.opponent.global_position + Vector3.UP * 0.08, Color(1.0, 0.78, 0.22), 2.4, 0.26)
+	if picked != null and picked != prev_opp and enemies.size() >= 2:
+		_notify_target_switched(picked)
 
 func _on_stage_prop_broken(prop: Node3D, pos: Vector3, kind: String, _drop: String) -> void:
 	if not _arena_live() or not _live(prop):
@@ -498,6 +669,62 @@ func _toggle_in_match_settings() -> void:
 		get_tree().paused = true
 	settings_panel.open_panel()
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
+		_window_focused = false
+		_mouse_capture_armed = false
+		_release_mouse_capture()
+	elif what == NOTIFICATION_APPLICATION_FOCUS_IN:
+		_window_focused = true
+
+func _can_capture_mouse_context() -> bool:
+	if not _arena_live() or DisplayServer.get_name() == "headless":
+		return false
+	if OS.has_feature("mobile") or GameState.is_touch_controls_active():
+		return false
+	if get_tree() == null or get_tree().current_scene != self:
+		return false
+	if match_state != "fighting" or not _window_focused:
+		return false
+	if _touch_settings_or_keybind_open():
+		return false
+	if _live(hud):
+		if hud.has_method("help_card_visible") and bool(hud.call("help_card_visible")):
+			return false
+		if hud.result_panel != null and hud.result_panel.visible:
+			return false
+	if _live(domain_cutin) and domain_cutin.is_playing_cutin():
+		return false
+	return true
+
+func _release_mouse_capture() -> void:
+	if DisplayServer.get_name() != "headless" and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+func _sync_mouse_capture() -> void:
+	if DisplayServer.get_name() == "headless" or not _arena_live():
+		return
+	if get_tree() == null or get_tree().current_scene != self:
+		return
+	if _mouse_capture_armed and _can_capture_mouse_context() and not Input.is_key_pressed(KEY_ALT):
+		if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	elif Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+func apply_mouse_camera_delta(rel: Vector2) -> void:
+	if not rel.is_finite() or _touch_settings_or_keybind_open():
+		return
+	var me := get_local_fighter()
+	var locked_active := _live(me) and me.is_soft_locked() and not _can_spectate_local(me)
+	_cam_mouse_idle_time = 0.0
+	if locked_active:
+		cam_user_yaw = clampf(cam_user_yaw - rel.x * MOUSE_YAW_SENS, -LOCK_CAM_YAW_LIMIT, LOCK_CAM_YAW_LIMIT)
+		cam_user_pitch = clampf(cam_user_pitch - rel.y * MOUSE_PITCH_SENS, -0.48, 0.30)
+	else:
+		cam_user_yaw = wrapf(cam_user_yaw - rel.x * MOUSE_YAW_SENS, -PI, PI)
+		cam_user_pitch = clampf(cam_user_pitch - rel.y * MOUSE_PITCH_SENS, -0.55, 0.36)
+
 func _on_settings_closed() -> void:
 	if not _arena_live():
 		return
@@ -505,7 +732,11 @@ func _on_settings_closed() -> void:
 		hud.set_modal_blocked(false)
 	if not NetworkManager.is_lan_active():
 		get_tree().paused = false
-	Input.mouse_mode = _mouse_before_settings
+	if _can_capture_mouse_context():
+		_mouse_capture_armed = true
+		_sync_mouse_capture()
+	else:
+		Input.mouse_mode = _mouse_before_settings
 
 func _touch_settings_or_keybind_open() -> bool:
 	if KeybindManager.is_rebind_open:
@@ -560,8 +791,15 @@ func _on_touch_action_triggered(action: String) -> void:
 func _on_touch_camera_dragged(delta: Vector2) -> void:
 	if not delta.is_finite() or _touch_settings_or_keybind_open():
 		return
-	cam_user_yaw = wrapf(cam_user_yaw - delta.x * 0.0065, -PI, PI)
-	cam_user_pitch = clampf(cam_user_pitch - delta.y * 0.0045, -0.55, 0.25)
+	var me := get_local_fighter()
+	var locked_active := _live(me) and me.is_soft_locked() and not _can_spectate_local(me)
+	_cam_mouse_idle_time = 0.0
+	if locked_active:
+		cam_user_yaw = clampf(cam_user_yaw - delta.x * 0.0065, -LOCK_CAM_YAW_LIMIT, LOCK_CAM_YAW_LIMIT)
+		cam_user_pitch = clampf(cam_user_pitch - delta.y * 0.0045, -0.48, 0.30)
+	else:
+		cam_user_yaw = wrapf(cam_user_yaw - delta.x * 0.0065, -PI, PI)
+		cam_user_pitch = clampf(cam_user_pitch - delta.y * 0.0045, -0.55, 0.36)
 
 func _on_glow_changed(enabled: bool) -> void:
 	if not _arena_live() or not _live(arena_builder):
@@ -609,9 +847,23 @@ func _unhandled_input(event: InputEvent) -> void:
 				hud.push_event("已静音全部音频 [M]" if muted else "已恢复音频 [M]", Color("#f5b942") if muted else Color("#2ed5a8"))
 			get_viewport().set_input_as_handled()
 			return
-	if event is InputEventMouseMotion and event.relative.is_finite() and Input.is_key_pressed(KEY_ALT):
-		cam_user_yaw = wrapf(cam_user_yaw - event.relative.x * 0.0055, -PI, PI)
-		cam_user_pitch = clampf(cam_user_pitch - event.relative.y * 0.004, -0.55, 0.25)
+	if event is InputEventMouseButton and event.pressed:
+		var mb := event as InputEventMouseButton
+		if mb.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN] and match_state == "fighting":
+			var now_w := Time.get_ticks_msec()
+			if now_w - _last_wheel_switch_ms >= WHEEL_SWITCH_DEBOUNCE_MSEC:
+				_last_wheel_switch_ms = now_w
+				if not _cycle_spectate_target():
+					cycle_local_target(-1 if mb.button_index == MOUSE_BUTTON_WHEEL_UP else 1)
+			get_viewport().set_input_as_handled()
+			return
+		if mb.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_MIDDLE] and not Input.is_key_pressed(KEY_ALT):
+			if _can_capture_mouse_context() and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+				_mouse_capture_armed = true
+				_sync_mouse_capture()
+	if event is InputEventMouseMotion and event.relative.is_finite():
+		if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+			apply_mouse_camera_delta(event.relative)
 	if event is InputEventKey and event.pressed and not event.echo:
 		var kc: Key = event.keycode
 		var pkc: Key = event.physical_keycode
@@ -621,7 +873,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			if _cycle_spectate_target():
 				get_viewport().set_input_as_handled()
 			elif is_cycle_key:
-				cycle_local_target()
+				cycle_local_target(1)
 
 func _set_cutin_dim(playing: bool) -> void:
 	if playing:
@@ -706,6 +958,7 @@ func _process(delta: float) -> void:
 		intro_timer -= delta
 		if intro_timer <= 0.0:
 			match_state = "fighting"
+			_mouse_capture_armed = true
 			for f in fighters:
 				if _live(f):
 					f.set_physics_process(true)
@@ -715,11 +968,13 @@ func _process(delta: float) -> void:
 	elif match_state == "fighting":
 		match_time += delta
 		hud.update_timer(match_time)
+	_sync_mouse_capture()
 
-	# 目标倒地后自动切换锁定下一个存活敌人
+	# 目标倒地后自动切换锁定下一个存活敌人（优先镜头内目标）
 	var me_cur := get_local_fighter()
 	if me_cur != null and match_state == "fighting" and (not _live(me_cur.opponent) or me_cur.opponent.is_dead or me_cur.opponent.hp <= 0.0):
-		me_cur.opponent = _pick_initial_enemy(me_cur)
+		var cam_next := find_camera_target(me_cur, 75.0, 120.0)
+		me_cur.opponent = cam_next if cam_next != null else _pick_initial_enemy(me_cur)
 
 	_update_camera(delta)
 	_update_fx(delta)
@@ -944,9 +1199,10 @@ func _create_lock_reticle() -> void:
 	var gold: StandardMaterial3D = StandardMaterial3D.new()
 	gold.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	gold.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	gold.albedo_color = Color(1.0, 0.84, 0.30, 0.90)
+	gold.albedo_color = RETICLE_COLOR_HARD
 	gold.no_depth_test = true
 	gold.render_priority = 1
+	_reticle_mat = gold
 
 	# 四段圆环形成外菱形，内环的四枚刻度随环反向转动。
 	var diamond: TorusMesh = TorusMesh.new()
@@ -1124,11 +1380,11 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 	if _was_locked and not locked:
 		free_cam_yaw = _camera_yaw
 		cam_user_yaw = 0.0
-	if initial or locked != _was_locked:
-		if _live(hud) and hud.has_method("set_lock_mode"):
-			hud.set_lock_mode(locked)
-	_was_locked = locked
-	lock_reticle.visible = locked and has_target and not finishing
+		_cam_mouse_idle_time = 0.0
+	elif not _was_locked and locked:
+		cam_user_yaw = 0.0
+		_cam_mouse_idle_time = 0.0
+		soft_lock_target = null
 
 	var arena_r := get_arena_radius()
 	var max_cam_r := arena_r + 1.8
@@ -1136,16 +1392,25 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 	var offset := foe.global_position - origin if tracking else Vector3.ZERO
 	var flat_dist := Vector2(offset.x, offset.z).length()
 	var dist := maxf(offset.length(), 1.0)
+	# 锁定时允许鼠标微调偏移，松手 1.6s 后平滑回中；自由视角则完全由鼠标/触控旋转控制。
+	if locked and not spectating and not finishing:
+		if not is_zero_approx(cam_user_yaw):
+			_cam_mouse_idle_time += delta
+			if _cam_mouse_idle_time > LOCK_CAM_RECENTER_DELAY:
+				cam_user_yaw = lerpf(cam_user_yaw, 0.0, 1.0 - exp(-4.5 * delta))
+				if absf(cam_user_yaw) < 0.004:
+					cam_user_yaw = 0.0
 	# 切到背后目标时让机位和视线沿同一个圆弧转动，重叠或垂直交错时保留上一个方位。
-	var yaw := free_cam_yaw + cam_user_yaw
+	var yaw := wrapf(free_cam_yaw + cam_user_yaw, -PI, PI)
 	if tracking:
 		yaw = _camera_yaw
 		if flat_dist > 0.25:
-			yaw = atan2(-offset.x, -offset.z) + (cam_user_yaw if spectating else 0.0)
+			yaw = wrapf(atan2(-offset.x, -offset.z) + cam_user_yaw, -PI, PI)
 	elif locked:
 		yaw = _camera_yaw
 	var turn := wrapf(yaw - _camera_yaw, -PI, PI)
-	_camera_yaw = yaw if initial else wrapf(_camera_yaw + clampf(turn, -9.0 * delta, 9.0 * delta), -PI, PI)
+	var turn_rate := 16.0 if not tracking else 9.0
+	_camera_yaw = yaw if initial else wrapf(_camera_yaw + clampf(turn, -turn_rate * delta, turn_rate * delta), -PI, PI)
 	var back := Vector3(sin(_camera_yaw), 0.0, cos(_camera_yaw))
 	var far_t := 0.0
 	if tracking and GameState.is_giant_radius(arena_r):
@@ -1169,9 +1434,11 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 			weight = 0.35
 		elif finishing:
 			weight = 0.68 if anchor == _winner else 0.32
-		elif fighters.size() > 2 and _has_vertical_enemy(anchor):
-			cam_dist += 1.2
-			cam_h += 0.55
+		else:
+			cam_h = clampf(cam_h - (cam_user_pitch + 0.22) * 2.8, 2.0, 7.6)
+			if fighters.size() > 2 and _has_vertical_enemy(anchor):
+				cam_dist += 1.2
+				cam_h += 0.55
 		if is_domain_active():
 			cam_dist += 2.2 if spectating else 2.6
 			cam_h += 1.0 if spectating else 1.4
@@ -1182,17 +1449,21 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		desired_look -= back * minf(flat_dist * weight, cam_dist)
 		desired_look.y += clampf(offset.y * weight, -2.5, 3.5)
 	else:
-		# 沿镜头轴缩短距离，避免贴墙平移时改变自由视角的朝向。
+		# 自由第三人称球面轨道镜头：支持鼠标/触控 360° 水平旋转 + 上下俯仰，并沿镜头轴防穿墙。
+		var pitch_clamped := clampf(cam_user_pitch, -0.55, 0.36)
 		var flat := Vector3(origin.x, 0.0, origin.z)
 		var along := flat.dot(back)
 		var wall_dist := sqrt(maxf(0.0, along * along + max_cam_r * max_cam_r - flat.length_squared())) - along
-		desired_pos = origin + back * clampf(wall_dist, 0.0, 8.8) + Vector3.UP * (4.3 - cam_user_pitch * 3.5)
-		desired_look -= back * 1.25
+		var base_dist := clampf(wall_dist, 0.0, 8.6)
+		var horiz_dist := base_dist * cos(pitch_clamped)
+		var cam_h := clampf(3.5 - sin(pitch_clamped) * 5.0, 1.45, 7.6)
+		desired_pos = origin + back * horiz_dist + Vector3.UP * cam_h
+		desired_look = origin + Vector3.UP * (1.42 + sin(pitch_clamped) * 2.6) - back * 4.5
 
 	var pivot := origin + Vector3.UP * 1.5
 	desired_pos = _camera_bounds(desired_pos, max_cam_r)
 	var clear_pos := _clear_camera_path(pivot, desired_pos)
-	var rate := 5.5 if spectating else 7.5
+	var rate := 5.5 if spectating else (14.0 if not tracking else 7.5)
 	if not clear_pos.is_equal_approx(desired_pos):
 		# 背贴墙时从肩膀向上找空间，避免镜头退到头模内。
 		var lift := 1.4 - pivot.distance_to(clear_pos)
@@ -1204,7 +1475,7 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		_camera_recovery = maxf(0.0, _camera_recovery - delta)
 		rate = 4.5
 	cam_current_pos = clear_pos if initial else cam_current_pos.lerp(clear_pos, 1.0 - exp(-rate * delta))
-	var look_rate := 9.5 if locked and has_target else 7.5
+	var look_rate := 9.5 if locked and has_target else 14.0
 	cam_current_look = desired_look if initial else cam_current_look.lerp(desired_look, 1.0 - exp(-look_rate * delta))
 
 	var shake_off := Vector3.ZERO
@@ -1222,14 +1493,48 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 	if AudioManager.camera_shake_enabled:
 		shake_off += _push * _punch_remaining()
 	_place_camera(pivot, shake_off, max_cam_r)
+
+	# 自由镜头实时扫描视野内最佳敌方目标，供技能/攻击自动锁定；硬锁时关闭软锁。
+	var reticle_target: FighterController = null
+	var is_hard_reticle := false
+	if locked and has_target and not finishing:
+		soft_lock_target = null
+		reticle_target = foe
+		is_hard_reticle = true
+	elif not locked and not spectating and not finishing:
+		var prev_soft := soft_lock_target if (_live(soft_lock_target) and not soft_lock_target.is_dead and soft_lock_target.hp > 0.0) else null
+		soft_lock_target = find_camera_target(me, SOFT_LOCK_CONE_DEG, SOFT_LOCK_MAX_DIST, null, prev_soft)
+		if _live(soft_lock_target):
+			reticle_target = soft_lock_target
+	else:
+		soft_lock_target = null
+
+	var hud_target_name := ""
+	if locked and has_target and fighters.size() > 2:
+		hud_target_name = _fighter_short_name(foe)
+	elif not locked and _live(soft_lock_target):
+		hud_target_name = _fighter_short_name(soft_lock_target)
+	if initial or locked != _was_locked or hud_target_name != _last_lock_hud_target:
+		_last_lock_hud_target = hud_target_name
+		if _live(hud) and hud.has_method("set_lock_mode"):
+			hud.set_lock_mode(locked, hud_target_name)
+	_was_locked = locked
+
+	lock_reticle.visible = _live(reticle_target)
 	if lock_reticle.visible:
-		lock_reticle.global_position = foe.global_position + Vector3(0, 1.15, 0)
+		lock_reticle.global_position = reticle_target.global_position + Vector3(0, 1.15, 0)
 		lock_reticle.global_basis = camera.global_basis
 		var distance: float = camera.global_position.distance_to(lock_reticle.global_position)
-		lock_reticle.scale = Vector3.ONE * clampf(distance * 0.05, 0.6, 2.5)
-		if _live(_reticle_diamond) and _live(_reticle_ring):
-			_reticle_diamond.rotate_z(delta * 0.45)
-			_reticle_ring.rotate_z(-delta * 0.75)
+		var base_scale := clampf(distance * 0.05, 0.6, 2.5)
+		lock_reticle.scale = Vector3.ONE * (base_scale if is_hard_reticle else base_scale * 0.82)
+		if _reticle_mat != null:
+			_reticle_mat.albedo_color = RETICLE_COLOR_HARD if is_hard_reticle else RETICLE_COLOR_SOFT
+		if _live(_reticle_diamond):
+			_reticle_diamond.visible = is_hard_reticle
+			if is_hard_reticle:
+				_reticle_diamond.rotate_z(delta * 0.45)
+		if _live(_reticle_ring):
+			_reticle_ring.rotate_z(-delta * (0.75 if is_hard_reticle else 0.55))
 
 # ====================== 技能与特效工厂 ======================
 func spawn_projectile(params: Dictionary) -> Projectile:
@@ -2632,8 +2937,11 @@ func _exit_tree() -> void:
 	_winner = null
 	_ko_loser = null
 	_spectate_target = null
-	if is_instance_valid(settings_panel) and settings_panel.visible:
-		Input.mouse_mode = _mouse_before_settings
+	soft_lock_target = null
+	_last_unlocked_target = null
+	_reticle_mat = null
+	if DisplayServer.get_name() != "headless":
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	# 只兜底回收本场创建、已失去父节点的对象，已被重新挂载的节点归新父节点管理。
 	var owned := [arena_builder, domain_overlay, domain_cutin, screen_fx, camera, lock_reticle,
 		_reticle_diamond, _reticle_ring, _stage_fireflies, settings_panel, hud]

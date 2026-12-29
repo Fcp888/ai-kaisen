@@ -132,8 +132,18 @@ func _head_position(fallback: Vector3) -> Vector3:
 	return fallback
 
 
+func _resolve_gaze_enemy(fighter: FighterController) -> FighterController:
+	if fighter.lock_on:
+		return fighter.opponent
+	if is_instance_valid(fighter.arena_ref) and fighter.arena_ref.has_method("get_soft_lock_target"):
+		var soft: Variant = fighter.arena_ref.get_soft_lock_target(fighter)
+		if soft is FighterController:
+			return soft as FighterController
+	return null
+
+
 func _can_look(fighter: FighterController) -> bool:
-	if not fighter.lock_on or fighter.state_name in ["down", "downed", "knockdown"]:
+	if fighter.state_name in ["down", "downed", "knockdown"]:
 		return false
 	if fighter.hitstun_timer > 0.0 and fighter.hitstun_duration > 0.3:
 		return false
@@ -141,7 +151,7 @@ func _can_look(fighter: FighterController) -> bool:
 		return false
 	if fighter.state_name == "attack" and fighter.attack_step == 4:
 		return false
-	var foe := fighter.opponent
+	var foe := _resolve_gaze_enemy(fighter)
 	if (not is_instance_valid(foe) or foe == fighter or foe.is_queued_for_deletion()
 			or not foe.is_visible_in_tree() or foe.is_dead or foe.hp <= 0.0):
 		return false
@@ -159,7 +169,7 @@ func _can_look(fighter: FighterController) -> bool:
 func _update_gaze(fighter: FighterController, dt: float) -> void:
 	var tracking := _can_look(fighter)
 	if tracking:
-		var foe := fighter.opponent
+		var foe := _resolve_gaze_enemy(fighter)
 		var point := foe.global_position + Vector3.UP * 1.45
 		# 对手骨架 rig 可能尚未构建或已 dispose：安全回退到胸口高度，绝不空引用。
 		if foe._skeleton_rig != null:

@@ -144,7 +144,7 @@ static func _whale_e(fighter: FighterController, aim: Vector3, _spawn_pos: Vecto
 
 static func _whale_r(fighter: FighterController, aim: Vector3, _spawn_pos: Vector3, dmg_mul: float) -> bool:
 	AudioManager.play("impact_whale", -2.0)
-	var target_w: FighterController = fighter._resolve_living_enemy()
+	var target_w: FighterController = fighter._resolve_aim_target()
 	var center: Vector3 = target_w.global_position if target_w != null else (
 		fighter.global_position + Vector3(aim.x, 0.0, aim.z).normalized() * 8.0)
 	if fighter.arena_ref != null:
