@@ -1,0 +1,238 @@
+extends RefCounted
+## 选择动作片段，控制混合、播放倍率与局部顿帧。命中和释放时机由战斗计时器决定。
+
+const CombatIds = preload("res://scripts/combat/CombatIds.gd")
+const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const SPELL_ENTER := "cc0/cc0_spell_enter"
+const SPELL_SHOOT := "cc0/cc0_spell_shoot"
+const LAND_FALLBACK := "cc0/cc0_jump_land"
+const DODGE_FALLBACK := "cc0/cc0_dodge_fwd"
+
+static func find_anim_player(n: Node) -> AnimationPlayer:
+	if n is AnimationPlayer:
+		return n as AnimationPlayer
+	for c in n.get_children():
+		var found: AnimationPlayer = find_anim_player(c)
+		if found != null:
+			return found
+	return null
+
+static func configure_loop_anims(anim_player: AnimationPlayer) -> void:
+	if anim_player == null:
+		return
+	for an in anim_player.get_animation_list():
+		var key: String = str(an)
+		if key in ["Idle", "Run", "Jump_Air", "Victory"]:
+			var animation: Animation = anim_player.get_animation(key)
+			if animation != null:
+				animation.loop_mode = Animation.LOOP_LINEAR
+
+static func anim_blend(anim_cur: String, target: String, requested: float) -> float:
+	if requested <= 0.0 or anim_cur.is_empty():
+		return 0.0
+	if target == "Run" and anim_cur == "Idle":
+		return 0.15
+	if target == "Idle" and anim_cur == "Run":
+		return 0.20
+	if target in ["Idle", "Run"]:
+		if anim_cur.begins_with("Hit_"):
+			return 0.14
+		return 0.16 if target == "Idle" else 0.15
+	if target == "Jump_Air":
+		return 0.12 if anim_cur.begins_with("Hit_") else 0.11
+	if target.begins_with("Hit_"):
+		return 0.035
+	if target.begins_with("Melee_") or target.begins_with("Punch_") or target.begins_with("Kick_"):
+		return 0.09 if anim_cur.begins_with("Melee_") else 0.065
+	if target == SPELL_SHOOT:
+		return 0.05
+	if target == SPELL_ENTER or target.begins_with("Skill_"):
+		return 0.065
+	return requested
+
+static func has_anim(anim_player: AnimationPlayer, clip: String) -> bool:
+	return is_instance_valid(anim_player) and anim_player.has_animation(clip)
+
+static func get_clip_length(anim_player: AnimationPlayer, clip: String) -> float:
+	if not has_anim(anim_player, clip):
+		return 0.0
+	var animation: Animation = anim_player.get_animation(clip)
+	return animation.length if animation != null else 0.0
+
+static func clear_local_hitstop(fighter: FighterController) -> void:
+	if fighter.is_local_hitstop_active() and is_instance_valid(fighter.anim_player):
+		fighter.anim_player.speed_scale = fighter._local_hitstop_base_anim_speed
+	fighter._local_hitstop_until_usec = 0
+	fighter._local_hitstop_scale = 1.0
+	fighter._local_hitstop_base_anim_speed = 1.0
+
+static func apply_local_hitstop(fighter: FighterController, duration: float, time_scale: float = 0.2,
+		black_flash: bool = false, flash_strength: float = 0.9) -> void:
+	if fighter.is_dead or fighter.hp <= 0.0 or fighter.state_name == "victory" or fighter.is_queued_for_deletion():
+		return
+	if not is_finite(duration) or duration <= 0.0 or not is_finite(time_scale):
+		return
+	var now: int = Time.get_ticks_usec()
+	# 两次命中之间可能还没跑到 _process。过期的慢速不能带进下一次命中。
+	if fighter.is_local_hitstop_active() and now >= fighter._local_hitstop_until_usec:
+		clear_local_hitstop(fighter)
+	if not fighter.is_local_hitstop_active() and is_instance_valid(fighter.anim_player):
+		fighter._local_hitstop_base_anim_speed = (fighter.anim_player.speed_scale
+				if is_finite(fighter.anim_player.speed_scale) else 1.0)
+	# 取较晚的绝对截止时间，等价于取最长剩余时间，不受全局变速和物理帧暂停影响。
+	var span: int = maxi(1, roundi(minf(duration, Feel.MAX_LOCAL_HITSTOP) * 1_000_000.0))
+	fighter._local_hitstop_until_usec = maxi(fighter._local_hitstop_until_usec, now + span)
+	fighter._local_hitstop_scale = minf(fighter._local_hitstop_scale, clampf(time_scale, Feel.MIN_LOCAL_TIME_SCALE, 1.0))
+	if is_instance_valid(fighter.anim_player):
+		fighter.anim_player.speed_scale = fighter._local_hitstop_base_anim_speed * fighter._local_hitstop_scale
+	# 黑闪不截短终结技命中光，也不覆盖护盾的蓝色减伤反馈。
+	if black_flash and fighter.shield_timer <= 0.0:
+		var strength: float = clampf(flash_strength, 0.0, 1.0) if is_finite(flash_strength) else 0.9
+		fighter._flash_body(maxf(fighter.flash_timer, minf(duration, Feel.BLACK_FLASH_SECONDS)), Color.WHITE, 0.6 + strength * 4.0)
+
+# 同片调速和切片都从未压速的倍率计算，恢复时跟随当前动作。
+static func set_base_anim_speed(fighter: FighterController, base_speed: float) -> void:
+	fighter._local_hitstop_base_anim_speed = base_speed
+	fighter.anim_player.speed_scale = base_speed * fighter._local_hitstop_scale
+
+static func play_anim(fighter: FighterController, aname: String, blend: float = 0.12,
+		speed_s: float = 1.0, restart: bool = false) -> void:
+	if not is_instance_valid(fighter.anim_player):
+		return
+	# FighterAI 也会直接请求待机或跑步，避免同帧盖掉落地缓冲。
+	if fighter.is_ai and fighter.landing_timer > 0.0 and aname in ["Idle", "Run"] and blend > 0.0:
+		if should_play_landing(fighter, Vector2(fighter.velocity.x, fighter.velocity.z).length()):
+			return
+	var target: String = aname
+	if not fighter.anim_player.has_animation(aname):
+		if aname == "Jump_Rise" and fighter.anim_player.has_animation("cc0/cc0_ninja_jump"):
+			target = "cc0/cc0_ninja_jump"
+		elif aname == "Jump_Land" and fighter.anim_player.has_animation(LAND_FALLBACK):
+			target = LAND_FALLBACK
+			# 只有 1.25 秒的 CC0 备用片需要加速，原生落地仅 0.47 秒。
+			speed_s = 2.65
+		else:
+			for k in fighter.anim_player.get_animation_list():
+				var key: String = str(k)
+				if key.contains(aname):
+					target = key
+					break
+			if not fighter.anim_player.has_animation(target):
+				return
+	var rate: float = clampf(speed_s, 0.05, 4.0) if is_finite(speed_s) else 1.0
+	var same_clip: bool = fighter.anim_cur == target
+	if same_clip and not restart:
+		# play 的片段倍率与全局倍率相乘。只补偿变速差，单次动作播完保持尾姿。
+		if fighter.anim_player.is_playing():
+			set_base_anim_speed(fighter, rate / fighter._clip_start_speed)
+		return
+	var fade: float = anim_blend(fighter.anim_cur, target, blend)
+	fighter.anim_cur = target
+	fighter._clip_start_speed = rate
+	set_base_anim_speed(fighter, 1.0)
+	fighter.anim_player.play(target, fade, rate)
+	if same_clip or blend == 0.0:
+		fighter.anim_player.seek(0.0, blend == 0.0)
+
+static func should_play_landing(fighter: FighterController, speed: float) -> bool:
+	if fighter.landing_timer <= (0.14 if speed > FighterController.RUN_THRESHOLD else 0.06):
+		return false
+	# 轻落地后即使继续加速也播完短缓冲，避免只闪一帧。高速着地直接接跑步。
+	if fighter.anim_cur in ["Jump_Land", LAND_FALLBACK]:
+		return true
+	return speed <= 1.8 and fighter.anim_cur not in ["Idle", "Run"] and (
+			has_anim(fighter.anim_player, "Jump_Land") or has_anim(fighter.anim_player, LAND_FALLBACK))
+
+static func play_dodge_anim(fighter: FighterController, p: float) -> void:
+	# 原生前闪 0.60 秒，侧闪/后闪 0.53 秒。仅短版 CC0 前闪使用较低倍率。
+	var rate: float = lerpf(1.65, 0.88, smoothstep(0.55, 1.0, p))
+	if fighter.dodge_clip == DODGE_FALLBACK:
+		rate = lerpf(1.26, 0.76, smoothstep(0.42, 1.0, p))
+	play_anim(fighter, fighter.dodge_clip, 0.055, rate, p == 0.0)
+
+static func dodge_clip_for_dir(fighter: FighterController, dir: Vector3) -> String:
+	var forward_clip: String = "Dodge"
+	if not has_anim(fighter.anim_player, "Dodge") and has_anim(fighter.anim_player, DODGE_FALLBACK):
+		forward_clip = DODGE_FALLBACK
+	var flat_dir: Vector3 = fighter._unit_or(Vector3(dir.x, 0.0, dir.z), Vector3.ZERO)
+	if flat_dir.length_squared() < 0.01:
+		return forward_clip
+	var fwd: Vector3 = -fighter.global_transform.basis.z
+	var right: Vector3 = fighter.global_transform.basis.x
+	var f_dot: float = flat_dir.dot(fwd)
+	var r_dot: float = flat_dir.dot(right)
+	if f_dot < -0.55 and has_anim(fighter.anim_player, "Dodge_Back"):
+		return "Dodge_Back"
+	if r_dot < -0.55 and has_anim(fighter.anim_player, "Dodge_Left"):
+		return "Dodge_Left"
+	if r_dot > 0.55 and has_anim(fighter.anim_player, "Dodge_Right"):
+		return "Dodge_Right"
+	return forward_clip
+
+static func attack_clip(fighter: FighterController, step: int) -> String:
+	var custom: String = "Melee_%d" % clampi(step, 1, 4)
+	if has_anim(fighter.anim_player, custom):
+		return custom
+	match step:
+		1:
+			return "Punch_Jab"
+		2:
+			return "Punch_Cross"
+		3:
+			return "Punch_Hook"
+		_:
+			return "Kick_Spinning" if fighter.char_id == CombatIds.CHAR_GEMINI else "Kick_Roundhouse"
+
+# 用原片长度归一化节奏，命中判定仍由攻击计时器驱动。
+static func play_attack_anim(fighter: FighterController, p: float) -> void:
+	var clip: String = attack_clip(fighter, fighter.attack_step)
+	var tempo: float = 0.90 + 0.34 * smoothstep(0.07, 0.27, p) - 0.38 * smoothstep(0.36, 0.68, p)
+	if fighter.attack_step == 4:
+		tempo = 0.95 + 0.40 * smoothstep(0.02, 0.22, p) - 0.59 * smoothstep(0.22, 0.44, p)
+	var clip_length: float = get_clip_length(fighter.anim_player, clip)
+	if clip_length > 0.0:
+		tempo *= clip_length / maxf(fighter.attack_duration, 0.01)
+	play_anim(fighter, clip, 0.065, tempo, p == 0.0)
+	if p == 0.0 and clip == "Melee_4" and clip_length > 0.0 and is_instance_valid(fighter.anim_player):
+		# 原片第 16/32 帧伸腿。淡入时从蓄力第 3 帧起播，p=0.34 时接近第 16 帧。
+		fighter.anim_player.seek(clip_length * (3.0 / 32.0), false)
+
+static func skill_clip(fighter: FighterController, slot: String) -> String:
+	if slot == CombatIds.SLOT_F:
+		if has_anim(fighter.anim_player, "Domain_Custom"):
+			return "Domain_Custom"
+		if not has_anim(fighter.anim_player, "Domain_Pose") and has_anim(fighter.anim_player, "cc0/cc0_domain_raise"):
+			return "cc0/cc0_domain_raise"
+		return "Domain_Pose"
+	var custom: String = "Skill_%s" % slot
+	if has_anim(fighter.anim_player, custom):
+		return custom
+	if slot == CombatIds.SLOT_Q and has_anim(fighter.anim_player, SPELL_ENTER) and has_anim(fighter.anim_player, SPELL_SHOOT):
+		return SPELL_SHOOT if fighter.cast_slot == slot and fighter.cast_fired else SPELL_ENTER
+	if slot == CombatIds.SLOT_Q and fighter.char_id == CombatIds.CHAR_CLAUDE:
+		return "Punch_Cross"
+	if slot == CombatIds.SLOT_E and fighter.char_id == CombatIds.CHAR_CHATGPT:
+		return "Dodge"
+	if slot == CombatIds.SLOT_R and fighter.char_id in [CombatIds.CHAR_CHATGPT, CombatIds.CHAR_GEMINI]:
+		return "Domain_Pose"
+	return "Cast_Forward"
+
+static func play_cast_anim(fighter: FighterController) -> void:
+	var clip: String = skill_clip(fighter, fighter.cast_slot)
+	var rate: float = 1.05
+	if clip == "Skill_Q" or (fighter.cast_slot == CombatIds.SLOT_F and clip == "Domain_Pose"):
+		# 原生片连续播至收势，释放帧只由 cast_elapsed 判定。
+		var duration: float = maxf(fighter.cast_duration, 0.01)
+		rate = get_clip_length(fighter.anim_player, clip) / duration
+		if clip == "Skill_Q" and fighter.char_id in [CombatIds.CHAR_WHALE, CombatIds.CHAR_GEMINI]:
+			# 连射首击在原片 7/28 处，比另两人的 8/26、9/29 早，放缓起手后平滑追齐。
+			rate *= lerpf(0.80, 1.10, smoothstep(0.22, 0.44, fighter.cast_elapsed / duration))
+	elif clip == SPELL_ENTER:
+		rate = get_clip_length(fighter.anim_player, clip) * 0.90 / maxf(fighter.cast_release_at, 0.01)
+	elif clip == SPELL_SHOOT:
+		rate = get_clip_length(fighter.anim_player, clip) * 0.96 / maxf(fighter.cast_duration - fighter.cast_release_at, 0.01)
+	elif fighter.cast_fired:
+		rate = lerpf(1.35, 0.92, smoothstep(0.16, 0.28, fighter.cast_elapsed - fighter.cast_release_at))
+	if fighter.cast_slot == CombatIds.SLOT_Q:
+		rate = minf(rate, 2.30)
+	play_anim(fighter, clip, 0.065, rate, fighter.cast_elapsed == 0.0)

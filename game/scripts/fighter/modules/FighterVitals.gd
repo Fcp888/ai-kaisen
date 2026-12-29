@@ -1,0 +1,258 @@
+extends RefCounted
+## 更新资源和状态计时，处理拾取、减伤、闪避奖励和领域扣费。KO 由控制器统一收尾。
+
+const CombatIds = preload("res://scripts/combat/CombatIds.gd")
+
+static func tick_timers(fighter: FighterController, dt: float) -> void:
+	var cooldown_rate: float = 1.0
+	if fighter._is_domain_debuff_live(CombatIds.CHAR_CLAUDE):
+		cooldown_rate *= 0.58
+	if fighter.domain_buff_id == CombatIds.CHAR_GEMINI:
+		cooldown_rate *= 1.60
+	var training: bool = fighter.is_local_player and GameState.mode == GameState.GameMode.TRAINING
+	var zero_cd: bool = training and GameState.training_zero_cd
+	var e_was_cooling: bool = float(fighter.cooldowns[CombatIds.SLOT_E]) > 0.0
+	for key in fighter.cooldowns:
+		fighter.cooldowns[key] = 0.0 if zero_cd else maxf(0.0, float(fighter.cooldowns[key]) - dt * cooldown_rate)
+	if training and GameState.training_infinite_mp:
+		fighter.mp = fighter.max_mp
+		fighter.ult = fighter.max_ult
+	else:
+		var mp_regen: float = 26.0 if fighter.domain_buff_id == CombatIds.CHAR_WHALE else 11.5
+		fighter.mp = minf(fighter.max_mp, fighter.mp + dt * mp_regen)
+
+	fighter._domain_ready_guard = maxf(0.0, fighter._domain_ready_guard - dt)
+	var ult_full: bool = fighter.ult >= fighter.max_ult
+	if (fighter.is_local_player and not fighter.is_ai and not zero_cd
+			and not fighter.is_dead and fighter.hp > 0.0 and fighter.state_name not in ["ko", "victory"]):
+		if not (fighter.arena_ref is ArenaMain and fighter.arena_ref.match_state in ["ko", "over"]):
+			if e_was_cooling and float(fighter.cooldowns[CombatIds.SLOT_E]) <= 0.0:
+				AudioManager.play_skill_ready(false)
+			if (ult_full and fighter._pending_cast_refund.is_empty()
+					and not fighter._ult_was_full and fighter._domain_ready_guard <= 0.0):
+				fighter._domain_ready_guard = 2.0
+				AudioManager.play_skill_ready(true)
+	if fighter._pending_cast_refund.is_empty():
+		fighter._ult_was_full = ult_full
+
+	fighter.mp_changed.emit(fighter.mp, fighter.max_mp)
+	fighter.ult_changed.emit(fighter.ult, fighter.max_ult)
+
+	fighter.invuln_timer = maxf(0.0, fighter.invuln_timer - dt)
+	fighter._perfect_dodge_cd = maxf(0.0, fighter._perfect_dodge_cd - dt)
+	if fighter.invuln_timer <= 0.0:
+		fighter._dodge_invulnerable = false
+	fighter.hitstun_timer = maxf(0.0, fighter.hitstun_timer - dt)
+	fighter.silence_timer = maxf(0.0, fighter.silence_timer - dt)
+	fighter.status_popup_cooldown = maxf(0.0, fighter.status_popup_cooldown - dt)
+	fighter.overload_timer = maxf(0.0, fighter.overload_timer - dt)
+	fighter.shield_timer = maxf(0.0, fighter.shield_timer - dt)
+	fighter._shield_feedback_cd = maxf(0.0, fighter._shield_feedback_cd - dt)
+	fighter.deep_think_timer = maxf(0.0, fighter.deep_think_timer - dt)
+	fighter.brake_timer = maxf(0.0, fighter.brake_timer - dt)
+	fighter.takeoff_timer = maxf(0.0, fighter.takeoff_timer - dt)
+	fighter.landing_timer = maxf(0.0, fighter.landing_timer - dt)
+	fighter.start_dust_cooldown = maxf(0.0, fighter.start_dust_cooldown - dt)
+	fighter.dodge_recovery_timer = maxf(0.0, fighter.dodge_recovery_timer - dt)
+
+	if fighter.state_name != "attack" and fighter.attack_combo_window > 0.0:
+		fighter.attack_combo_window = maxf(0.0, fighter.attack_combo_window - dt)
+		if fighter.attack_combo_window <= 0.0:
+			fighter.attack_step = 0
+	if fighter.combo_decay > 0.0:
+		fighter.combo_decay = maxf(0.0, fighter.combo_decay - dt)
+		if fighter.combo_decay <= 0.0:
+			fighter.combo_count = 0
+			fighter.combo_changed.emit(0)
+
+static func update_domain_billing(fighter: FighterController, dt: float) -> void:
+	var flat_speed: float = Vector2(fighter.velocity.x, fighter.velocity.z).length()
+	if not fighter._is_domain_debuff_live(CombatIds.CHAR_WHALE) or flat_speed <= 0.8 or fighter.is_dead:
+		fighter.domain_billing_acc = 0.0
+		return
+	var speed_factor: float = flat_speed / maxf(fighter.move_speed, 0.01)
+	fighter.domain_billing_acc += dt * speed_factor
+	while fighter.domain_billing_acc >= 0.35 and not fighter.is_dead:
+		fighter.domain_billing_acc -= 0.35
+		take_domain_drain(fighter, 6.0, 4.0)
+
+static func collect_pickup(fighter: FighterController, kind: String, amount: float) -> void:
+	if fighter.is_dead:
+		return
+	match kind:
+		"hp":
+			fighter.hp = minf(fighter.max_hp, fighter.hp + amount)
+			fighter.hp_changed.emit(fighter.hp, fighter.max_hp)
+			fighter.state_badge_changed.emit("生命 +%d" % int(amount), Color(0.28, 0.96, 0.56))
+			if is_instance_valid(fighter.arena_ref) and fighter.arena_ref.has_method("spawn_status_text"):
+				fighter.arena_ref.spawn_status_text(fighter.global_position, "+%d 生命!" % int(amount), Color(0.28, 0.96, 0.56))
+		"ult":
+			fighter.ult = minf(fighter.max_ult, fighter.ult + amount)
+			if not fighter._pending_cast_refund.is_empty():
+				# 前摇拾取的能量独立于技能收益，打断不能吞掉拾取物。
+				fighter._pending_cast_refund["ult_before"] = minf(fighter.max_ult,
+						float(fighter._pending_cast_refund["ult_before"]) + amount)
+			fighter.ult_changed.emit(fighter.ult, fighter.max_ult)
+			fighter.state_badge_changed.emit("能量 +%d%%" % int(amount), Color(1.0, 0.84, 0.28))
+			if is_instance_valid(fighter.arena_ref) and fighter.arena_ref.has_method("spawn_status_text"):
+				fighter.arena_ref.spawn_status_text(fighter.global_position, "+%d%% 能量!" % int(amount), Color(1.0, 0.84, 0.28))
+		_:
+			fighter.mp = minf(fighter.max_mp, fighter.mp + amount)
+			fighter.mp_changed.emit(fighter.mp, fighter.max_mp)
+			fighter.state_badge_changed.emit("法力 +%d" % int(amount), Color(0.28, 0.82, 1.0))
+			if is_instance_valid(fighter.arena_ref) and fighter.arena_ref.has_method("spawn_status_text"):
+				fighter.arena_ref.spawn_status_text(fighter.global_position, "+%d 法力!" % int(amount), Color(0.28, 0.82, 1.0))
+
+static func show_combat_status(fighter: FighterController, message: String, tint: Color,
+		use_shared_cooldown: bool = true) -> void:
+	if (fighter.status_popup_cooldown > 0.0 or not is_instance_valid(fighter.arena_ref)
+			or not fighter.arena_ref.has_method("spawn_status_text")):
+		return
+	if use_shared_cooldown:
+		fighter.status_popup_cooldown = 0.75
+	fighter.arena_ref.spawn_status_text(fighter.global_position, message, tint)
+
+# 闪避无敌比动作略长，领域无敌不触发奖励。
+static func blocks_hit(fighter: FighterController, attacker: Node) -> bool:
+	if fighter.invuln_timer <= 0.0:
+		return false
+	if fighter._dodge_invulnerable and not fighter.is_dead and fighter._perfect_dodge_cd <= 0.0:
+		if attacker is FighterController and GameState.are_allies(fighter.team_id, attacker.team_id, GameState.match_format):
+			return true
+		on_perfect_dodge(fighter, attacker)
+	return true
+
+static func on_perfect_dodge(fighter: FighterController, _attacker: Node) -> void:
+	fighter._perfect_dodge_cd = 1.0
+	fighter._perfect_trail = 0.45
+	fighter._spawn_dodge_ghost()
+	fighter.mp = minf(fighter.max_mp, fighter.mp + 18.0)
+	fighter.ult = minf(fighter.max_ult, fighter.ult + 10.0)
+	fighter.mp_changed.emit(fighter.mp, fighter.max_mp)
+	fighter.ult_changed.emit(fighter.ult, fighter.max_ult)
+	fighter._flash_body(0.45, Color("#30efff"), 2.4)
+	if is_instance_valid(fighter.arena_ref):
+		var gold: Color = Color("#ffda65")
+		if fighter.arena_ref.has_method("spawn_status_text"):
+			fighter.arena_ref.spawn_status_text(fighter.global_position, "极限闪避!", gold)
+		elif fighter.arena_ref.has_method("spawn_status_popup"):
+			fighter.arena_ref.spawn_status_popup(fighter.global_position, "极限闪避!", gold)
+		if fighter.arena_ref is Node3D:
+			StageProps.spawn_ring(fighter.arena_ref as Node3D, fighter.global_position + Vector3(0, 0.14, 0),
+				Color(0.24, 0.92, 1.0, 0.85), 0.45, 2.55, 0.24, Vector3.ZERO, 0.08, Color(1.0, 0.84, 0.36, 0.72))
+		if fighter.arena_ref.has_method("on_fighter_perfect_dodge"):
+			fighter.arena_ref.on_fighter_perfect_dodge(fighter)
+	AudioManager.play_perfect_dodge()
+	fighter._vibrate_mobile(20)
+
+## 返回本次是否实际扣血。训练木桩可能在 hp_changed 回调中立即补满，不能事后比较血量。
+static func take_hit(fighter: FighterController, amount: float, impulse: Vector3, heavy: bool,
+		attacker: Node, silence_dur: float = 0.0, melee: Dictionary = {}) -> bool:
+	if fighter.is_dead or fighter.is_queued_for_deletion() or not is_finite(amount) or amount < 0.0:
+		return false
+	if attacker != null and attacker != fighter and attacker is FighterController:
+		if GameState.are_allies(fighter.team_id, (attacker as FighterController).team_id, GameState.match_format):
+			return false
+	if blocks_hit(fighter, attacker):
+		return false
+	var damage_mul: float = 0.65 if fighter.domain_buff_id == CombatIds.CHAR_CLAUDE else 1.0
+	if fighter.shield_timer > 0.0:
+		damage_mul = minf(damage_mul, 0.25)
+	var final_dmg: float = amount * damage_mul
+	if (is_instance_valid(attacker) and is_instance_valid(fighter.arena_ref)
+			and fighter.arena_ref.has_method("report_clash_damage")):
+		fighter.arena_ref.report_clash_damage(attacker, final_dmg)
+	var hp_before: float = fighter.hp
+	fighter.hp = maxf(0.0, fighter.hp - final_dmg)
+	var damage_dealt: float = maxf(0.0, hp_before - fighter.hp)
+	if attacker is FighterController and attacker != fighter:
+		attacker.total_damage_dealt += damage_dealt
+	fighter.ult = minf(fighter.max_ult, fighter.ult + final_dmg * 0.09)
+	if silence_dur > 0.0:
+		fighter.silence_timer = maxf(fighter.silence_timer, silence_dur)
+		show_combat_status(fighter, "封禁!", Color("#ff3455"))
+		fighter.state_badge_changed.emit("封禁中！", Color(1.0, 0.16, 0.22))
+	# 弹体只传递施法者和原始伤害，使用领域落星的同一常量区分普通星弹。
+	elif (attacker is FighterController and attacker.char_id == CombatIds.CHAR_GEMINI
+			and is_equal_approx(amount, ArenaMain.GEMINI_DOMAIN_STAR_DAMAGE)):
+		show_combat_status(fighter, "星阵落击!", Color("#c28aff"))
+	if fighter.shield_timer > 0.0 and final_dmg > 0.0:
+		fighter._flash_body(0.11, Color(0.56, 0.95, 1.0), 1.55)
+		if fighter._shield_feedback_cd <= 0.0:
+			fighter._shield_feedback_cd = 0.45
+			if is_instance_valid(fighter.arena_ref) and fighter.arena_ref is Node3D:
+				StageProps.spawn_ring(fighter.arena_ref as Node3D, fighter.global_position + Vector3(0, 1.05, 0),
+					Color(0.56, 0.95, 1.0, 0.9), 0.42, 1.18, 0.16)
+			AudioManager.play("shield", -3.5, 0.08)
+			if silence_dur <= 0.0:
+				# 护盾提示不占用后续封禁等状态的冷却。
+				show_combat_status(fighter, "护盾减伤", Color("#78F2FF"), false)
+	else:
+		var strength: float = float(melee.get("flash_strength", 0.85 if heavy else 0.48))
+		var duration: float = float(melee.get("flash_duration", 0.11 if heavy else 0.075))
+		fighter._flash_body(duration, Color.WHITE, 0.6 + strength * 4.0)
+	if not impulse.is_finite():
+		impulse = Vector3.ZERO
+	if melee.is_empty():
+		fighter._spawn_directional_hit_sparks(impulse, heavy)
+	if heavy:
+		fighter._vibrate_mobile(18)
+	if is_instance_valid(fighter.arena_ref) and fighter.arena_ref.has_method("spawn_damage_text"):
+		fighter.arena_ref.spawn_damage_text(fighter.global_position + Vector3(0, 2.05, 0),
+				int(round(final_dmg)), heavy, silence_dur > 0.0)
+	fighter.hp_changed.emit(fighter.hp, fighter.max_hp)
+
+	if fighter.state_name == "cast" and not fighter.cast_fired and (fighter.shield_timer <= 0.0 or fighter.silence_timer > 0.0):
+		fighter._abort_cast(fighter.hp > 0.0)
+	if fighter.shield_timer <= 0.0:
+		if is_instance_valid(fighter.parkour) and (fighter.parkour.is_climbing or fighter.parkour.is_mantling):
+			fighter.parkour.cancel_traversal()
+		if fighter.state_name == "attack":
+			fighter.attack_step = 0
+			fighter.attack_combo_window = 0.0
+		fighter._surge_pending = false
+		fighter.remote_action_only = false
+		fighter.velocity = impulse
+		fighter.hit_direction = fighter._unit_or(Vector3(impulse.x, 0.0, impulse.z), Vector3.ZERO)
+		fighter.hitstun_timer = 0.42 if heavy else 0.18
+		fighter.hitstun_duration = fighter.hitstun_timer
+		fighter.state_name = "hit"
+		fighter.state_timer = fighter.hitstun_timer
+		fighter.cast_slot = ""
+		fighter.brake_timer = 0.0
+		var recoil: float = float(melee.get("knockback_feedback", 1.5 if heavy else 1.0))
+		var local_hit: Vector3 = fighter.global_basis.transposed() * fighter.hit_direction
+		fighter.spring_pitch_vel = fighter.spring_pitch_vel * 0.25 + local_hit.z * 1.8 * recoil
+		fighter.spring_roll_vel = fighter.spring_roll_vel * 0.25 - local_hit.x * 1.5 * recoil
+		fighter.spring_stretch = minf(fighter.spring_stretch, -0.095 if heavy else -0.055)
+		fighter.spring_stretch_vel = -1.4 if heavy else -0.8
+		fighter._spawn_dust(fighter.global_position + Vector3(0, 0.06, 0), fighter._character_accent(), 1.2 if heavy else 0.65)
+		fighter._play_anim("Hit_Heavy" if heavy else "Hit_Light", 0.035, 1.55, true)
+
+	if fighter.hp <= 0.0:
+		fighter._finish_ko()
+	return damage_dealt > 0.0
+
+static func take_domain_drain(fighter: FighterController, hp_dmg: float, mp_loss: float) -> void:
+	if fighter.is_dead or fighter.invuln_timer > 0.0:
+		return
+	if hp_dmg > 0.0 or (mp_loss > 0.0 and fighter.mp > 0.0):
+		show_combat_status(fighter, "-Token!", Color("#39efff"))
+	var hp_before: float = fighter.hp
+	fighter.hp = maxf(0.0, fighter.hp - maxf(0.0, hp_dmg))
+	if fighter.hp < hp_before and is_instance_valid(fighter.arena_ref) and fighter.arena_ref.has_method("get_domain_owner"):
+		var caster: FighterController = fighter.arena_ref.get_domain_owner() as FighterController
+		if (caster != null and caster != fighter
+				and not GameState.are_allies(fighter.team_id, caster.team_id, GameState.match_format)):
+			caster.total_damage_dealt += hp_before - fighter.hp
+	fighter.mp = maxf(0.0, fighter.mp - maxf(0.0, mp_loss))
+	fighter.hp_changed.emit(fighter.hp, fighter.max_hp)
+	fighter.mp_changed.emit(fighter.mp, fighter.max_mp)
+	if hp_dmg > 0.0 and is_instance_valid(fighter.arena_ref) and fighter.arena_ref.has_method("spawn_damage_text"):
+		fighter.arena_ref.spawn_damage_text(fighter.global_position + Vector3(0, 1.90, 0), int(round(hp_dmg)), false, false)
+	if fighter.hp <= 0.0:
+		fighter._finish_ko()
+
+static func apply_overload(fighter: FighterController, dur: float) -> void:
+	fighter.overload_timer = maxf(fighter.overload_timer, dur)
+	fighter.state_badge_changed.emit("信息过载！", Color(0.45, 0.90, 1.0))
