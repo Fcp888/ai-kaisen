@@ -19,7 +19,9 @@ const SCENES := {
 	"campfire": "res://addons/emberset/effects/fire/campfire.tscn",
 }
 const COMBAT_CORE := ["lightning", "impact", "azure", "steel", "gold"]
+const SWORD_SLASH_SHADER_PATH := "res://assets/vfx_shaders/batch3/sword_slash_arc.gdshader"
 static var _scene_cache: Dictionary = {}
+static var _slash_arc_shader: Shader = null
 
 
 ## 在战斗加载阶段调用。仅缓存场景资源，重复调用不会创建节点或计时器。
@@ -45,6 +47,7 @@ static func get_cache_stats() -> Dictionary:
 # Call from ArenaMain._exit_tree().
 static func clear_cache() -> void:
 	_scene_cache.clear()
+	_slash_arc_shader = null
 	# 手动清空时也解除独立场景的退出兜底，下次首次加载再挂接。
 	var tree := Engine.get_main_loop() as SceneTree
 	if tree != null and is_instance_valid(tree.root) and tree.root.tree_exiting.is_connected(clear_cache):
@@ -229,3 +232,71 @@ static func spawn_stage_fireflies(parent: Node, center: Vector3, scale_val: floa
 	if low_perf:
 		return null
 	return _spawn("fireflies", parent, center, 0.0, scale_val, 0.0)
+
+
+## 第 3 批 MIT 弧光斩击（重击终结 / 黑闪暴击专属）：零贴图程序化新月斩弧，节点自管生命周期 0 泄漏。
+static func spawn_sword_slash_arc(
+	parent: Node,
+	pos: Vector3,
+	yaw: float,
+	color: Color,
+	heavy: bool = false,
+	black_flash: bool = false,
+	low_perf: bool = false
+) -> Node3D:
+	if low_perf or not _live(parent) or not pos.is_finite():
+		return null
+	if _slash_arc_shader == null and ResourceLoader.exists(SWORD_SLASH_SHADER_PATH, "Shader"):
+		_slash_arc_shader = ResourceLoader.load(SWORD_SLASH_SHADER_PATH, "Shader") as Shader
+		var tree := Engine.get_main_loop() as SceneTree
+		if tree != null and is_instance_valid(tree.root) and not tree.root.tree_exiting.is_connected(clear_cache):
+			tree.root.tree_exiting.connect(clear_cache, Object.CONNECT_ONE_SHOT)
+	if _slash_arc_shader == null:
+		return null
+	var mesh := MeshInstance3D.new()
+	var quad := QuadMesh.new()
+	var side := 3.9 if black_flash else (3.35 if heavy else 2.55)
+	quad.size = Vector2(side, side)
+	mesh.mesh = quad
+	mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var mat := ShaderMaterial.new()
+	mat.shader = _slash_arc_shader
+	mat.set_shader_parameter(&"progress", 0.02)
+	mat.set_shader_parameter(&"trail_length", 0.92 if black_flash else 0.80)
+	mat.set_shader_parameter(&"flip", randf() < 0.5)
+	mat.set_shader_parameter(&"arc_degrees", 215.0 if black_flash else (175.0 if heavy else 135.0))
+	mat.set_shader_parameter(&"arc_center_deg", 90.0)
+	mat.set_shader_parameter(&"radius", 0.88)
+	mat.set_shader_parameter(&"thickness", 0.52 if black_flash else 0.44)
+	mat.set_shader_parameter(&"seed", randf_range(0.0, 99.0))
+	if black_flash:
+		mat.set_shader_parameter(&"core_color", Color(1.0, 0.24, 0.16, 1.0))
+		mat.set_shader_parameter(&"glow_color", Color(0.86, 0.04, 0.08, 1.0))
+		mat.set_shader_parameter(&"tail_color", Color(0.08, 0.01, 0.02, 1.0))
+		mat.set_shader_parameter(&"core_energy", 3.0)
+		mat.set_shader_parameter(&"glow_energy", 2.0)
+		mat.set_shader_parameter(&"intensity", 1.85)
+	else:
+		mat.set_shader_parameter(&"core_color", Color(1.0, 0.98, 0.94, 1.0))
+		mat.set_shader_parameter(&"glow_color", Color(color.r, color.g, color.b, 1.0))
+		mat.set_shader_parameter(&"tail_color", color.darkened(0.55))
+		mat.set_shader_parameter(&"core_energy", 2.2 if heavy else 1.8)
+		mat.set_shader_parameter(&"glow_energy", 1.5 if heavy else 1.2)
+		mat.set_shader_parameter(&"intensity", 1.5 if heavy else 1.1)
+	mesh.material_override = mat
+	var tilt := randf_range(-0.34, 0.34)
+	var basis := Basis(Vector3.UP, yaw) * Basis(Vector3.RIGHT, -PI * 0.5 + tilt) * Basis(Vector3.FORWARD, 0.30 if heavy else -0.22)
+	var pose := Transform3D(basis, pos)
+	if parent is Node3D:
+		pose = (parent as Node3D).global_transform.affine_inverse() * pose
+	mesh.transform = pose
+	var dur := 0.28 if black_flash else 0.22
+	if _attach_and_auto_free(parent, mesh, dur + 0.12) == null:
+		return null
+	var tw := mesh.create_tween()
+	tw.tween_method(func(v: float) -> void:
+		if is_instance_valid(mat):
+			mat.set_shader_parameter(&"progress", v)
+	, 0.02, 1.0, dur).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tw.finished.connect(mesh.queue_free, Object.CONNECT_ONE_SHOT)
+	return mesh

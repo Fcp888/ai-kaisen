@@ -1957,6 +1957,8 @@ func spawn_slash_arc(pos: Vector3, yaw: float, color: Color, heavy: bool) -> voi
 	if not _arena_live():
 		return
 	VfxLib.spawn_melee_slash(self, pos, yaw, 4 if heavy else 1, heavy, _is_low_perf())
+	if heavy:
+		VfxLib.spawn_sword_slash_arc(self, pos, yaw, color, true, false, _is_low_perf())
 	var m := MeshInstance3D.new()
 	var tm := TorusMesh.new()
 	tm.inner_radius = 1.15 if heavy else 0.75
@@ -2210,6 +2212,9 @@ func trigger_local_hitstop(attacker: FighterController, victim: FighterControlle
 	if victim_alive and victim != attacker:
 		victim.apply_local_hitstop(duration, rate, crit, flash)
 	if crit:
+		if victim_alive:
+			var slash_yaw := attacker.rotation.y if attacker_alive else victim.rotation.y
+			VfxLib.spawn_sword_slash_arc(self, victim.global_position + Vector3.UP * 1.15, slash_yaw, Color(1.0, 0.18, 0.14), true, true, _is_low_perf())
 		if is_instance_valid(screen_fx) and not screen_fx.is_queued_for_deletion():
 			screen_fx.trigger_chromatic(4.8, Feel.BLACK_FLASH_CHROMATIC_SECONDS)
 		if GameState.mode != GameState.GameMode.TRAINING:

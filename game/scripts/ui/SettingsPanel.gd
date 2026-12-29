@@ -240,7 +240,8 @@ func open_panel() -> void:
 		var viewport := get_viewport()
 		_previous_focus = viewport.gui_get_focus_owner()
 		visible = true
-		viewport.gui_focus_changed.connect(_guard_modal_focus)
+		if viewport != null and not viewport.gui_focus_changed.is_connected(_guard_modal_focus):
+			viewport.gui_focus_changed.connect(_guard_modal_focus)
 		bgm_toggle.grab_focus()
 		_play_ui("confirm")
 
