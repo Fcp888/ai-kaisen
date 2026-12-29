@@ -1,16 +1,18 @@
 extends Node
 class_name PlayerHabitTracker
 
-## 每个本地真人一个记录器。只持久化累计次数和开领域时的血量百分比。
+## 每个本地真人一个记录器。仅保留固定大小的加权直方图和领域血线。
 const PATH := "user://ai_profile.json"
 const TEMP := PATH + ".tmp"
+const SCHEMA_VERSION := 1
 const MAX_BYTES := 65536
 const MAX_COUNT := 2147483647
-## 生涯累计永不衰减会让镜影被前期打法锁死；每局写入前按此系数温和衰减，近期 3–5 局主导判断。
-const RECENCY_DECAY := 0.85
+## 长期权重相当于 4 局。连续 3 局反向的等量样本即可超过饱和旧习惯。
+const RECENCY_DECAY := 0.75
 ## 衰减只在积累到足够局数后启用，前几局保持原始学习速度。
 const DECAY_MIN_MATCHES := 3
 const EMPTY := {
+	"schema_version": SCHEMA_VERSION,
 	"dodge_left_count": 0, "dodge_right_count": 0, "dodge_back_count": 0,
 	"engage_close_count": 0, "engage_mid_count": 0, "engage_long_count": 0,
 	"combo_len_hist": [0, 0, 0, 0],
@@ -22,7 +24,8 @@ const DODGES := ["dodge_left_count", "dodge_right_count", "dodge_back_count"]
 const ENGAGES := ["engage_close_count", "engage_mid_count", "engage_long_count"]
 const DECAYED_COUNTS := DODGES + ENGAGES
 const OPENING_SLOTS := ["Q", "E", "R", "melee"]
-## 每局按整组比例压缩，不截掉后半局的转向。0.85 衰减的长期等效局数上限为 1 / (1 - 0.85)。
+const OPENING_LABELS := {"melee": "体术突脸", "Q": "技能1试探", "E": "招牌技能", "R": "技能3控场"}
+## 每局按整组比例压缩，不截掉后半局的转向。
 const DODGES_PER_MATCH := 4.0
 const ENGAGES_PER_MATCH := 12.0
 const COMBOS_PER_BIN := 4
@@ -36,6 +39,8 @@ var _started := false
 var _opened := false
 var _domain_recorded := false
 var _previous := ""
+var _previous_cast := ""
+var _previous_elapsed := 0.0
 var _step := 0
 var _length := 0
 
@@ -46,7 +51,12 @@ static func _weight(value: Variant, fallback: float = 0.0) -> float:
 	return fallback
 
 static func _count(value: Variant) -> int:
-	return int(_weight(value))
+	var n := _weight(value)
+	return int(n) if floorf(n) == n else 0
+
+static func _supported_schema(raw: Dictionary) -> bool:
+	# 旧档没有版本号，JSON 解析后的数字可能是浮点。未知版本仅忽略，不降级覆盖。
+	return not raw.has("schema_version") or _count(raw.schema_version) == SCHEMA_VERSION
 
 static func _limit_group(data: Dictionary, keys: Array, budget: float) -> void:
 	var total := 0.0
@@ -72,8 +82,8 @@ static func _decay_history(out: Dictionary, f: float, recent_combos: Array = [])
 	for i in range(4):
 		var before: int = out.combo_len_hist[i]
 		var after := roundi(before * f)
-		# 1–3 次的旧峰值乘 0.85 后会舍入回原值。仅在本局未再出现且舍入停滞时消退一格。
-		if before > 0 and after == before and f < 1.0 and recent_combos.size() == 4 and recent_combos[i] == 0:
+		# 小计数四舍五入会停在 1–2 次。缺席的旧连击每局至少消退一格。
+		if before > 0 and after == before and f < 1.0 and (recent_combos.is_empty() or recent_combos[i] == 0):
 			after -= 1
 		out.combo_len_hist[i] = after
 	for slot in OPENING_SLOTS:
@@ -85,31 +95,38 @@ static func _decay_history(out: Dictionary, f: float, recent_combos: Array = [])
 	out.domain_hp_sum = minf(out.domain_hp_sum * f, out.domain_count * 100.0)
 
 static func load_profile() -> Dictionary:
+	var profile := _read_profile()
+	return EMPTY.duplicate(true) if profile.is_empty() else profile
+
+## {} 表示该文件不能安全更新。首次运行或合法的空档案返回完整的 EMPTY 副本。
+static func _read_profile() -> Dictionary:
 	if not FileAccess.file_exists(PATH):
 		return EMPTY.duplicate(true)
 	var file := FileAccess.open(PATH, FileAccess.READ)
 	if file == null:
-		return EMPTY.duplicate(true)
+		return {}
 	var size := file.get_length()
 	if size < 2 or size > MAX_BYTES:
 		file.close()
-		return EMPTY.duplicate(true)
+		return {}
 	var bytes := file.get_buffer(size)
 	var err := file.get_error()
 	file.close()
 	if err != OK or bytes.size() != size or bytes.has(0):
-		return EMPTY.duplicate(true)
+		return {}
 	var source := bytes.get_string_from_utf8()
 	var json := JSON.new()
-	if source.to_utf8_buffer() != bytes or json.parse(source) != OK or not json.data is Dictionary:
-		return EMPTY.duplicate(true)
+	if source.to_utf8_buffer() != bytes or json.parse(source) != OK or not json.data is Dictionary or not _supported_schema(json.data):
+		return {}
 	var profile := _sanitize(json.data)
 	# FighterAI 也会直接读取闪避、连击和领域，局数损坏时不能把孤立样本交给它。
 	return profile if profile.matches_learned > 0 else EMPTY.duplicate(true)
 
-static func _sanitize(raw: Dictionary) -> Dictionary:
+static func _sanitize(raw: Dictionary, single_match: bool = false) -> Dictionary:
 	var data := EMPTY.duplicate(true)
-	data.matches_learned = _count(raw.get("matches_learned"))
+	if not _supported_schema(raw):
+		return data
+	data.matches_learned = 0 if single_match else _count(raw.get("matches_learned"))
 	# 局内样本尚未计入局数，按一局处理。旧版无上限的累计档也只保留有限权重。
 	var rounds := clampi(data.matches_learned, 1, ceili(1.0 / (1.0 - RECENCY_DECAY)))
 	for key in DECAYED_COUNTS:
@@ -150,19 +167,21 @@ static func _spacing_bias(data: Dictionary) -> float:
 		return 0.0
 	return signf(close - far) * lead / (total + 4.0)
 
-static func get_opening_tendency(data: Dictionary) -> String:
-	const LABELS := {"melee": "体术突脸", "Q": "技能1试探", "E": "招牌技能", "R": "技能3控场"}
-	var hist = data.get("opening_skill_hist")
-	if not hist is Dictionary:
+static func get_opening_slot(data: Dictionary) -> String:
+	var hist: Variant = data.get("opening_skill_hist")
+	if not hist is Dictionary or not _supported_schema(data):
 		return ""
 	var counts: Array[float] = []
-	for slot in LABELS:
+	for slot in OPENING_SLOTS:
 		counts.append(_weight(hist.get(slot)))
 	var peak: float = counts.max()
 	# 单项至少两次时，总样本数也必然达标。
 	if peak < 2.0 or counts.count(peak) != 1:
 		return ""
-	return LABELS.values()[counts.find(peak)]
+	return OPENING_SLOTS[counts.find(peak)]
+
+static func get_opening_tendency(data: Dictionary) -> String:
+	return OPENING_LABELS.get(get_opening_slot(data), "")
 
 static func get_counter_tip(data: Dictionary = load_profile()) -> String:
 	data = _sanitize(data)
@@ -223,7 +242,11 @@ static func reset_profile() -> Error:
 	return OK
 
 static func _save(data: Dictionary) -> Error:
+	if not _supported_schema(data):
+		return ERR_INVALID_DATA
 	var payload := JSON.stringify(_sanitize(data), "", true, true).to_utf8_buffer()
+	if payload.size() > MAX_BYTES:
+		return ERR_INVALID_DATA
 	var file := FileAccess.open(TEMP, FileAccess.WRITE)
 	if file == null:
 		return FileAccess.get_open_error()
@@ -254,8 +277,9 @@ func _ready() -> void:
 
 func _physics_process(_delta: float) -> void:
 	if GameState.mode != GameState.GameMode.VS_AI or not is_instance_valid(_player) or not _player.is_local_player or _player.is_ai:
+		_started = false
 		return
-	if not is_instance_valid(_player.arena_ref) or not _player.arena_ref.is_match_running() or _player.is_dead:
+	if not is_instance_valid(_player.arena_ref) or not _player.arena_ref.is_match_running() or _player.is_dead or _player.hp <= 0.0:
 		if _started:
 			_finish()
 		return
@@ -264,6 +288,8 @@ func _physics_process(_delta: float) -> void:
 		_data = EMPTY.duplicate(true)
 		_started = true
 		_opened = false
+		_length = 0
+		_step = 0
 		_previous = ""
 	var state := _player.state_name
 	if state == "attack":
@@ -274,10 +300,13 @@ func _physics_process(_delta: float) -> void:
 			_length += 1
 			_open("melee")
 	elif state == "cast":
-		if _previous != state:
+		# 取消后摇接下一技可能连续多帧都处于 cast，没有中间 idle 帧。
+		if _previous != state or _previous_cast != _player.cast_slot or _player.cast_elapsed < _previous_elapsed:
 			_domain_recorded = false
 			_flush_combo()
 			_open(_player.cast_slot)
+		_previous_cast = _player.cast_slot
+		_previous_elapsed = _player.cast_elapsed
 		if _player.cast_slot == "F" and _player.cast_fired and not _domain_recorded:
 			_domain_recorded = true
 			if is_finite(_player.hp) and is_finite(_player.max_hp) and _player.max_hp > 0.0 and _data.domain_count < MAX_COUNT:
@@ -285,8 +314,9 @@ func _physics_process(_delta: float) -> void:
 				_data.domain_count += 1
 	else:
 		if state == "dodge" and _previous != state:
-			# ChatGPT 的 E 也会进入 dodge，它属于技能位移。
-			if not (_previous == "cast" and _player.cast_slot == "E"):
+			# 技能位移也会进入 dodge，不应把其它技能取消接闪避一并丢掉。
+			var skill: Dictionary = _player.char_info.get("skills", {}).get(_previous_cast, {})
+			if _previous != "cast" or not skill.get("mobility_only", false):
 				_record_dodge()
 		if _player.attack_combo_window <= 0.0 or state in ["dodge", "hit"]:
 			_flush_combo()
@@ -296,7 +326,8 @@ func _open(slot: String) -> void:
 	if not _data.opening_skill_hist.has(slot):
 		return
 	# 每段普攻和 Q/E/R 起手各采一次，避免赶路和长施法重复计权。
-	if is_instance_valid(_player.opponent) and not _player.opponent.is_dead:
+	if is_instance_valid(_player.opponent) and _player.opponent.is_inside_tree() and not _player.opponent.is_queued_for_deletion() \
+			and not _player.opponent.is_dead and _player.opponent.hp > 0.0:
 		var offset := _player.opponent.global_position - _player.global_position
 		var distance := Vector2(offset.x, offset.z).length()
 		if is_finite(distance):
@@ -312,7 +343,7 @@ func _open(slot: String) -> void:
 
 func _record_dodge() -> void:
 	var forward := -_player.global_transform.basis.z
-	if is_instance_valid(_player.opponent):
+	if is_instance_valid(_player.opponent) and _player.opponent.is_inside_tree() and not _player.opponent.is_queued_for_deletion():
 		forward = _player.opponent.global_position - _player.global_position
 	forward.y = 0.0
 	if not forward.is_finite() or not _player.dodge_dir.is_finite() or forward.is_zero_approx():
@@ -336,7 +367,11 @@ func _flush_combo() -> void:
 ## 当前局单独限重，只有历史参与衰减。纯函数便于验证极端输入，不读写用户存档。
 static func _merge_match(history: Dictionary, samples: Dictionary) -> Dictionary:
 	var out := _sanitize(history)
-	var recent := _sanitize(samples)
+	if not _supported_schema(samples):
+		return out
+	if out.matches_learned == 0:
+		out = EMPTY.duplicate(true)
+	var recent := _sanitize(samples, true)
 	if out.matches_learned >= DECAY_MIN_MATCHES:
 		_decay_history(out, RECENCY_DECAY, recent.combo_len_hist)
 	for key in DECAYED_COUNTS:
@@ -348,14 +383,21 @@ static func _merge_match(history: Dictionary, samples: Dictionary) -> Dictionary
 	out.domain_count += recent.domain_count
 	out.domain_hp_sum = minf(out.domain_hp_sum + recent.domain_hp_sum, out.domain_count * 100.0)
 	out.matches_learned = mini(out.matches_learned + 1, MAX_COUNT)
-	return out
+	return _sanitize(out)
 
 func _finish() -> void:
 	_flush_combo()
 	_started = false
-	if _match_generation != _generation:
+	if _match_generation != _generation or GameState.mode != GameState.GameMode.VS_AI:
 		return
-	var err := _save(_merge_match(load_profile(), _data))
+	# 空场退出、挂机和未出手的重开不计一局，也不稀释已有档案。
+	if not _opened and _data.domain_count == 0 and _data.dodge_left_count + _data.dodge_right_count + _data.dodge_back_count == 0:
+		return
+	var history := _read_profile()
+	if history.is_empty():
+		push_warning("镜影档案不可读或版本不兼容，保留原档")
+		return
+	var err := _save(_merge_match(history, _data))
 	if err != OK:
 		push_warning("镜影档案写入失败 " + error_string(err))
 

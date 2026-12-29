@@ -6,10 +6,16 @@ const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 
 static func _live_character(body: Node3D) -> bool:
 	return is_instance_valid(body) and body is CharacterBody3D and body.is_inside_tree() \
-		and not body.is_queued_for_deletion() and body.get("is_dead") != true
+		and not body.is_queued_for_deletion() and body.get("is_dead") != true \
+		and (not "hp" in body or float(body.get("hp")) > 0.0)
 
 static func reset_all_props(root: Node = null) -> void:
 	var tree := Engine.get_main_loop() as SceneTree
+	if tree == null or (root != null and not is_instance_valid(root)):
+		return
+	for pad in tree.get_nodes_in_group("updraft_pad"):
+		if pad is UpdraftPad and not pad.is_queued_for_deletion() and (root == null or root.is_ancestor_of(pad)):
+			pad.reset_pad()
 	for prop in tree.get_nodes_in_group("destructible"):
 		if prop is DestructibleProp and not prop.is_queued_for_deletion() and (root == null or root.is_ancestor_of(prop)):
 			prop.reset_prop()
@@ -59,9 +65,9 @@ static func _ring(inner: float, outer: float) -> TorusMesh:
 	return mesh
 
 ## 短效环挂在场地上，动画随环销毁，不持有弹体或拾取物。
-static func spawn_ring(parent: Node3D, pos: Vector3, tint: Color, start: float, finish: float, duration: float, tilt := Vector3.ZERO, rise := 0.0, end_tint := Color.TRANSPARENT) -> void:
+static func spawn_ring(parent: Node3D, pos: Vector3, tint: Color, start: float, finish: float, duration: float, tilt := Vector3.ZERO, rise := 0.0, end_tint := Color.TRANSPARENT) -> MeshInstance3D:
 	if not is_instance_valid(parent) or not parent.is_inside_tree() or parent.is_queued_for_deletion():
-		return
+		return null
 	var mesh := _ring(0.95, 1.0)
 	mesh.rings = 32
 	mesh.ring_segments = 5
@@ -81,6 +87,7 @@ static func spawn_ring(parent: Node3D, pos: Vector3, tint: Color, start: float, 
 	else:
 		tw.tween_property(mat, "albedo_color:a", 0.0, duration).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 	tw.chain().tween_callback(ring.queue_free)
+	return ring
 
 static func _sphere(radius: float) -> SphereMesh:
 	var mesh := SphereMesh.new()
@@ -152,6 +159,9 @@ class UpdraftPad extends Area3D:
 
 	# 静止台位只上传一次。领域压暗和起跳增亮按实例独立更新。
 	func bind_wind(batch: MultiMesh, index: int) -> void:
+		if batch == null or index < 0 or index >= batch.instance_count:
+			_wind = null
+			return
 		_wind = batch
 		_wind_index = index
 		_wind.set_instance_transform(index, transform)
@@ -165,7 +175,7 @@ class UpdraftPad extends Area3D:
 			_update_rings()
 
 	func _update_rings() -> void:
-		if _wind:
+		if _wind and _wind_index < _wind.instance_count:
 			var factor := lerpf(1.0, 0.12, _domain_dim)
 			var boost := 0.35 * _surge_left / SURGE_TIME
 			_wind.set_instance_custom_data(_wind_index, Color(pad_radius, factor, boost, 0.0))
@@ -175,12 +185,25 @@ class UpdraftPad extends Area3D:
 			_surge_left = maxf(0.0, _surge_left - delta)
 			_update_rings()
 
+	func reset_pad() -> void:
+		_cooldowns.clear()
+		_surge_left = 0.0
+		_update_rings()
+
+	func _exit_tree() -> void:
+		_cooldowns.clear()
+		_surge_left = 0.0
+		_wind = null
+
 	func _physics_process(delta: float) -> void:
-		if is_queued_for_deletion():
+		if is_queued_for_deletion() or not monitoring:
 			return
 		var bodies := get_overlapping_bodies()
 		# 同一角色必须既离开风柱又过冷却才能再次触发，低顶下持续重叠只弹一次。
 		for k in _cooldowns.keys():
+			if not is_instance_id_valid(k):
+				_cooldowns.erase(k)
+				continue
 			_cooldowns[k] = maxf(0.0, float(_cooldowns[k]) - delta)
 			if _cooldowns[k] <= 0.0 and not bodies.has(instance_from_id(k)):
 				_cooldowns.erase(k)
@@ -191,7 +214,7 @@ class UpdraftPad extends Area3D:
 		try_launch(body)
 
 	func try_launch(body: Node3D) -> bool:
-		if is_queued_for_deletion() or not is_inside_tree() or not StageProps._live_character(body):
+		if is_queued_for_deletion() or not is_inside_tree() or not monitoring or not StageProps._live_character(body):
 			return false
 		var bid := body.get_instance_id()
 		if _cooldowns.has(bid):
@@ -199,8 +222,11 @@ class UpdraftPad extends Area3D:
 		_cooldowns[bid] = LAUNCH_COOLDOWN
 		var cb := body as CharacterBody3D
 		var parkour := cb.get("parkour") as ParkourController
-		if is_instance_valid(parkour) and (parkour.is_climbing or parkour.is_mantling):
+		if is_instance_valid(parkour) and parkour.is_busy():
 			parkour.cancel_traversal()
+			if not StageProps._live_character(body):
+				_cooldowns.erase(bid)
+				return false
 		cb.velocity.y = maxf(cb.velocity.y, launch_velocity)
 		ParkourController.refresh_air_charges(cb)
 		AudioManager.play("jump_pad", -1.5)
@@ -244,7 +270,7 @@ class EnergyPickup extends Area3D:
 		return false
 
 	func setup(pos: Vector3, pickup_kind: String, release_offset := 0.0) -> void:
-		kind = pickup_kind
+		kind = pickup_kind if pickup_kind in ["hp", "ult", "mp"] else "mp"
 		position = Vector3(pos.x, maxf(0.95, pos.y), pos.z)
 		_release_offset = release_offset
 		var low_perf := _is_low_perf()
@@ -371,7 +397,7 @@ class EnergyPickup extends Area3D:
 			_loot_beam.visible = _dim_factor > 0.5
 
 	func _physics_process(_delta: float) -> void:
-		if is_queued_for_deletion():
+		if is_queued_for_deletion() or not monitoring:
 			return
 		for body in get_overlapping_bodies():
 			if try_collect(body):
@@ -381,23 +407,19 @@ class EnergyPickup extends Area3D:
 		try_collect(body)
 
 	func try_collect(body: Node3D) -> bool:
-		if is_queued_for_deletion() or not is_inside_tree() or not StageProps._live_character(body):
+		if is_queued_for_deletion() or not is_inside_tree() or not monitoring or not StageProps._live_character(body):
+			return false
+		if _age >= LIFETIME or not is_finite(amount) or amount <= 0.0:
+			return false
+		if not body.has_method("collect_pickup") and (not kind in body or not ("max_" + kind) in body):
 			return false
 		# 先占用，再回调。多人同帧进入、重叠轮询和回调重入共享同一删除标记。
 		queue_free()
+		hide()
 		if body.has_method("collect_pickup"):
 			body.call("collect_pickup", kind, amount)
 		else:
-			match kind:
-				"hp":
-					if body.get("hp") != null and body.get("max_hp") != null:
-						body.set("hp", minf(float(body.get("max_hp")), float(body.get("hp")) + amount))
-				"ult":
-					if body.get("ult") != null and body.get("max_ult") != null:
-						body.set("ult", minf(float(body.get("max_ult")), float(body.get("ult")) + amount))
-				_:
-					if body.get("mp") != null and body.get("max_mp") != null:
-						body.set("mp", minf(float(body.get("max_mp")), float(body.get("mp")) + amount))
+			body.set(kind, minf(float(body.get("max_" + kind)), float(body.get(kind)) + amount))
 		if is_inside_tree():
 			VfxLib.spawn_pickup_sparkle(get_parent(), global_position + Vector3(0, 0.6, 0), _is_low_perf())
 		if is_inside_tree() and _halo:
@@ -538,6 +560,7 @@ class DestructibleProp extends StaticBody3D:
 		_visual.show()
 		if _ground_fade and _ground_fade.is_valid():
 			_ground_fade.kill()
+		_ground_fade = null
 		_ground_opacity = 1.0
 		_ground_ring.show()
 		_mat.albedo_color = _base_color
@@ -831,6 +854,8 @@ class DestructibleProp extends StaticBody3D:
 		_bar_ghost_mat = null
 		if is_instance_valid(_bar_root):
 			_bar_root.visible = false
+			# 破碎信号可能同帧重置。立即让出稳定节点名，旧条仍在帧末释放。
+			_bar_root.name = "RetiredBar_%d" % _bar_root.get_instance_id()
 			_bar_root.queue_free()
 		_bar_root = null
 
@@ -934,7 +959,7 @@ class DestructibleProp extends StaticBody3D:
 			tween.chain().tween_callback(chip.queue_free)
 
 	func take_prop_damage(dmg: float, _hit_pos: Vector3 = Vector3.ZERO) -> bool:
-		if is_queued_for_deletion() or is_broken or not is_finite(dmg) or dmg <= 0.0:
+		if not is_inside_tree() or is_queued_for_deletion() or is_broken or not is_finite(dmg) or dmg <= 0.0:
 			return false
 		var prev_hp := hp
 		hp = maxf(0.0, hp - dmg)
@@ -959,7 +984,9 @@ class DestructibleProp extends StaticBody3D:
 			var parent := get_parent()
 			if parent != null and parent.is_inside_tree() and not parent.is_queued_for_deletion():
 				var tint := Color(0.95, 0.58, 0.12) if prop_kind == "cooling_core" or _bamboo else Color(0.22, 0.87, 0.95)
-				StageProps.spawn_ring(parent, global_position + Vector3.UP * 0.08, Color(tint, 0.84 * lerpf(1.0, 0.12, _domain_dim)), prop_radius * 0.65, prop_radius + 1.85, 0.26)
+				var burst := StageProps.spawn_ring(parent, global_position + Vector3.UP * 0.08, Color(tint, 0.84 * lerpf(1.0, 0.12, _domain_dim)), prop_radius * 0.65, prop_radius + 1.85, 0.26)
+				if burst != null:
+					_chips.append(burst)
 				var orb := EnergyPickup.new()
 				_drop = orb
 				parent.add_child(orb)

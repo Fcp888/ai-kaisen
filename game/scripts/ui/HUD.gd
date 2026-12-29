@@ -20,6 +20,8 @@ signal touch_camera_dragged(delta: Vector2)
 
 var _combat: Control
 var _safe_root: Control
+var _fan_layer: Control
+var _modal_root: Control
 var touch_controls: MobileTouchControls = null
 var _touch_mode_enabled: bool = false
 var _event_feed: Control
@@ -1536,7 +1538,6 @@ var p1_ghost_val: float = -1.0
 var p2_ghost_val: float = -1.0
 var p1_ghost_delay: float = 0.0
 var p2_ghost_delay: float = 0.0
-const GHOST_DELAY: float = 0.35   # 残影延迟 0.35s 后丝滑追上
 
 const SLOT_ACTIONS := {"Q": "skill_q", "E": "skill_e", "R": "skill_r", "F": "skill_f"}
 
@@ -1592,18 +1593,40 @@ func _apply_safe_area() -> void:
 	_safe_root.offset_top = insets.y
 	_safe_root.offset_right = -insets.z
 	_safe_root.offset_bottom = -insets.w
-	if _touch_mode_enabled and touch_controls != null:
-		call_deferred("_sync_touch_skill_rects")
+	_modal_root.offset_left = insets.x
+	_modal_root.offset_top = insets.y
+	_modal_root.offset_right = -insets.z
+	_modal_root.offset_bottom = -insets.w
+	_fit_hud_modals()
+	_layout_fan()
+	call_deferred("_sync_touch_skill_rects")
+
+func _fit_hud_modals() -> void:
+	if not is_instance_valid(_modal_root):
+		return
+	var available := (_modal_root.size - Vector2(16, 16)).max(Vector2.ONE)
+	for panel: Control in [_help_card, result_panel]:
+		if is_instance_valid(panel) and panel.size.x > 0 and panel.size.y > 0:
+			panel.pivot_offset = panel.size * 0.5
+			panel.scale = Vector2.ONE * minf(1.0, minf(available.x / panel.size.x, available.y / panel.size.y))
+
+func _layout_fan() -> void:
+	if not is_instance_valid(_fan_layer):
+		return
+	_fan_layer.pivot_offset = _fan_layer.size
+	_fan_layer.scale = Vector2.ONE * MobileTouchControls.layout_scale_for(_safe_root.size)
 
 ## 使用 DisplayServer.get_display_safe_area() 与 DisplayServer.window_get_size() 换算为逻辑像素内缩
 ## （left/top/right/bottom）。PC 窗口（无刘海/挖孔/手势条）恒为全 0，零变化；手机横屏下自动安全避让。
 func _compute_safe_insets() -> Vector4:
 	if not (OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")):
 		return Vector4.ZERO
+	if get_viewport() != get_tree().root or DisplayServer.get_name() == "headless":
+		return Vector4.ZERO
 	var win_size := DisplayServer.window_get_size()
 	if win_size.x <= 0 or win_size.y <= 0:
 		return Vector4.ZERO
-	var safe := DisplayServer.get_display_safe_area()
+	var safe := Rect2i(DisplayServer.window_get_position(), win_size).intersection(DisplayServer.get_display_safe_area())
 	if safe.size.x <= 0 or safe.size.y <= 0:
 		return Vector4.ZERO
 	var screen_idx := DisplayServer.window_get_current_screen()
@@ -1632,7 +1655,6 @@ func _compute_safe_insets() -> Vector4:
 
 func _on_viewport_size_changed() -> void:
 	_apply_safe_area()
-	call_deferred("_sync_touch_skill_rects")
 
 # ====================== 手机多指触控层（MobileTouchControls） ======================
 
@@ -1699,7 +1721,7 @@ func _touch_disc_text(slot: String, cost: float, disc: SkillDisc = null) -> Stri
 	if slot == "attack":
 		return "连击"
 	if slot == "F":
-		if disc != null and disc.ult_full and disc.cd_value <= 0.01:
+		if is_instance_valid(disc) and disc.ult_full and not disc.silenced and disc.cd_value <= 0.01:
 			return "可展开"
 		return "100能"
 	var c := int(round(cost))
@@ -1733,8 +1755,10 @@ func _touch_blocked() -> bool:
 
 ## 统一刷新触控层开关：过场暗场 / 特写 KO / 结算卡 / 帮助卡时强制 reset_touches 并隐藏，防止卡键
 func _refresh_touch_active() -> void:
-	if touch_controls == null:
+	if not is_instance_valid(touch_controls):
 		return
+	var modal := help_card_visible() or (is_instance_valid(result_panel) and result_panel.visible)
+	_modal_root.mouse_filter = Control.MOUSE_FILTER_STOP if modal else Control.MOUSE_FILTER_IGNORE
 	var active := _touch_mode_enabled and not _touch_blocked()
 	if not active:
 		touch_controls.reset_touches()
@@ -1759,12 +1783,18 @@ func _sync_touch_skill_rects() -> void:
 		var d: SkillDisc = skill_cards[slot].get("disc") as SkillDisc
 		if d != null and is_instance_valid(d):
 			discs[str(SLOT_ACTIONS.get(slot, slot))] = d
-	var inv := touch_controls.get_global_transform_with_canvas().affine_inverse()
+	_layout_fan()
+	var transform := touch_controls.get_global_transform_with_canvas()
+	if not transform.is_finite() or is_zero_approx(transform.determinant()):
+		touch_controls.set_skill_disc_rects({})
+		return
+	var inv := transform.affine_inverse()
 	var rects: Dictionary = {}
 	for action_key in discs:
 		var disc: SkillDisc = discs[action_key]
-		var diameter := disc.diameter
-		var center_local: Vector2 = inv * disc.get_global_rect().get_center()
+		# 命中范围跟随安全区和扇面缩放，冷却结束的弹跳不改变热区。
+		var diameter := disc.diameter * _fan_layer.scale.x
+		var center_local: Vector2 = inv * (disc.get_global_transform_with_canvas() * (disc.size * 0.5))
 		rects[str(action_key)] = Rect2(center_local - Vector2(diameter, diameter) * 0.5, Vector2(diameter, diameter))
 	touch_controls.set_skill_disc_rects(rects)
 
@@ -2114,8 +2144,8 @@ class TrainingMeter extends Control:
 		history.resize(COUNT * 2)
 
 	func push(top: int, bottom: int) -> void:
-		history[cursor] = top
-		history[cursor + COUNT] = bottom
+		history[cursor] = clampi(top, 0, INK.size() - 1)
+		history[cursor + COUNT] = clampi(bottom, 0, INK.size() - 1)
 		cursor = (cursor + 1) % COUNT
 		queue_redraw()
 
@@ -2139,12 +2169,12 @@ class TrainingMeter extends Control:
 func push_training_frame(p1_state: int, p2_state: int, p1_label: String = "") -> void:
 	if not _lab.visible:
 		return
-	if p1_state == 2 and (p1_label == "dodge" or (p1 and p1.is_training_dodge_frame())):
+	if p1_state == 2 and (p1_label == "dodge" or (is_instance_valid(p1) and p1.is_training_dodge_frame())):
 		p1_state = TrainingMeter.DODGE
-	if p2_state == 2 and p2 and p2.is_training_dodge_frame():
+	if p2_state == 2 and is_instance_valid(p2) and p2.is_training_dodge_frame():
 		p2_state = TrainingMeter.DODGE
 	_meter.push(p1_state, p2_state)
-	if p1 == null or p2 == null:
+	if not is_instance_valid(p1) or not is_instance_valid(p2):
 		return
 	# 状态 4 也包括沉默，只在实际受击硬直开始或延长时采样。
 	var stun := p2.hitstun_timer
@@ -2672,13 +2702,17 @@ func _build_ui() -> void:
 	# 以普攻圆心为扇形圆心，Q/E/R 沿 -175° / -132° / -90°（半径 140px）扇形展开；
 	# E 位于 -132°，领域盘 F 位于 E 的外上方（-112°，半径 228px），形成「招牌大招在上方、下放技 E」层次。
 	# 所有圆盘 MOUSE_FILTER_IGNORE，不吞任何鼠标普攻/右键/视角输入，保持 PC 键鼠零干扰。
+	_fan_layer = Control.new()
+	_fan_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fan_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	root.add_child(_fan_layer)
 	skill_cards.clear()
 	var fan_base := Vector2(-84.0, -86.0)
 	var orbit := 140.0
 
 	# 大招 · 领域圆盘（直径 78px，金环双层边框；位于 E 正上方偏外）
 	var f_center := fan_base + Vector2(cos(deg_to_rad(-112.0)), sin(deg_to_rad(-112.0))) * 228.0
-	_make_fan_disc(root, "F", 78.0, f_center, Color(0.94, 0.76, 0.32), Color(1.0, 0.92, 0.66), Color(0.13, 0.10, 0.06, 0.93))
+	_make_fan_disc(_fan_layer, "F", 78.0, f_center, Color(0.94, 0.76, 0.32), Color(1.0, 0.92, 0.66), Color(0.13, 0.10, 0.06, 0.93))
 
 	# Q / E / R 三枚中号技能圆盘（直径 68px）
 	var slot_specs := [
@@ -2691,7 +2725,7 @@ func _build_ui() -> void:
 		var skey := str(spec["slot"])
 		var sdeg := float(spec["deg"])
 		var scenter := fan_base + Vector2(cos(deg_to_rad(sdeg)), sin(deg_to_rad(sdeg))) * orbit
-		_make_fan_disc(root, skey, 68.0, scenter, spec["acc"], spec["acc2"], spec["bg"])
+		_make_fan_disc(_fan_layer, skey, 68.0, scenter, spec["acc"], spec["acc2"], spec["bg"])
 
 	# 普攻大圆盘（直径 96px，深青金双环，置于扇形圆心基准位）
 	melee_disc = SkillDisc.new(96.0, Color(0.34, 0.88, 0.79), Color(0.88, 0.74, 0.36), Color(0.05, 0.17, 0.19, 0.94))
@@ -2699,10 +2733,14 @@ func _build_ui() -> void:
 	melee_disc.slot_id = "attack"
 	melee_disc.is_melee = true
 	melee_disc.style.set_border_width_all(3)
-	_place_fan_disc(root, melee_disc, fan_base, 96.0)
+	_place_fan_disc(_fan_layer, melee_disc, fan_base, 96.0)
 	melee_disc.sync_now()
 	melee_title_label = melee_disc.key_label
 	_build_training(root)
+	_modal_root = Control.new()
+	_modal_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_modal_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_modal_root)
 	_build_cards(root)
 
 	# ── 手机多指触控层：加入 _combat（位于技能轮盘之上、result_panel 之下），默认隐藏 ──
@@ -2711,6 +2749,7 @@ func _build_ui() -> void:
 	touch_controls.set_anchors_preset(Control.PRESET_FULL_RECT)
 	touch_controls.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_combat.add_child(touch_controls)
+	touch_controls.training_panel = _lab
 	touch_controls.move_vector_changed.connect(_on_touch_move_changed)
 	touch_controls.action_triggered.connect(_on_touch_action_triggered)
 	touch_controls.camera_dragged.connect(_on_touch_camera_dragged)
@@ -2733,13 +2772,16 @@ func _build_ui() -> void:
 	rp_st.content_margin_bottom = 12
 	result_panel.add_theme_stylebox_override("panel", rp_st)
 	result_panel.visible = false
-	add_child(result_panel)
+	_modal_root.add_child(result_panel)
+	result_panel.resized.connect(_fit_hud_modals)
 	result_panel.visibility_changed.connect(func():
 		if result_panel.visible:
 			_clear_events()
 			set_spectator_hint("")
 			_hit_directions.clear()
 		_refresh_minimap_visibility()
+		_refresh_touch_active()
+		_refresh_air_badge_visibility()
 	)
 
 	var rv := VBoxContainer.new()
@@ -2894,6 +2936,7 @@ void fragment() {
 	fx_rect.material = fx_mat
 	fx_rect.visible = false
 	add_child(fx_rect)
+	move_child(_modal_root, get_child_count() - 1)
 
 func show_stage_intro(stage_name: String, subtitle: String) -> void:
 	if _lab.visible:
@@ -2919,7 +2962,7 @@ func show_stage_intro(stage_name: String, subtitle: String) -> void:
 	ribbon.content_margin_left = 24
 	ribbon.content_margin_right = 24
 	_stage_intro.add_theme_stylebox_override("normal", ribbon)
-	_combat.add_child(_stage_intro)
+	_safe_root.add_child(_stage_intro)
 	_stage_intro.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP, Control.PRESET_MODE_MINSIZE, 104)
 	_stage_intro.modulate.a = 0.0
 	var intro := _stage_intro.create_tween()
@@ -3119,6 +3162,38 @@ func bind_fighters(fp1: FighterController, fp2: FighterController) -> void:
 	bind_all_fighters([fp1, fp2])
 
 func bind_all_fighters(roster: Array[FighterController]) -> void:
+	# 撤销上一局持有的输入与动画，外部设置面板仍然拥有 _modal_blocked。
+	touch_controls.reset_touches()
+	for tween: Tween in [_result_tween, _result_rank_tween, _banner_tween]:
+		if tween != null and tween.is_valid():
+			tween.kill()
+	_result_tween = null
+	_result_rank_tween = null
+	_banner_tween = null
+	result_panel.hide()
+	set_cutin_dim(false)
+	banner_timer = 0.0
+	banner_label.text = ""
+	banner_label.scale = Vector2.ONE
+	_melee_flash = 0.0
+	_melee_prev_state = ""
+	_melee_prev_step = 0
+	_urgency = 0.0
+	_bound_char_id = ""
+	clear_domain_badges()
+	domain_clash_bar.hide()
+	clear_training_frames()
+	update_training_stats(0.0, 0.0, 0.0)
+	if GameState.mode != GameState.GameMode.TRAINING:
+		set_training_visible(false)
+	for card: Dictionary in skill_cards.values():
+		var disc := card["disc"] as SkillDisc
+		if is_instance_valid(disc):
+			disc.update_cooldown(0.0, 0.0, false)
+			disc.ult_ratio = 0.0
+			disc.ult_full = false
+			disc.critical_ult = false
+			disc.silenced = false
 	_reset_touch_ult_ready()
 	_clear_events()
 	_hit_directions.clear()
@@ -3140,8 +3215,14 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 	_help_card.hide()
 	_tip_card.hide()
 	_refresh_touch_active()
-	all_fighters = roster.duplicate()
-	_update_alive_caption()
+	all_fighters = []
+	for f in roster:
+		if is_instance_valid(f) and not f.is_queued_for_deletion() and not all_fighters.has(f):
+			all_fighters.append(f)
+	touch_controls.set_target_switch_visible(all_fighters.size() > 2)
+	if not NetworkManager.is_lan_active():
+		_lan_status = ""
+	_update_alive_caption(true)
 	timer_label.queue_redraw()
 	set_cinematic_ko(false)
 	extra_fighters.clear()
@@ -3158,6 +3239,8 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 		p2 = null
 		_local_fighter = null
 		_reset_combo_damage_state()
+		_update_status_badges()
+		_refresh_keybind_labels()
 		return
 
 	# 联机槽位以房主为准。只调整 HUD 副本，让本地玩家的蓝条和技能始终对应。
@@ -3180,8 +3263,8 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 		(p2_hp as CombatHealthBar).reset_state()
 	_bind_top_bar(p1, p1_name, p1_hp)
 	_bind_top_bar(p2, p2_name, p2_hp)
-	clear_domain_badges()
-	domain_clash_bar.hide()
+	_update_status_badges()
+	set_lock_mode(_local_fighter.lock_on)
 	_local_fighter.combo_changed.connect(_on_combo_changed)
 	if all_fighters.size() == 2:
 		_duel_target = p2 if _local_fighter == p1 else p1
@@ -3302,15 +3385,15 @@ func _update_plates() -> void:
 	var occupied: Array[Rect2] = []
 	for plate in _plates:
 		var f := plate.fighter
-		if not is_instance_valid(f) or f.is_dead or f.is_local_player:
+		if not is_instance_valid(f) or not f.is_inside_tree() or f.is_dead or f.is_local_player:
 			plate.hide()
 			continue
 		var anchor := f.global_position + Vector3.UP * 2.35
 		if cam.is_position_behind(anchor):
 			plate.hide()
 			continue
-		var point := cam.unproject_position(anchor)
-		if not _plate_layer.get_rect().has_point(point):
+		var point := _plate_layer.get_global_transform_with_canvas().affine_inverse() * cam.unproject_position(anchor)
+		if not point.is_finite() or not Rect2(Vector2.ZERO, _plate_layer.size).has_point(point):
 			plate.hide()
 			continue
 		var rect := Rect2((point - plate.size * Vector2(0.5, 1.0)).round(), plate.size)
@@ -3320,6 +3403,9 @@ func _update_plates() -> void:
 			for other in occupied:
 				if rect.intersects(other):
 					rect.position.y = other.position.y - plate.size.y - 2
+		if rect.position.y < 0 or rect.end.x > _plate_layer.size.x:
+			plate.hide()
+			continue
 		occupied.append(rect)
 		plate.position = rect.position
 		plate.update_health()
@@ -3515,25 +3601,6 @@ func _refresh_keybind_labels() -> void:
 	_fit_hint_bg()
 	_refresh_cards(char_info)
 
-## 残影血条驱动：主血条立即缩短，残影延迟 GHOST_DELAY 后丝滑追上
-func _update_ghost_bar(fighter: FighterController, ghost: ProgressBar, ghost_val: float, delay_acc: float, delta: float) -> Vector2:
-	if fighter == null or not is_instance_valid(fighter):
-		return Vector2(ghost_val, delay_acc)
-	if ghost_val < 0.0:
-		ghost_val = fighter.hp
-	if fighter.hp > ghost_val:
-		# 回血立即追上，无残影
-		ghost_val = fighter.hp
-		delay_acc = 0.0
-	elif fighter.hp < ghost_val - 0.01:
-		delay_acc += delta
-		if delay_acc >= GHOST_DELAY:
-			ghost_val = maxf(fighter.hp, ghost_val - fighter.max_hp * 1.9 * delta)
-	ghost.max_value = fighter.max_hp
-	ghost.value = ghost_val
-	ghost.visible = ghost_val > fighter.hp + 0.01
-	return Vector2(ghost_val, delay_acc)
-
 ## 格斗血条状态同步：护盾青白细框 / 濒死满能量「反杀领域!」徽标，并同步兼容字段残影值（真实残影在血条内部绘制）
 func _sync_hp_visual_state(f: FighterController, hp_bar: ProgressBar, ghost_bar: ProgressBar, is_p1: bool) -> void:
 	var cb := hp_bar as CombatHealthBar
@@ -3586,7 +3653,7 @@ func _process(delta: float) -> void:
 	if _spectator_hint != null and _spectator_hint.visible:
 		_layout_spectator_hint()
 	if stamina_bar != null:
-		var show_st := (me != null and is_instance_valid(me) and me.parkour != null and me.parkour.stamina < 99.0)
+		var show_st := (me != null and is_instance_valid(me) and is_instance_valid(me.parkour) and me.parkour.stamina < 99.0)
 		stamina_bar.visible = show_st
 		if show_st:
 			var stamina: float = me.parkour.stamina
@@ -3599,6 +3666,10 @@ func _process(delta: float) -> void:
 			if _stamina_fill.bg_color != tint:
 				_stamina_fill.bg_color = tint
 	for eb in extra_bars:
+		if not is_instance_valid(eb.get("fighter")) or not is_instance_valid(eb.get("bar")):
+			if is_instance_valid(eb.get("card")):
+				eb["card"].hide()
+			continue
 		var ef: FighterController = eb["fighter"]
 		var ebar: ProgressBar = eb["bar"]
 		if ef != null and is_instance_valid(ef):
@@ -3694,8 +3765,7 @@ func _process(delta: float) -> void:
 				disc.critical_ult = me.hp > 0.0 and me.hp < me.max_hp * 0.28 and me.ult >= 100.0
 				if not ult_char_switched:
 					# 与领域盘冷却/封禁状态联动：满能且冷却归零、未封禁可释放时才点亮触控外环
-					var f_cd := float(me.cooldowns.get("F", 0.0))
-					ult_ready = disc.ult_full and f_cd <= 0.01 and not silence and not me.is_dead and not _cinematic and (result_panel == null or not result_panel.visible)
+					ult_ready = disc.ult_full and cd <= 0.01 and not silence and not me.is_dead and not _cinematic and (result_panel == null or not result_panel.visible)
 					is_critical_ult = ult_ready and me.hp > 0.0 and me.hp < me.max_hp * 0.28
 			if _touch_mode_enabled:
 				# 触控微标随战况实时刷新：Q/E/R 蓝耗，F 满能「可展开」/ 充能中「100能」
@@ -3721,6 +3791,9 @@ func _process(delta: float) -> void:
 				var d0: SkillDisc = card0.get("disc") as SkillDisc
 				if d0 != null:
 					d0.update_cooldown(0.0, delta, false)
+					d0.ult_ratio = 0.0
+					d0.ult_full = false
+					d0.critical_ult = false
 					d0.silenced = false
 					d0.mp_enough = true
 					d0.anim_time = ui_time
@@ -3796,6 +3869,8 @@ func push_event(text: String, accent: Color = Color("#72dfff")) -> void:
 func _drop_event() -> void:
 	var row: Label = _event_rows.pop_front()
 	_event_times.pop_front()
+	if not is_instance_valid(row):
+		return
 	row.hide()
 	row.queue_free()
 
@@ -3846,6 +3921,8 @@ func _update_events() -> void:
 	var y := 0.0
 	for i in _event_rows.size():
 		var row := _event_rows[i]
+		if not is_instance_valid(row):
+			continue
 		var age := now - _event_times[i]
 		var enter := smoothstep(0.0, 150.0, float(age))
 		row.modulate.a = minf(enter, (3400 - age) / 150.0)
@@ -4025,6 +4102,8 @@ func _animate_rank_stamp() -> void:
 
 func set_lock_mode(is_locked: bool) -> void:
 	_is_locked_ui = is_locked
+	if is_instance_valid(touch_controls):
+		touch_controls.set_lock_state(is_locked)
 	_refresh_lock_badge_text()
 
 ## 连跳 / 空闪豆点：● 可用 ○ 已消耗，落地瞬间由信号亮回。初始默认 2/2 与 1/1。
@@ -4234,7 +4313,11 @@ func _build_cards(root: Control) -> void:
 	help_style.content_margin_bottom = 18
 	_help_card.add_theme_stylebox_override("panel", help_style)
 	_help_card.hide()
-	add_child(_help_card)
+	_modal_root.add_child(_help_card)
+	_help_card.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	_help_card.grow_vertical = Control.GROW_DIRECTION_BOTH
+	_help_card.resized.connect(_fit_hud_modals)
+	_help_card.visibility_changed.connect(_refresh_touch_active)
 	var guide := VBoxContainer.new()
 	guide.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	guide.custom_minimum_size.x = 660
@@ -4300,7 +4383,7 @@ func help_card_visible() -> bool:
 	return _help_card != null and _help_card.visible
 
 func toggle_help_card() -> void:
-	if result_panel.visible or KeybindManager.is_rebind_open:
+	if result_panel.visible or KeybindManager.is_rebind_open or _modal_blocked or _cinematic or _cutin_dimmed:
 		return
 	_tip_card.hide()
 	_help_card.visible = not _help_card.visible
@@ -4362,7 +4445,7 @@ func _update_edges(delta: float) -> void:
 
 ## 受击来袭方向屏边指示：投影攻击源水平方向到屏幕平面角度，最多 4 条，0.48s 线性淡出。
 func show_hit_direction(attacker_world_pos: Vector3, heavy: bool = false) -> void:
-	if result_panel != null and result_panel.visible:
+	if not attacker_world_pos.is_finite() or (result_panel != null and result_panel.visible):
 		return
 	_hit_directions.append({
 		"angle": _hit_direction_angle(attacker_world_pos),
@@ -4414,7 +4497,7 @@ func _draw_edges() -> void:
 	var limit := center - Vector2(40, 148)
 	var used: Array[Vector2] = []
 	for f in all_fighters:
-		if not is_instance_valid(f) or f == _local_fighter or f.is_dead or f.hp <= 0:
+		if not is_instance_valid(f) or not f.is_inside_tree() or f == _local_fighter or f.is_dead or f.hp <= 0:
 			continue
 		if GameState.are_allies(_local_fighter.team_id, f.team_id, GameState.match_format):
 			continue
@@ -4531,7 +4614,7 @@ func _draw_enemy_marker(pos: Vector2, dir: Vector2, ink: Color, meters: int) -> 
 func update_minimap(arena_r: float, fighters: Array, local_f: Node, domain_info: Dictionary, pickups: Array) -> void:
 	if _minimap == null:
 		return
-	var safe_r: float = maxf(arena_r, 1.0)
+	var safe_r: float = maxf(arena_r, 1.0) if is_finite(arena_r) else 1.0
 
 	# 解析本机玩家（优先调用方传入，其次 HUD 绑定的本地角色，最后按 is_local_player 兜底）
 	var me: Object = null
@@ -4572,6 +4655,8 @@ func update_minimap(arena_r: float, fighters: Array, local_f: Node, domain_info:
 				var yv: Variant = f.get("yaw")
 				if yv != null:
 					fyaw = float(yv)
+			if not fpos.is_finite() or not is_finite(fyaw):
+				continue
 			roster_count += 1
 			if bool(f.get("is_dead")):
 				continue
@@ -4598,6 +4683,8 @@ func update_minimap(arena_r: float, fighters: Array, local_f: Node, domain_info:
 			var pkind := "mp"
 			if p is Node3D:
 				var pn := p as Node3D
+				if pn.is_queued_for_deletion() or not pn.visible:
+					continue
 				ppos = pn.global_position if pn.is_inside_tree() else pn.position
 				var kv: Variant = pn.get("kind")
 				if kv != null:
@@ -4612,7 +4699,7 @@ func update_minimap(arena_r: float, fighters: Array, local_f: Node, domain_info:
 				var kv2: Variant = p.get("kind")
 				if kv2 != null:
 					pkind = str(kv2)
-			if not (ppos is Vector3):
+			if not (ppos is Vector3) or not ppos.is_finite():
 				continue
 			var pp: Vector3 = ppos
 			gems.append({"x": pp.x, "z": pp.z, "kind": pkind})
@@ -4622,10 +4709,11 @@ func update_minimap(arena_r: float, fighters: Array, local_f: Node, domain_info:
 	if not domain_info.is_empty():
 		dom["active"] = bool(domain_info.get("active", false))
 		var c_v: Variant = domain_info.get("center", Vector3.ZERO)
-		if c_v is Vector3:
+		if c_v is Vector3 and c_v.is_finite():
 			dom["center"] = c_v
 		var r_v: Variant = domain_info.get("radius", 0.0)
-		dom["radius"] = maxf(float(r_v), 0.0) if r_v != null else 0.0
+		dom["radius"] = maxf(float(r_v), 0.0) if (r_v is int or r_v is float) and is_finite(float(r_v)) else 0.0
+		dom["active"] = dom["active"] and c_v is Vector3 and c_v.is_finite() and dom["radius"] > 0.0
 		dom["closed"] = bool(domain_info.get("closed", true))
 		var col_v: Variant = domain_info.get("color", null)
 		if col_v is Color:
@@ -4633,7 +4721,7 @@ func update_minimap(arena_r: float, fighters: Array, local_f: Node, domain_info:
 
 	_minimap.set_snapshot(safe_r, dom, dots, gems)
 	# 默认显示条件：超大场（is_giant_radius）或 4P 混战 / 2v2 多人模式；标准 1v1 保持隐藏
-	_minimap_should_show = GameState.is_giant_radius(arena_r) or roster_count > 2 or GameState.match_format == GameState.MatchFormat.TEAM_2V2
+	_minimap_should_show = GameState.is_giant_radius(safe_r) or roster_count > 2 or GameState.match_format == GameState.MatchFormat.TEAM_2V2
 	_refresh_minimap_visibility()
 
 ## 雷达可见性：仅在满足显示条件且未被领域切入特写 / 结算卡遮挡时显示
@@ -4642,3 +4730,5 @@ func _refresh_minimap_visibility() -> void:
 		return
 	var blocked: bool = _cutin_dimmed or (result_panel != null and result_panel.visible)
 	_minimap.visible = _minimap_should_show and not blocked
+	if is_instance_valid(_lab):
+		_lab.position.x = 44.0 + MinimapRadar.DIAMETER if _touch_mode_enabled and _minimap_should_show else 36.0

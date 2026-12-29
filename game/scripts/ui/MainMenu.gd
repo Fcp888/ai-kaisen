@@ -707,6 +707,10 @@ func _on_stage_action_pressed() -> void:
 	trigger_showcase_clip()
 
 func _stage_pointer(pos: Vector2, finger: int, pressed: bool, canceled: bool) -> void:
+	if not pos.is_finite():
+		if is_dragging_stage and finger == _stage_touch_finger:
+			_cancel_stage_drag()
+		return
 	if pressed and not canceled:
 		if is_dragging_stage or not _can_start_stage_drag(pos):
 			return
@@ -736,6 +740,9 @@ func _update_stage_drag(pos: Vector2, finger: int, velocity_x: float) -> void:
 	if not is_dragging_stage or finger != _stage_touch_finger or not is_instance_valid(turntable):
 		return
 	get_viewport().set_input_as_handled()
+	if not pos.is_finite() or not is_finite(velocity_x):
+		_cancel_stage_drag()
+		return
 	if _stage_tap_until >= 0.0 and pos.distance_to(_stage_press_pos) <= STAGE_TAP_SLOP:
 		return
 	_stage_tap_until = -1.0 # 拖回起点也不触发轻点
@@ -744,20 +751,21 @@ func _update_stage_drag(pos: Vector2, finger: int, velocity_x: float) -> void:
 	drag_vel = clampf(velocity_x * STAGE_DRAG_YAW, -4.5, 4.5)
 
 func _input(event: InputEvent) -> void:
-	if history_overlay != null:
+	var escape: bool = event is InputEventKey and event.pressed and not event.echo and (event.keycode == KEY_ESCAPE or event.physical_keycode == KEY_ESCAPE)
+	if (is_instance_valid(keybind_panel) and keybind_panel.visible) or (is_instance_valid(settings_panel) and settings_panel.visible):
 		_cancel_stage_drag()
-		if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+		return
+	if is_instance_valid(history_overlay):
+		_cancel_stage_drag()
+		if escape:
 			_close_history()
 			get_viewport().set_input_as_handled()
 		return
 	if guide_overlay != null and guide_overlay.visible:
 		_cancel_stage_drag()
-		if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+		if escape:
 			_toggle_guide()
 			get_viewport().set_input_as_handled()
-		return
-	if (keybind_panel != null and keybind_panel.visible) or (settings_panel != null and settings_panel.visible):
-		_cancel_stage_drag()
 		return
 	if current_page == Page.ROSTER and event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode in [KEY_ENTER, KEY_KP_ENTER] and not roster_mode_cta.disabled:
@@ -767,7 +775,7 @@ func _input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 			_start_roster_match()
 			return
-	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
+	if escape:
 		if current_page != Page.HOME:
 			AudioManager.play("ui_click", -2.0)
 			_switch_page(Page.HOME)
@@ -883,6 +891,7 @@ func _build_ui() -> void:
 func _apply_safe_area() -> void:
 	if ui_root == null:
 		return
+	_cancel_stage_drag()
 	var window_size := DisplayServer.window_get_size()
 	var safe_area := DisplayServer.get_display_safe_area()
 	var inset_left := 0.0
@@ -890,7 +899,7 @@ func _apply_safe_area() -> void:
 	var inset_right := 0.0
 	var inset_bottom := 0.0
 	var is_mobile_platform := OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")
-	if is_mobile_platform and window_size.x > 0 and window_size.y > 0 and safe_area.size.x > 0 and safe_area.size.y > 0:
+	if is_mobile_platform and get_viewport() == get_tree().root and window_size.x > 0 and window_size.y > 0 and safe_area.size.x > 0 and safe_area.size.y > 0:
 		var win_rect := Rect2i(DisplayServer.window_get_position(), window_size)
 		var visible_safe := safe_area.intersection(win_rect)
 		if visible_safe.size.x > 0 and visible_safe.size.y > 0:
@@ -906,6 +915,17 @@ func _apply_safe_area() -> void:
 	ui_root.offset_top = inset_top
 	ui_root.offset_right = -inset_right
 	ui_root.offset_bottom = -inset_bottom
+	for overlay: ColorRect in [guide_overlay, history_overlay]:
+		if is_instance_valid(overlay) and overlay.get_child_count() > 0:
+			_fit_modal(overlay.get_child(0) as Control)
+
+func _fit_modal(card: Control) -> void:
+	if not is_instance_valid(card) or not is_instance_valid(ui_root) or card.size.x <= 0.0 or card.size.y <= 0.0:
+		return
+	var available := (ui_root.size - Vector2(16, 16)).max(Vector2.ONE)
+	var ratio := minf(1.0, minf(available.x / card.size.x, available.y / card.size.y))
+	card.pivot_offset = card.size * 0.5
+	card.scale = Vector2.ONE * ratio
 
 func _make_input_mode_capsule(node_name: String) -> Button:
 	var btn := Button.new()
@@ -1068,7 +1088,7 @@ func _close_history() -> void:
 		history_btn.grab_focus()
 
 func _open_history() -> void:
-	if history_overlay != null:
+	if is_instance_valid(history_overlay) or guide_overlay.visible or keybind_panel.visible or settings_panel.visible:
 		return
 	_cancel_stage_drag()
 	AudioManager.play("ui_click", -1.5)
@@ -1087,6 +1107,7 @@ func _open_history() -> void:
 	card.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
 	card.grow_horizontal = Control.GROW_DIRECTION_BOTH
 	card.grow_vertical = Control.GROW_DIRECTION_BOTH
+	card.resized.connect(_fit_modal.bind(card))
 	var available := ui_root.size - Vector2(48, 44)
 	card.custom_minimum_size = available.clamp(Vector2.ZERO, Vector2(960, 648))
 	var frame := _style_box(Color("#101420"), Color("#ac8549"), 1, 16)
@@ -1221,6 +1242,8 @@ func _open_history() -> void:
 		btn.focus_previous = btn.get_path_to(controls[i - 1])
 		btn.focus_neighbor_left = btn.focus_previous
 		btn.focus_neighbor_right = btn.focus_next
+		btn.focus_neighbor_top = btn.focus_previous
+		btn.focus_neighbor_bottom = btn.focus_next
 	history_close.grab_focus()
 
 func _request_clear_history(notice: Label) -> void:
@@ -1343,6 +1366,8 @@ func _train_from_history(entry: Dictionary) -> void:
 	_launch_arena()
 
 func _toggle_guide() -> void:
+	if is_instance_valid(history_overlay) or keybind_panel.visible or settings_panel.visible:
+		return
 	AudioManager.play("ui_click", -1.5)
 	_cancel_stage_drag()
 	guide_overlay.visible = not guide_overlay.visible
@@ -1377,6 +1402,7 @@ func _build_guide(root: Control) -> void:
 	card.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
 	card.grow_horizontal = Control.GROW_DIRECTION_BOTH
 	card.grow_vertical = Control.GROW_DIRECTION_BOTH
+	card.resized.connect(_fit_modal.bind(card))
 	var frame := _style_box(Color("#0b1428"), Color("#487e9e"), 1, 16)
 	frame.set_content_margin_all(20)
 	card.add_theme_stylebox_override("panel", frame)
@@ -1504,10 +1530,17 @@ func _build_page_home(root: Control) -> void:
 	page_home.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	root.add_child(page_home)
 
+	var scroll := ScrollContainer.new()
+	scroll.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.follow_focus = true
+	scroll.scroll_deadzone = 8
+	page_home.add_child(scroll)
 	var vb := VBoxContainer.new()
-	vb.set_anchors_preset(Control.PRESET_FULL_RECT)
+	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vb.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	vb.add_theme_constant_override("separation", 12 if compact_home else 14)
-	page_home.add_child(vb)
+	scroll.add_child(vb)
 
 	# 标题区（留白玄墨，无厚重底框）
 	var t_box := VBoxContainer.new()
@@ -1614,9 +1647,8 @@ func _build_page_home(root: Control) -> void:
 	quick_btn.add_theme_color_override("font_color", Color(0.10, 0.07, 0.01))
 	_style_button(quick_btn, Color(0.95, 0.78, 0.32, 0.95), Color(1.0, 0.88, 0.46, 1.0), Color(1.0, 0.92, 0.62, 0.9), Color(1.0, 0.98, 0.85, 1.0), 6)
 	quick_btn.pressed.connect(func():
-		AudioManager.play("ui_click")
-		GameState.mode = GameState.GameMode.VS_AI
-		_launch_arena()
+		roster_mode = GameState.GameMode.VS_AI
+		_start_roster_match()
 	)
 	chb.add_child(quick_btn)
 	vb.add_child(cur_card)
@@ -1683,12 +1715,19 @@ func _get_arena_scale_mode() -> int:
 	var v = GameState.get("arena_scale_mode")
 	return clampi(int(v), 0, 1) if v != null else 0
 
+func _lan_config_locked() -> bool:
+	return current_page == Page.LAN and NetworkManager.peer != null and not NetworkManager.is_hosting
+
 func _set_domain_barrier_mode(value: int) -> void:
+	if _lan_config_locked():
+		return
 	AudioManager.play("ui_click", -2.0)
 	GameState.set("domain_barrier_mode", clampi(value, 0, 1))
 	_refresh_domain_scale_btns()
 
 func _set_arena_scale_mode(value: int) -> void:
+	if _lan_config_locked():
+		return
 	AudioManager.play("ui_click", -2.0)
 	GameState.set("arena_scale_mode", clampi(value, 0, 1))
 	_refresh_domain_scale_btns()
@@ -2393,9 +2432,7 @@ func _build_page_lan(root: Control) -> void:
 		var s_id2: String = sid
 		lsb.pressed.connect(func():
 			AudioManager.play("ui_click", -2.0)
-			GameState.selected_stage_id = s_id2
-			NetworkManager.set_match_config(s_id2, int(GameState.match_format))
-			_refresh_stage_fmt_btns()
+			_set_lan_config(s_id2, int(GameState.match_format))
 		)
 		lcfg_row.add_child(lsb)
 		lan_stage_btns[sid] = lsb
@@ -2411,9 +2448,7 @@ func _build_page_lan(root: Control) -> void:
 		var fid2: int = int(pair2[0])
 		lfb.pressed.connect(func():
 			AudioManager.play("ui_click", -2.0)
-			GameState.match_format = fid2 as GameState.MatchFormat
-			NetworkManager.set_match_config(GameState.selected_stage_id, fid2)
-			_refresh_stage_fmt_btns()
+			_set_lan_config(GameState.selected_stage_id, fid2)
 		)
 		lfmt_row.add_child(lfb)
 		lan_fmt_btns[fid2] = lfb
@@ -2716,6 +2751,10 @@ func _switch_page(target: Page, animate: bool = true) -> void:
 	if active_panel_tween != null and active_panel_tween.is_valid():
 		active_panel_tween.custom_step(1.0)
 	active_panel_tween = null
+	if current_page == Page.LAN and target != Page.LAN:
+		if NetworkManager.peer != null or GameState.mode in [GameState.GameMode.LAN_CLIENT, GameState.GameMode.LAN_HOST]:
+			NetworkManager.close_connection()
+		_set_lan_status("准备就绪：建房或加入房间后即可开战。")
 	current_page = target
 	var is_home := target == Page.HOME
 	var is_roster := target == Page.ROSTER
@@ -2738,7 +2777,7 @@ func _switch_page(target: Page, animate: bool = true) -> void:
 	page_home.visible = is_home
 	page_roster.visible = is_roster
 	page_lan.visible = is_lan
-	_refresh_domain_scale_btns()
+	_refresh_stage_fmt_btns()
 	if is_lan:
 		_refresh_lan_ip()
 		NetworkManager.refresh_discovery()
@@ -3026,9 +3065,25 @@ func _compute_lan_slot_states(fmt: int, peers: Dictionary) -> Array[Dictionary]:
 		})
 	return states
 
+func _set_lan_config(stage_id: String, fmt: int) -> void:
+	if _lan_config_locked():
+		return
+	if NetworkManager.is_hosting:
+		# 由房主统一校验容量，拒绝降为单挑时不能提前改掉本地赛制。
+		NetworkManager.set_match_config(stage_id, fmt)
+		return
+	GameState.selected_stage_id = stage_id
+	GameState.match_format = fmt as GameState.MatchFormat
+	_refresh_stage_fmt_btns()
+
 func _refresh_lan_lobby() -> void:
 	var fmt := int(GameState.match_format)
 	var peers: Dictionary = NetworkManager.lobby_peers
+	var locked := _lan_config_locked()
+	for btn: Button in lan_stage_btns.values() + lan_fmt_btns.values() + domain_mode_btns + arena_scale_btns:
+		btn.disabled = locked
+	if lan_fmt_btns.has(GameState.MatchFormat.DUEL_1V1):
+		lan_fmt_btns[GameState.MatchFormat.DUEL_1V1].disabled = locked or peers.size() > 2
 
 	if lan_matchup_label != null:
 		if fmt == GameState.MatchFormat.DUEL_1V1:
@@ -3096,6 +3151,9 @@ func _refresh_lan_lobby() -> void:
 		if not NetworkManager.is_hosting:
 			lan_start_btn.disabled = true
 			lan_start_btn.text = "等待房主开战…" if NetworkManager.is_client_connected else "开始联机对战"
+		elif peers.values().any(func(entry: Dictionary) -> bool: return entry.get("char", "") == ""):
+			lan_start_btn.disabled = true
+			lan_start_btn.text = "等待玩家选角…"
 		elif duel and NetworkManager.remote_peer_id == 0:
 			lan_start_btn.disabled = true
 			lan_start_btn.text = "等待对手加入…"
@@ -3160,9 +3218,9 @@ func _join_room(ip: String, port: int = GameState.DEFAULT_PORT) -> void:
 			port = int(ep["port"])
 	var err := NetworkManager.join_host(target_ip, port)
 	if err == OK:
-		NetworkManager.save_recent_ip(target_ip)
+		_refresh_lan_lobby()
 		lan_ip_input.text = target_ip if port == NetworkManager.DEFAULT_PORT else "%s:%d" % [target_ip, port]
-		_set_lan_status("正在连接房主 %s:%d …（已记住该 IP，下次直连自动填入）" % [target_ip, port])
+		_set_lan_status("正在连接房主 %s:%d …" % [target_ip, port])
 	else:
 		_set_lan_status(NetworkManager.last_error_msg, true)
 
@@ -3206,9 +3264,7 @@ func _on_rooms_updated(rooms: Array) -> void:
 			continue
 		var rip_raw: Variant = r["ip"]
 		var rport_raw: Variant = r["port"]
-		if typeof(rip_raw) != TYPE_STRING or not str(rip_raw).is_valid_ip_address():
-			continue
-		if typeof(rport_raw) not in [TYPE_INT, TYPE_FLOAT] or not is_finite(float(rport_raw)):
+		if not rip_raw is String or not NetworkManager.valid_room_endpoint(rip_raw, rport_raw):
 			continue
 		valid_rooms.append(r)
 	if valid_rooms.is_empty():
@@ -3288,4 +3344,6 @@ func _on_conn_failed() -> void:
 	_set_lan_status("连接失败：" + detail + "（可直接重试，或点上方【刷新房间】重新查找）", true)
 
 func _on_start_match_rpc(_p1: String, _p2: String) -> void:
-	_launch_arena()
+	if current_page == Page.LAN and NetworkManager.is_lan_active():
+		GameState.reset_round_scores()
+		_launch_arena()

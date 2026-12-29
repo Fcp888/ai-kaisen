@@ -47,6 +47,7 @@ var touch_opacity_btn: Button = null
 var touch_scale_btn: Button = null
 var touch_stick_mode_btn: Button = null
 var _output_device_btn: Button = null
+var _previous_focus: Control
 const OUTPUT_DEVICE_TIP := "点击循环切换：自动(耳机优先) → 跟随系统默认 → 各输出设备"
 
 func _enter_tree() -> void:
@@ -70,6 +71,8 @@ func _bind_settings_signals() -> void:
 	var viewport := get_viewport()
 	if viewport != null and not viewport.size_changed.is_connected(_apply_safe_area):
 		viewport.size_changed.connect(_apply_safe_area)
+	if not AudioManager.output_route_changed.is_connected(_sync_output_device_btn):
+		AudioManager.output_route_changed.connect(_sync_output_device_btn)
 	if not GameState.haptics_changed.is_connected(_sync_haptics_btn):
 		GameState.haptics_changed.connect(_sync_haptics_btn)
 	if not GameState.touch_mode_changed.is_connected(_on_touch_mode_changed):
@@ -78,6 +81,9 @@ func _bind_settings_signals() -> void:
 		GameState.connect("touch_prefs_changed", _on_touch_prefs_changed)
 
 func _exit_tree() -> void:
+	_release_modal_focus(false)
+	if AudioManager.output_route_changed.is_connected(_sync_output_device_btn):
+		AudioManager.output_route_changed.disconnect(_sync_output_device_btn)
 	if GameState.haptics_changed.is_connected(_sync_haptics_btn):
 		GameState.haptics_changed.disconnect(_sync_haptics_btn)
 	if GameState.touch_mode_changed.is_connected(_on_touch_mode_changed):
@@ -207,6 +213,23 @@ func _request_menu() -> void:
 		close_panel()
 		return_menu_requested.emit()
 
+func _process(_delta: float) -> void:
+	# 单机暂停时 AudioManager 不处理帧，仍允许设置页发现刚插入的耳机。
+	if visible and get_tree().paused:
+		AudioManager.poll_output_devices()
+
+func _guard_modal_focus(owner: Control) -> void:
+	if visible and is_instance_valid(owner) and not is_ancestor_of(owner):
+		bgm_toggle.grab_focus()
+
+func _release_modal_focus(restore: bool) -> void:
+	var viewport := get_viewport()
+	if viewport != null and viewport.gui_focus_changed.is_connected(_guard_modal_focus):
+		viewport.gui_focus_changed.disconnect(_guard_modal_focus)
+	if restore and is_instance_valid(_previous_focus) and _previous_focus.is_visible_in_tree() and not _previous_focus.is_queued_for_deletion():
+		_previous_focus.grab_focus()
+	_previous_focus = null
+
 func open_panel() -> void:
 	_apply_safe_area()
 	_sync_controls()
@@ -214,7 +237,11 @@ func open_panel() -> void:
 		if _safe_center != null:
 			_safe_center.scroll_horizontal = 0
 			_safe_center.scroll_vertical = 0
+		var viewport := get_viewport()
+		_previous_focus = viewport.gui_get_focus_owner()
 		visible = true
+		viewport.gui_focus_changed.connect(_guard_modal_focus)
+		bgm_toggle.grab_focus()
 		_play_ui("confirm")
 
 func close_panel() -> void:
@@ -226,6 +253,7 @@ func _close_with_sound(kind: String) -> void:
 	_play_ui(kind)
 	save_settings()
 	visible = false
+	_release_modal_focus(true)
 	closed.emit()
 
 func load_settings() -> void:
@@ -536,8 +564,9 @@ func _sync_output_device_btn() -> void:
 		_output_device_btn.text = "跟随系统，请在系统设置中切换" if mobile else "当前环境不支持切换输出设备"
 		_output_device_btn.tooltip_text = _output_device_btn.text
 		return
-	_output_device_btn.tooltip_text = OUTPUT_DEVICE_TIP
-	_output_device_btn.text = "切换 ▸ %s" % AudioManager.get_output_device_label()
+	var label := AudioManager.get_output_device_label()
+	_output_device_btn.tooltip_text = label + "\n" + OUTPUT_DEVICE_TIP
+	_output_device_btn.text = "切换 ▸ %s" % label
 
 func _on_output_device_pressed() -> void:
 	if _output_device_btn == null or _output_device_btn.disabled:

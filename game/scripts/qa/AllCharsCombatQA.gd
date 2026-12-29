@@ -1,17 +1,19 @@
 extends Node
-## 4 角色 × 4 技能 × 3 场地全量无头回归烟雾测试。
+## 按正式角色与场地目录跑全量技能回归，另测每张图的七档 AI 掩体判定。
 ## 覆盖所有组合的 Q/E/R/F 施法、施法后物理帧推进、场地结构完整性与 p2 边界，以及 F 领域激活。
 
-const STAGES: Array[String] = ["star_temple", "sky_islands", "cyber_tower"]
-const CHARS: Array[String] = ["whale", "claude", "chatgpt", "gemini"]
+const STAGES := StageCatalog.STAGE_ORDER
+const CHARS := GameState.CHAR_ORDER
 const BASIC_WAIT_FRAMES := {"Q": 38, "E": 45, "R": 42}
 const F_WAIT_FRAMES: int = 132
-const WATCHDOG_MSEC: int = 120000
 
+var _matrix_size: int = STAGES.size() * CHARS.size()
+var _watchdog_msec: int = STAGES.size() * CHARS.size() * 12000
 var _finished: bool = false
 var _started_msec: int = 0
 var _passed_combos: int = 0
 var _passed_skills: int = 0
+var _passed_ai_stages := 0
 
 func _ready() -> void:
 	Engine.time_scale = 1.0
@@ -21,12 +23,12 @@ func _ready() -> void:
 func _process(_delta: float) -> void:
 	if _finished:
 		return
-	if Time.get_ticks_msec() - _started_msec >= WATCHDOG_MSEC:
+	if Time.get_ticks_msec() - _started_msec >= _watchdog_msec:
 		_finished = true
 		Engine.time_scale = 1.0
-		printerr("[MATRIX] watchdog timeout after %d ms" % WATCHDOG_MSEC)
+		printerr("[MATRIX] watchdog timeout after %d ms" % _watchdog_msec)
 		_stop_audio_now()
-		print("ALL_CHARS_COMBAT_QA=FAIL (total=%d/12 skills=%d)" % [_passed_combos, _passed_skills])
+		print("ALL_CHARS_COMBAT_QA=FAIL (total=%d/%d skills=%d)" % [_passed_combos, _matrix_size, _passed_skills])
 		get_tree().quit(1)
 
 func _run_matrix() -> void:
@@ -37,8 +39,8 @@ func _run_matrix() -> void:
 		await _finish_qa()
 		return
 
-	for stage_id in STAGES:
-		for char_id in CHARS:
+	for stage_id: String in STAGES:
+		for char_id: String in CHARS:
 			var arena: ArenaMain = await _spawn_training_arena(packed, stage_id, char_id)
 			var q_ok: bool = false
 			var e_ok: bool = false
@@ -48,15 +50,30 @@ func _run_matrix() -> void:
 
 			if arena != null and is_instance_valid(arena) and arena.p1 != null and arena.p2 != null:
 				await _advance_frames(arena, 3)
+				if char_id == CHARS[0] and _check_ai_cover(arena):
+					_passed_ai_stages += 1
 				var home1: Vector3 = arena.p1.global_position
 				var flat_to_center := Vector3(-home1.x, 0.0, -home1.z)
 				if flat_to_center.length_squared() < 0.01:
 					flat_to_center = Vector3.FORWARD
 				var home2: Vector3 = Vector3(home1.x, 0.0, home1.z) + flat_to_center.normalized() * 7.0
 				home2.y = 0.15
+				# 中央有高台时，沿出生点侧向找同距空地，避免把木桩传送进建筑。
+				if not arena._is_training_point_clear(home2, arena.get_arena_radius()):
+					home2 = arena.p2.global_position
+					for angle in [PI * 0.5, -PI * 0.5, PI]:
+						var candidate := home1 + flat_to_center.normalized().rotated(Vector3.UP, angle) * 7.0
+						if arena._is_training_point_clear(candidate, arena.get_arena_radius()):
+							home2 = candidate
+							break
 
-				q_ok = await _exercise_basic_skill(arena, "Q", home1, home2, stage_id)
-				e_ok = await _exercise_basic_skill(arena, "E", home1, home2, stage_id)
+				# 位移先测，防止上一发追踪弹残留，被误判成突进伤害。
+				if _mobility_only(arena.p1, "E"):
+					e_ok = await _exercise_basic_skill(arena, "E", home1, home1.lerp(home2, 0.55), stage_id)
+					q_ok = await _exercise_basic_skill(arena, "Q", home1, home2, stage_id)
+				else:
+					q_ok = await _exercise_basic_skill(arena, "Q", home1, home2, stage_id)
+					e_ok = await _exercise_basic_skill(arena, "E", home1, home2, stage_id)
 				r_ok = await _exercise_basic_skill(arena, "R", home1, home2, stage_id)
 				var f_res: Array = await _exercise_domain(arena, home1, home2, stage_id)
 				f_skill_ok = bool(f_res[0])
@@ -84,9 +101,11 @@ func _spawn_training_arena(packed: PackedScene, stage_id: String, char_id: Strin
 	GameState.sync_lan_peers({}, 1)
 	GameState.mode = GameState.GameMode.TRAINING
 	GameState.match_format = GameState.MatchFormat.DUEL_1V1
+	GameState.reset_training_options()
+	GameState.training_infinite_mp = false
 	GameState.selected_stage_id = stage_id
 	GameState.local_char_id = char_id
-	GameState.remote_char_id = "chatgpt" if char_id != "chatgpt" else "whale"
+	GameState.remote_char_id = CHARS[(CHARS.find(char_id) + 1) % CHARS.size()]
 
 	var arena: ArenaMain = packed.instantiate() as ArenaMain
 	if arena == null:
@@ -99,6 +118,9 @@ func _spawn_training_arena(packed: PackedScene, stage_id: String, char_id: Strin
 		arena.match_state = "fighting"
 		arena.intro_timer = 0.0
 	return arena
+
+func _mobility_only(p: FighterController, slot: String) -> bool:
+	return bool(p.char_info.skills[slot].get("mobility_only", false))
 
 func _exercise_basic_skill(arena: ArenaMain, slot: String, home1: Vector3, home2: Vector3, stage_id: String) -> bool:
 	var reasons: Array[String] = []
@@ -123,7 +145,9 @@ func _exercise_basic_skill(arena: ArenaMain, slot: String, home1: Vector3, home2
 		reasons.append("mp_cost_mismatch")
 
 	var wait_frames: int = int(BASIC_WAIT_FRAMES.get(slot, 45))
-	await _advance_frames(arena, wait_frames)
+	var lost_hp := await _advance_frames(arena, wait_frames)
+	if _mobility_only(p1, slot) and (lost_hp > 0.0 or p1.global_position.distance_to(home1) < 1.0):
+		reasons.append("mobility_damage_or_no_travel")
 
 	if not _arena_and_boundary_ok(arena, stage_id, false):
 		reasons.append("arena_or_boundary_check")
@@ -194,11 +218,12 @@ func _reset_caster_for_skill(p1: FighterController, p2: FighterController, slot:
 	p1.opponent = p2
 	p1.set_lock_on(true, false)
 
-func _advance_frames(arena: ArenaMain, frame_count: int) -> void:
+func _advance_frames(arena: ArenaMain, frame_count: int) -> float:
+	var lost_hp := 0.0
 	for _i in range(frame_count):
 		await get_tree().physics_frame
 		if arena == null or not is_instance_valid(arena):
-			return
+			return INF
 		var p1: FighterController = arena.p1
 		var p2: FighterController = arena.p2
 		# 隔离场地核心爆炸/残留弹体对本套施法的打断，同时让技能正常命中木桩走 take_hit 分支。
@@ -206,8 +231,10 @@ func _advance_frames(arena: ArenaMain, frame_count: int) -> void:
 			p1.hp = p1.max_hp
 			p1.invuln_timer = maxf(p1.invuln_timer, 2.0)
 		if p2 != null and is_instance_valid(p2):
+			lost_hp += maxf(0.0, p2.max_hp - p2.hp)
 			p2.hp = p2.max_hp
 			p2.hp_changed.emit(p2.hp, p2.max_hp)
+	return lost_hp
 
 func _arena_and_boundary_ok(arena: ArenaMain, stage_id: String, expect_domain: bool) -> bool:
 	if arena == null or not is_instance_valid(arena) or not arena.is_inside_tree():
@@ -237,15 +264,13 @@ func _arena_and_boundary_ok(arena: ArenaMain, stage_id: String, expect_domain: b
 	var p2: FighterController = arena.p2
 	if p1 == null or p2 == null or not is_instance_valid(p1) or not is_instance_valid(p2):
 		return false
-	if p2.is_queued_for_deletion() or p2.is_dead or p2.hp <= 0.0:
-		return false
-	var pos2: Vector3 = p2.global_position
-	if not (is_finite(pos2.x) and is_finite(pos2.y) and is_finite(pos2.z)):
-		return false
-	var flat_r: float = Vector2(pos2.x, pos2.z).length()
 	var radius_limit: float = float(arena.arena_builder.arena_radius)
-	if flat_r > radius_limit or pos2.y < -3.5 or pos2.y > 45.0:
-		return false
+	for f: FighterController in [p1, p2]:
+		var pos := f.global_position
+		if f.is_queued_for_deletion() or f.is_dead or not is_finite(f.hp) or f.hp <= 0.0 \
+				or not pos.is_finite() or not f.velocity.is_finite() or not is_finite(f.mp) or not is_finite(f.ult) \
+				or Vector2(pos.x, pos.z).length() > radius_limit or pos.y < -3.5 or pos.y > 45.0:
+			return false
 	if arena.is_domain_active() != expect_domain:
 		return false
 	return true
@@ -262,6 +287,31 @@ func _cleanup_arena(arena: ArenaMain) -> void:
 	await get_tree().physics_frame
 	Engine.time_scale = 1.0
 
+func _check_ai_cover(arena: ArenaMain) -> bool:
+	if arena == null or not is_instance_valid(arena) or not is_instance_valid(arena.p1) or not is_instance_valid(arena.p2):
+		return false
+	var ai: FighterAI = arena.p2_ai
+	if ai == null or not is_instance_valid(ai):
+		return false
+	var orig_diff: int = ai.difficulty
+	var tiers: int = GameState.AI_DIFFICULTY_MAX + 1
+	var ok := tiers >= 7
+	for diff in range(tiers):
+		ai.setup(arena.p2, diff)
+		ai._op = arena.p1
+		ai._update_geometry()
+		var sight := ai._query_shot_sight(false)
+		if not sight.has("blocked"):
+			ok = false
+			break
+	ai._obstacle_strafe_timer = 0.0
+	ai._begin_obstacle_strafe({"blocked": true, "clear_side": 1})
+	if ai._obstacle_strafe_timer <= 0.0 or absf(ai._obstacle_strafe_side) < 0.5:
+		ok = false
+	ai.setup(arena.p2, orig_diff)
+	ai.reset_state()
+	return ok
+
 func _finish_qa() -> void:
 	if _finished:
 		return
@@ -271,11 +321,14 @@ func _finish_qa() -> void:
 	_stop_audio_now()
 	for _i in range(6):
 		await get_tree().process_frame
-	await get_tree().create_timer(0.15).timeout
+	var audio_deadline := Time.get_ticks_msec() + 150
+	while Time.get_ticks_msec() < audio_deadline:
+		await get_tree().process_frame
 	_stop_audio_now()
-	var all_ok: bool = _passed_combos == 12 and _passed_skills == 48
-	print("ALL_CHARS_COMBAT_QA=%s (total=%d/12 skills=%d)" % [
-		"PASS" if all_ok else "FAIL", _passed_combos, _passed_skills,
+	GameState.mode = GameState.GameMode.VS_AI
+	var all_ok := _passed_combos == _matrix_size and _passed_skills == _matrix_size * 4 and _passed_ai_stages == STAGES.size()
+	print("ALL_CHARS_COMBAT_QA=%s (total=%d/%d skills=%d ai_stages=%d/%d)" % [
+		"PASS" if all_ok else "FAIL", _passed_combos, _matrix_size, _passed_skills, _passed_ai_stages, STAGES.size(),
 	])
 	get_tree().quit(0 if all_ok else 1)
 

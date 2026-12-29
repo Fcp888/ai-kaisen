@@ -1,6 +1,8 @@
 extends Node
 ## 立体声战斗音效管理器（池化并发播放 + 自动加载本地 wav）
 
+signal output_route_changed()
+
 enum Priority { AMBIENT, NORMAL, SPECIAL, CRITICAL }
 
 class SfxVoice:
@@ -42,10 +44,11 @@ var _unfocused := false
 var _pending_track := ""
 var _pending_fade := 0.0
 var _released := false
-var _draining: Array[WeakRef] = []
 var output_device_pref: String = "Auto"
 var _known_output_devices: PackedStringArray = PackedStringArray()
-var _device_poll_acc: float = 0.0
+var _next_device_poll_ms := 0
+var _last_output := ""
+var _retry_device_ms := 0
 var _device_watch_enabled: bool = false
 
 const AUDIO_SETTINGS_PATH := "user://settings.cfg"
@@ -54,7 +57,7 @@ const HEADPHONE_KEYWORDS := [
 	"耳机", "蓝牙", "headphone", "headset", "earphone", "earbud",
 	"airpods", "buds", "enco", "freebuds", "bluetooth", "wh-", "wf-", "bose", "jbl",
 ]
-const HANDSFREE_KEYWORDS := ["hands-free", "handsfree", "ag audio", "免提", "通话"]
+const HANDSFREE_KEYWORDS := ["hands-free", "hands free", "handsfree", "ag audio", "免提", "通话"]
 
 const SFX_LIST := [
 	"whoosh_light", "whoosh_heavy", "hit_light", "hit_heavy",
@@ -108,21 +111,21 @@ func _ready() -> void:
 		add_child(p)
 		_players.append(p)
 
-func _process(delta: float) -> void:
-	if not _device_watch_enabled or _released or _app_paused:
+func _process(_delta: float) -> void:
+	poll_output_devices()
+
+func poll_output_devices() -> void:
+	if not _device_watch_enabled or _released or _app_paused or _unfocused:
 		return
-	_device_poll_acc += delta
-	if _device_poll_acc < 1.5:
-		return
-	_device_poll_acc = 0.0
-	_sync_audio_output_device(false)
+	if Time.get_ticks_msec() >= _next_device_poll_ms:
+		_sync_audio_output_device(false)
 
 func _load_output_device_pref() -> void:
 	var cfg := ConfigFile.new()
 	if FileAccess.file_exists(AUDIO_SETTINGS_PATH) and cfg.load(AUDIO_SETTINGS_PATH) == OK:
-		var saved := str(cfg.get_value(AUDIO_SETTINGS_SECTION, "output_device", "Auto")).strip_edges()
-		if not saved.is_empty():
-			output_device_pref = saved
+		var saved: Variant = cfg.get_value(AUDIO_SETTINGS_SECTION, "output_device", "Auto")
+		if saved is String and not saved.strip_edges().is_empty():
+			output_device_pref = saved.strip_edges()
 
 func _save_output_device_pref() -> void:
 	var cfg := ConfigFile.new()
@@ -151,6 +154,8 @@ func get_output_device_label() -> String:
 		return "自动·%s" % cur
 	if output_device_pref == "Default":
 		return "跟随系统默认"
+	if _device_watch_enabled and not _known_output_devices.has(output_device_pref):
+		return "暂用 %s · 等待 %s" % ["系统默认" if _last_output in ["", "Default"] else _last_output, output_device_pref]
 	return output_device_pref
 
 func set_output_device_pref(pref: String, persist: bool = true) -> void:
@@ -197,68 +202,51 @@ func _pick_preferred_headphone(devices: PackedStringArray) -> String:
 			fallback_hf = dev
 	return fallback_hf
 
-func _apply_output_device(target: String, devices: PackedStringArray, force_rebind: bool) -> void:
-	if target.is_empty():
-		target = "Default"
-	if target != "Default" and not devices.has(target):
-		target = "Default"
-	var cur := AudioServer.output_device
-	if cur == target:
-		if not force_rebind or target != "Default":
-			return
-		# Godot 4.4 WASAPI 对同名 "Default" 赋值会直接早退；先切到其他活跃端点再切回，触发重新绑定系统默认设备。
-		var alt := ""
-		for raw in devices:
-			var d := str(raw)
-			if not d.is_empty() and d != "Default":
-				alt = d
-				break
-		if not alt.is_empty():
-			AudioServer.output_device = alt
-			AudioServer.output_device = "Default"
-		return
-	AudioServer.output_device = target
+func _resolve_output_device(pref: String, devices: PackedStringArray) -> String:
+	if pref == "Default" or (pref != "Auto" and not pref.is_empty() and devices.has(pref)):
+		return pref
+	var hp := _pick_preferred_headphone(devices)
+	return hp if not hp.is_empty() else "Default"
 
-func _sync_audio_output_device(force_rebind: bool) -> void:
-	if not _device_watch_enabled or _released:
+func _sync_audio_output_device(force_refresh: bool) -> void:
+	if not _device_watch_enabled or _released or _app_paused or _unfocused:
 		return
+	var now := Time.get_ticks_msec()
+	_next_device_poll_ms = now + 1500
 	var devices := AudioServer.get_output_device_list()
 	var changed := devices != _known_output_devices
-	_known_output_devices = devices.duplicate()
-	if not changed and not force_rebind:
-		return
-	var desired := "Default"
-	if output_device_pref == "Auto":
-		var hp := _pick_preferred_headphone(devices)
-		desired = hp if not hp.is_empty() else "Default"
-	elif output_device_pref == "Default":
-		desired = "Default"
-	elif devices.has(output_device_pref):
-		desired = output_device_pref
-	else:
-		var hp := _pick_preferred_headphone(devices)
-		desired = hp if not hp.is_empty() else "Default"
-	_apply_output_device(desired, devices, force_rebind or changed)
+	if changed:
+		_known_output_devices = devices.duplicate()
+	var desired := _resolve_output_device(output_device_pref, devices)
+	var actual := AudioServer.output_device
+	# 同一设备列表下，驱动也可能回落到 Default。重试限频，绝不借用任意扬声器或免提端点中转。
+	if actual != desired and (force_refresh or changed or now >= _retry_device_ms):
+		AudioServer.output_device = desired
+		actual = AudioServer.output_device
+		_retry_device_ms = 0 if actual == desired else now + 6000
+	if force_refresh or changed or actual != _last_output:
+		_last_output = actual
+		output_route_changed.emit()
 
 func _notification(what: int) -> void:
 	match what:
 		NOTIFICATION_APPLICATION_PAUSED: _app_paused = true
 		NOTIFICATION_APPLICATION_RESUMED: _app_paused = false
 		NOTIFICATION_APPLICATION_FOCUS_OUT: _unfocused = true
-		NOTIFICATION_APPLICATION_FOCUS_IN:
-			_unfocused = false
-			if _device_watch_enabled:
-				_sync_audio_output_device(true)
+		NOTIFICATION_APPLICATION_FOCUS_IN: _unfocused = false
 		NOTIFICATION_PAUSED, NOTIFICATION_UNPAUSED: pass
 		_: return
 	if not _bgm_ready():
 		return
+	if what in [NOTIFICATION_APPLICATION_RESUMED, NOTIFICATION_APPLICATION_FOCUS_IN, NOTIFICATION_UNPAUSED]:
+		_sync_audio_output_device(true)
 	if _app_paused or _unfocused:
 		_stop_sfx()
 	elif not _pending_track.is_empty():
 		var track := _pending_track
 		_pending_track = ""
 		play_bgm(track, _pending_fade)
+		_pending_fade = 0.0
 	_update_bgm_gate()
 
 func _kill_tween(tween: Tween) -> void:
@@ -415,7 +403,7 @@ func _acquire_voice(sfx: String) -> SfxVoice:
 	# 同一采样最多保留两条尾音。第三次重触发复用最旧的一条，不吞掉新的起音。
 	if same_count >= 2:
 		target = oldest_same
-	elif target == null and weakest != null and (rank > weakest.rank or rank == Priority.CRITICAL):
+	elif target == null and weakest != null and (rank > weakest.rank or (rank == weakest.rank and rank >= Priority.NORMAL)):
 		target = weakest
 	if target == null:
 		return null
@@ -430,7 +418,9 @@ func _acquire_voice(sfx: String) -> SfxVoice:
 	return target
 
 func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> bool:
-	if sfx_muted or _app_paused or _unfocused or not is_inside_tree() or is_queued_for_deletion():
+	if _released or sfx_muted or _app_paused or _unfocused or not is_inside_tree() or is_queued_for_deletion():
+		return false
+	if sfx != "ui_click" and not can_process():
 		return false
 	var sound := _streams.get(sfx) as AudioStream
 	if sound == null or not is_finite(volume_db) or not is_finite(master_volume):
@@ -443,6 +433,7 @@ func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: floa
 	if target == null:
 		return false
 	target.process_mode = PROCESS_MODE_ALWAYS if sfx == "ui_click" else PROCESS_MODE_INHERIT
+	target.stream_paused = false
 	target.stream = sound
 	target.volume_db += volume_db + float(SFX_TRIM_DB.get(sfx, 0.0)) + sfx_volume_db + linear_to_db(maxf(master_volume, 0.01))
 	# 围绕调用方的基准音高微调，显式 0 保持固定音高。独立随机源不消耗战斗随机数。
@@ -689,7 +680,8 @@ func set_bgm_duck(active: bool) -> void:
 
 func stop_all_audio() -> void:
 	_pending_track = ""
-	_cancel_clash_echo()
+	_pending_fade = 0.0
+	_stop_sfx()
 	for tween in [_pitch_tween, _fade, _duck, _gate_tween]:
 		if is_instance_valid(tween) and tween.is_valid():
 			tween.kill()
@@ -699,11 +691,6 @@ func stop_all_audio() -> void:
 	_gate_tween = null
 	# 音高立即归位，不依赖任何 Tween；之后清空声道，杜绝 0.72 残留到下一次开局。
 	reset_ko_slowmo()
-	for player in _players:
-		if not is_instance_valid(player):
-			continue
-		player.stop()
-		player.stream = null
 	for player in [bgm_player, _outgoing]:
 		if is_instance_valid(player):
 			player.stop()
@@ -723,17 +710,7 @@ func _exit_tree() -> void:
 	for stream in _tracks.values() + _streams.values():
 		if is_instance_valid(stream):
 			pending.append(weakref(stream))
-	# stop_all_audio 已逐个 kill _pitch_tween / _fade / _duck / _gate_tween / _clash_echo，
-	# 并把 KO 音高复位到基准；此处再兜底置空，保证退树后不残留任何 Tween 引用。
 	stop_all_audio()
-	for tween in [_pitch_tween, _fade, _duck, _gate_tween, _clash_echo]:
-		_kill_tween(tween)
-	_pitch_tween = null
-	_fade = null
-	_duck = null
-	_gate_tween = null
-	_clash_echo = null
-	_pending_track = ""
 	if not _mix_bus.is_empty():
 		var idx := AudioServer.get_bus_index(_mix_bus)
 		if idx > 0:

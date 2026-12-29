@@ -18,6 +18,10 @@ var last_error_msg: String = ""
 var _netmasks: Dictionary = {}
 var peer: ENetMultiplayerPeer = null
 const ROOM_TTL_MS := 3500
+const HANDSHAKE_TIMEOUT_MS := 10000
+const MAX_DISCOVERED_ROOMS := 64
+var _join_deadline_ms := 0
+var _choice_deadlines: Dictionary = {}
 const ROOM_NAME_MAX := 24
 const DISCOVERY_FIELD_MAX := 48
 const INVITE_TEXT_MAX := 4096  # 邀请口令/聊天粘贴的硬上限，超出直接拒绝
@@ -60,18 +64,18 @@ func _setup_udp_listener() -> void:
 	if not _udp_listen.is_bound():
 		_udp_listen.bind(GameState.DISCOVERY_PORT)
 
+static func _valid_room_stamp(room: Variant) -> bool:
+	if not room is Dictionary or not room.get("ip") is String or not _is_canonical_ipv4(room["ip"]):
+		return false
+	var stamp: Variant = room.get("time")
+	return stamp is int or (stamp is float and is_finite(stamp))
+
 func _prune_rooms() -> bool:
 	var now := Time.get_ticks_msec()
 	var before := discovered_rooms.size()
 	for ip in discovered_rooms.keys():
 		var room: Variant = discovered_rooms[ip]
-		# 广播只写入受控字段，这里仍防御外部写入的畸形条目。
-		# 缺 ip 的条目会被 MainMenu 直接读取 r["ip"]，必须和过期条目一样清掉。
-		if not room is Dictionary or not ((room as Dictionary).get("ip") is String) \
-				or not ((room as Dictionary).get("time") is int or (room as Dictionary).get("time") is float):
-			discovered_rooms.erase(ip)
-			continue
-		if now - int((room as Dictionary)["time"]) > ROOM_TTL_MS:
+		if not _valid_room_stamp(room) or room["time"] > now or room["time"] < now - ROOM_TTL_MS:
 			discovered_rooms.erase(ip)
 	return before != discovered_rooms.size()
 
@@ -79,8 +83,7 @@ func get_discovered_rooms_sorted() -> Array:
 	var rooms: Array = []
 	# 外部写入或测试注入的条目可能缺 ip/time；排序前过滤，避免比较器抛脚本错误。
 	for room: Variant in discovered_rooms.values():
-		if room is Dictionary and (room as Dictionary).get("ip") is String \
-				and ((room as Dictionary).get("time") is int or (room as Dictionary).get("time") is float):
+		if _valid_room_stamp(room):
 			rooms.append(room)
 	rooms.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
 		if a["time"] == b["time"]:
@@ -168,11 +171,11 @@ func start_host(rname: String = "") -> Error:
 	close_connection()
 	last_error_msg = ""
 	# 房间名会进入 UDP 广播和主菜单按钮，限长避免超长文本撑破布局。
-	var clean_name := rname.strip_edges().substr(0, ROOM_NAME_MAX)
+	var clean_name := _clip_text(rname, "").left(ROOM_NAME_MAX)
 	if clean_name != "":
 		room_name = clean_name
 	peer = ENetMultiplayerPeer.new()
-	var err := peer.create_server(GameState.DEFAULT_PORT, MAX_FIGHTERS)
+	var err := peer.create_server(GameState.DEFAULT_PORT, MAX_FIGHTERS - 1)
 	if err != OK:
 		last_error_msg = "开房失败，端口 %d 可能已被占用，请关闭其他房间后重试。" % GameState.DEFAULT_PORT
 		peer = null
@@ -207,7 +210,7 @@ static func parse_invite_endpoint(raw: String) -> Dictionary:
 		return {"ok": false, "ip": "", "port": fallback_port}
 	# 支持纯 IP、IP:端口，以及带中文/全角冒号与房间说明的整段邀请口令。
 	var re := RegEx.new()
-	if re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?:\s*[:：]\s*(\d+)(?![\d.a-zA-Z_])|(?!\s*[:：]))(?![\d.])") != OK:
+	if re.compile(r"(?<![\d.+-])(?<!::)(?<![a-fA-F0-9]:)((?:[0-9]{1,3}\.){3}[0-9]{1,3})(?:\s*[:：]\s*([0-9]+)(?![\d.a-zA-Z_])|(?!\s*[:：]))(?![\d.])") != OK:
 		return {"ok": false, "ip": "", "port": fallback_port}
 	for m in re.search_all(text):
 		var ip := m.get_string(1)
@@ -230,16 +233,22 @@ static func parse_invite_endpoint(raw: String) -> Dictionary:
 
 ## 只接受规范四段 IPv4：每段 0-255 且不允许多余前导零（如 192.168.1.025）。
 static func _is_canonical_ipv4(ip: String) -> bool:
-	if not ip.is_valid_ip_address() or ip.contains(":"):
+	# 保留 127.0.0.1 本机联调，排除未指定、组播和保留地址。
+	if ip.length() > 15:
 		return false
-	for part in ip.split("."):
-		if part.length() > 1 and part.begins_with("0"):
-			return false
-	return true
+	var parts := ip.split(".")
+	if not GameState._valid_ipv4_parts(parts):
+		return false
+	var first := int(parts[0])
+	return first > 0 and first < 224
+
+static func valid_room_endpoint(ip: String, port: Variant) -> bool:
+	return _is_canonical_ipv4(ip) and (port is int or port is float) and is_finite(float(port)) \
+		and port >= 1 and port <= 65535 and port == int(port) and port != GameState.DISCOVERY_PORT
 
 static func save_recent_ip(ip: String) -> void:
 	var clean := ip.strip_edges()
-	if not clean.is_valid_ip_address():
+	if not _is_canonical_ipv4(clean):
 		return
 	var cfg := ConfigFile.new()
 	cfg.load(RECENT_LAN_PATH)
@@ -251,13 +260,11 @@ static func load_recent_ip() -> String:
 	if cfg.load(RECENT_LAN_PATH) != OK:
 		return ""
 	var saved := str(cfg.get_value("lan", "recent_ip", "")).strip_edges()
-	return saved if saved.is_valid_ip_address() else ""
+	return saved if _is_canonical_ipv4(saved) else ""
 
 func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 	last_error_msg = ""
 	ip = ip.strip_edges()
-	if ip.is_empty():
-		ip = "127.0.0.1"
 	# 手动直连允许直接粘贴整段邀请口令，自动提取 IP 与可选端口。
 	if not _is_canonical_ipv4(ip):
 		var parsed := parse_invite_endpoint(ip)
@@ -289,13 +296,19 @@ func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 	multiplayer.multiplayer_peer = peer
 	is_hosting = false
 	GameState.mode = GameState.GameMode.LAN_CLIENT
+	_join_deadline_ms = Time.get_ticks_msec() + HANDSHAKE_TIMEOUT_MS
 	return OK
 
 func close_connection() -> void:
 	_discovery_until_ms = 0
 	var had_ping := not peer_pings.is_empty() or current_ping_ms != 0
 	var had_lobby: bool = not lobby_peers.is_empty()
+	_join_deadline_ms = 0
+	_choice_deadlines.clear()
 	_close_peer(multiplayer)
+	if _udp_send != null:
+		_udp_send.close()
+		_udp_send = null
 	is_hosting = false
 	is_client_connected = false
 	remote_peer_id = 0
@@ -336,10 +349,10 @@ static func _to_int_safe(value: Variant) -> int:
 	if value is int:
 		return value
 	if value is float:
-		return int(value) if is_finite(value) else 0
+		return int(value) if is_finite(value) and absf(value) <= 2147483647.0 and floorf(value) == value else 0
 	if value is String:
 		var text := (value as String).strip_edges()
-		return text.to_int() if text.is_valid_int() else 0
+		return text.to_int() if text.length() <= 10 and text.is_valid_int() else 0
 	return 0
 
 static func _clip_text(value: Variant, fallback: String) -> String:
@@ -351,7 +364,9 @@ static func _clip_text(value: Variant, fallback: String) -> String:
 	for ch in text:
 		if ch.unicode_at(0) >= 32 and ch != "\u007f":
 			clean += ch
-	return clean.substr(0, DISCOVERY_FIELD_MAX) if clean != "" else fallback
+			if clean.length() == DISCOVERY_FIELD_MAX:
+				break
+	return clean if clean != "" else fallback
 
 func get_status_badge_text() -> String:
 	var players := "%d/%d 人" % [lobby_peers.size(), GameState.get_expected_fighter_count()]
@@ -400,7 +415,23 @@ func build_discovery_payload() -> Dictionary:
 		"ver": "v0.9.3",
 	}
 
+func _check_handshakes(now: int) -> void:
+	# ENet 连接成功后还需等房主确认本机槽位，不能无限等待首个有效快照。
+	if _join_deadline_ms > 0 and now >= _join_deadline_ms:
+		_on_connection_failed()
+		return
+	if not is_hosting or peer == null or _choice_deadlines.is_empty():
+		return
+	for id: int in _choice_deadlines.keys():
+		if now >= _choice_deadlines[id]:
+			_choice_deadlines.erase(id)
+			# force 断开没有 peer_disconnected 信号，走同一条清理路径。
+			if multiplayer.get_peers().has(id):
+				peer.disconnect_peer(id, true)
+			_on_peer_disconnected(id)
+
 func _process(delta: float) -> void:
+	_check_handshakes(Time.get_ticks_msec())
 	_sync_room_modes()
 	# 主机每 1.0s 广播一次房间信息（仅在等待中或房间阶段）
 	if is_hosting and peer != null and not peer.refuse_new_connections and _udp_send != null:
@@ -413,25 +444,29 @@ func _process(delta: float) -> void:
 					_udp_send.put_packet(payload)
 
 	# 客户端监听 UDP 局域网房间广播
+	var changed := _prune_rooms()
 	if _udp_listen != null and _udp_listen.is_bound():
-		var changed := false
 		# 单帧限量，避免局域网广播风暴把主循环卡死；剩余包留到下一帧。
 		var budget := DISCOVERY_PACKETS_PER_FRAME
 		while _udp_listen.get_available_packet_count() > 0 and budget > 0:
 			budget -= 1
 			var packet := _udp_listen.get_packet()
 			var src_ip := _udp_listen.get_packet_ip()
-			if packet.size() > 2048 or not src_ip.is_valid_ip_address():
+			if packet.is_empty() or packet.size() > 2048 or not _is_canonical_ipv4(src_ip):
+				continue
+			if discovered_rooms.size() >= MAX_DISCOVERED_ROOMS and not discovered_rooms.has(src_ip):
 				continue
 			var raw := packet.get_string_from_utf8()
+			if raw.is_empty():
+				continue
 			# 不让房主点击自己的广播，导致先关房再连接自己。
 			if is_hosting and src_ip in IP.get_local_addresses():
 				continue
-			var parsed: Variant = JSON.parse_string(raw)
-			if not (parsed is Dictionary):
+			var json := JSON.new()
+			if json.parse(raw) != OK or not json.data is Dictionary:
 				continue
-			var info: Dictionary = parsed
-			if str(info.get("tag", "")) != "AI_FIGHT_ROOM_V1":
+			var info: Dictionary = json.data
+			if not info.get("tag") is String or info["tag"] != "AI_FIGHT_ROOM_V1":
 				continue
 			# 赛制是三值枚举，只接受已知值；非法值回落到单挑而不是被截断成 4P。
 			var raw_fmt := _to_int_safe(info.get("format", GameState.MatchFormat.DUEL_1V1))
@@ -440,8 +475,8 @@ func _process(delta: float) -> void:
 			var barrier := clampi(_to_int_safe(info.get("barrier", info.get("barrier_mode", 0))), 0, 1)
 			var scale := clampi(_to_int_safe(info.get("scale", info.get("arena_scale_mode", 0))), 0, 1)
 			var port := _to_int_safe(info.get("port", GameState.DEFAULT_PORT))
-			if port < 1 or port > 65535:
-				port = GameState.DEFAULT_PORT
+			if not valid_room_endpoint(src_ip, port):
+				continue
 			var room := {
 				"ip": src_ip,
 				"port": port,
@@ -453,8 +488,8 @@ func _process(delta: float) -> void:
 				"scale": scale,
 				"barrier_mode": barrier,
 				"arena_scale_mode": scale,
-				"players": clampi(_to_int_safe(info.get("players", 1)), 1, MAX_FIGHTERS),
-				"max_players": clampi(_to_int_safe(info.get("max_players", capacity)), 2, MAX_FIGHTERS),
+				"players": clampi(_to_int_safe(info.get("players", 1)), 1, capacity),
+				"max_players": capacity,
 				"ver": _clip_text(info.get("ver", ""), ""),
 			}
 			var previous: Dictionary = discovered_rooms.get(src_ip, {})
@@ -463,8 +498,8 @@ func _process(delta: float) -> void:
 				changed = true
 			room["time"] = Time.get_ticks_msec()
 			discovered_rooms[src_ip] = room
-		if _prune_rooms() or changed:
-			rooms_updated.emit(discovered_rooms.values())
+	if changed:
+		rooms_updated.emit(discovered_rooms.values())
 
 	# 实时 Ping 测量
 	if is_lan_active() and remote_peer_id != 0:
@@ -483,6 +518,7 @@ func _on_peer_connected(id: int) -> void:
 			if peer != null and is_instance_valid(peer):
 				peer.disconnect_peer(id)
 			return
+		_choice_deadlines[id] = Time.get_ticks_msec() + HANDSHAKE_TIMEOUT_MS
 		lobby_peers[id] = {"char": "", "slot": lobby_peers.size()}
 		rpc_id(id, "_rpc_sync_match_config", GameState.selected_stage_id, GameState.match_format, GameState.domain_barrier_mode, GameState.arena_scale_mode)
 		_publish_lobby()
@@ -493,6 +529,7 @@ func _on_peer_connected(id: int) -> void:
 	peer_connected_game.emit(id)
 
 func _on_peer_disconnected(id: int) -> void:
+	_choice_deadlines.erase(id)
 	peer_pings.erase(id)
 	_ping_sent.erase(id)
 	# 客户端从房主快照确认离房，避免 ENet 通知早于快照、误报被拒绝的连接。
@@ -509,7 +546,7 @@ func _on_peer_disconnected(id: int) -> void:
 	peer_disconnected_game.emit(id)
 
 func _on_connected_to_server() -> void:
-	if is_client_connected:
+	if is_client_connected or is_hosting or peer == null:
 		return
 	is_client_connected = true
 	remote_peer_id = 1
@@ -517,11 +554,15 @@ func _on_connected_to_server() -> void:
 	peer_connected_game.emit(1)
 
 func _on_connection_failed() -> void:
+	if is_hosting or peer == null:
+		return
 	last_error_msg = "连接房主 %s:%d 超时或被拒绝。请确认房间未满、双方在同一 WiFi / 热点，且防火墙已放行该 UDP 端口。" % [last_join_ip, _last_join_port]
 	close_connection()
 	connection_failed_game.emit()
 
 func _on_server_disconnected() -> void:
+	if is_hosting or peer == null:
+		return
 	last_error_msg = "与房主 %s:%d 的连接已断开。房间可能已关闭或网络中断，请确认后重新加入。" % [last_join_ip, _last_join_port]
 	close_connection()
 	peer_disconnected_game.emit(1)
@@ -542,24 +583,17 @@ func _rpc_sync_char(char_id: String) -> void:
 	var sender: int = multiplayer.get_remote_sender_id()
 	if not is_hosting or _match_started or not lobby_peers.has(sender):
 		return
-	if GameState.CHARACTERS.has(char_id):
+	if GameState.CHARACTERS.has(char_id) and lobby_peers[sender]["char"] != char_id:
+		_choice_deadlines.erase(sender)
 		lobby_peers[sender]["char"] = char_id
 		_publish_lobby()
 
 func _normalize_barrier_mode(value: Variant) -> int:
-	var raw := 0
-	if typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT:
-		raw = int(value)
-	elif typeof(value) == TYPE_STRING:
-		raw = str(value).to_int()
+	var raw := _to_int_safe(value)
 	return GameState.DomainBarrierMode.OPEN if raw == GameState.DomainBarrierMode.OPEN else GameState.DomainBarrierMode.CLOSED
 
 func _normalize_arena_scale_mode(value: Variant) -> int:
-	var raw := 0
-	if typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT:
-		raw = int(value)
-	elif typeof(value) == TYPE_STRING:
-		raw = str(value).to_int()
+	var raw := _to_int_safe(value)
 	return GameState.ArenaScaleMode.GIANT if raw == GameState.ArenaScaleMode.GIANT else GameState.ArenaScaleMode.STANDARD
 
 func set_match_config(stage_id: String, fmt: int, barrier_mode: int = -1, scale_mode: int = -1) -> void:
@@ -592,6 +626,8 @@ func _apply_match_config(stage_id: String, fmt: int, barrier_mode: int = -1, sca
 
 @rpc("authority", "reliable")
 func _rpc_sync_match_config(stage_id: String, fmt: int, barrier_mode: int = 0, scale_mode: int = 0) -> void:
+	if _match_started or not _valid_match_config(stage_id, fmt):
+		return
 	# 旧包缺少两个模式字段时按 CLOSED / STANDARD 处理。
 	_apply_match_config(stage_id, fmt, _normalize_barrier_mode(barrier_mode), _normalize_arena_scale_mode(scale_mode))
 	if not lobby_peers.is_empty():
@@ -602,10 +638,38 @@ func _publish_lobby() -> void:
 	rpc("_rpc_sync_lobby", lobby_peers)
 	_refresh_lobby()
 
+static func _valid_match_config(stage_id: String, fmt: int) -> bool:
+	return GameState.STAGE_META.has(stage_id) and GameState.MatchFormat.values().has(fmt)
+
+# 等待选角时允许空字符串，开赛后允许离线玩家留下空槽，但不允许两个真人占同一槽。
+func _valid_lobby(peers: Dictionary, local_id: int, capacity: int) -> bool:
+	if peers.size() > capacity or not peers.has(1) or not peers.has(local_id):
+		return false
+	var used := {}
+	for id: Variant in peers:
+		if not id is int or id < 1 or id > 2147483647 or not peers[id] is Dictionary:
+			return false
+		var entry: Dictionary = peers[id]
+		var slot: Variant = entry.get("slot")
+		var choice: Variant = entry.get("char")
+		if not slot is int or slot < 0 or slot >= capacity or used.has(slot) or (slot == 0) != (id == 1):
+			return false
+		if not _match_started and slot >= peers.size():
+			return false
+		if not choice is String or not (GameState.CHARACTERS.has(choice) or (choice == "" and id != 1 and not _match_started)):
+			return false
+		used[slot] = true
+	return true
+
 @rpc("authority", "reliable")
 func _rpc_sync_lobby(peers: Dictionary) -> void:
+	if not _valid_lobby(peers, multiplayer.get_unique_id(), GameState.get_expected_fighter_count()):
+		return
+	_join_deadline_ms = 0
 	var previous := lobby_peers
-	lobby_peers = peers
+	lobby_peers = {}
+	for id: int in peers:
+		lobby_peers[id] = {"slot": peers[id]["slot"], "char": peers[id]["char"]}
 	_refresh_lobby()
 	for id: int in previous:
 		if not peers.has(id):
@@ -673,18 +737,37 @@ func host_start_match() -> void:
 			remaining.erase(fighter["char_id"])
 	rpc("_rpc_start_match_v2", slots, GameState.selected_stage_id, GameState.match_format, GameState.domain_barrier_mode, GameState.arena_scale_mode)
 
+# 原子验收完整快照。失败时不清大厅、不改 AI 选角，也不发开赛信号。
+func _validated_start_peers(slots: Array, stage_id: String, fmt: int, local_id: int) -> Dictionary:
+	var capacity := 2 if fmt == GameState.MatchFormat.DUEL_1V1 else MAX_FIGHTERS
+	if not _valid_match_config(stage_id, fmt) or slots.size() != capacity:
+		return {}
+	var humans := {}
+	for i in range(capacity):
+		if not slots[i] is Dictionary:
+			return {}
+		var fighter: Dictionary = slots[i]
+		var id: Variant = fighter.get("peer_id")
+		var cid: Variant = fighter.get("char_id")
+		if not fighter.get("slot") is int or fighter["slot"] != i or not id is int or id < 0 or id > 2147483647:
+			return {}
+		if not cid is String or not GameState.CHARACTERS.has(cid) or (i == 0) != (id == 1) or humans.has(id):
+			return {}
+		if id != 0:
+			humans[id] = {"char": cid, "slot": i}
+	return humans if humans.has(local_id) else {}
+
 @rpc("authority", "call_local", "reliable")
 func _rpc_start_match_v2(slots: Array, stage_id: String, fmt: int, barrier_mode: int = 0, scale_mode: int = 0) -> void:
+	var humans := _validated_start_peers(slots, stage_id, fmt, multiplayer.get_unique_id())
+	if humans.is_empty():
+		return
+	_join_deadline_ms = 0
 	_match_started = true
-	# 用完整开赛快照重建归属，重赛或有人离开时也不依赖旧槽位。
-	lobby_peers.clear()
+	lobby_peers = humans
 	for fighter: Dictionary in slots:
-		var id: int = fighter["peer_id"]
-		var slot: int = fighter["slot"]
-		if id == 0:
-			GameState.slot_chars[slot] = fighter["char_id"]
-		else:
-			lobby_peers[id] = {"char": fighter["char_id"], "slot": slot}
+		if fighter["peer_id"] == 0:
+			GameState.slot_chars[fighter["slot"]] = fighter["char_id"]
 	var next_barrier := _normalize_barrier_mode(barrier_mode)
 	var next_scale := _normalize_arena_scale_mode(scale_mode)
 	if stage_id != GameState.selected_stage_id or fmt != GameState.match_format or next_barrier != GameState.domain_barrier_mode or next_scale != GameState.arena_scale_mode:
@@ -694,6 +777,9 @@ func _rpc_start_match_v2(slots: Array, stage_id: String, fmt: int, barrier_mode:
 
 @rpc("authority", "call_local", "reliable")
 func _rpc_start_match(p1_char: String, p2_char: String, barrier_mode: int = 0, scale_mode: int = 0) -> void:
+	if not GameState.CHARACTERS.has(p1_char) or not GameState.CHARACTERS.has(p2_char):
+		return
+	_join_deadline_ms = 0
 	_match_started = true
 	GameState.domain_barrier_mode = _normalize_barrier_mode(barrier_mode)
 	GameState.arena_scale_mode = _normalize_arena_scale_mode(scale_mode)
@@ -726,6 +812,7 @@ func _rpc_pong(ts: int) -> void:
 	var rtt := now_ms - ts
 	if rtt < 0 or rtt > PING_MAX_MS:
 		return
+	_ping_sent.erase(sender)
 	peer_pings[sender] = rtt
 	if sender == remote_peer_id:
 		current_ping_ms = rtt

@@ -90,6 +90,7 @@ func _run() -> void:
 		_domain_cutin_custom_char()
 		_skill_interrupt_refund()
 		await _air_cancel_and_charges()
+		_cast_and_round_edges()
 		await _obstacle_occlusion_rules()
 		_screen_fx_and_domain_ripple()
 	_cutin_touch_and_teardown()
@@ -670,6 +671,21 @@ func _check_hitstop_merge() -> void:
 	_check(player.anim_player.speed_scale == 0.75 and dummy.anim_player.speed_scale == 0.75, "clear restores the current clip base")
 
 func _check_multiplayer_hitstop() -> void:
+	var old_mode := GameState.mode
+	var old_format := GameState.match_format
+	var scale_before := Engine.time_scale
+	var isolated := true
+	for mode in [GameState.GameMode.LAN_HOST, GameState.GameMode.LAN_CLIENT]:
+		GameState.mode = mode
+		arena.trigger_hitstop(0.055)
+		isolated = isolated and not arena._allows_global_slowmo() and arena.hitstop_timer == 0.0
+	GameState.mode = old_mode
+	for fmt in [GameState.MatchFormat.TEAM_2V2, GameState.MatchFormat.FFA_4P]:
+		GameState.match_format = fmt
+		arena.trigger_hitstop(0.055)
+		isolated = isolated and not arena._allows_global_slowmo() and arena.hitstop_timer == 0.0
+	GameState.match_format = old_format
+	_check(isolated and Engine.time_scale == scale_before, "LAN and 4P modes reject slow motion even with a partial roster")
 	var spectator := FighterController.new()
 	arena.add_child(spectator)
 	spectator.anim_player = AnimationPlayer.new()
@@ -882,6 +898,14 @@ func _air_cancel_and_charges() -> void:
 	_check(not player.try_dodge(Vector3.RIGHT), "second air dash rejected at zero quota")
 	_check(int(sig["count"]) >= 3 and (sig["last"] as Array) == [0, 2, 0, 1],
 		"air_charges_changed broadcasts current quota")
+	player.state_name = "climb"
+	player.parkour.is_climbing = true
+	player.cooldowns["Q"] = 1.0
+	var prior_dir := player.dodge_dir
+	_check(not player.try_skill("Q") and not player.try_dodge(Vector3.LEFT) and player.parkour.is_climbing
+		and player.state_name == "climb" and player.dodge_dir == prior_dir, "rejected skill/dash cannot detach a climber or steal facing")
+	player.parkour.cancel_traversal()
+	player.cooldowns["Q"] = 0.0
 	# 落地回满 2/1。
 	player.global_position = spawn
 	player.velocity = Vector3.ZERO
@@ -940,6 +964,102 @@ func _air_cancel_and_charges() -> void:
 	player.air_charges_changed.disconnect(cb)
 	player.reset_for_new_round(spawn, face)
 
+func _cast_and_round_edges() -> void:
+	var a := player.global_position
+	var b := dummy.global_position
+	player.state_name = "mantle"
+	player.parkour.is_mantling = true
+	player.parkour.is_edge_assist = true
+	player.last_cast_slot = "R"
+	player.ult = 30.0
+	player.shield_timer = 0.5
+	_check(player.try_skill("E") and not player.parkour.is_busy() and not player.try_attack() and not player.try_dodge(Vector3.RIGHT)
+		and not player._can_jump() and not player.try_skill("Q"), "mantle detaches immediately and windup cannot self-cancel")
+	player.collect_pickup("ult", 6.0)
+	player.take_hit(12.0, Vector3.LEFT, true, dummy, 0.3)
+	arena.trigger_local_hitstop(dummy, player, CombatFeelConfig.get_melee_profile(4))
+	_check(player.silence_timer > 0.0 and player.hitstun_timer == 0.0 and player.cast_slot.is_empty() and not player.cast_fired
+		and player.cooldowns.E == 0.0 and player.mp == player.max_mp and player.ult == 36.0 and player.last_cast_slot == "R",
+		"shielded silence interrupts windup and preserves an independent ult pickup")
+	_check(player.hp == player.max_hp - 3.0 and player._hit_light.light_color.b > player._hit_light.light_color.r,
+		"critical flash preserves shield tint and quarter damage")
+	player.reset_for_new_round(a, b)
+	player.state_name = "jump"
+	var began := player.try_skill("R")
+	player.hitstun_timer = STEP * 0.5
+	player._physics_process(STEP)
+	_check(began and player.state_name != "cast" and player.cooldowns.R == 0.0 and player.mp == player.max_mp
+		and player._pending_cast_refund.is_empty(), "sub-frame hitstun still refunds airborne R")
+
+	player.reset_for_new_round(a, b)
+	player.ult = player.max_ult
+	player.last_cast_slot = "Q"
+	var count := player.domains_cast_count
+	began = player.try_skill("F")
+	arena.domain_overlay.activate(player, a, 3.0, player.char_id)
+	player._update_cast(player.cast_release_at)
+	_check(began and player.domains_cast_count == count and player.ult == player.max_ult and player.cooldowns.F == 0.0
+		and player.last_cast_slot == "Q" and not player.cast_fired and player.invuln_timer == 0.0 and player._training_release_frame == -1,
+		"domain ownership changed during windup refunds F without ghost invulnerability or active frame")
+	arena.domain_overlay.cancel_all()
+	player.reset_for_new_round(a, b)
+	player.deep_think_timer = 1.0
+	began = player.try_skill("Q")
+	player.arena_ref = null
+	player._update_cast(player.cast_release_at)
+	player.arena_ref = arena
+	_check(began and player.cooldowns.Q == 0.0 and not player.cast_fired and player.cast_slot.is_empty()
+		and player.deep_think_timer == 1.0 and player._training_release_frame == -1, "lost spawn context rolls back without spending charged buff")
+
+	player.reset_for_new_round(a, b)
+	began = player.try_attack()
+	player._update_attack(player.attack_duration * 0.35)
+	var canceled := player.try_skill("E")
+	player._tick_timers(0.8)
+	_check(began and canceled and player.attack_step == 0, "canceling active melee cannot bank the next combo step forever")
+	player.reset_for_new_round(a, b)
+	dummy.reset_for_new_round(b, a)
+	dummy.air_dashes_left = 0
+	began = dummy.try_skill("E")
+	dummy._update_cast(dummy.cast_release_at)
+	_check(began and dummy.cast_fired and dummy._surge_pending and dummy.state_name == "dodge"
+		and dummy.air_dashes_left == 0 and player.hp == player.max_hp, "mobility E starts with no air dash and deals zero damage")
+	dummy._update_dodge(0.13)
+	var e_cd := float(dummy.cooldowns.E)
+	_check(dummy.try_skill("Q") and not dummy._surge_pending and e_cd > 0.0 and dummy.cooldowns.E == e_cd,
+		"canceling surge clears contact and keeps the released E cooldown")
+	dummy.apply_local_hitstop(0.08, 0.1)
+	dummy.play_victory()
+	_check(dummy.cooldowns.Q == 0.0 and dummy.last_cast_slot == "E" and not dummy.is_local_hitstop_active()
+		and dummy.anim_player.speed_scale == 1.0, "victory cancels pending Q and restores animation speed immediately")
+	dummy.reset_for_new_round(b, a)
+	dummy._rpc_skill_event("E", b, 0.0, Vector3.LEFT)
+	dummy._tick_remote_action(dummy.cast_release_at)
+	dummy._tick_remote_action(dummy.dodge_duration)
+	_check(dummy.state_name == "idle" and not dummy._surge_pending and not dummy.remote_action_only, "remote surge retires with its dodge")
+	dummy.reset_for_new_round(b, a)
+
+	# 用未接入计分信号的替身触发同步致死，避免结束整个 QA 对局。
+	var probe := FighterController.new()
+	add_child(probe)
+	probe.arena_ref = arena
+	probe.char_id = player.char_id
+	probe.char_info = player.char_info
+	probe.team_id = dummy.team_id
+	probe.global_position = a
+	probe.hp = 1.0
+	probe.last_cast_slot = "E"
+	probe.domain_debuff_id = player.char_id
+	var old_damage := player.total_damage_dealt
+	arena.domain_overlay.activate(player, a, 3.0, player.char_id)
+	probe._buffer_action("skill_q", Vector3.ZERO)
+	_check(probe._consume_input_buffer() and probe.is_dead and probe.input_buffer.is_empty() and probe._pending_cast_refund.is_empty()
+		and probe.cooldowns.Q == 0.0 and probe.mp == probe.max_mp - 8.0 and probe.last_cast_slot == "E",
+		"lethal cast tax clears the input queue and refunds only the unspent skill")
+	arena.domain_overlay.cancel_all()
+	player.total_damage_dealt = old_damage
+	probe.free()
+
 ## 大型建筑全挡 / 1~2 身位擦边放行 / 小型掩体严格阻挡（实跑真实物理射线 + 实跑弹道撞墙/放行）。
 func _obstacle_occlusion_rules() -> void:
 	if not ResourceLoader.exists(OBSTACLE_SIGHT_PATH):
@@ -968,6 +1088,9 @@ func _obstacle_occlusion_rules() -> void:
 	small_cyl.add_child(scs)
 	arena.add_child(small_cyl)
 	small_cyl.global_position = Vector3(20.0, 1.75, 0.0)
+	# 复用下面两次物理同步。高空夹具与舞台自身的台体、柱子完全分离。
+	var high := _qa_box(Vector3(0, 15, 0), Vector3(25.44, 5, 6))
+	var thin := _qa_box(Vector3(15, 15, 2.7), Vector3(0.3, 6, 3.6))
 	await get_tree().physics_frame
 	await get_tree().physics_frame
 	_check(bool(os_script.call("is_large_structure", large_box))
@@ -1048,8 +1171,13 @@ func _obstacle_occlusion_rules() -> void:
 			"FighterAI refuses blind Q through small cover and triggers obstacle strafe")
 		ai.difficulty = old_diff
 		ai.reset_timers()
+	_roof_and_sweep_edges(high, thin)
+	_camera_edges()
 	player.reset_for_new_round(old_p_pos, old_d_pos)
 	dummy.reset_for_new_round(old_d_pos, old_p_pos)
+	high.free()
+	thin.free()
+	arena._update_camera(0.0, true)
 	for p in [p_wall, p_grace, p_small]:
 		if is_instance_valid(p) and not p.is_queued_for_deletion():
 			p.queue_free()
@@ -1058,6 +1186,117 @@ func _obstacle_occlusion_rules() -> void:
 	large_box.free()
 	arena.remove_child(small_cyl)
 	small_cyl.free()
+
+func _qa_box(center: Vector3, size: Vector3) -> StaticBody3D:
+	var body := StaticBody3D.new()
+	var shape := BoxShape3D.new()
+	shape.size = size
+	var collision := CollisionShape3D.new()
+	collision.shape = shape
+	body.add_child(collision)
+	arena.add_child(body)
+	body.global_position = center
+	return body
+
+func _roof_and_sweep_edges(high: StaticBody3D, thin: StaticBody3D) -> void:
+	var world := arena.get_world_3d()
+	var near_edge := ObstacleSight.evaluate_shot(world, Vector3(-14, 15, 1.3), Vector3(14, 15, 1.3))
+	var deep := ObstacleSight.evaluate_shot(world, Vector3(-14, 15, 1.1), Vector3(14, 15, 1.1))
+	_check(ObstacleSight.is_large_structure(high) and near_edge.edge_grace and near_edge.grace_rids.has(high.get_rid())
+		and deep.blocked and not deep.edge_grace, "GIANT wall accepts a 1.7m graze but rejects 1.9m penetration")
+	var stacked := ObstacleSight.evaluate_shot(world, Vector3(-14, 15, 2.7), Vector3(16, 15, 2.7))
+	_check(stacked.blocked and stacked.small_cover and stacked.grace_rids.is_empty()
+		and not ObstacleSight.has_melee_los(world, Vector3(-14, 15, 2.7), Vector3(16, 15, 2.7)),
+		"a second small cover on the true line defeats large-edge grace for shots and melee")
+	_check(not ObstacleSight.has_melee_los(world, Vector3(0, 18, 2.7), Vector3(1, 15, 2.7))
+		and not ObstacleSight.has_melee_los(world, Vector3(15, 18.1, 2.7), Vector3(15, 17.9, 2.7)),
+		"steep roof and shallow small-cover top are both solid")
+	var chest := Vector3(14.7, 15, 2.7)
+	_check(ObstacleSight.clamp_spawn(world, chest, Vector3(16, 15, 2.7), []).is_equal_approx(chest),
+		"sub-margin muzzle clamp never pushes a projectile through the wall")
+	var roof_shot := arena.spawn_projectile({"owner": player, "arena": arena, "pos": Vector3(0, 17.55, 0),
+		"dir": Vector3(1, -0.1, 0), "speed": 20.0, "grace_rids": []})
+	roof_shot._process(0.05)
+	_check(roof_shot.is_queued_for_deletion(), "shallow per-frame sweep still stops at a high roof")
+	roof_shot.free()
+
+	var a := Vector3(14.2, 14.05, 2.7)
+	var b := Vector3(15.8, 14.05, 2.7)
+	player.reset_for_new_round(a, b)
+	dummy.reset_for_new_round(b, a)
+	player.attack_step = 4
+	player._resolve_melee_hit()
+	_check(dummy.hp == dummy.max_hp and player.combo_count == 0 and player.ult == 0.0, "thin cover prevents melee damage and combo credit")
+	var bolt := arena.spawn_projectile({"owner": player, "arena": arena, "pos": a + Vector3.UP * 0.95,
+		"dir": Vector3.RIGHT, "speed": 20.0, "radius": 1.2, "pierce": true, "grace_rids": [thin.get_rid()]})
+	bolt._process(0.01)
+	_check(not bolt.is_queued_for_deletion() and bolt.hit_targets.is_empty() and dummy.hp == dummy.max_hp,
+		"piercing radius cannot hit a hidden chest before the projectile center reaches cover")
+	bolt._process(0.04)
+	_check(bolt.is_queued_for_deletion() and dummy.hp == dummy.max_hp, "stale grace RID cannot exempt small cover")
+	bolt.free()
+	var before := arena.rain_timers.size()
+	var spawned := arena.spawn_gemini_supernova(player, Vector3.RIGHT, 7, 1.0)
+	var safe := spawned and arena.rain_timers.size() == before + 7
+	for i in range(before, arena.rain_timers.size()):
+		var star := arena.rain_timers[i]
+		var start: Vector3 = star.pos
+		safe = safe and start.is_finite() and start.x < 14.85 and start.x >= a.x
+		safe = safe and float(star.delay) >= (i - before) * 0.02
+	arena.rain_timers.resize(before)
+	_check(safe, "all seven supernova muzzles remain on the caster side and stagger by index")
+
+func _camera_edges() -> void:
+	var old_shake := AudioManager.camera_shake_enabled
+	var old_radius := arena.arena_builder.arena_radius
+	var old_lock := player.lock_on
+	var old_winner := arena._winner
+	AudioManager.camera_shake_enabled = false
+	var corner := arena._clear_camera_path(Vector3(14, 15, 4.56), Vector3(16, 15, 4.56))
+	_check(corner.x < 14.85 and corner.x >= 14.0, "camera near plane clears a corner missed by its center ray")
+	player.set_lock_on(false)
+	arena._update_camera(0.0, true)
+	arena.free_cam_yaw = PI * 0.5
+	arena._update_camera(0.0, true)
+	_check(arena.camera.global_position.x < 14.85 and arena.camera.global_transform.is_finite(), "free camera stays on the player side of cover")
+	arena._winner = player
+	arena.cam_current_pos = Vector3(16, 15, 2.7)
+	arena._orbit_winner(STEP)
+	_check(arena.camera.global_position.x < 14.85 and arena.camera.global_position.is_equal_approx(arena.cam_current_pos),
+		"winner orbit writes its wall correction back to the follow position")
+	arena._winner = old_winner
+	arena.arena_builder.arena_radius = GameState.ARENA_RADIUS_GIANT
+	var center := Vector3.UP * 24.0
+	player.reset_for_new_round(center, center + Vector3.FORWARD)
+	dummy.reset_for_new_round(center + Vector3.FORWARD * 44.0, center)
+	player.set_lock_on(true)
+	arena._update_camera(0.0, true)
+	var smooth := arena._giant_cam_pull > 0.0 and arena._giant_cam_lift > 0.0
+	dummy.global_position = center + Vector3.BACK * 44.0
+	for i in range(42):
+		var last := arena.camera.global_position
+		arena._update_camera(STEP)
+		var pos := arena.camera.global_position
+		var span := Vector2(pos.x, pos.z).length()
+		smooth = smooth and span > 4.0 and span <= GameState.ARENA_RADIUS_GIANT + 1.8 and last.distance_to(pos) < 3.0
+	_check(smooth and arena.camera.global_position.z < 0.0, "opposite GIANT lock switch orbits the player without crossing the pivot")
+	dummy.global_position = center + Vector3.UP * 4.0
+	arena.cam_current_look = Vector3(NAN, 0, 0)
+	arena._update_camera(STEP)
+	_check(arena.camera.global_transform.is_finite() and arena.lock_reticle.global_transform.is_finite(),
+		"vertical lock recovers a nonfinite look cache without a singular basis")
+	AudioManager.camera_shake_enabled = true
+	arena._on_shake_changed(false)
+	arena.trigger_camera_punch(Vector3.RIGHT, 0.6, 2.6)
+	arena.trigger_camera_punch(Vector3.LEFT, 0.05, 0.25)
+	arena.trigger_fov_punch(NAN)
+	arena.add_screen_shake(NAN)
+	_check(arena._push.x > 0.0 and arena._fov_peak == -2.6 and is_finite(arena.shake_amount),
+		"weak follow-up cannot erase a heavy punch and invalid feedback cannot poison the camera")
+	arena._on_shake_changed(false)
+	AudioManager.camera_shake_enabled = old_shake
+	arena.arena_builder.arena_radius = old_radius
+	player.set_lock_on(old_lock)
 
 ## 第三批全屏冲击波/径向模糊/色散/故障抖动自然衰减归零；结界涟漪在开放/封闭/无头下安全。
 func _screen_fx_and_domain_ripple() -> void:

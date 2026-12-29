@@ -238,14 +238,16 @@ func _on_viewport_size_changed() -> void:
 ## 使用 DisplayServer.get_display_safe_area() 与 DisplayServer.window_get_size() 换算为逻辑像素内缩
 ## （left/top/right/bottom）。PC 窗口恒为全 0；手机横屏刘海/挖孔/手势条下文字组自动落在安全视觉中心。
 func _compute_safe_insets() -> Vector4:
-	if debug_safe_insets.x >= 0.0:
-		return debug_safe_insets
+	if debug_safe_insets.is_finite() and debug_safe_insets.x >= 0.0:
+		return debug_safe_insets.max(Vector4.ZERO)
+	if get_viewport() != get_tree().root or DisplayServer.get_name() == "headless":
+		return Vector4.ZERO
 	if not (OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")):
 		return Vector4.ZERO
 	var win_size := DisplayServer.window_get_size()
 	if win_size.x <= 0 or win_size.y <= 0:
 		return Vector4.ZERO
-	var safe := DisplayServer.get_display_safe_area()
+	var safe := Rect2i(DisplayServer.window_get_position(), win_size).intersection(DisplayServer.get_display_safe_area())
 	if safe.size.x <= 0 or safe.size.y <= 0:
 		return Vector4.ZERO
 	var screen_idx := DisplayServer.window_get_current_screen()
@@ -365,11 +367,11 @@ func _layout_portrait(w: float, h: float, content_right: float, safe_r: float, c
 		return
 	_portrait_root.visible = true
 	var panel_h := panel_w / tex_aspect
-	var x1 := right_edge
-	var x0 := x1 - panel_w
+	var shear := clampf(panel_w * 0.075, 14.0, 34.0)
+	# 顶边向右偏斜，宽屏时把超过 24px 留白的部分向内收，避免越过右侧刘海。
+	var x0 := right_edge - panel_w - maxf(shear - 24.0, 0.0)
 	var y0 := cy - panel_h * 0.5
 	var y1 := y0 + panel_h
-	var shear := clampf(panel_w * 0.075, 14.0, 34.0)
 	# 网格顶点（位置 / 像素 UV / 逐顶点配色）：左缘染主色压暗、右缘还原原色，底部渐隐入暗幕。
 	var pts := PackedVector2Array()
 	var uvs := PackedVector2Array()
@@ -444,6 +446,8 @@ static func _as_color(value: Variant, fallback: Color) -> Color:
 	return fallback
 
 static func resolve_cutin_path(char_id: String) -> String:
+	if char_id.is_empty() or not char_id.is_valid_filename() or char_id.contains(".."):
+		return ""
 	var fname := "%s_domain.ogv" % char_id
 	var res_path := "res://assets/cutins/%s" % fname
 	if ResourceLoader.exists(res_path):
@@ -543,8 +547,10 @@ func _apply_domain_mode_badge(clash_counter: bool = false) -> void:
 	_banner_mode_badge.add_theme_stylebox_override("panel", box)
 
 func _play_banner_cutin(char_id: String, clash_counter: bool = false) -> void:
-	if _banner_wrap == null:
+	if not is_inside_tree() or not is_instance_valid(_banner_wrap) or is_queued_for_deletion():
 		return
+	if _banner_active:
+		_stop_banner_only()
 	_play_banner_sound(clash_counter)
 	var c_info: Dictionary = GameState.get_char(char_id)
 	var d_info: Dictionary = GameState.get_domain(char_id)
@@ -586,7 +592,7 @@ func _play_banner_cutin(char_id: String, clash_counter: bool = false) -> void:
 	_seal.scale = Vector2(1.24, 1.24)
 	_seal.pivot_offset = Vector2(SEAL_SIZE, SEAL_SIZE) * 0.5
 	_portrait_root.position = Vector2(36.0, 0.0)
-	_banner_tween = create_tween()
+	_banner_tween = create_tween().set_ignore_time_scale(true)
 	_banner_tween.set_parallel(true)
 	_banner_tween.tween_property(_banner_wrap, "modulate:a", 1.0, 0.10).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
 	_banner_tween.tween_property(_banner_bar, "scale:y", 1.0, 0.16).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
@@ -611,6 +617,8 @@ func _stop_banner_only() -> void:
 	_portrait_tex = null
 	if is_instance_valid(_portrait_poly):
 		_portrait_poly.texture = null
+	if is_instance_valid(_portrait_root):
+		_portrait_root.hide()
 	if is_instance_valid(_banner_wrap):
 		_banner_wrap.visible = false
 	if not _active:
@@ -624,7 +632,11 @@ func stop_cutin() -> void:
 	var done_char := _active_char
 	_active = false
 	_active_char = ""
+	_elapsed = 0.0
+	_backdrop.hide()
+	_skip_label.hide()
 	if is_instance_valid(_player):
+		_player.hide()
 		_player.stop()
 		_player.stream = null
 	visible = _banner_active
@@ -643,17 +655,15 @@ func _process(delta: float) -> void:
 func _input(event: InputEvent) -> void:
 	if not _active:
 		return
-	if _elapsed < 0.2:
+	# 视频保护期内也要消费按下事件，避免 Esc 穿透到暂停菜单。取消与模拟鼠标不算跳过。
+	if not (event is InputEventKey or event is InputEventMouseButton or event is InputEventScreenTouch):
 		return
-	if event is InputEventKey and event.pressed and not event.echo:
-		get_viewport().set_input_as_handled()
-		stop_cutin()
-	elif event is InputEventMouseButton and event.pressed:
-		get_viewport().set_input_as_handled()
-		stop_cutin()
-	elif event is InputEventScreenTouch and event.pressed:
-		get_viewport().set_input_as_handled()
-		stop_cutin()
+	if not event.is_pressed() and not event.is_canceled():
+		return
+	get_viewport().set_input_as_handled()
+	if _elapsed < 0.2 or event.is_canceled() or event.is_echo() or event.device == InputEvent.DEVICE_ID_EMULATION:
+		return
+	stop_cutin()
 
 # ====================== 纯 _draw() 抗锯齿矢量层 ======================
 

@@ -1,16 +1,18 @@
 extends Node
-## 全局角色、技能、领域阵法、模式与比赛配置单件（v0.3 全员领域大阵版）
+## 全局角色、技能、领域阵法、模式与比赛配置。
 
 const SETTINGS_PATH := "user://settings.cfg"
 const SETTINGS_SECTION := "settings"
-const APP_VERSION: String = "v0.15.2"
+const APP_VERSION: String = "v0.15.3"
 const ARENA_RADIUS: float = 25.5   # 直径 51m ≈ 人物占地宽度 (1.7m) 的 30 倍 (1:30 大圆形角斗场!)
 const DOMAIN_RADIUS_CLOSED: float = 17.5
 const DOMAIN_RADIUS_OPEN: float = 25.5
-const ARENA_RADIUS_GIANT: float = 53.0   # 面积 ≈ (53/25)^2 = 4.49× 标准场
+const ARENA_RADIUS_GIANT: float = 53.0   # 约 4.5× 档；相对默认 25.5m 场地，面积比为 4.32
 const CHAR_FOOTPRINT: float = 1.7
 const DEFAULT_PORT: int = 27890
 const DISCOVERY_PORT: int = 27891
+const AI_DIFFICULTY_MAX := 6
+const DEFAULT_SLOT_CHARS: Array[String] = ["whale", "chatgpt", "claude", "gemini"]
 
 enum GameMode {
 	VS_AI,
@@ -36,39 +38,68 @@ const STAGE_META := {
 	"bamboo_valley": {"id": "bamboo_valley", "name": "青竹林谷", "tag": "苍翠竹海 · 苔石古灯", "accent": Color(0.38, 0.88, 0.52), "bgm_mood": "青竹晚风", "short_tag": "竹谷栈桥 · 5座攀爬高台"},
 }
 
-var mode: GameMode = GameMode.VS_AI
-var match_format: MatchFormat = MatchFormat.DUEL_1V1
-var domain_barrier_mode: int = DomainBarrierMode.CLOSED
-var arena_scale_mode: int = ArenaScaleMode.STANDARD
+var mode: GameMode = GameMode.VS_AI:
+	set(value):
+		var next := value if GameMode.values().has(value) else GameMode.VS_AI
+		if mode == next:
+			return
+		if mode == GameMode.TRAINING:
+			reset_training_options()
+		if mode in [GameMode.LAN_HOST, GameMode.LAN_CLIENT]:
+			sync_lan_peers({}, 1)
+		mode = next
+		if mode != GameMode.VS_AI:
+			match_rounds_to_win = 1
+		reset_round_scores()
+var match_format: MatchFormat = MatchFormat.DUEL_1V1:
+	set(value):
+		var next := value if MatchFormat.values().has(value) else MatchFormat.DUEL_1V1
+		if match_format != next:
+			match_format = next
+			reset_round_scores()
+var domain_barrier_mode: int = DomainBarrierMode.CLOSED:
+	set(value):
+		domain_barrier_mode = DomainBarrierMode.OPEN if value == DomainBarrierMode.OPEN else DomainBarrierMode.CLOSED
+var arena_scale_mode: int = ArenaScaleMode.STANDARD:
+	set(value):
+		arena_scale_mode = ArenaScaleMode.GIANT if value == ArenaScaleMode.GIANT else ArenaScaleMode.STANDARD
 var haptics_enabled: bool = true
 var touch_control_mode: TouchControlMode = TouchControlMode.AUTO
 var touch_opacity_level: int = 1  # 0=100% 清晰 1=80% 均衡（默认） 2=58% 轻透
 var touch_scale_level: int = 1  # 0=紧凑 85%  1=标准 100%  2=大号 115%
 var touch_floating_stick: bool = false  # false=固定底盘（默认） true=左下半屏随手浮现、抬手回位
-var selected_stage_id: String = "star_temple"
-var slot_chars: Array[String] = ["whale", "chatgpt", "claude", "gemini"]
+var selected_stage_id: String = StageCatalog.STAGE_ORDER[0]:
+	set(value):
+		selected_stage_id = value if value in StageCatalog.STAGE_ORDER else StageCatalog.STAGE_ORDER[0]
+var slot_chars: Array[String] = DEFAULT_SLOT_CHARS.duplicate()
 # 全网统一按房主视角排序。单机玩家占 0 号位，peer_id 为 0 表示 AI。
 var _slot_peers: Array[int] = [1, 0, 0, 0]
 var _local_slot: int = 0
 var local_char_id: String:
 	get:
-		return slot_chars[_local_slot]
+		return _slot_char(_local_slot)
 	set(value):
-		slot_chars[_local_slot] = value
+		_set_slot_char(_local_slot, value)
 var remote_char_id: String:
 	get:
-		return slot_chars[1 if _local_slot == 0 else 0]
+		return _slot_char(1 if _local_slot == 0 else 0)
 	set(value):
-		slot_chars[1 if _local_slot == 0 else 0] = value
-var ai_difficulty: int = 1  # 0=简单 1=标准 2=地狱
-var match_rounds_to_win: int = 1
+		_set_slot_char(1 if _local_slot == 0 else 0, value)
+var ai_difficulty: int = 1:
+	set(value):
+		ai_difficulty = clampi(value, 0, AI_DIFFICULTY_MAX)
+var match_rounds_to_win: int = 1:
+	set(value):
+		match_rounds_to_win = clampi(value, 1, 2)
 var round_wins_p1: int = 0
 var round_wins_p2: int = 0
 var current_round_num: int = 1
 
 var training_infinite_mp: bool = true
 var training_zero_cd: bool = false
-var training_dummy_mode: int = 0  # 0=站立木桩 1=自动闪避 2=自由切磋
+var training_dummy_mode: int = 0:  # 0=站立木桩 1=自动闪避 2=自由切磋
+	set(value):
+		training_dummy_mode = clampi(value, 0, 2)
 
 const CHARACTERS := {
 	"whale": {
@@ -97,8 +128,10 @@ const CHARACTERS := {
 			"cutin_rule": "敌方动即扣血扣蓝 · 自身回蓝加速",
 			"cutin_accents": [Color("#37cce1"), Color("#e6ba56")],
 		},
-		"max_hp": 1105.0,
+		"max_hp": 1090.0,
 		"move_speed": 8.4,
+		"ai": {"spacing": Vector2(8.5, 14.0), "melee_drive": 0.30, "combo_cap": 3, "ult_range": 21.0,
+			"q_speed": 29.0, "e_speed": 23.0, "e_range": Vector2(4.0, 22.0)},
 		"skills": {
 			"Q": {"name": "思维水弹", "cd": 2.4, "cost": 16, "ult": 16, "desc": "瞄准射出三连高速蓝水弹"},
 			"E": {"name": "巨鲸冲击", "cd": 8.4, "cost": 28, "ult": 20, "desc": "释放发光游动蓝鲸撞飞敌方"},
@@ -132,8 +165,10 @@ const CHARACTERS := {
 			"cutin_rule": "全域合规沉默脉冲 · 强封对手技能",
 			"cutin_accents": [Color("#df374c"), Color("#e8b352")],
 		},
-		"max_hp": 1035.0,
+		"max_hp": 1050.0,
 		"move_speed": 8.2,
+		"ai": {"spacing": Vector2(5.0, 8.2), "melee_drive": 0.45, "combo_cap": 3, "ult_range": 16.0,
+			"q_speed": 32.0, "e_speed": 24.5, "e_range": Vector2(4.0, 16.0), "r_radius": 9.5},
 		"skills": {
 			"Q": {"name": "书页裁刃", "cd": 2.2, "cost": 15, "ult": 12, "desc": "连续发射两道高速精准书页光刃"},
 			"E": {"name": "封禁制裁", "cd": 9.6, "cost": 28, "ult": 18, "desc": "发射 3D「封禁」双字击飞并沉默 1.28s"},
@@ -162,17 +197,19 @@ const CHARACTERS := {
 			"secondary": Color(0.86, 0.94, 1.0),
 			"ink": Color(0.02, 0.04, 0.09),
 			"duration": 6.0,
-			"collapse_dmg": 125.0,
+			"collapse_dmg": 118.0,
 			"effect_tag": "算力碾压 · 过载缓速",
 			"cutin_rule": "高频算力过载领域 · 压制移速与节奏",
 			"cutin_accents": [Color("#36cd95"), Color("#52d8e3")],
 		},
-		"max_hp": 1215.0,
-		"move_speed": 8.75,
+		"max_hp": 1165.0,
+		"move_speed": 8.55,
+		"ai": {"spacing": Vector2(3.4, 7.0), "melee_drive": 0.85, "combo_cap": 4, "ult_range": 22.0,
+			"q_speed": 28.0, "e_range": Vector2(3.6, 6.8)},
 		"skills": {
 			"Q": {"name": "星白龙弹", "cd": 2.25, "cost": 16, "ult": 18, "desc": "瞄准射出高爆发追踪星白龙炎球"},
-			"E": {"name": "龙翼突进", "cd": 5.6, "cost": 20, "ult": 18, "desc": "白龙之翼高速前冲撞飞路径上的对手"},
-			"R": {"name": "多模态环", "cd": 8.8, "cost": 28, "ult": 22, "desc": "召唤 4 颗圣白光球环绕自动齐射敌方"},
+			"E": {"name": "龙翼突进", "cd": 6.0, "cost": 20, "ult": 18, "mobility_only": true, "desc": "展开龙翼高速前冲，短暂无敌，不造成伤害或击飞"},
+			"R": {"name": "多模态环", "cd": 9.2, "cost": 28, "ult": 22, "desc": "召唤 4 颗圣白光球环绕自动齐射敌方"},
 			"F": {"name": "算力碾压", "cd": 16.0, "cost": 0, "ult_req": 100, "desc": "【领域】八芒星轨大阵：对手信息过载减速并持续掉血，收束白洞爆裂！"},
 		}
 	},
@@ -204,6 +241,8 @@ const CHARACTERS := {
 		},
 		"max_hp": 960.0,
 		"move_speed": 9.1,
+		"ai": {"spacing": Vector2(4.0, 8.0), "melee_drive": 0.70, "combo_cap": 3, "ult_range": 22.0,
+			"q_speed": 31.0, "e_speed": 20.0, "e_range": Vector2(4.0, 18.0)},
 		"skills": {
 			"Q": {"name": "紫星连射", "cd": 2.3, "cost": 14, "ult": 12, "desc": "连续发射 5 颗紫蓝渐变发光四角星攻击"},
 			"E": {"name": "超新星群", "cd": 8.5, "cost": 28, "ult": 18, "desc": "倾泻 7 颗蓝紫渐变四角星齐射"},
@@ -249,7 +288,10 @@ func is_haptics_enabled() -> bool:
 	return haptics_enabled
 
 func set_best_of(bo: int) -> void:
-	match_rounds_to_win = 2 if bo == 3 else 1
+	var goal := 2 if bo == 3 else 1
+	if goal != match_rounds_to_win:
+		match_rounds_to_win = goal
+		reset_round_scores()
 
 func set_touch_control_mode(mode: int) -> void:
 	touch_control_mode = clampi(mode, 0, 2) as TouchControlMode
@@ -323,7 +365,7 @@ func get_active_arena_radius() -> float:
 # 以实例方法承载（autoload 单例全局可达，调用形式 GameState.xxx 不变）：
 # GDScript 不允许 static 与实例同名函数共存，且实例调用 static 会触发 STATIC_CALLED_ON_INSTANCE 警告。
 func is_giant_radius(r: float) -> bool:
-	return r > (ARENA_RADIUS + ARENA_RADIUS_GIANT) * 0.5
+	return is_finite(r) and r > (ARENA_RADIUS + ARENA_RADIUS_GIANT) * 0.5
 
 func get_giant_scale_ratio() -> float:
 	return ARENA_RADIUS_GIANT / ARENA_RADIUS
@@ -345,12 +387,15 @@ func is_closed_domain() -> bool:
 func get_character_meta(id: String) -> Dictionary:
 	if CHARACTERS.has(id):
 		return CHARACTERS[id]
-	return {
+	# 展示自定义 ID 时保留名字和空资源占位，同时提供完整的战斗字段。
+	var fallback := get_char(id).duplicate(true)
+	fallback.merge({
 		"id": id, "name": id, "short": id, "tag": "",
 		"playstyle": "全能型", "showcase_color": Color.WHITE,
 		"portrait_crop_uv": Rect2(), "spark_style": "steel",
 		"model": "", "portrait": "",
-	}
+	}, true)
+	return fallback
 
 func get_stage_meta(sid: String) -> Dictionary:
 	if STAGE_META.has(sid):
@@ -362,8 +407,13 @@ func reset_round_scores() -> void:
 	round_wins_p2 = 0
 	current_round_num = 1
 
+func reset_training_options() -> void:
+	training_infinite_mp = true
+	training_zero_cd = false
+	training_dummy_mode = 0
+
 func get_stage_order() -> Array[String]:
-	return ["star_temple", "sky_islands", "cyber_tower", "frost_citadel", "bamboo_valley"]
+	return StageCatalog.get_all_ids()
 
 func get_expected_fighter_count() -> int:
 	return 2 if match_format == MatchFormat.DUEL_1V1 else 4
@@ -371,30 +421,52 @@ func get_expected_fighter_count() -> int:
 static func are_allies(team_a: int, team_b: int, fmt: MatchFormat) -> bool:
 	return fmt == MatchFormat.TEAM_2V2 and team_a == team_b
 
+func _slot_char(slot: int) -> String:
+	if slot < 0 or slot >= DEFAULT_SLOT_CHARS.size():
+		return CHAR_ORDER[0]
+	if slot < slot_chars.size() and CHARACTERS.has(slot_chars[slot]):
+		return slot_chars[slot]
+	return DEFAULT_SLOT_CHARS[slot]
+
+func _set_slot_char(slot: int, choice: String) -> void:
+	if slot < 0 or slot >= DEFAULT_SLOT_CHARS.size() or not CHARACTERS.has(choice):
+		return
+	while slot_chars.size() < DEFAULT_SLOT_CHARS.size():
+		slot_chars.append(DEFAULT_SLOT_CHARS[slot_chars.size()])
+	slot_chars[slot] = choice
+
 func sync_lan_peers(peers: Dictionary, local_peer_id: int) -> void:
+	# 先按槽重建归属，再应用选角。重复归属由较小 peer_id 胜出，和字典迭代顺序无关。
+	var local_choice := local_char_id
+	var remote_choice := remote_char_id
 	_slot_peers.fill(0)
-	if peers.is_empty():
-		var local_choice: String = local_char_id
-		var remote_choice: String = remote_char_id
+	for id in peers:
+		if not (id is int) or id <= 0 or id > 2147483647 or not (peers[id] is Dictionary):
+			continue
+		var entry: Dictionary = peers[id]
+		var slot: Variant = entry.get("slot")
+		if not (slot is int) or slot < 0 or slot >= _slot_peers.size():
+			continue
+		if _slot_peers[slot] == 0 or id < _slot_peers[slot]:
+			_slot_peers[slot] = id
+	if _slot_peers.count(0) == _slot_peers.size():
 		_local_slot = 0
 		_slot_peers[0] = 1
 		local_char_id = local_choice
 		remote_char_id = remote_choice
 		return
-	for id in peers:
-		if not (id is int) or id <= 0 or not (peers[id] is Dictionary):
-			continue
-		var entry: Dictionary = peers[id]
-		var slot: Variant = entry.get("slot")
-		# 负下标会写到末尾玩家，非法槽位也不能成为本地视角。
-		if not (slot is int) or slot < 0 or slot >= _slot_peers.size() or slot >= slot_chars.size():
-			continue
-		_slot_peers[slot] = id
-		if id == local_peer_id:
-			_local_slot = slot
-		var choice: Variant = entry.get("char")
-		if choice is String and CHARACTERS.has(choice):
-			slot_chars[slot] = choice
+	_local_slot = _slot_peers.find(local_peer_id) if local_peer_id > 0 else -1
+	if _local_slot < 0:
+		# 大厅快照可能尚未包含本机。暂存到空位，避免本地选角覆盖房主。
+		_local_slot = maxi(0, _slot_peers.find(0))
+		if _slot_peers[_local_slot] == 0:
+			local_char_id = local_choice
+	for slot in range(_slot_peers.size()):
+		var id := _slot_peers[slot]
+		if id > 0:
+			var choice: Variant = peers[id].get("char")
+			if choice is String:
+				_set_slot_char(slot, choice)
 
 func get_match_roster() -> Array[Dictionary]:
 	var roster: Array[Dictionary] = []
@@ -404,17 +476,17 @@ func get_match_roster() -> Array[Dictionary]:
 		if match_format == MatchFormat.TEAM_2V2:
 			team = 0 if slot < 2 else 1
 		roster.append({
-			"slot": slot, "char_id": slot_chars[slot], "team": team,
+			"slot": slot, "char_id": _slot_char(slot), "team": team,
 			"peer_id": _slot_peers[slot], "is_ai": _slot_peers[slot] == 0,
 		})
 	return roster
 
 func get_char(id: String) -> Dictionary:
-	return CHARACTERS.get(id, CHARACTERS["whale"])
+	return CHARACTERS.get(id, CHARACTERS[CHAR_ORDER[0]])
 
 func get_domain(id: String) -> Dictionary:
 	var c := get_char(id)
-	return c.get("domain", CHARACTERS["chatgpt"]["domain"])
+	return c.get("domain", CHARACTERS[CHAR_ORDER[0]]["domain"])
 
 func get_lan_ips() -> Array[String]:
 	var ips := rank_lan_ips(IP.get_local_addresses())

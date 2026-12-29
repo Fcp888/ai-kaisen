@@ -44,6 +44,8 @@ func _flat_radius(pos: Vector3) -> float:
 func _run() -> void:
 	await get_tree().process_frame
 	_check_game_state()
+	_check_state_transitions()
+	_check_mirror_history()
 	await _check_overlay_parameters()
 	await _run_closed_case()
 	await _free_arena()
@@ -54,7 +56,9 @@ func _run() -> void:
 	_restore_defaults()
 	AudioManager.stop_all_audio()
 	# 允许无头音频混音器释放已停止的 WAV 播放。
-	await get_tree().create_timer(0.5, true, false, true).timeout
+	var audio_deadline := Time.get_ticks_msec() + 500
+	while Time.get_ticks_msec() < audio_deadline:
+		await get_tree().process_frame
 	if _watchdog != null:
 		_watchdog.stop()
 	print("DOMAIN_MODES_QA=%s (checks=%d failures=%d)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
@@ -66,9 +70,8 @@ func _restore_defaults() -> void:
 	GameState.mode = GameState.GameMode.VS_AI
 	GameState.match_format = GameState.MatchFormat.DUEL_1V1
 	GameState.selected_stage_id = "star_temple"
-	GameState.training_infinite_mp = false
-	GameState.training_zero_cd = false
-	GameState.training_dummy_mode = 0
+	GameState.reset_training_options()
+	GameState.reset_round_scores()
 	NetworkManager.close_connection()
 
 # ---------------------------------------------------------------------------
@@ -113,12 +116,65 @@ func _check_game_state() -> void:
 	var standard_area := standard_r * standard_r
 	var giant_area := giant_r * giant_r
 	var giant_ratio: float = giant_area / standard_area
-	_check(giant_ratio >= 4.0 and giant_ratio <= 5.0, "GIANT / STANDARD 面积比 = %.2f× ∈ [4.0, 5.0]（约 4.49×）" % giant_ratio)
+	_check(giant_ratio >= 4.0 and giant_ratio <= 5.0, "GIANT / STANDARD 面积比 = %.2f× ∈ [4.0, 5.0]" % giant_ratio)
 
 	var open_ratio: float = (giant_open_r * giant_open_r) / giant_area
 	var closed_ratio: float = (giant_closed_r * giant_closed_r) / giant_area
 	_check(open_ratio < 0.25, "GIANT 下 OPEN 领域面积 / 超大场面积 = %.3f < 0.25（约 1/4–1/5）" % open_ratio)
 	_check(closed_ratio < 0.15, "GIANT 下 CLOSED 领域面积 / 超大场面积 = %.3f < 0.15" % closed_ratio)
+
+# 独立实例不入树，不改大厅选项或读写用户设置。
+func _check_state_transitions() -> void:
+	var state := preload("res://scripts/autoload/GameState.gd").new()
+	state.set_best_of(3)
+	state.round_wins_p1 = 1
+	state.current_round_num = 2
+	state.reset_round_scores()
+	_check(state.match_rounds_to_win == 2 and state.round_wins_p1 == 0 and state.current_round_num == 1, "BO3 重开保留胜局目标")
+	state.round_wins_p2 = 1
+	state.mode = GameState.GameMode.TRAINING
+	state.training_dummy_mode = 99
+	state.training_zero_cd = true
+	state.training_infinite_mp = false
+	state.ai_difficulty = 99
+	_check(state.match_rounds_to_win == 1 and state.round_wins_p2 == 0 and state.training_dummy_mode == 2
+		and state.ai_difficulty == FighterAI.DIFF_MAX, "训练切换清比分，难度与木桩模式限幅")
+	state.mode = GameState.GameMode.LAN_CLIENT
+	state.match_format = GameState.MatchFormat.TEAM_2V2
+	state.slot_chars.clear()
+	state.sync_lan_peers({1: {"slot": 0, "char": "whale"}, 9: {"slot": 2, "char": "gemini"},
+		7: {"slot": 2, "char": "claude"}, 3: {"slot": -1}, 4: {"slot": 4}}, 7)
+	var roster := state.get_match_roster()
+	_check(state.training_dummy_mode == 0 and state.training_infinite_mp and not state.training_zero_cd
+		and state.local_char_id == "claude" and roster[2].peer_id == 7 and roster[3].is_ai and roster[2].team == 1,
+		"短选角数组和越界、重复 LAN 槽不污染队伍，退出训练复位")
+	state.mode = GameState.GameMode.VS_AI
+	roster = state.get_match_roster()
+	_check(roster[0].peer_id == 1 and roster[0].char_id == "claude" and roster[1].char_id == "whale"
+		and roster[2].is_ai and roster[3].is_ai, "断线保留本地选角，清除旧归属")
+	var unknown := state.get_character_meta("custom")
+	_check(unknown.id == "custom" and unknown.skills.has("F") and unknown.max_hp > 0.0
+		and unknown.domain == state.get_domain("custom"), "自定义角色展示与战斗兜底一致")
+	state.free()
+
+func _check_mirror_history() -> void:
+	var legacy := {"matches_learned": 200, "dodge_left_count": 999, "opening_skill_hist": {"Q": 200},
+		"combo_len_hist": [999, 0, 0, 0], "domain_count": 200, "domain_hp_sum": 18000}
+	var history := PlayerHabitTracker._sanitize(legacy)
+	_check(history.schema_version == PlayerHabitTracker.SCHEMA_VERSION and history.dodge_left_count == 16.0
+		and history.domain_count == 12.0 and history.domain_hp_sum == 1080.0, "镜影旧档限重，领域血量均值不变")
+	var newer := {"schema_version": PlayerHabitTracker.SCHEMA_VERSION + 1, "matches_learned": 9, "opening_skill_hist": {"Q": 9}}
+	_check(PlayerHabitTracker._sanitize(newer).matches_learned == 0 and PlayerHabitTracker.get_opening_slot(newer).is_empty(),
+		"未知版本不生成伪倾向")
+	var recent := {"matches_learned": 200, "dodge_right_count": 999, "opening_skill_hist": {"E": 999}, "combo_len_hist": [0, 0, 999, 0]}
+	history = PlayerHabitTracker._merge_match(history, recent)
+	_check(history.dodge_right_count == 4.0 and history.opening_skill_hist.E == 1.0 and history.combo_len_hist[2] == 4,
+		"伪造累计局数不能绕过单局预算")
+	for _i in range(2):
+		history = PlayerHabitTracker._merge_match(history, recent)
+	_check(history.dodge_right_count > history.dodge_left_count and PlayerHabitTracker.get_opening_slot(history) == "E"
+		and history.combo_len_hist[2] > history.combo_len_hist[0] and history.matches_learned == 203,
+		"持续换打法 3 局可反超饱和旧习惯")
 
 # ---------------------------------------------------------------------------
 # 2. DomainOverlay 参数化表现
@@ -282,6 +338,11 @@ func _check_closed_traversal(outward: Vector3) -> void:
 	obstacle.global_position = rim + Vector3.UP
 	await get_tree().physics_frame
 	await get_tree().physics_frame
+	var brain := arena.p2_ai
+	enemy.global_position = rim
+	var inward := brain._avoid_closed_wall(outward)
+	_check(brain._enemy_closed_barrier_active() and inward.is_finite() and inward.dot(outward) < 0.0
+		and brain._open_domain_evac_dir().is_zero_approx(), "CLOSED AI 于内壁转向，不触发出圈闪避")
 	for mantle in [true, false]:
 		var label := "CLOSED mantle" if mantle else "CLOSED climb"
 		# 从压墙判定范围外起步，单独验证落点和下一物理帧的预测。
@@ -333,6 +394,19 @@ func _run_open_giant_case() -> void:
 	arena.hud.set_domain_badge(caster.fighter_slot, "", Color.CYAN, 0.8, "开放")
 	_check(open_ok and warning_ok and not badge.visible, "OPEN：阵主徽章显示开放标签，0.8s 金色预警，空文本隐藏")
 
+	# 在空中采样，隔离场地建筑和地板对方向探测的影响。
+	var brain := arena.p2_ai
+	brain.difficulty = FighterAI.DIFF_MASTER
+	brain._op = caster
+	enemy.global_position = Vector3(24.0, 10.0, 0.0)
+	brain._update_geometry()
+	enemy.ult = enemy.max_ult
+	_check(brain._can_cast("F") and brain._open_domain_evac_dir().is_zero_approx(), "OPEN 圈内可对顶时优先开 F")
+	enemy.ult = 0.0
+	_check(brain._open_domain_evac_dir().dot(Vector3.RIGHT) > 0.99, "OPEN 无大招时选最短出口")
+	enemy.global_position = Vector3(GameState.DOMAIN_RADIUS_OPEN + 0.2, 10.0, 0.0)
+	_check(brain._open_domain_evac_dir().is_zero_approx() and brain._guard_open_edge(Vector3.LEFT).x >= 0.0,
+		"OPEN 越过边界后不立即回冲")
 	enemy.velocity = Vector3.ZERO
 	enemy.global_position = Vector3(32.0, 0.15, 0.0)
 	var before_r := _flat_radius(enemy.global_position)
@@ -346,6 +420,9 @@ func _run_open_giant_case() -> void:
 	_check(after_r >= 31.0, "OPEN：敌方位置未被内向钳制（r=%.2fm ≈ 32.0m）" % after_r)
 	_check(after_r <= arena_r, "OPEN：敌方仍在超大场边界内（r=%.2fm <= %.2fm）" % [after_r, arena_r])
 	overlay.cancel_all()
+	enemy.global_position = Vector3(GameState.DOMAIN_RADIUS_OPEN + 0.2, 10.0, 0.0)
+	_check(brain._guard_open_edge(Vector3.LEFT) == Vector3.LEFT, "OPEN 领域消失立即恢复追击")
+	enemy.global_position = Vector3(32.0, 0.15, 0.0)
 	await get_tree().process_frame
 
 	print("[DomainModesQA] ===== 4. EnergyPickup / UpdraftPad 真实物理层断言 =====")
@@ -457,3 +534,31 @@ func _run_giant_offcenter_domain_case() -> void:
 		"GIANT：对顶判定圆心 %s、表现圆心 %s 距中点 (30, 0, 0) < 0.5m"
 		% [arena.get_active_domain_center(), overlay.global_position])
 	overlay.cancel_all()
+	_check_retarget()
+
+func _check_retarget() -> void:
+	# 复用即将清理的 4P 场景，同步步进木桩，不等死亡动画、不触发 KO 流程。
+	var ai := arena.p2_ai
+	var actor := arena.p2
+	var other := arena.fighters[2]
+	var last := arena.fighters[3]
+	actor.opponent = arena.p1
+	ai._physics_process(1.0 / 60.0)
+	ai._clock = 5.0
+	ai._giant_dash_at = 6.0
+	ai.combo_left = 3
+	arena.p1.hp = 0.0
+	other.global_position = actor.global_position + Vector3.RIGHT * 4.0
+	last.global_position = actor.global_position + Vector3.LEFT * 5.0
+	ai._physics_process(1.0 / 60.0)
+	_check(ai._op == other and actor.opponent == other and ai.combo_left == 0 and ai._clock > 5.0 and ai._giant_dash_at == 6.0,
+		"4P 在死亡标记前换敌，清旧连段，保留本局计时")
+	last.global_position = actor.global_position + Vector3.LEFT * 3.9
+	_check(ai._pick_best_enemy() == other, "4P 近似同分目标不反复切换")
+	GameState.match_format = GameState.MatchFormat.TEAM_2V2
+	other.team_id = actor.team_id
+	ai._physics_process(1.0 / 60.0)
+	_check(ai._op == last and actor.opponent == last, "2v2 立即丢弃友方锁定")
+	last.is_dead = true
+	ai._physics_process(1.0 / 60.0)
+	_check(ai._op == null and actor.opponent == null and actor.wish_dir.is_zero_approx(), "2v2 无敌人时清空目标与移动输入")

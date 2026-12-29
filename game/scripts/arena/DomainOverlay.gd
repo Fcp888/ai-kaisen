@@ -31,6 +31,7 @@ var domain_title: String = ""
 var challenger_title: String = ""
 var expand: float = 0.0
 var _elapsed := 0.0
+var _activation_id := 0
 var _tick_time := 0.0
 var _shatter := -1.0
 var _accent: Color
@@ -795,7 +796,7 @@ func _apply_radius() -> void:
 		if sphere != null:
 			sphere.radius = active_radius
 			sphere.height = active_radius * 2.0
-		_barrier_sheen.visible = is_closed_barrier
+		_barrier_sheen.visible = is_closed_barrier and not _is_low_perf_mode()
 	# batch3 叠层尺寸同步：法阵 / 结界球 / 冲击环随 active_radius 缩放。
 	if _magic_mesh != null:
 		_magic_mesh.size = Vector2.ONE * active_radius * 2.0
@@ -842,16 +843,23 @@ void fragment() {
 
 
 func _update_sparks() -> void:
+	if not is_instance_valid(_sparks):
+		return
 	var t := minf(_shatter * SHATTER_SECONDS / SPARK_SECONDS, 1.0)
-	_sparks.visible = t < 1.0
+	_sparks.visible = not _headless and t < 1.0
 	if not _sparks.visible:
 		return
 	var mat := _sparks.material_override as ShaderMaterial
 	mat.set_shader_parameter("opacity", 1.0 - smoothstep(0.12, 1.0, t))
 	var batch := _sparks.multimesh
 	var travel := t * (2.0 - t)
-	for i in batch.instance_count:
-		var radial := Vector3.RIGHT.rotated(Vector3.UP, TAU * i / batch.instance_count)
+	var count := batch.instance_count
+	if _is_low_perf_mode():
+		count = maxi(1, count >> 1)
+	if batch.visible_instance_count != count:
+		batch.visible_instance_count = count
+	for i in count:
+		var radial := Vector3.RIGHT.rotated(Vector3.UP, TAU * i / count)
 		var bias := float((i * 7) % 16) / 15.0
 		var pos := _expiry_ring.position + radial * (NODE_RADIUS * _expiry_ring.scale.x + travel * (3.2 + bias * 2.0))
 		pos.y += lerpf(-0.65, 0.45, bias) + 0.4 * travel
@@ -1020,6 +1028,8 @@ func _build_batch3_layers() -> void:
 
 
 func _is_low_perf_mode() -> bool:
+	if OS.has_feature("mobile"):
+		return true
 	var arena := get_parent()
 	if arena != null and arena.has_method("_is_low_perf"):
 		return bool(arena.call("_is_low_perf"))
@@ -1109,7 +1119,7 @@ func _update_arcs() -> void:
 			arc.visible = false
 			continue
 		var dist := d.length()
-		if dist < 0.05:
+		if not is_finite(dist) or dist < 0.05:
 			arc.visible = false
 			continue
 		var x := d / dist
@@ -1118,7 +1128,7 @@ func _update_arcs() -> void:
 		var ref := Vector3.UP if absf(x.dot(Vector3.UP)) < 0.99 else Vector3.RIGHT
 		var y := (ref - x * x.dot(ref)).normalized()
 		var z := x.cross(y)
-		arc.global_transform = Transform3D(Basis(x * dist, y, z), (a_world + b_world) * 0.5)
+		arc.global_transform = Transform3D(Basis(x * dist, y, z), a_world * 0.5 + b_world * 0.5)
 
 
 func _reset_batch3() -> void:
@@ -1166,14 +1176,13 @@ func activate(caster: Node, center: Vector3, duration: float = 6.0, char_id: Str
 	if not center_pos.is_finite():
 		center_pos = _fighter_ground_position(caster)
 	clash_active = false
-	if radius_override > 0.0:
+	if is_finite(radius_override) and radius_override > 0.0:
 		active_radius = clampf(radius_override, 4.0, GameState.ARENA_RADIUS_GIANT)
 		is_closed_barrier = closed_barrier
 	else:
 		active_radius = GameState.get_domain_radius()
 		is_closed_barrier = closed_barrier and GameState.is_closed_domain()
 	expand = 0.0
-	_elapsed = 0.0
 	_begin(duration)
 
 
@@ -1198,6 +1207,11 @@ func start_clash(defender: Node, challenger: Node, duration: float = 5.0) -> voi
 
 
 func _begin(duration: float) -> void:
+	if not is_finite(duration) or duration <= 0.0:
+		cancel_all()
+		return
+	_activation_id += 1
+	_elapsed = 0.0
 	var arena_radius := GameState.get_active_arena_radius()
 	center_pos = center_pos.limit_length(arena_radius) if center_pos.is_finite() else Vector3.ZERO
 	if is_inside_tree():
@@ -1205,7 +1219,7 @@ func _begin(duration: float) -> void:
 	else:
 		position = center_pos
 	is_active = true
-	total_duration = maxf(duration, 0.0)
+	total_duration = duration
 	duration_left = total_duration
 	clash_duration_left = total_duration if clash_active else 0.0
 	clash_balance = 0.0
@@ -1247,12 +1261,13 @@ func _begin(duration: float) -> void:
 		node.visible = true
 	if _motes != null:
 		_motes.visible = true
+		_motes.multimesh.visible_instance_count = 24 if _is_low_perf_mode() else -1
 	if _magic_mat != null:
 		_magic_mat.set_shader_parameter("color", a["primary"])
 		_magic_mat.set_shader_parameter("lit_color", a["secondary"])
 		_magic_mat.set_shader_parameter("fade_out", 0.0)
 		_magic_mat.set_shader_parameter("progress", 1.0 if clash_active else 0.0)
-	_magic_draw_t = -1.0 if clash_active else 0.0
+	_magic_draw_t = -1.0 if clash_active or _magic_mat == null else 0.0
 	if _magic_circle != null:
 		_magic_circle.visible = true
 	if _shield_mat != null:
@@ -1273,11 +1288,12 @@ func _begin(duration: float) -> void:
 
 
 func add_clash_pressure(delta_balance: float) -> void:
-	if not clash_active:
+	if not is_active or not clash_active or clash_duration_left <= 0.0 or not is_finite(delta_balance):
 		return
 	clash_balance = clampf(clash_balance + delta_balance, -1.0, 1.0)
 	if absf(clash_balance) >= 0.99 and clash_duration_left > 0.2:
 		clash_duration_left = 0.0
+		duration_left = 0.0
 
 
 func cancel_all() -> void:
@@ -1296,6 +1312,15 @@ func cancel_all() -> void:
 	_elapsed = 0.0
 	_tick_time = 0.0
 	_reset_batch3()
+	if _sparks != null:
+		_sparks.visible = false
+	if _expiry_ring != null:
+		_expiry_ring.visible = false
+	if _curtain != null:
+		_curtain.visible = false
+	if _floor_mat != null:
+		_floor_mat.set_shader_parameter("u_shatter", -1.0)
+		_floor_mat.set_shader_parameter("u_expiry", 0.0)
 	if _canopy != null:
 		_canopy.visible = false
 	visible = false
@@ -1303,34 +1328,13 @@ func cancel_all() -> void:
 	position = Vector3.ZERO
 	center_pos = Vector3.ZERO
 	set_process(false)
-	if is_instance_valid(arena_ref):
+	if is_instance_valid(arena_ref) and arena_ref.is_inside_tree() and not arena_ref.is_queued_for_deletion():
 		arena_ref.set_domain_blend(0.0)
 
 
 func _exit_tree() -> void:
-	# 离树即停表并清空动态状态与外部节点引用，避免快速换场/释放时残留激活态或跨场引用。
-	# 本组件动画全部由 _process 驱动（无动态 Tween），停表即等价于杀掉所有补间。
-	set_process(false)
-	is_active = false
-	clash_active = false
-	clash_balance = 0.0
-	duration_left = 0.0
-	clash_duration_left = 0.0
-	expand = 0.0
-	_shatter = -1.0
-	_elapsed = 0.0
-	_tick_time = 0.0
-	owner_fighter = null
-	challenger_fighter = null
-	visible = false
-	_reset_batch3()
-	if _sparks != null:
-		_sparks.visible = false
-	# 缓存的 ShaderMaterial 为 RefCounted 且与子网格 material_override 共享，随节点释放自动回收；
-	# 此处不手动清空 _materials，以免节点被重新挂载时 _begin 无法再推送 uniform。
-	# 仅复位外部世界着色，防止领域中途离树后场地仍残留领域色调（arena 已离树则跳过）。
-	if is_instance_valid(arena_ref) and arena_ref.is_inside_tree():
-		arena_ref.set_domain_blend(0.0)
+	cancel_all()
+	arena_ref = null
 
 
 func _update_visuals() -> void:
@@ -1357,7 +1361,15 @@ func _update_visuals() -> void:
 		arena_ref.set_domain_blend(smoothstep(0.0, 0.85, expand), _accent, _ink)
 
 
+func _participants_valid() -> bool:
+	if not is_instance_valid(owner_fighter) or owner_fighter.is_queued_for_deletion():
+		return false
+	return not clash_active or (is_instance_valid(challenger_fighter) and not challenger_fighter.is_queued_for_deletion())
+
+
 func _process(delta: float) -> void:
+	if not is_inside_tree() or is_queued_for_deletion() or not is_finite(delta) or delta < 0.0:
+		return
 	if not is_active:
 		if _shatter >= 0.0:
 			_shatter += delta / SHATTER_SECONDS
@@ -1375,7 +1387,7 @@ func _process(delta: float) -> void:
 					var fade := 1.0 - smoothstep(0.0, 0.82, _shatter)
 					arena_ref.set_domain_blend(smoothstep(0.0, 0.85, expand) * fade, _accent, _ink)
 		return
-	if not is_instance_valid(owner_fighter) or (clash_active and not is_instance_valid(challenger_fighter)):
+	if not _participants_valid():
 		cancel_all()
 		return
 
@@ -1388,11 +1400,16 @@ func _process(delta: float) -> void:
 		_tick_time += minf(delta, maxf(duration_left, 0.0))
 		duration_left = maxf(0.0, duration_left - delta)
 		var arena := get_parent()
+		var activation := _activation_id
 		while _tick_time + 0.000001 >= TICK_SECONDS:
 			_tick_time -= TICK_SECONDS
 			if arena and arena.has_method("apply_domain_tick"):
 				arena.apply_domain_tick(owner_fighter, active_char_id)
-				if not is_active or clash_active:
+				# 伤害回调中可能直接重开另一轮单人领域，旧帧不能继续推进新领域的特效。
+				if not is_active or activation != _activation_id or is_queued_for_deletion():
+					return
+				if not _participants_valid():
+					cancel_all()
 					return
 	_update_visuals()
 	_update_batch3(delta)
@@ -1403,6 +1420,16 @@ func _process(delta: float) -> void:
 
 
 func _finish() -> void:
+	if not is_active:
+		return
+	if not _participants_valid() or not is_instance_valid(_canopy):
+		cancel_all()
+		return
+	duration_left = 0.0
+	clash_duration_left = 0.0
+	_ripple_t = -1.0
+	_magic_draw_t = -1.0
+	_expiry_ring.visible = false
 	# 先退出判定，再回调。结算引发的伤害、重开或取消不能重复结算。
 	var was_clash := clash_active
 	is_active = false

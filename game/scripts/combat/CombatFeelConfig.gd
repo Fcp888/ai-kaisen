@@ -7,6 +7,10 @@ extends RefCounted
 ## 同一轮多弹命中取最长剩余时间，不累加。black_flash_crit 只标记重击表现，不改变伤害。
 const MAX_LOCAL_HITSTOP := 0.12
 const MIN_LOCAL_TIME_SCALE := 0.05
+const BLACK_FLASH_SECONDS := 0.045
+const BLACK_FLASH_CHROMATIC_SECONDS := 0.14
+const CAMERA_PUNCH_MS := 135.0
+const HEAVY_IMPACT_FOV := 3.2
 
 const ACCENTS := {
 	"default": {"primary": Color("#3286df"), "core": Color("#ffffff"), "rim": Color("#78faff")},
@@ -50,7 +54,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["default"]["core"], "hit_hitstop": 0.018, "hit_shake": 0.12,
 		"local_hitstop": 0.018, "local_time_scale": 0.30, "black_flash_crit": false,
 		"hit_ring_scale": 1.0, "hit_spark_count": 10, "flash_strength": 0.3,
-		"ground_ripple": false, "silhouette_pop": false, "label": "远击", "spark_style": "steel",
+		"ground_ripple": false, "label": "远击", "spark_style": "steel",
 	},
 	"whale_Q": {
 		"cast_ring_scale": 1.12, "cast_ring_count": 1, "cast_spark_count": 9,
@@ -58,7 +62,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["whale"]["core"], "hit_hitstop": 0.026, "hit_shake": 0.16,
 		"local_hitstop": 0.026, "local_time_scale": 0.24, "black_flash_crit": false,
 		"hit_ring_scale": 1.18, "hit_spark_count": 12, "flash_strength": 0.36,
-		"ground_ripple": false, "silhouette_pop": false, "label": "水箭",
+		"ground_ripple": false, "label": "水箭",
 	},
 	"whale_E": {
 		"cast_ring_scale": 2.35, "cast_ring_count": 2, "cast_spark_count": 34,
@@ -66,7 +70,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["whale"]["core"], "hit_hitstop": 0.08, "hit_shake": 0.68,
 		"local_hitstop": 0.08, "local_time_scale": 0.08, "black_flash_crit": true,
 		"hit_ring_scale": 2.6, "hit_spark_count": 38, "flash_strength": 0.84,
-		"ground_ripple": true, "silhouette_pop": true, "label": "鲸潮破阵",
+		"ground_ripple": true, "label": "鲸潮破阵",
 	},
 	"whale_R": {
 		"cast_ring_scale": 2.8, "cast_ring_count": 3, "cast_spark_count": 42,
@@ -74,7 +78,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["whale"]["core"], "hit_hitstop": 0.09, "hit_shake": 0.78,
 		"local_hitstop": 0.09, "local_time_scale": 0.08, "black_flash_crit": false,
 		"hit_ring_scale": 3.1, "hit_spark_count": 48, "flash_strength": 0.92,
-		"ground_ripple": true, "silhouette_pop": true, "label": "领域展开",
+		"ground_ripple": true, "label": "深海漩涡",
 	},
 	"claude_Q": {
 		"cast_ring_scale": 1.12, "cast_ring_count": 1, "cast_spark_count": 9,
@@ -82,7 +86,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["claude"]["core"], "hit_hitstop": 0.026, "hit_shake": 0.16,
 		"local_hitstop": 0.026, "local_time_scale": 0.24, "black_flash_crit": false,
 		"hit_ring_scale": 1.18, "hit_spark_count": 12, "flash_strength": 0.36,
-		"ground_ripple": false, "silhouette_pop": false, "label": "飞页",
+		"ground_ripple": false, "label": "飞页",
 	},
 	"claude_E": {
 		"cast_ring_scale": 2.15, "cast_ring_count": 2, "cast_spark_count": 30,
@@ -90,7 +94,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["claude"]["core"], "hit_hitstop": 0.088, "hit_shake": 0.74,
 		"local_hitstop": 0.088, "local_time_scale": 0.08, "black_flash_crit": true,
 		"hit_ring_scale": 2.45, "hit_spark_count": 34, "flash_strength": 0.88,
-		"ground_ripple": true, "silhouette_pop": true, "label": "赤印封禁",
+		"ground_ripple": true, "label": "赤印封禁",
 	},
 	"claude_R": {
 		"cast_ring_scale": 2.8, "cast_ring_count": 3, "cast_spark_count": 42,
@@ -98,7 +102,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["claude"]["core"], "hit_hitstop": 0.09, "hit_shake": 0.78,
 		"local_hitstop": 0.09, "local_time_scale": 0.08, "black_flash_crit": false,
 		"hit_ring_scale": 3.1, "hit_spark_count": 48, "flash_strength": 0.92,
-		"ground_ripple": true, "silhouette_pop": true, "label": "领域展开",
+		"ground_ripple": true, "label": "拒绝请求",
 	},
 	"chatgpt_Q": {
 		"cast_ring_scale": 1.12, "cast_ring_count": 1, "cast_spark_count": 9,
@@ -106,7 +110,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["chatgpt"]["core"], "hit_hitstop": 0.026, "hit_shake": 0.16,
 		"local_hitstop": 0.026, "local_time_scale": 0.24, "black_flash_crit": false,
 		"hit_ring_scale": 1.18, "hit_spark_count": 12, "flash_strength": 0.36,
-		"ground_ripple": false, "silhouette_pop": false, "label": "龙息",
+		"ground_ripple": false, "label": "龙息",
 	},
 	"chatgpt_E": {
 		"cast_ring_scale": 2.55, "cast_ring_count": 2, "cast_spark_count": 28,
@@ -114,7 +118,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["chatgpt"]["core"], "hit_hitstop": 0.065, "hit_shake": 0.54,
 		"local_hitstop": 0.065, "local_time_scale": 0.10, "black_flash_crit": true,
 		"hit_ring_scale": 2.8, "hit_spark_count": 32, "flash_strength": 0.76,
-		"ground_ripple": true, "silhouette_pop": true, "label": "白翼音爆",
+		"ground_ripple": true, "label": "白翼音爆",
 	},
 	"chatgpt_R": {
 		"cast_ring_scale": 2.8, "cast_ring_count": 3, "cast_spark_count": 42,
@@ -122,7 +126,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["chatgpt"]["core"], "hit_hitstop": 0.09, "hit_shake": 0.78,
 		"local_hitstop": 0.09, "local_time_scale": 0.08, "black_flash_crit": false,
 		"hit_ring_scale": 3.1, "hit_spark_count": 48, "flash_strength": 0.92,
-		"ground_ripple": true, "silhouette_pop": true, "label": "领域展开",
+		"ground_ripple": true, "label": "多模态环",
 	},
 	"gemini_Q": {
 		"cast_ring_scale": 1.12, "cast_ring_count": 1, "cast_spark_count": 9,
@@ -130,7 +134,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["gemini"]["core"], "hit_hitstop": 0.026, "hit_shake": 0.16,
 		"local_hitstop": 0.026, "local_time_scale": 0.24, "black_flash_crit": false,
 		"hit_ring_scale": 1.18, "hit_spark_count": 12, "flash_strength": 0.36,
-		"ground_ripple": false, "silhouette_pop": false, "label": "星矢",
+		"ground_ripple": false, "label": "星矢",
 	},
 	"gemini_E": {
 		"cast_ring_scale": 2.25, "cast_ring_count": 3, "cast_spark_count": 40,
@@ -138,7 +142,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["gemini"]["core"], "hit_hitstop": 0.06, "hit_shake": 0.46,
 		"local_hitstop": 0.06, "local_time_scale": 0.12, "black_flash_crit": true,
 		"hit_ring_scale": 2.3, "hit_spark_count": 44, "flash_strength": 0.81,
-		"ground_ripple": true, "silhouette_pop": true, "label": "星穹新星",
+		"ground_ripple": true, "label": "星穹新星",
 	},
 	"gemini_R": {
 		"cast_ring_scale": 2.8, "cast_ring_count": 3, "cast_spark_count": 42,
@@ -146,7 +150,7 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["gemini"]["core"], "hit_hitstop": 0.09, "hit_shake": 0.78,
 		"local_hitstop": 0.09, "local_time_scale": 0.08, "black_flash_crit": false,
 		"hit_ring_scale": 3.1, "hit_spark_count": 48, "flash_strength": 0.92,
-		"ground_ripple": true, "silhouette_pop": true, "label": "领域展开",
+		"ground_ripple": true, "label": "四角星雨",
 	},
 	"domain_burst": {
 		"cast_ring_scale": 3.4, "cast_ring_count": 3, "cast_spark_count": 48,
@@ -154,66 +158,66 @@ const SKILL_PROFILES := {
 		"core_color": ACCENTS["default"]["core"], "hit_hitstop": 0.1, "hit_shake": 0.85,
 		"local_hitstop": 0.1, "local_time_scale": 0.08, "black_flash_crit": true,
 		"hit_ring_scale": 3.6, "hit_spark_count": 56, "flash_strength": 0.95,
-		"ground_ripple": true, "silhouette_pop": true, "label": "领域爆发",
+		"ground_ripple": true, "label": "领域爆发",
 	},
 }
 
-## wave_size、spark_count、strength、duration、shake 对应 Projectile._impact 的后五项。
+## 弹体的波纹尺寸、火花数与震屏强度由 Projectile._impact 读取。
 const PROJECTILE_PROFILES := {
 	"orb": {
-		"hitstop": 0.018, "wave_size": 1.6, "spark_count": 10, "strength": 0.3, "duration": 0.35, "shake": 0.16,
+		"hitstop": 0.018, "wave_size": 1.6, "spark_count": 10, "shake": 0.16,
 		"local_hitstop": 0.018, "local_time_scale": 0.30, "black_flash_crit": false,
 	},
 	"water": {
-		"hitstop": 0.023, "wave_size": 1.9, "spark_count": 13, "strength": 0.36, "duration": 0.38, "shake": 0.18,
+		"hitstop": 0.023, "wave_size": 1.9, "spark_count": 13, "shake": 0.18,
 		"local_hitstop": 0.023, "local_time_scale": 0.26, "black_flash_crit": false,
 	},
 	"whale": {
-		"hitstop": 0.023, "wave_size": 1.9, "spark_count": 13, "strength": 0.36, "duration": 0.38, "shake": 0.18,
+		"hitstop": 0.023, "wave_size": 1.9, "spark_count": 13, "shake": 0.18,
 		"local_hitstop": 0.023, "local_time_scale": 0.26, "black_flash_crit": false,
 	},
 	"page": {
-		"hitstop": 0.025, "wave_size": 1.8, "spark_count": 12, "strength": 0.38, "duration": 0.32, "shake": 0.2,
+		"hitstop": 0.025, "wave_size": 1.8, "spark_count": 12, "shake": 0.2,
 		"local_hitstop": 0.025, "local_time_scale": 0.24, "black_flash_crit": false,
 	},
 	"blade": {
-		"hitstop": 0.025, "wave_size": 1.8, "spark_count": 12, "strength": 0.38, "duration": 0.32, "shake": 0.2,
+		"hitstop": 0.025, "wave_size": 1.8, "spark_count": 12, "shake": 0.2,
 		"local_hitstop": 0.025, "local_time_scale": 0.24, "black_flash_crit": false,
 	},
 	"claude": {
-		"hitstop": 0.025, "wave_size": 1.8, "spark_count": 12, "strength": 0.38, "duration": 0.32, "shake": 0.2,
+		"hitstop": 0.025, "wave_size": 1.8, "spark_count": 12, "shake": 0.2,
 		"local_hitstop": 0.025, "local_time_scale": 0.24, "black_flash_crit": false,
 	},
 	"dragon": {
-		"hitstop": 0.028, "wave_size": 2.2, "spark_count": 16, "strength": 0.4, "duration": 0.4, "shake": 0.23,
+		"hitstop": 0.028, "wave_size": 2.2, "spark_count": 16, "shake": 0.23,
 		"local_hitstop": 0.028, "local_time_scale": 0.20, "black_flash_crit": false,
 	},
 	"chatgpt": {
-		"hitstop": 0.028, "wave_size": 2.2, "spark_count": 16, "strength": 0.4, "duration": 0.4, "shake": 0.23,
+		"hitstop": 0.028, "wave_size": 2.2, "spark_count": 16, "shake": 0.23,
 		"local_hitstop": 0.028, "local_time_scale": 0.20, "black_flash_crit": false,
 	},
 	"gemini_star": {
-		"hitstop": 0.016, "wave_size": 1.7, "spark_count": 12, "strength": 0.35, "duration": 0.3, "shake": 0.13,
+		"hitstop": 0.016, "wave_size": 1.7, "spark_count": 12, "shake": 0.13,
 		"local_hitstop": 0.016, "local_time_scale": 0.36, "black_flash_crit": false,
 	},
 	"vortex": {
-		"hitstop": 0.0, "wave_size": 2.5, "spark_count": 8, "strength": 0.28, "duration": 0.42, "shake": 0.08,
+		"hitstop": 0.0, "wave_size": 2.5, "spark_count": 8, "shake": 0.08,
 		"local_hitstop": 0.0, "local_time_scale": 1.0, "black_flash_crit": false,
 	},
 	"whirlpool": {
-		"hitstop": 0.0, "wave_size": 2.5, "spark_count": 8, "strength": 0.28, "duration": 0.42, "shake": 0.08,
+		"hitstop": 0.0, "wave_size": 2.5, "spark_count": 8, "shake": 0.08,
 		"local_hitstop": 0.0, "local_time_scale": 1.0, "black_flash_crit": false,
 	},
 	"giant_whale": {
-		"hitstop": 0.08, "wave_size": 8.5, "spark_count": 38, "strength": 0.75, "duration": 0.75, "shake": 0.68,
+		"hitstop": 0.08, "wave_size": 8.5, "spark_count": 38, "shake": 0.68,
 		"local_hitstop": 0.08, "local_time_scale": 0.08, "black_flash_crit": true,
 	},
 	"fengjin": {
-		"hitstop": 0.088, "wave_size": 9.0, "spark_count": 34, "strength": 0.78, "duration": 0.75, "shake": 0.74,
+		"hitstop": 0.088, "wave_size": 9.0, "spark_count": 34, "shake": 0.74,
 		"local_hitstop": 0.088, "local_time_scale": 0.08, "black_flash_crit": true,
 	},
 	"gemini_super_star": {
-		"hitstop": 0.06, "wave_size": 5.0, "spark_count": 44, "strength": 0.56, "duration": 0.55, "shake": 0.46,
+		"hitstop": 0.06, "wave_size": 5.0, "spark_count": 44, "shake": 0.46,
 		"local_hitstop": 0.06, "local_time_scale": 0.12, "black_flash_crit": true,
 	},
 }
@@ -250,7 +254,7 @@ static func register_character_profile(char_id: String, accent: Dictionary, skil
 			if not profile.has(field) or typeof(value) != typeof(profile[field]):
 				push_warning("技能字段或类型无效：%s.%s.%s" % [id, slot, field])
 				return
-			if (value is float and not is_finite(value)) or (value is int and value < 0):
+			if (value is float and (not is_finite(value) or value < 0.0)) or (value is int and value < 0):
 				push_warning("技能数值无效：%s.%s.%s" % [id, slot, field])
 				return
 			if (field == "local_hitstop" and (value < 0.0 or value > MAX_LOCAL_HITSTOP)) or (

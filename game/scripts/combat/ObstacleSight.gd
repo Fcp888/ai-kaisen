@@ -14,7 +14,7 @@ const FLOOR_NORMAL_Y := 0.72
 const FLOOR_SPAN := 22.0
 const SMALL_COVER_SPAN := 4.2
 const SMALL_COVER_THIN := 3.6
-const LARGE_SPAN := 4.2
+const LARGE_SPAN := SMALL_COVER_SPAN
 const LARGE_MIN_HEIGHT := 1.2
 const DESTRUCTIBLE_GROUP := "destructible"
 
@@ -22,16 +22,16 @@ const DESTRUCTIBLE_GROUP := "destructible"
 ## 碰撞体世界尺寸（width_x, height_y, depth_z）= 形状原始尺寸 × CollisionShape3D 的全局缩放。
 ## 读不到碰撞形状时返回 Vector3.ZERO，调用方按"未知物体"处理（不阻挡）。
 static func get_obstacle_footprint(collider: Object) -> Vector3:
-	var body := collider as Node3D
-	if body == null:
+	if not is_instance_valid(collider) or not collider is Node3D or collider.is_queued_for_deletion():
 		return Vector3.ZERO
+	var body := collider as Node3D
 	var shapes: Array[CollisionShape3D] = []
 	_collect_collision_shapes(body, shapes, 0)
 	if shapes.is_empty():
 		return Vector3.ZERO
 	var total: Vector3 = Vector3.ZERO
 	for cs in shapes:
-		if cs.shape == null or not cs.is_inside_tree():
+		if cs.shape == null or not cs.is_inside_tree() or cs.is_queued_for_deletion():
 			continue
 		var local: Vector3 = _shape_size(cs.shape)
 		if local == Vector3.ZERO:
@@ -42,141 +42,121 @@ static func get_obstacle_footprint(collider: Object) -> Vector3:
 	return total
 
 
-## 地面/地板：朝上的命中面，或跨度超过场地主地板量级的超大平面。
-static func is_ground_or_floor(collider: Object, hit_normal: Vector3) -> bool:
-	if hit_normal.y > FLOOR_NORMAL_Y:
-		return true
+## 主地板必须宽而薄。超大场的平台单边可超过 22m，朝上的法线也可能属于柱顶。
+static func is_ground_or_floor(collider: Object, _hit_normal: Vector3) -> bool:
 	return _is_floor_footprint(get_obstacle_footprint(collider))
 
 
-## 小型掩体/矮柱：可破坏组，或"非地面 + 一个身位量级"的柱状/箱状遮挡物。
-## 命中即永久阻挡，绝不擦边放行。
 static func is_small_cover(collider: Object) -> bool:
-	var node := collider as Node
-	if node != null and node.is_in_group(DESTRUCTIBLE_GROUP):
+	return _small_cover(collider, get_obstacle_footprint(collider))
+
+
+static func _small_cover(collider: Object, fp: Vector3) -> bool:
+	if is_instance_valid(collider) and collider is Node and collider.is_in_group(DESTRUCTIBLE_GROUP):
 		return true
-	var fp: Vector3 = get_obstacle_footprint(collider)
-	if _is_floor_footprint(fp):
-		return false
-	var span: float = maxf(fp.x, fp.z)
-	var thin: float = minf(fp.x, fp.z)
-	if span <= 0.01:
-		return false
-	return span <= SMALL_COVER_SPAN and thin <= SMALL_COVER_THIN
+	var span := maxf(fp.x, fp.z)
+	return span > 0.01 and span <= SMALL_COVER_SPAN and minf(fp.x, fp.z) <= SMALL_COVER_THIN
 
 
-## 大型建筑：非地面、非小掩体，且跨度超过 4.2m、高度不低于 1.2m。
 static func is_large_structure(collider: Object) -> bool:
-	var fp: Vector3 = get_obstacle_footprint(collider)
-	if _is_floor_footprint(fp):
-		return false
-	if is_small_cover(collider):
-		return false
-	return maxf(fp.x, fp.z) > LARGE_SPAN and fp.y >= LARGE_MIN_HEIGHT
+	var fp := get_obstacle_footprint(collider)
+	return _large_footprint(fp) and not _small_cover(collider, fp)
 
 
-## 视线/弹道判定。返回字段固定为：
-## blocked / edge_grace / grace_rids(Array[RID]) / clear_side / hit_pos / small_cover
+static func _large_footprint(fp: Vector3) -> bool:
+	return maxf(fp.x, fp.z) > LARGE_SPAN and fp.y >= LARGE_MIN_HEIGHT and not _is_floor_footprint(fp)
+
+
+## 出生点沿真实枪口连线回拉。墙距小于半个身位时最多退到胸口，绝不越墙。
+static func clamp_spawn(world: World3D, origin: Vector3, muzzle: Vector3, excludes: Array[RID]) -> Vector3:
+	if not muzzle.is_finite():
+		return origin
+	var hit := _ray(world, origin, muzzle, excludes)
+	if hit.is_empty():
+		return muzzle
+	var contact: Vector3 = hit.position
+	return contact.move_toward(origin, BODY_WIDTH * 0.5)
+
+
+## 宽限只授予第一栋建筑。原射线上还有第二道实体时，不能拿偏移线替代真实弹道。
 static func evaluate_shot(world: World3D, from_pos: Vector3, target_pos: Vector3, exclude_rids: Array = []) -> Dictionary:
 	var empty_rids: Array[RID] = []
-	if world == null or _has_nan(from_pos) or _has_nan(target_pos):
-		return _result(false, false, empty_rids, 0, Vector3.ZERO, false)
-	if from_pos.distance_squared_to(target_pos) < 0.000001:
-		return _result(false, false, empty_rids, 0, Vector3.ZERO, false)
-
-	var excludes: Array[RID] = _to_rid_array(exclude_rids)
-	var hit: Dictionary = _ray(world, from_pos, target_pos, excludes)
+	var excludes := _to_rid_array(exclude_rids)
+	var hit := _obstacle(world, from_pos, target_pos, excludes)
 	if hit.is_empty():
 		return _result(false, false, empty_rids, 0, Vector3.ZERO, false)
+	var hit_pos: Vector3 = hit.position
+	var rid: RID = hit.rid
+	if hit.small_cover or not hit.large or not rid.is_valid():
+		return _result(true, false, empty_rids, 0, hit_pos, hit.small_cover)
 
-	var collider: Object = hit.get("collider", null)
-	var normal_v: Variant = hit.get("normal", Vector3.UP)
-	var normal: Vector3 = normal_v if normal_v is Vector3 else Vector3.UP
-	var pos_v: Variant = hit.get("position", from_pos)
-	var hit_pos: Vector3 = pos_v if pos_v is Vector3 else from_pos
-	var rid_v: Variant = hit.get("rid", RID())
-	var hit_rid: RID = rid_v if rid_v is RID else RID()
-
-	var is_main_floor: bool = _is_floor_footprint(get_obstacle_footprint(collider))
-	# 主场地地面永不阻挡；若是高台屋顶被由上向下打穿（目标藏在台下 >1.2m），按大型建筑规则走 1~2 身位擦边判定，绝不穿楼板直打。
-	var steep_roof_block: bool = (not is_main_floor) and normal.y > FLOOR_NORMAL_Y and (from_pos.y - target_pos.y) > 1.2
-	if is_ground_or_floor(collider, normal) and not steep_roof_block:
-		return _result(false, false, empty_rids, 0, hit_pos, false)
-	if is_small_cover(collider):
-		return _result(true, false, empty_rids, 0, hit_pos, true)
-	if not is_large_structure(collider):
-		return _result(false, false, empty_rids, 0, hit_pos, false)
-
-	return _evaluate_large_edge(world, from_pos, target_pos, hit_rid, hit_pos, excludes)
+	excludes.append(rid)
+	var behind := _obstacle(world, from_pos, target_pos, excludes)
+	excludes.pop_back()
+	if not behind.is_empty():
+		return _result(true, false, empty_rids, 0, hit_pos, behind.small_cover)
+	var side := _clear_side(world, from_pos, target_pos, hit.normal, excludes)
+	if side == 0:
+		return _result(true, false, empty_rids, 0, hit_pos, false)
+	var grace: Array[RID] = [rid]
+	return _result(false, true, grace, side, hit_pos, false)
 
 
-## 近战视线：被小掩体或大建筑彻底隔断时返回 false。
 static func has_melee_los(world: World3D, from_pos: Vector3, target_pos: Vector3, exclude_rids: Array = []) -> bool:
-	var result: Dictionary = evaluate_shot(world, from_pos, target_pos, exclude_rids)
-	return not bool(result.get("blocked", false))
-
-
-# ------------------------------------------------------------------ 内部实现
-
-static func _evaluate_large_edge(world: World3D, from_pos: Vector3, target_pos: Vector3, hit_rid: RID, hit_pos: Vector3, excludes: Array[RID]) -> Dictionary:
-	var empty_rids: Array[RID] = []
-	if not hit_rid.is_valid():
-		# 拿不到有效 RID 时无法安全放行，按彻底阻挡处理。
-		return _result(true, false, empty_rids, 0, hit_pos, false)
-	var flat := Vector3(target_pos.x - from_pos.x, 0.0, target_pos.z - from_pos.z)
-	if flat.length_squared() < 0.000001:
-		return _result(true, false, empty_rids, 0, hit_pos, false)
-	var right := Vector3.UP.cross(flat.normalized()).normalized()
-	if right.length_squared() < 0.000001:
-		return _result(true, false, empty_rids, 0, hit_pos, false)
-
-	var offsets: Array[float] = [GRACE_NEAR, GRACE_FAR]
-	var sides: Array[int] = [-1, 1]
-	for off in offsets:
-		for side in sides:
-			var shift: Vector3 = right * float(side) * off
-			# 目标偏移线：目标侧横向让开 1~2 身位。
-			var target_clear: bool = _line_clear(world, from_pos + shift * 0.4, target_pos + shift, hit_rid, excludes)
-			# 施法侧偏移线：施法者侧横向让开 1~2 身位。
-			var caster_clear: bool = _line_clear(world, from_pos + shift, target_pos, hit_rid, excludes)
-			if target_clear or caster_clear:
-				var grace: Array[RID] = [hit_rid]
-				return _result(false, true, grace, side, hit_pos, false)
-	return _result(true, false, empty_rids, 0, hit_pos, false)
-
-
-## 偏移线是否畅通：未命中同一栋建筑，且未被小掩体或其它立墙挡住（地面不算遮挡）。
-static func _line_clear(world: World3D, a: Vector3, b: Vector3, ignore_rid: RID, excludes: Array[RID]) -> bool:
-	if a.distance_squared_to(b) < 0.000001:
+	if not from_pos.is_finite() or not target_pos.is_finite():
 		return false
-	var hit: Dictionary = _ray(world, a, b, excludes)
+	return not bool(evaluate_shot(world, from_pos, target_pos, exclude_rids).blocked)
+
+
+## 沿真实飞行段复核宽限。散射、追踪拐弯后不能凭旧 RID 横穿楼心，也不能豁免小掩体。
+static func blocking_hit(world: World3D, a: Vector3, b: Vector3, grace_rids: Array[RID] = []) -> Dictionary:
+	var excludes: Array[RID] = []
+	var hit := _obstacle(world, a, b, excludes)
+	if hit.is_empty() or not grace_rids.has(hit.rid) or not hit.large or hit.small_cover:
+		return hit
+	if _clear_side(world, a, b, hit.normal, excludes) == 0:
+		return hit
+	excludes.append(hit.rid)
+	return _obstacle(world, a, b, excludes)
+
+
+static func _clear_side(world: World3D, a: Vector3, b: Vector3, normal: Vector3, excludes: Array[RID]) -> int:
+	var flat := Vector3(b.x - a.x, 0.0, b.z - a.z)
+	var steep_roof_block := normal.y > FLOOR_NORMAL_Y and (a.y - b.y > LARGE_MIN_HEIGHT or a.y - b.y > flat.length())
+	if steep_roof_block or flat.length_squared() < 0.000001:
+		return 0
+	var right := Vector3.UP.cross(flat.normalized())
+	# 平移整条射线，长墙近端与远端的最大宽限同为 1.8m。
+	for distance: float in [GRACE_NEAR, GRACE_FAR]:
+		for side: int in [-1, 1]:
+			var shift := right * float(side) * distance
+			if _obstacle(world, a + shift, b + shift, excludes).is_empty():
+				return side
+	return 0
+
+
+static func _obstacle(world: World3D, a: Vector3, b: Vector3, excludes: Array[RID]) -> Dictionary:
+	var hit := _ray(world, a, b, excludes)
 	if hit.is_empty():
-		return true
-	var rid_v: Variant = hit.get("rid", RID())
-	var rid: RID = rid_v if rid_v is RID else RID()
-	if rid == ignore_rid:
-		return false
-	var collider: Object = hit.get("collider", null)
-	var normal_v: Variant = hit.get("normal", Vector3.UP)
-	var normal: Vector3 = normal_v if normal_v is Vector3 else Vector3.UP
-	if is_ground_or_floor(collider, normal):
-		return true
-	if is_small_cover(collider) or is_large_structure(collider):
-		return false
-	return true
+		return hit
+	var collider: Object = hit.collider
+	var fp := get_obstacle_footprint(collider)
+	var small := _small_cover(collider, fp)
+	if not small and (_is_floor_footprint(fp) or fp.is_zero_approx()):
+		return {}
+	hit["small_cover"] = small
+	hit["large"] = _large_footprint(fp)
+	return hit
 
 
 static func _ray(world: World3D, from_pos: Vector3, to_pos: Vector3, excludes: Array[RID]) -> Dictionary:
-	if world == null:
+	if world == null or not from_pos.is_finite() or not to_pos.is_finite() or from_pos.distance_squared_to(to_pos) < 0.00000001:
 		return {}
-	var space: PhysicsDirectSpaceState3D = world.direct_space_state
+	var space := world.direct_space_state
 	if space == null:
 		return {}
-	var query := PhysicsRayQueryParameters3D.create(from_pos, to_pos)
-	query.collision_mask = 1
-	query.collide_with_bodies = true
-	query.collide_with_areas = false
-	query.exclude = excludes
+	var query := PhysicsRayQueryParameters3D.create(from_pos, to_pos, 1, excludes)
+	query.hit_from_inside = true
 	return space.intersect_ray(query)
 
 
@@ -192,11 +172,7 @@ static func _result(blocked: bool, edge_grace: bool, rids: Array[RID], clear_sid
 
 
 static func _is_floor_footprint(fp: Vector3) -> bool:
-	return maxf(fp.x, fp.z) > FLOOR_SPAN
-
-
-static func _has_nan(v: Vector3) -> bool:
-	return not v.is_finite()
+	return minf(fp.x, fp.z) > FLOOR_SPAN and fp.y < LARGE_MIN_HEIGHT
 
 
 static func _to_rid_array(src: Array) -> Array[RID]:
@@ -216,7 +192,8 @@ static func _collect_collision_shapes(node: Node, out: Array[CollisionShape3D], 
 			if not cs.disabled:
 				out.append(cs)
 			continue
-		_collect_collision_shapes(child, out, depth + 1)
+		if not child is CollisionObject3D:
+			_collect_collision_shapes(child, out, depth + 1)
 
 
 static func _shape_size(shape: Shape3D) -> Vector3:

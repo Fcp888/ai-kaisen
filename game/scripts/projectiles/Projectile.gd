@@ -84,7 +84,7 @@ static func preload_props() -> void:
 		_star_scene = load("res://assets/props/gemini_star.glb")
 
 func _node_available(node: Variant) -> bool:
-	return is_instance_valid(node) and not node.is_queued_for_deletion() and node.is_inside_tree()
+	return is_instance_valid(node) and node is Node and not node.is_queued_for_deletion() and node.is_inside_tree()
 
 func _exit_tree() -> void:
 	# top_level 只改变坐标系，地环、尾迹与模型仍由弹体递归销毁。不要逐发清共享缓存。
@@ -119,17 +119,22 @@ func _is_low_perf() -> bool:
 func setup(params: Dictionary) -> void:
 	if not _node_available(self):
 		return
-	owner_fighter = params.get("owner", null)
-	arena_ref = params.get("arena", null)
-	if _lost_context():
+	var source: Variant = params.get("owner")
+	var arena: Variant = params.get("arena")
+	var start: Vector3 = params.get("pos", Vector3.ZERO)
+	var heading: Vector3 = params.get("dir", Vector3.FORWARD)
+	if (not is_same(source, null) and not _node_available(source)) or (not is_same(arena, null) and not _node_available(arena)) \
+			or not start.is_finite() or not heading.is_finite():
 		queue_free()
 		return
+	owner_fighter = source
+	arena_ref = arena
 	preload_props()
 	proj_type = str(params.get("type", "orb"))
 	_heavy_bolt = proj_type in HEAVY_BOLTS
 	if _heavy_bolt or proj_type in LIGHT_BOLTS:
 		add_to_group("projectiles")
-	direction = (params.get("dir", Vector3.FORWARD) as Vector3).normalized()
+	direction = Feel.safe_hit_dir(Vector3.ZERO, heading)
 	speed = float(params.get("speed", 22.0))
 	damage = float(params.get("damage", 40.0))
 	radius = float(params.get("radius", 0.7))
@@ -141,19 +146,22 @@ func setup(params: Dictionary) -> void:
 	silence_duration = float(params.get("silence", 0.0))
 	pierce = bool(params.get("pierce", false))
 	var candidate: Variant = params.get("homing_target")
-	homing_target = candidate if _node_available(candidate) else null
+	homing_target = candidate if _node_available(candidate) and candidate is Node3D else null
 	homing_strength = float(params.get("homing_strength", 0.0))
+	if not is_finite(speed) or not is_finite(damage) or not is_finite(radius) or not is_finite(life_left) or not is_finite(homing_strength):
+		queue_free()
+		return
 	# 防穿模：调用方已评估过视线时直接沿用其 grace_rids，并跳过弹体自身的首次评估。
 	if params.has("grace_rids"):
 		_sight_evaluated = true
 		var grace_src: Variant = params.get("grace_rids")
 		if grace_src is Array:
 			for item in grace_src:
-				if item is RID:
+				if item is RID and item.is_valid() and not grace_rids.has(item):
 					grace_rids.append(item)
 	tint_color = params.get("color", Color(0.3, 0.8, 1.0))
 
-	global_position = params.get("pos", Vector3.ZERO)
+	global_position = start
 	visual_root = Node3D.new()
 	add_child(visual_root)
 	_primary = _safe_color(tint_color)
@@ -202,12 +210,9 @@ func _build_speed_streaks() -> void:
 	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 
 func _get_arena_boundary_radius() -> float:
-	var limit_r: float = GameState.ARENA_RADIUS
-	if GameState.has_method("get_active_arena_radius"):
-		limit_r = float(GameState.call("get_active_arena_radius"))
-	if _node_available(arena_ref) and _node_available(arena_ref.get("arena_builder")):
-		limit_r = maxf(limit_r, float(arena_ref.arena_builder.arena_radius))
-	return limit_r
+	if _node_available(arena_ref) and arena_ref.has_method("get_arena_radius"):
+		return arena_ref.get_arena_radius()
+	return GameState.get_active_arena_radius()
 
 func _orient_to_dir() -> void:
 	if direction.length_squared() > 0.001:
@@ -295,7 +300,6 @@ var _orbit: Node3D
 var _ripples: Array[Node3D] = []
 var _accent: Color
 var _primary: Color
-var _prop_fx_ready := 0.0
 
 func _safe_color(c: Color) -> Color:
 	return Color(minf(c.r, 0.95), minf(c.g, 0.95), minf(c.b, 0.95), c.a)
@@ -739,6 +743,8 @@ func _resolve_clashes() -> void:
 		if owner_fighter is FighterController and enemy is FighterController:
 			if GameState.are_allies(owner_fighter.team_id, enemy.team_id, GameState.match_format):
 				continue
+		if not ObstacleSight.blocking_hit(get_world_3d(), global_position, other.global_position).is_empty():
+			continue
 		var contact := global_position.lerp(other.global_position, radius / maxf(reach, 0.001))
 		var second := other._primary if other._primary != _primary else other._accent
 		if _heavy_bolt or other._heavy_bolt:
@@ -773,7 +779,7 @@ func _lost_context() -> bool:
 	return not is_same(arena_ref, null) and not _node_available(arena_ref)
 
 func _process(delta: float) -> void:
-	if not _node_available(self):
+	if not _node_available(self) or not is_finite(delta) or delta < 0.0:
 		return
 	if _lost_context() or not _node_available(visual_root) or _wake == null:
 		queue_free()
@@ -790,16 +796,30 @@ func _process(delta: float) -> void:
 		_auto_eval_sight()
 
 	# 可选软追踪（目标倒地后停止拐弯鞭尸）
-	if not _node_available(homing_target) or bool(homing_target.get("is_dead")):
+	if not _node_available(homing_target) or bool(homing_target.get("is_dead")) or not homing_target.global_position.is_finite():
 		homing_target = null
 	elif homing_strength > 0.0:
 		var target_pos: Vector3 = homing_target.global_position + Vector3(0, 1.0, 0)
-		var to_t := (target_pos - global_position).normalized()
-		direction = direction.lerp(to_t, minf(1.0, homing_strength * delta)).normalized()
+		var to_t := Feel.safe_hit_dir(global_position, target_pos, direction)
+		direction = Feel.safe_hit_dir(Vector3.ZERO, direction.lerp(to_t, minf(1.0, homing_strength * delta)), to_t)
 		_orient_to_dir()
 
 	var prev: Vector3 = global_position
-	global_position += direction * speed * delta
+	var next := prev + direction * speed * delta
+	if not next.is_finite():
+		queue_free()
+		return
+	var world := get_world_3d()
+	var obstacle := ObstacleSight.blocking_hit(world, prev, next, grace_rids)
+	if not obstacle.is_empty():
+		# 将扫掠裁在墙前，既不能跨墙结算，也不漏掉低帧率下位于墙前的对手。
+		var surface: Vector3 = obstacle.position
+		global_position = surface.move_toward(prev, 0.001)
+		_hit_fighters(world, prev)
+		if _node_available(self) and not _lost_context():
+			_hit_obstacle(obstacle)
+		return
+	global_position = next
 	if _ground_ring != null:
 		_sync_ground_ring()
 
@@ -868,18 +888,14 @@ func _process(delta: float) -> void:
 		# 散热核心爆炸可同步触发 KO，_clear_attacks 已经把正在执行的弹体标记删除。
 		if not _node_available(self) or _lost_context():
 			return
-		if hit_cnt > 0 and age >= _prop_fx_ready:
-			_prop_fx_ready = age + 0.12
+		if hit_cnt > 0:
 			_impact(global_position)
-		if hit_cnt > 0 and not pierce:
 			queue_free()
 			return
 
-	# 防穿模：prev -> 当前位置实时扫掠。被实体大墙或小掩体完全挡住时碰撞爆散，绝不穿墙。
-	var sight_world: World3D = get_world_3d()
-	if sight_world != null and _sweep_obstacle(sight_world, prev):
-		return
+	_hit_fighters(world, prev)
 
+func _hit_fighters(world: World3D, prev: Vector3) -> void:
 	# 命中判定（支持 2v2 友伤免疫与 4 人混战）
 	if _node_available(arena_ref) and arena_ref.has_method("get_fighters"):
 		for f in arena_ref.get_fighters():
@@ -890,7 +906,13 @@ func _process(delta: float) -> void:
 			if f.is_dead or f.hp <= 0.0 or f.invuln_timer > 0.0:
 				continue
 			var f_center: Vector3 = f.global_position + Vector3(0, 0.95, 0)
-			if global_position.distance_to(f_center) <= radius + 0.72:
+			var contact := global_position
+			if prev.distance_squared_to(global_position) > 0.00000001:
+				contact = Geometry3D.get_closest_point_to_segment(f_center, prev, global_position)
+			if contact.distance_squared_to(f_center) <= (radius + 0.72) * (radius + 0.72):
+				# 碰撞半径能先于弹心触及墙后身体，接触点到胸口也必须畅通。
+				if not ObstacleSight.blocking_hit(world, contact, f_center, grace_rids).is_empty():
+					continue
 				hit_targets.append(f)
 				_on_hit(f)
 				if not _node_available(self):
@@ -899,68 +921,29 @@ func _process(delta: float) -> void:
 					queue_free()
 					return
 
-# 防穿模：调用方未提供 grace_rids 时，首帧自动补全一次视线评估。
+# 直射沿实际航向取样，追踪弹只参考仍在场的目标。垂直星雨不借用施法者另一条锁敌线。
 func _auto_eval_sight() -> void:
 	_sight_evaluated = true
-	var world: World3D = get_world_3d()
-	if world == null:
+	if speed <= 0.0 or direction.y < -0.99:
 		return
-	var target: Node = homing_target
-	if not _node_available(target):
-		var opponent: Variant = null
-		if _node_available(owner_fighter):
-			opponent = owner_fighter.get("opponent")
-		if _node_available(opponent):
-			target = opponent
-	if not _node_available(target):
-		return
-	var target_pos: Vector3 = target.global_position + Vector3(0, 1.0, 0)
-	var exclude: Array[RID] = []
-	if _node_available(owner_fighter) and owner_fighter.has_method("get_rid"):
-		exclude.append(owner_fighter.get_rid())
-	var result: Dictionary = ObstacleSight.evaluate_shot(world, global_position, target_pos, exclude)
-	var rids: Variant = result.get("grace_rids", null)
-	if rids is Array:
-		for item in rids:
-			if item is RID:
-				grace_rids.append(item)
+	var target_pos := global_position + direction * speed * life_left
+	if _node_available(homing_target) and not bool(homing_target.get("is_dead")):
+		target_pos = homing_target.global_position + Vector3.UP
+	var sight := ObstacleSight.evaluate_shot(get_world_3d(), global_position, target_pos)
+	grace_rids.assign(sight.grace_rids)
 
 
-# 防穿模：prev -> 当前位置扫掠。命中实体大墙（未放行）或小掩体时碰撞爆散并返回 true。
-func _sweep_obstacle(world: World3D, prev: Vector3) -> bool:
-	if not _node_available(self):
-		return false
-	var delta_vec: Vector3 = global_position - prev
-	if delta_vec.length_squared() < 0.00000001:
-		return false
-	var query := PhysicsRayQueryParameters3D.create(prev, global_position)
-	query.collision_mask = 1
-	query.collide_with_bodies = true
-	query.collide_with_areas = false
-	var exclude: Array[RID] = []
-	for item in grace_rids:
-		exclude.append(item)
-	if _node_available(owner_fighter) and owner_fighter.has_method("get_rid"):
-		exclude.append(owner_fighter.get_rid())
-	query.exclude = exclude
-	var space: PhysicsDirectSpaceState3D = world.direct_space_state
-	if space == null:
-		return false
-	var hit: Dictionary = space.intersect_ray(query)
-	if hit.is_empty():
-		return false
-	var collider: Object = hit.get("collider")
-	var normal: Vector3 = hit.get("normal", Vector3.UP)
-	# 垂直下砸时允许命中屋顶/地面；平飞时忽略平坦地面，避免空旷地带误伤。
-	if ObstacleSight.is_ground_or_floor(collider, normal) and direction.y >= -0.35:
-		return false
-	if ObstacleSight.is_small_cover(collider) or ObstacleSight.is_large_structure(collider):
-		var hit_pos: Vector3 = hit["position"]
-		global_position = hit_pos
-		_impact(hit_pos)
-		queue_free()
-		return true
-	return false
+func _hit_obstacle(hit: Dictionary) -> void:
+	var collider: Variant = hit.collider
+	var contact: Vector3 = hit.position
+	global_position = contact
+	if _node_available(collider) and collider.has_method("take_prop_damage"):
+		collider.take_prop_damage(damage, contact)
+		# 核心反击可能已经同步结束回合。
+		if not _node_available(self) or _lost_context():
+			return
+	_impact(contact)
+	queue_free()
 
 
 func _impact(pos: Vector3, victim: FighterController = null, heavy_clash: bool = false) -> void:
@@ -994,11 +977,9 @@ func _impact(pos: Vector3, victim: FighterController = null, heavy_clash: bool =
 	if proj_type in ["gemini_star", "gemini_super_star"]:
 		VfxLib.spawn_dark_orb_impact(arena_ref, pos, 0.72 if proj_type == "gemini_super_star" else 0.45, low)
 	if arena_ref.has_method("trigger_camera_punch"):
-		arena_ref.trigger_camera_punch(hit_dir, p.shake, skill.cast_fov_kick)
+		arena_ref.trigger_camera_punch(hit_dir, p.shake, Feel.HEAVY_IMPACT_FOV if heavy else skill.cast_fov_kick)
 	elif arena_ref.has_method("add_screen_shake"):
 		arena_ref.add_screen_shake(p.shake)
-	if heavy and arena_ref.get("match_state") == "fighting" and arena_ref.has_method("trigger_fov_punch"):
-		arena_ref.trigger_fov_punch(-3.2)
 	if arena_ref.has_method("trigger_local_hitstop"):
 		arena_ref.trigger_local_hitstop(owner_fighter as FighterController, victim, p)
 	if proj_type == "fengjin" and not low:
