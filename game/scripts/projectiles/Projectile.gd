@@ -27,9 +27,17 @@ const LIGHT_BOLTS := ["water", "page", "dragon", "gemini_star", "orb", "blade"]
 const HEAVY_BOLTS := ["giant_whale", "fengjin"]
 # 超新星有重击反馈，但不参与重弹对撞和穿透判定。
 const HEAVY_IMPACT_TYPES := ["giant_whale", "fengjin", "gemini_super_star"]
+const DEFAULT_HITS := {
+	"giant_whale": Feel.HIT_KIND_SHOCKWAVE, "fengjin": Feel.HIT_KIND_SHOCKWAVE,
+	"gemini_super_star": Feel.HIT_KIND_HEAVY,
+	"vortex": Feel.HIT_KIND_BEAM, "whirlpool": Feel.HIT_KIND_BEAM,
+}
 var _heavy_bolt := false
 
 var proj_type: String = "orb"
+var hit_kind: String = Feel.HIT_KIND_PROJECTILE
+var _visual_id: String = ""
+var _trail_mark: MeshInstance3D
 var owner_fighter: Node = null
 var direction: Vector3 = Vector3.FORWARD
 var speed: float = 22.0
@@ -107,6 +115,7 @@ func _exit_tree() -> void:
 	blade_trail_mats.clear()
 	_ripples.clear()
 	_wake = null
+	_trail_mark = null
 	bow_shield_mat = null
 	star_flare_mat = null
 	visual_root = null
@@ -141,6 +150,12 @@ func setup(params: Dictionary) -> void:
 	arena_ref = arena
 	preload_props()
 	proj_type = str(params.get("type", "orb"))
+	# 延迟星雨/领域弹沿用旧工厂，按弹型补齐。近距离命中也不会被误判为平 A。
+	var explicit: String = str(params.get("hit_kind", "")).strip_edges().to_lower()
+	hit_kind = explicit if Feel.HIT_PROFILES.has(explicit) else DEFAULT_HITS.get(proj_type, Feel.HIT_KIND_PROJECTILE)
+	_visual_id = str(IMPACT_PALETTES.get(proj_type, ""))
+	if _visual_id.is_empty() and owner_fighter is FighterController:
+		_visual_id = (owner_fighter as FighterController).char_id
 	_heavy_bolt = proj_type in HEAVY_BOLTS
 	if _heavy_bolt or proj_type in LIGHT_BOLTS:
 		add_to_group("projectiles")
@@ -176,18 +191,10 @@ func setup(params: Dictionary) -> void:
 	add_child(visual_root)
 	_primary = _safe_color(tint_color)
 	_accent = _primary.lerp(Color(0.94, 0.88, 0.82), 0.52)
-	match proj_type:
-		"giant_whale", "water", CombatIds.CHAR_WHALE, "vortex", "whirlpool":
-			_primary = Color(0.16, 0.68, 0.95)
-			_accent = Color(0.55, 0.92, 0.95)
-		"fengjin":
-			_primary = Color(0.95, 0.1, 0.16)
-			_accent = Color(0.95, 0.69, 0.18)
-		"gemini_star", "gemini_super_star":
-			_primary = Color(0.65, 0.32, 0.95)
-			_accent = Color(0.24, 0.88, 0.95)
-		"dragon", CombatIds.CHAR_CHATGPT:
-			_accent = Color(0.95, 0.49, 0.13)
+	if _visual_id in CombatIds.ALL_CHARS:
+		var colors: Dictionary = VfxLib.combat_colors(_visual_id)
+		_primary = _safe_color(colors.primary)
+		_accent = _safe_color(colors.core)
 	_build_visual()
 	_build_wake()
 	_orient_to_dir()
@@ -351,14 +358,14 @@ func _build_bolt() -> void:
 	_piece(visual_root, cone, Color(_primary, 0.28), Vector3.BACK * r * 1.12).rotation.x = PI * 0.5
 	for side in [-1.0, 1.0]:
 		var x := float(side)
-		if proj_type in ["dragon", CombatIds.CHAR_CHATGPT]:
+		if _visual_id == CombatIds.CHAR_CHATGPT:
 			var flame := CylinderMesh.new()
 			flame.radial_segments = 5
 			flame.top_radius = 0.0
 			flame.bottom_radius = r * 0.24
 			flame.height = r * 2.2
 			_piece(visual_root, flame, Color(_accent, 0.8), Vector3(x * 0.48, 0, 0.54) * r).rotation = Vector3(PI * 0.5, x * 0.45, 0)
-		elif proj_type in ["water", CombatIds.CHAR_WHALE]:
+		elif _visual_id == CombatIds.CHAR_WHALE:
 			_ball(visual_root, Vector3(x * 0.49, 0, 0.46) * r, Vector3(0.56, 0.56, 0.95) * r, Color(_primary, 0.78))
 
 func _build_seal() -> void:
@@ -410,6 +417,13 @@ func _build_vortex() -> void:
 
 # 单次绘制的微网格池。飞行尾迹保留世界坐标，漩涡水滴跟随中心。
 func _build_wake() -> void:
+	var low: bool = _is_low_perf()
+	if not low and _ripples.is_empty() and _visual_id in CombatIds.ALL_CHARS:
+		# 这层跟随局部飞行轴。后面的 MultiMesh 仍在世界坐标中保留追踪弹的弯曲航迹。
+		_trail_mark = VfxLib.attach_motif(self, _visual_id, Color(_primary, 0.62), Color(_accent, 0.72))
+		if _trail_mark != null:
+			_trail_mark.position.z = radius * 1.2
+			_trail_mark.scale = Vector3.ONE * maxf(radius, 0.1)
 	var batch := MultiMeshInstance3D.new()
 	batch.top_level = _ripples.is_empty()
 	add_child(batch)
@@ -423,7 +437,8 @@ func _build_wake() -> void:
 	_wake = MultiMesh.new()
 	_wake.transform_format = MultiMesh.TRANSFORM_3D
 	_wake.use_colors = true
-	_wake.instance_count = 36 if proj_type in ["giant_whale", "fengjin", "gemini_super_star", "vortex", "whirlpool"] else 16
+	var large: bool = proj_type in HEAVY_IMPACT_TYPES or not _ripples.is_empty()
+	_wake.instance_count = (18 if low else 36) if large else (8 if low else 16)
 	if proj_type.begins_with("gemini_"):
 		var star := SurfaceTool.new()
 		star.begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -435,10 +450,17 @@ func _build_wake() -> void:
 		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 		mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
 		mat.billboard_keep_scale = true
-	elif proj_type == "fengjin":
+	elif _visual_id == CombatIds.CHAR_CLAUDE:
 		var slip := BoxMesh.new()
 		slip.size = Vector3(0.64, 1.8, 0.24)
 		_wake.mesh = slip
+	elif _visual_id == CombatIds.CHAR_CHATGPT:
+		var halo: TorusMesh = TorusMesh.new()
+		halo.rings = 12
+		halo.ring_segments = 4
+		halo.inner_radius = 0.78
+		halo.outer_radius = 1.0
+		_wake.mesh = halo
 	else:
 		var drop := SphereMesh.new()
 		drop.radial_segments = 6
@@ -448,6 +470,24 @@ func _build_wake() -> void:
 	_wake.visible_instance_count = 0
 
 func _update_wake(delta: float) -> void:
+	if _node_available(_trail_mark):
+		var phase: float = fposmod(age * 3.8, 1.0)
+		var extent: float = maxf(radius, 0.1)
+		match _visual_id:
+			CombatIds.CHAR_WHALE:
+				_trail_mark.rotation.z = -age * 9.0
+				extent *= 1.08 + 0.18 * sin(age * 14.0)
+			CombatIds.CHAR_CLAUDE:
+				_trail_mark.rotation.z = 0.16 * sin(age * 12.0)
+				extent *= 1.16
+			CombatIds.CHAR_CHATGPT:
+				_trail_mark.position.z = extent * (0.55 + phase * 2.8)
+				extent *= 0.62 + phase * 0.85
+				(_trail_mark.material_override as StandardMaterial3D).albedo_color.a = sin(phase * PI)
+			CombatIds.CHAR_GEMINI:
+				_trail_mark.rotation.z = -age * 6.0
+				extent *= 0.94 + 0.14 * sin(age * 19.0)
+		_trail_mark.scale = Vector3.ONE * extent
 	var duration := 0.46 if _wake.instance_count > 16 else 0.32
 	var count := _wake.instance_count
 	var vortex := not _ripples.is_empty()
@@ -476,9 +516,13 @@ func _update_wake(delta: float) -> void:
 				spread = 1.24
 				tail = 2.3
 				size *= 1.65
-			elif proj_type == "fengjin":
-				spread = 1.95
+			elif _visual_id == CombatIds.CHAR_CLAUDE:
+				spread = 1.95 if proj_type == "fengjin" else radius * 0.55
 				col = _primary if i % 3 else _accent
+			elif _visual_id == CombatIds.CHAR_CHATGPT:
+				col = _primary if i % 2 else _accent
+				spread = 0.08
+				size *= 1.1 + t * 1.8
 			elif proj_type.begins_with("gemini_"):
 				var pink := Color(0.95, 0.26, 0.7)
 				col = _primary.lerp(pink, t * 2.0) if t < 0.5 else pink.lerp(_accent, t * 2.0 - 1.0)
@@ -488,6 +532,8 @@ func _update_wake(delta: float) -> void:
 				pose.origin = global_position - direction * (tail + speed * t * duration) + drift * spread * (0.72 + 0.28 * cos(i * 1.7))
 			pose.origin += (drift * spread * 1.7 + Vector3.UP * 0.42) * delta
 		pose.basis = Basis(Vector3.BACK, angle + t * 4.0).scaled(Vector3.ONE * size)
+		if _visual_id == CombatIds.CHAR_CHATGPT:
+			pose.basis = (global_basis * Basis(Vector3.RIGHT, PI * 0.5)).scaled(Vector3.ONE * size)
 		_wake.set_instance_transform(i, pose)
 		_wake.set_instance_color(i, Color(col, (1.0 - t) * 0.82))
 	_previous_count = visible_count
@@ -959,64 +1005,65 @@ func _hit_obstacle(hit: Dictionary) -> void:
 func _impact(pos: Vector3, victim: FighterController = null, heavy_clash: bool = false) -> void:
 	if not _node_available(self) or not _node_available(arena_ref):
 		return
-	# 对撞、掩体和到期爆散没有受击角色，只播放场景特效。
-	var fighter_hit := _node_available(victim)
-	var p := Feel.get_projectile_profile(proj_type)
-	var id: String = IMPACT_PALETTES.get(proj_type, "default")
-	var palette := Feel.get_accent_pair(id)
-	var primary: Color = palette.rim if id == CombatIds.CHAR_CHATGPT else palette.primary
-	var core: Color = palette.rim if id == CombatIds.CHAR_WHALE else palette.core
-	var hit_dir := Feel.safe_hit_dir(Vector3.ZERO, direction)
-	var heavy := fighter_hit and proj_type in HEAVY_IMPACT_TYPES
-	var skill := Feel.get_skill_profile(id, CombatIds.SLOT_E if heavy else CombatIds.SLOT_Q)
-	var low := _is_low_perf()
-	var ring_count: int = skill.cast_ring_count if heavy and not low else 1
-	# ArenaMain adds a white center and halves sparks in performance mode.
-	var ring_scale: float = p.wave_size / (1.3 + 0.48 * ring_count)
-	var spark_count: int = p.spark_count if fighter_hit else ceili(p.spark_count * 0.5)
+	var kind: String = proj_type
+	if kind == "orb" and _visual_id in [CombatIds.CHAR_WHALE, CombatIds.CHAR_CHATGPT]:
+		kind = _visual_id
+	var p: Dictionary = Feel.get_projectile_profile(kind)
+	var hit_dir: Vector3 = Feel.safe_hit_dir(Vector3.ZERO, direction)
+	var low: bool = _is_low_perf()
+	if _node_available(victim):
+		# 必须读取结算后的类型。近身弹、空中重击、盾挡以及瞬间补血木桩共享这条路径。
+		var resolved: String = victim.last_hit_kind if Feel.HIT_PROFILES.has(victim.last_hit_kind) else hit_kind
+		p["hit_kind"] = resolved
+		p["hit_dir"] = hit_dir
+		p["char_id"] = _visual_id
+		p["skill_origin"] = proj_type
+		if arena_ref.has_method("trigger_local_hitstop"):
+			arena_ref.trigger_local_hitstop(owner_fighter as FighterController, victim, p)
+		if resolved in [Feel.HIT_KIND_BEAM, Feel.HIT_KIND_GUARD, Feel.HIT_KIND_KO] or victim.is_dead:
+			return
+		if not (arena_ref is ArenaMain):
+			_spawn_impact_rings(pos)
+		if not low and proj_type == "fengjin":
+			_spawn_fengjin_cross(pos)
+		return
+	# 对撞、墙面、到期爆散没有受击者，不得触发局部顿帧、命中音或镜头冲击。
+	if hit_kind == Feel.HIT_KIND_BEAM:
+		return
 	if arena_ref.has_method("spawn_combat_burst"):
-		arena_ref.spawn_combat_burst(pos, hit_dir, primary, core, ring_scale, ring_count, spark_count, heavy and not low and skill.ground_ripple)
-	elif is_inside_tree():
+		var radius_scale: float = minf(float(p.wave_size) / 1.78, 2.1)
+		arena_ref.spawn_combat_burst(pos, hit_dir, _primary, _accent, radius_scale,
+				1, ceili(float(p.spark_count) * 0.5), false)
+	else:
 		_spawn_impact_rings(pos)
-	if not _node_available(arena_ref):
-		return
-	if (fighter_hit or heavy_clash) and proj_type in ["giant_whale", "dragon", "fengjin"]:
+	if heavy_clash and proj_type in HEAVY_BOLTS:
 		VfxLib.spawn_lightning_strike(arena_ref, pos, 0.72, low)
-	if not fighter_hit:
-		return
-	if proj_type in ["gemini_star", "gemini_super_star"]:
-		VfxLib.spawn_dark_orb_impact(arena_ref, pos, 0.72 if proj_type == "gemini_super_star" else 0.45, low)
-	if arena_ref.has_method("trigger_camera_punch"):
-		arena_ref.trigger_camera_punch(hit_dir, p.shake, Feel.HEAVY_IMPACT_FOV if heavy else skill.cast_fov_kick)
-	elif arena_ref.has_method("add_screen_shake"):
-		arena_ref.add_screen_shake(p.shake)
-	if arena_ref.has_method("trigger_local_hitstop"):
-		arena_ref.trigger_local_hitstop(owner_fighter as FighterController, victim, p)
-	if proj_type == "fengjin" and not low:
-		_spawn_fengjin_cross(pos)
+
 
 func _on_hit(target: FighterController) -> void:
 	if not _node_available(self) or not _node_available(target) or _lost_context():
 		return
 	var hit_pos: Vector3 = target.global_position
-	var kb_dir := Vector3(direction.x, 0.0, direction.z).normalized()
+	var kb_dir: Vector3 = Vector3(direction.x, 0.0, direction.z).normalized()
 	if kb_dir.length_squared() < 0.01:
 		kb_dir = Vector3.FORWARD
-	var impulse := kb_dir * knockback + Vector3.UP * knockup
-	if not target.take_hit(damage, impulse, proj_type in HEAVY_IMPACT_TYPES, owner_fighter, silence_duration):
+	var impulse: Vector3 = kb_dir * knockback + Vector3.UP * knockup
+	var context: Dictionary = {"hit_kind": hit_kind}
+	if hit_kind == Feel.HIT_KIND_BEAM:
+		context["flash_strength"] = 0.0
+	var arena: ArenaMain = arena_ref as ArenaMain
+	var caster: FighterController = owner_fighter as FighterController
+	if not target.take_hit(damage, impulse, proj_type in HEAVY_IMPACT_TYPES, owner_fighter, silence_duration, context):
 		return
-	# 扣血信号可同步触发 KO，场地会把正在执行的弹体标记删除。
+	# 致死回调可能同步将本弹体移入删除队列。仅用事先取得的场地与命中数据，不再访问弹体子树。
+	if ArenaMain._live(target) and target.is_dead and ArenaMain._live(arena):
+		arena.trigger_local_hitstop(caster, target, {"hit_kind": Feel.HIT_KIND_KO, "hit_dir": impulse})
+		return
 	if not _node_available(self) or not _node_available(target) or _lost_context():
 		return
-	match proj_type:
-		"giant_whale":
-			AudioManager.play("impact_whale", 3.0)
-		"fengjin":
-			AudioManager.play("impact_fengjin", 3.0)
-		"gemini_super_star":
-			AudioManager.play("hit_heavy", 1.5)
-	var height := 1.2 if proj_type in HEAVY_BOLTS else 1.0
+	var height: float = 1.2 if proj_type in HEAVY_BOLTS else 1.0
 	_impact(hit_pos + Vector3.UP * height, target)
+
 
 ## 封禁命中特效：面向相机的红色十字封条，瞬时展开后碎散
 func _spawn_fengjin_cross(pos: Vector3) -> void:

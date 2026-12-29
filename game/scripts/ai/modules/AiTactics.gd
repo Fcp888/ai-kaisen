@@ -2,6 +2,8 @@ extends RefCounted
 ## 按优先级选择反击、领域、道具和角色招式。视线、消耗与实际出手由 FighterAI 处理。
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
+const AiDomain = preload("res://scripts/ai/modules/AiDomain.gd")
+const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 
 const COOLING_CORE := "cooling_core"
 const RANGED_PUNISH: Array[String] = [CombatIds.SLOT_E, CombatIds.SLOT_Q]
@@ -77,28 +79,54 @@ static func think_execute(ai: FighterAI) -> void:
 	if ai._dist_flat < 4.5:
 		ai._start_combo(mini(FighterAI.COMBO_MAX[ai.difficulty], ai._combo_cap))
 
-static func decide(ai: FighterAI) -> void:
-	# —— 领域对抗 · 阵法对顶（最高优先）：对手开领域且自己 F 就绪时按难度掷骰对顶 ——
-	var clashing: bool = ai.difficulty >= 2 and ai._clash_active()
-	if not clashing and ai._domain_affects_me(ai.fighter.arena_ref):
-		if not ai._domain_roll_done:
-			if ai.difficulty >= 2 and (ai.fighter.ult < 100.0 or not ai._can_cast(CombatIds.SLOT_F)):
-				ai._domain_kite_timer = 0.32
-			ai._domain_roll_done = true
-			ai._domain_roll_pass = randf() < FighterAI.DOMAIN_COUNTER[ai.difficulty]
-		if ai._domain_kite_timer > 0.0 and not ai._opponent_execute() \
-				and not ai._can_cast(CombatIds.SLOT_F) and not ai._enemy_closed_barrier_active():
-			return
-		if ai._domain_roll_pass and ai._can_cast(CombatIds.SLOT_F):
-			ai._ult_wait = 0.0
-			if ai._cast(CombatIds.SLOT_F):
-				return
-	else:
-		ai._domain_roll_done = false
-		ai._domain_roll_pass = false
-		ai._domain_kite_timer = 0.0
+static func launched(foe: FighterController) -> bool:
+	return foe.last_hit_kind == Feel.HIT_KIND_LAUNCH and foe.hitstun_timer > 0.0 and not foe.is_on_floor()
 
+## 只追已经出现的浮空、硬直或收招。沿用角色自身弹速、E 距离与控制器的连段/跳跃配额。
+static func try_follow_up(ai: FighterAI) -> bool:
+	var foe: FighterController = ai._op
+	if ai.difficulty < 2 or foe.invuln_timer > 0.0 or ai._dist > 22.0:
+		return false
+	var delay: float = FighterAI.REACTION[ai.difficulty]
+	var airborne: bool = launched(foe)
+	var stunned: bool = foe.hitstun_timer > 0.0 and foe.hitstun_duration - foe.hitstun_timer >= delay
+	var recovery: bool = (foe.state_name == FighterAI.STATE_ATTACK and foe.attack_hit_done \
+			and foe.attack_elapsed >= foe.attack_duration * FighterAI.MELEE_HIT_PROGRESS + delay) \
+			or (foe.state_name == FighterAI.STATE_CAST and foe.cast_fired and foe.cast_elapsed >= foe.cast_release_at + delay)
+	if not stunned and not recovery:
+		return false
+	var rise: float = foe.global_position.y - ai.fighter.global_position.y
+	if airborne and rise > 1.1 and rise < 3.6 and ai._dist_flat < 3.1 and foe.hitstun_timer > 0.16 \
+			and ai.fighter.is_on_floor() and ai._has_attack_lane(true) and ai._request_jump():
+		ai.think_timer = 0.07
+		return true
+	if ai._dist <= ai._next_reach() + FighterAI.ENGAGE_MARGIN and absf(rise) <= 1.8:
+		if ai.combo_left <= 0:
+			ai._start_combo(mini(2, ai._combo_cap))
+		return ai.combo_left > 0
+	if ai.fighter.silence_timer > 0.0:
+		return false
+	if (airborne or ai.difficulty >= 3) and ai._can_cast(CombatIds.SLOT_Q) \
+			and ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed)):
+		return true
+	return not ai._mobility_e and ai._dist_flat >= ai._e_range.x and ai._dist_flat <= ai._e_range.y \
+			and ai._can_cast(CombatIds.SLOT_E) and ai._cast(CombatIds.SLOT_E, ai._aim_at_opponent(ai._e_speed))
+
+static func decide(ai: FighterAI) -> void:
+	# 新手和标准只在原有思考节奏中响应领域。困难以上已在续段和闪避前检查过。
+	if ai.difficulty < 2 and AiDomain.try_counter(ai):
+		return
+	var clashing: bool = ai.difficulty >= 2 and ai._clash_active()
 	if not clashing and try_ultimate(ai):
+		return
+	if not ai._breakaway.is_zero_approx() and not clashing:
+		# 被夹击时给脱围留出移动时间，仅在拉开后抓硬直点射。
+		if ai._dist_flat > 5.0 and ai._opponent_locked() and ai._can_cast(CombatIds.SLOT_Q):
+			ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed))
+		return
+	if AiDomain.approaching_cast(ai) and not ai._giant_far_engage():
+		return
+	if try_follow_up(ai):
 		return
 	if ai._opponent_execute() and not ai._giant_far_engage():
 		think_execute(ai)
@@ -147,9 +175,10 @@ static func try_detonate_cooling_core(ai: FighterAI) -> bool:
 		# 爆炸有友伤。沿用 ArenaMain 的 3D 爆炸半径，队友在范围内不主动引爆。
 		var ally_at_risk := false
 		if GameState.match_format == GameState.MatchFormat.TEAM_2V2 and arena.has_method("get_fighters"):
-			for ally in arena.get_fighters():
-				if is_instance_valid(ally) and ai._live_other(ally) \
-						and ally.team_id == ai.fighter.team_id and cp.distance_to(ally.global_position) <= 7.2:
+			for candidate in arena.get_fighters():
+				var ally: FighterController = candidate as FighterController
+				if ai._live_other(ally) and GameState.are_allies(ally.team_id, ai.fighter.team_id, GameState.match_format) \
+						and cp.distance_to(ally.global_position) <= 7.2:
 					ally_at_risk = true
 					break
 		var aim := cp + Vector3.UP * 0.20 - ai.fighter.global_position
@@ -169,7 +198,7 @@ static func try_ultimate(ai: FighterAI) -> bool:
 	if ai._expect_domain():
 		return false
 	var locked: bool = ai._opponent_locked()
-	if locked or ai.style == CombatIds.CHAR_CHATGPT or ai.style == CombatIds.CHAR_GEMINI \
+	if ai.difficulty >= 2 or locked or ai.style == CombatIds.CHAR_CHATGPT or ai.style == CombatIds.CHAR_GEMINI \
 			or ai._ult_wait >= FighterAI.ULT_PATIENCE[ai.difficulty]:
 		ai._ult_wait = 0.0
 		return ai._cast(CombatIds.SLOT_F)
@@ -281,7 +310,10 @@ static func think_chatgpt(ai: FighterAI) -> void:
 static func think_gemini(ai: FighterAI) -> void:
 	var rate: float = FighterAI.SKILL_RATE[ai.difficulty]
 	# 超大开放场：用追踪弹覆盖重新接敌的 13~20m，给高位展开的 E 留出收束距离。
-	var giant_open: bool = GameState.is_giant_radius(ai._arena_radius()) and not GameState.is_closed_domain()
+	var arena: Node = ai.fighter.arena_ref
+	var active: bool = is_instance_valid(arena) and arena.has_method("is_domain_active") and arena.is_domain_active()
+	var closed: bool = AiDomain.active_closed(ai.fighter) if active else AiDomain.own_closed(ai)
+	var giant_open: bool = GameState.is_giant_radius(ai._arena_radius()) and not closed
 	var e_min := 7.0 if giant_open else ai._e_range.x
 	var e_max := 20.0 if giant_open else ai._e_range.y
 	if ai._can_cast(CombatIds.SLOT_E) and ai._dist_flat > e_min and ai._dist_flat < e_max:

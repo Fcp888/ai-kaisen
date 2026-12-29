@@ -29,12 +29,31 @@ static func tick_parkour_traversal(ai: FighterAI) -> void:
 	else:
 		ai.fighter.wish_dir = Vector3.ZERO
 
-static func request_jump(ai: FighterAI) -> bool:
+## 只消费这次防御性闪避的跳取消意图。普通赶路、突进技能及空闪不自动浪费二段跳。
+static func try_dodge_jump(ai: FighterAI) -> bool:
+	if ai._dodge_jump_after < 0.0:
+		return false
+	if ai.fighter.state_name != FighterAI.STATE_DODGE or ai.difficulty < 2:
+		ai._dodge_jump_after = -1.0
+		return false
+	if ai.fighter.dodge_elapsed < ai._dodge_jump_after:
+		return false
+	ai._dodge_jump_after = -1.0
+	if not ai.fighter.is_on_floor() or ai.fighter._surge_pending or ai.fighter.overload_timer > 0.0:
+		return false
+	if ai._op.state_name == FighterAI.STATE_ATTACK and not ai._op.attack_hit_done and ai._dist < FighterAI.REACH_HEAVY:
+		return false
+	# 第二发已逼近则保住剩余无敌帧。
+	if ai._threat_id != 0 and ai._threat_tti < 0.14 and is_instance_id_valid(ai._threat_id):
+		return false
+	return request_jump(ai, true)
+
+static func request_jump(ai: FighterAI, cancel_dodge: bool = false) -> bool:
 	if ai.fighter == null or not is_instance_valid(ai.fighter):
 		return false
-	if ai.fighter.hitstun_timer > 0.0 or ai.fighter.overload_timer > 0.0 or ai.fighter.jumps_left <= 0 or ai._clock < ai._jump_at:
+	if ai._clock < ai._jump_at or not ai.fighter._can_jump():
 		return false
-	if ai.fighter.state_name not in [FighterAI.STATE_IDLE, FighterAI.STATE_RUN, FighterAI.STATE_JUMP, FighterAI.STATE_HIT]:
+	if not cancel_dodge and ai.fighter.state_name not in [FighterAI.STATE_IDLE, FighterAI.STATE_RUN, FighterAI.STATE_JUMP, FighterAI.STATE_HIT]:
 		return false
 	var pk: ParkourController = ai.fighter.parkour
 	ai.fighter._virtual_jump_pending = true
@@ -61,6 +80,8 @@ static func tick_stuck_and_jump(ai: FighterAI, delta: float, busy: bool) -> void
 		return
 	ai._pickup_target = null
 	ai._pickup_scan_at = ai._clock + 1.5
+	ai._escape_pad = null
+	ai._pursuit_until = 0.0
 	ai._obstacle_strafe_timer = 0.0
 	ai.strafe_dir = -ai.strafe_dir
 	ai._begin_obstacle_strafe({})
@@ -104,23 +125,29 @@ static func try_pad_escape(ai: FighterAI, delta: float, recovered: bool) -> bool
 		var builder := ai.fighter.arena_ref.get("arena_builder") as ArenaBuilder
 		if not is_instance_valid(builder):
 			return false
-		var pos := ai.fighter.global_position
+		var pos: Vector3 = ai.fighter.global_position
+		var surrounded: bool = not ai._breakaway.is_zero_approx()
 		var low_recovery: bool = recovered and ai.fighter.hp < ai.fighter.max_hp * 0.35
-		var pursue: bool = high_target(ai) and ai._dist_flat > 5.5
-		if not low_recovery and not pursue and Vector2(pos.x, pos.z).length() <= ai._arena_radius() - 3.5:
+		var pursue: bool = not surrounded and high_target(ai) and ai._dist_flat > 5.5
+		if not surrounded and not low_recovery and not pursue and Vector2(pos.x, pos.z).length() <= ai._arena_radius() - 3.5:
 			return false
 		if ai._clash_active() or ai._opponent_domain_active() or ai._opponent_execute():
 			return false
-		var best_sq := 9.0 * 9.0 if pursue else 6.5 * 6.5
+		ai._pad_ready_at = ai._clock + 0.25
+		var best_sq: float = 9.0 * 9.0 if pursue else 6.5 * 6.5
 		for pad in builder.get_updraft_pads():
 			if not is_instance_valid(pad) or pad.is_queued_for_deletion() or not pad.is_inside_tree():
 				continue
-			var offset := pad.global_position - pos
-			var dist_sq := offset.length_squared()
+			var offset: Vector3 = pad.global_position - pos
+			var dist_sq: float = offset.length_squared()
+			if not is_finite(dist_sq) or dist_sq > best_sq or absf(offset.y) > 1.0:
+				continue
+			if surrounded and offset.normalized().dot(ai._breakaway) < 0.45:
+				continue
 			if pursue and (offset.dot(ai._dir) < 0.5 \
 					or sqrt(dist_sq) + pad.global_position.distance_to(ai._op.global_position) > ai._dist + 3.5):
 				continue
-			if absf(offset.y) <= 1.0 and dist_sq <= best_sq:
+			if not ai.fighter.test_move(ai.fighter.global_transform, Vector3(offset.x, 0.0, offset.z)):
 				best_sq = dist_sq
 				ai._escape_pad = pad
 		if not is_instance_valid(ai._escape_pad):
@@ -136,13 +163,15 @@ static func try_pad_escape(ai: FighterAI, delta: float, recovered: bool) -> bool
 
 	var direction := ai._escape_pad.global_position - ai.fighter.global_position
 	direction.y = 0.0
-	if direction.length_squared() < 0.25:
+	if not direction.is_finite() or direction.length_squared() < 0.25 \
+			or (not ai._breakaway.is_zero_approx() and direction.dot(ai._breakaway) <= 0.0):
 		ai._escape_pad = null
 		return false
 	var speed := ai.fighter.move_speed * FighterAI.SPEED_MUL[ai.difficulty]
 	if ai.fighter.overload_timer > 0.0:
 		speed *= 0.32
 	var target := direction.normalized() * speed
+	ai._want_moving = true
 	ai.fighter.wish_dir = direction.normalized()
 	var blend := minf(1.0, delta * 14.0)
 	ai.fighter.velocity.x = lerpf(ai.fighter.velocity.x, target.x, blend)

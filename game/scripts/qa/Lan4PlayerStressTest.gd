@@ -4,6 +4,7 @@ extends Node
 
 const CHARS := {"host": "whale", "c2": "claude", "c3": "chatgpt", "c4": "gemini"}
 const PORT := GameState.DEFAULT_PORT
+const AUDIO_DRAIN_MS := 500
 var role := "host"
 var stage := "cyber_tower"
 var format_name := "4p"
@@ -234,11 +235,24 @@ func _log(message: String) -> void:
 func _fail(reason: String) -> void:
 	_finish(reason)
 
-func _finish(reason := "") -> void:
+func _finish(reason: String = "") -> void:
 	if phase == "done":
 		return
 	phase = "done"
 	set_process(false)
-	_log("RESULT=PASS" if reason.is_empty() else "RESULT=FAIL " + reason)
+	# RPC 内不能直接拆 peer。先排入断开请求，C4 的混音回收不阻塞其余三端验证离房。
 	NetworkManager.close_connection.call_deferred()
-	get_tree().quit(0 if reason.is_empty() else 1)
+	for child in get_children():
+		if child is ArenaBuilder:
+			child.queue_free()
+	AudioManager.stop_all_audio()
+	# Dummy 驱动的 WAV playback 在混音线程异步释放。无头帧率不固定，按真实时间等，
+	# 并至少跨过两个空闲帧，确保断开与场景删除队列都已处理。
+	var tree := get_tree()
+	var release_until := Time.get_ticks_msec() + AUDIO_DRAIN_MS
+	await tree.process_frame
+	await tree.process_frame
+	while Time.get_ticks_msec() < release_until:
+		await tree.process_frame
+	_log("RESULT=PASS" if reason.is_empty() else "RESULT=FAIL " + reason)
+	tree.quit(0 if reason.is_empty() else 1)

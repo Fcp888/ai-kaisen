@@ -98,6 +98,7 @@ func _run() -> void:
 		await _camera_prefs_and_panel()
 		await _claude_portal_tint()
 	_cutin_touch_and_teardown()
+	_ai_tactics()
 	arena.queue_free()
 	await get_tree().process_frame
 	AudioManager.stop_all_audio()
@@ -1937,3 +1938,273 @@ func _portal_children() -> Array[Node3D]:
 		if child is Node3D and child.scene_file_path.ends_with("arcane_portal.tscn") and not child.is_queued_for_deletion():
 			out.append(child as Node3D)
 	return out
+
+## 在场景上方同步步进，不加载模型、不推进战斗时钟。复用 ArenaMain 的真实结界查询。
+func _ai_tactics() -> void:
+	var old_format: GameState.MatchFormat = GameState.match_format
+	var scores: Vector3i = Vector3i(GameState.round_wins_p1, GameState.round_wins_p2, GameState.current_round_num)
+	var modes: Array[int] = GameState.slot_domain_barriers.duplicate()
+	var customs: Array[bool] = [GameState.is_slot_barrier_customized(0), GameState.is_slot_barrier_customized(1)]
+	var roster: Array[FighterController] = arena.fighters
+	var trapped: Dictionary = arena._domain_trapped_ids
+	var old_state: String = arena.match_state
+	var old_radius: float = arena.arena_builder.arena_radius
+	var field: DomainOverlay = arena.domain_overlay
+	var original: Dictionary = {}
+	for key: String in ["owner_fighter", "is_active", "clash_active", "global_position", "active_radius", "is_closed_barrier"]:
+		original[key] = field.get(key)
+
+	var fixture: Node3D = Node3D.new()
+	arena.add_child(fixture)
+	fixture.global_position = Vector3.UP * 60.0
+	arena.match_state = "fighting"
+	arena.arena_builder.arena_radius = GameState.ARENA_RADIUS
+	arena.fighters = []
+	arena._domain_trapped_ids = {}
+	field.is_active = false
+	field.clash_active = false
+	GameState.match_format = GameState.MatchFormat.DUEL_1V1
+	GameState.set_slot_domain_barrier(0, GameState.DomainBarrierMode.CLOSED)
+	GameState.set_slot_domain_barrier(1, GameState.DomainBarrierMode.OPEN)
+	for slot in range(4):
+		var actor: FighterController = FighterController.new()
+		fixture.add_child(actor)
+		actor.set_physics_process(false)
+		actor.fighter_slot = slot
+		actor.team_id = slot % 2
+		actor.is_ai = true
+		actor.is_local_player = false
+		actor.arena_ref = arena
+		actor.char_id = GameState.DEFAULT_SLOT_CHARS[slot]
+		actor.char_info = GameState.get_char(actor.char_id)
+		actor.max_hp = float(actor.char_info["max_hp"])
+		actor.hp = actor.max_hp
+		actor.move_speed = float(actor.char_info["move_speed"])
+		arena.fighters.append(actor)
+	var first: FighterAI = FighterAI.new()
+	var second: FighterAI = FighterAI.new()
+	fixture.add_child(first)
+	fixture.add_child(second)
+	first.setup(arena.fighters[0], 2)
+	second.setup(arena.fighters[1], FighterAI.DIFF_MASTER)
+	first.set_physics_process(false)
+	second.set_physics_process(false)
+	_ai_mixed_domains(first, second, field)
+	_ai_team_peel(first)
+	_ai_ffa_pressure(first, fixture)
+	_ai_reactions(first)
+
+	for key: String in original:
+		field.set(key, original[key])
+	arena._domain_trapped_ids = trapped
+	arena.fighters = roster
+	arena.arena_builder.arena_radius = old_radius
+	arena.match_state = old_state
+	for slot in range(2):
+		GameState.set_slot_domain_barrier(slot, modes[slot], customs[slot])
+	GameState.match_format = old_format
+	GameState.round_wins_p1 = scores.x
+	GameState.round_wins_p2 = scores.y
+	GameState.current_round_num = scores.z
+	var actor_id: int = first.fighter.get_instance_id()
+	fixture.free()
+	_check(not is_instance_valid(first) and not is_instance_valid(second) and not is_instance_id_valid(actor_id),
+			"AI fixture frees both brains and their fighters synchronously")
+
+func _ai_mixed_domains(first: FighterAI, second: FighterAI, field: DomainOverlay) -> void:
+	var a: FighterController = first.fighter
+	var b: FighterController = second.fighter
+	a.opponent = b
+	b.opponent = a
+	first._op = b
+	second._op = a
+	a.position = Vector3.RIGHT * 11.0
+	b.position = Vector3.LEFT * 8.0
+	a.ult = a.max_ult
+	b.ult = b.max_ult
+	first._update_geometry()
+	second._update_geometry()
+	_check(FighterAI.AiDomain.own_closed(first) and not FighterAI.AiDomain.own_closed(second),
+			"AI mixed slot 0 CLOSED and slot 1 OPEN are independent")
+	_check(not first._can_cast("F") and second._can_cast("F") and FighterAI.AiDomain.approaching_cast(first),
+			"AI at 19m closes for CLOSED while OPEN has enough reach")
+	first._apply_movement(STEP, false)
+	_check(a.velocity.is_finite() and a.velocity.x < 0.0, "AI full CLOSED advances instead of holding its ranged spacing")
+	a.position = Vector3.RIGHT * 4.0
+	first._update_geometry()
+	_check(first._can_cast("F") and not FighterAI.AiDomain.approaching_cast(first), "AI CLOSED casts at 12m")
+
+	field.is_active = true
+	field.owner_fighter = b
+	field.is_closed_barrier = false
+	field.active_radius = GameState.DOMAIN_RADIUS_OPEN
+	field.global_position = b.global_position
+	a.position = Vector3.RIGHT * 16.0
+	a.ult = 0.0
+	first._update_geometry()
+	var evac: Vector3 = first._open_domain_evac_dir()
+	_check(first._enemy_domain_is_open() and evac.is_equal_approx(Vector3.RIGHT) and evac.is_finite(),
+			"AI hard escapes hostile OPEN radially from its actual off-center origin")
+	_check(FighterAI.AiDomain.own_open_active(second) and not second._enemy_domain_is_open(),
+			"AI OPEN owner kites instead of fleeing own domain")
+	first.difficulty = 1
+	_check(first._open_domain_evac_dir().is_zero_approx(), "AI standard keeps its friendly domain response")
+	first.difficulty = FighterAI.DIFF_MASTER
+	a.ult = a.max_ult
+	_check(first._can_cast("F") and first._open_domain_evac_dir().is_zero_approx(), "AI can counter outside own capture range")
+	a.ult = 0.0
+	a.position = Vector3.RIGHT * 17.7
+	_check(not first._domain_affects_me(arena) and first._guard_open_edge(Vector3.LEFT).x >= 0.0,
+			"AI stops at OPEN edge after debuff clears")
+	field.global_position = Vector3.ZERO
+	_check(first._open_domain_evac_dir().is_zero_approx(), "AI does not chase an unreachable concentric exit")
+	field.global_position = b.global_position
+	a.position = Vector3.LEFT * 21.0
+	var route: Vector3 = first._open_domain_evac_dir()
+	var travel: float = first._ray_exit_circle_t(Vector2(-13.0, 0.0), Vector2(route.x, route.z), field.active_radius + 0.25)
+	var end_pos: Vector3 = a.position + route * travel
+	_check(route.is_normalized() and end_pos.is_finite() and end_pos.distance_to(b.position) > field.active_radius \
+			and end_pos.length() <= arena.get_arena_radius() - GameState.CHAR_FOOTPRINT * 0.5 + 0.01,
+			"AI blocked radial exit takes the reachable arena and domain intersection")
+
+	# 让场上结界与阵主当前槽位相反，验证决策优先使用真实场景。
+	field.is_closed_barrier = true
+	field.active_radius = GameState.DOMAIN_RADIUS_CLOSED
+	a.position = Vector3.RIGHT * 10.0
+	var guard: Vector3 = FighterAI.AiDomain.guard_enemy_edge(first, Vector3.LEFT)
+	_check(not first._enemy_domain_is_open() and not first._enemy_closed_barrier_active() \
+			and guard.x >= 0.0 and absf(guard.z) > 0.1, "AI outside CLOSED patrols without charging into debuff")
+	a.position = Vector3.LEFT * 5.0
+	a.ult = a.max_ult
+	arena._domain_trapped_ids[a.get_instance_id()] = true
+	first._domain_roll_done = true
+	first._domain_roll_pass = false
+	first._update_geometry()
+	_check(first._enemy_closed_barrier_active() and FighterAI.AiDomain.try_counter(first) and a.cast_slot == "F",
+			"AI full-health CLOSED captive prioritizes actual counter cast")
+	a._abort_cast(false)
+	a.ult = 0.0
+	a.velocity = Vector3.ZERO
+	field.is_active = false
+	field.owner_fighter = null
+	arena._domain_trapped_ids.clear()
+	first.reset_timers()
+
+func _ai_team_peel(brain: FighterAI) -> void:
+	GameState.match_format = GameState.MatchFormat.TEAM_2V2
+	var me: FighterController = brain.fighter
+	var near: FighterController = arena.fighters[1]
+	var ally: FighterController = arena.fighters[2]
+	var attacker: FighterController = arena.fighters[3]
+	me.position = Vector3.ZERO
+	near.position = Vector3.RIGHT * 4.5
+	ally.position = Vector3.LEFT * 7.0
+	attacker.position = Vector3.LEFT * 9.0
+	me.opponent = ally
+	ally.hp = ally.max_hp * 0.18
+	_check(not brain._valid_enemy(ally) and brain._pick_best_enemy() == near, "AI 2v2 rejects wounded ally as target")
+	me.opponent = near
+	attacker.opponent = ally
+	attacker.state_name = "attack"
+	attacker.combo_count = 3
+	attacker.combo_decay = 0.6
+	ally.hitstun_timer = 0.3
+	_check(brain._pick_best_enemy() == attacker and brain._peeling, "AI 2v2 peels combo despite closer locked enemy")
+	brain._op = attacker
+	brain._update_geometry()
+	ally.position = me.position
+	var split: Vector3 = brain._spread_from_ally(brain._dir)
+	_check(split.is_finite() and absf(split.dot(brain._side)) > 0.5, "AI 2v2 overlapping allies take separate lanes")
+	near.hp = 0.0
+	attacker.is_dead = true
+	_check(brain._pick_best_enemy() == null and not brain._peeling, "AI 2v2 never falls back to only living ally")
+	near.hp = near.max_hp
+	attacker.is_dead = false
+	attacker.opponent = null
+	attacker.state_name = "idle"
+	attacker.combo_count = 0
+	attacker.combo_decay = 0.0
+	ally.hitstun_timer = 0.0
+
+func _ai_ffa_pressure(brain: FighterAI, fixture: Node3D) -> void:
+	GameState.match_format = GameState.MatchFormat.FFA_4P
+	var me: FighterController = brain.fighter
+	var near: FighterController = arena.fighters[1]
+	var weak: FighterController = arena.fighters[2]
+	var flank: FighterController = arena.fighters[3]
+	weak.position = Vector3.RIGHT * 8.0
+	weak.hp = weak.max_hp * 0.08
+	flank.position = Vector3.LEFT * 11.0
+	_check(brain._pick_best_enemy() == weak and brain._breakaway.is_zero_approx(),
+			"AI FFA prioritizes reachable low HP even with equal team IDs")
+	near.opponent = me
+	near.state_name = "attack"
+	flank.position = Vector3.LEFT * 4.5
+	flank.opponent = me
+	brain.combo_left = 2
+	_check(brain._pick_best_enemy() == near and brain.combo_left == 0, "AI FFA prioritizes close attacker while surrounded")
+	brain._op = near
+	brain._update_geometry()
+	brain._apply_movement(STEP, false)
+	_check(brain._breakaway.is_finite() and absf(brain._breakaway.z) > 0.9 and me.velocity.is_finite() \
+			and absf(me.velocity.z) > 0.1, "AI symmetric pincer produces finite sideways movement")
+	near.state_name = "idle"
+	near.opponent = null
+	flank.opponent = null
+	flank.position = Vector3.LEFT * 11.0
+	weak.hp = NAN
+	_check(brain._pick_best_enemy() == near and brain._breakaway.is_zero_approx(), "AI ignores invalid HP and clears retreat")
+	weak.hp = weak.max_hp
+	me.hp = me.max_hp * 0.3
+	me.mp = 10.0
+	var taken: StageProps.EnergyPickup = StageProps.EnergyPickup.new()
+	var safe: StageProps.EnergyPickup = StageProps.EnergyPickup.new()
+	fixture.add_child(taken)
+	fixture.add_child(safe)
+	taken.kind = "hp"
+	safe.kind = "mp"
+	taken.position = Vector3.RIGHT * 5.0
+	safe.position = Vector3.LEFT * 4.0
+	taken.add_to_group("pickup")
+	safe.add_to_group("pickup")
+	brain._pickup_scan_at = 0.0
+	_check(brain._find_needed_pickup() == safe, "AI FFA avoids losing the race to a guarded HP shard")
+	safe.hide()
+	_check(brain._find_needed_pickup() == null, "AI drops a collected shard before the next scan")
+	me.hp = me.max_hp
+	me.mp = me.max_mp
+	me.velocity = Vector3.ZERO
+
+func _ai_reactions(brain: FighterAI) -> void:
+	var me: FighterController = brain.fighter
+	var foe: FighterController = brain._op
+	foe.position = Vector3(2.0, 0.6, 0.0)
+	foe.last_hit_kind = CombatFeelConfig.HIT_KIND_LAUNCH
+	foe.hitstun_duration = 0.5
+	foe.hitstun_timer = 0.32
+	foe.velocity = Vector3.UP * 4.0
+	brain._update_geometry()
+	brain.difficulty = 1
+	_check(not FighterAI.AiTactics.try_follow_up(brain), "AI standard skips advanced launch follow-up")
+	brain.difficulty = FighterAI.DIFF_MASTER
+	_check(FighterAI.AiTactics.launched(foe) and FighterAI.AiTactics.try_follow_up(brain) \
+			and brain._continue_combo(STEP) and me.state_name == "attack", "AI air melee follows visible launch stun")
+	me.state_name = "jump"
+	foe.hitstun_timer = 0.0
+	_check(not FighterAI.AiTactics.launched(foe), "AI stale launch tag does not extend the juggle window")
+	foe.state_name = "attack"
+	foe.attack_step = 4
+	foe.attack_duration = foe._attack_duration(4)
+	foe.attack_elapsed = 0.21
+	foe.attack_hit_done = false
+	_check(not brain._try_evade(false) and brain._opp_react_at > brain._clock, "AI cannot dodge on first sight of heavy windup")
+	brain._opp_dodge_go = true
+	brain._clock = brain._opp_react_at + STEP
+	me.air_dashes_left = 0
+	_check(not brain._try_evade(false) and me.air_dashes_left == 0, "AI respects exhausted air dash quota")
+	me.air_dashes_left = 1
+	_check(brain._try_evade(false) and me.state_name == "dodge" and me.air_dashes_left == 0,
+			"AI delayed heavy response spends exactly one air dash")
+	brain.reset_timers()
+	_check(brain._breakaway.is_zero_approx() and not brain._peeling and brain._dodge_jump_after < 0.0 \
+			and brain._threat_seen.is_empty(), "AI round reset clears pressure and dodge follow-up state")

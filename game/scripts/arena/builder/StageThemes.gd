@@ -24,11 +24,30 @@ static func sun_energy(mode: int) -> float:
 static func fog_density(mode: int) -> float:
 	match mode:
 		SKY_ISLANDS:
-			return 0.0028
+			return 0.0025
 		CYBER_TOWER:
 			return 0.0040
+		FROST_CITADEL:
+			return 0.0032
+		BAMBOO_VALLEY:
+			return 0.0024
 		_:
 			return 0.0036
+
+
+# 攀爬面、落点和距离主刻度共用辅色；亮度留给角色和命中特效。
+static func inlay_color(mode: int) -> Color:
+	match mode:
+		SKY_ISLANDS:
+			return Color(0.95, 0.83, 0.53)
+		CYBER_TOWER:
+			return Color(0.30, 0.87, 0.96)
+		FROST_CITADEL:
+			return Color(0.80, 0.90, 0.98)
+		BAMBOO_VALLEY:
+			return Color(0.89, 0.74, 0.39)
+		_:
+			return Color(0.93, 0.70, 0.35)
 
 
 static func ring_color(mode: int, accent: Color, index: int) -> Color:

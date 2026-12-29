@@ -4,6 +4,7 @@ extends RefCounted
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const ObstacleSight = preload("res://scripts/combat/ObstacleSight.gd")
+const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 
 static func begin_cast(fighter: FighterController, slot: String, aim: Vector3) -> void:
 	fighter._surge_pending = false
@@ -37,9 +38,12 @@ static func begin_cast(fighter: FighterController, slot: String, aim: Vector3) -
 	fighter.spring_pitch_vel += 0.50
 	fighter.spring_y_vel += 0.25 if slot == CombatIds.SLOT_F else 0.18
 	fighter._play_cast_anim()
+	if slot in CombatIds.BASIC_SLOTS:
+		FighterController.FighterVisuals.begin_cast_glow(fighter)
 
 # 本地和联机镜像共用释放判定。结算可能同步触发 KO，先锁住释放帧，失败再回滚。
 static func fire_cast(fighter: FighterController) -> bool:
+	FighterController.FighterVisuals.clear_cast_glow(fighter)
 	fighter.cast_fired = true
 	if not fighter._execute_skill(fighter.cast_slot, fighter.cast_aim):
 		abort_cast(fighter, false)
@@ -50,6 +54,7 @@ static func fire_cast(fighter: FighterController) -> bool:
 	return true
 
 static func abort_cast(fighter: FighterController, show_tip: bool = true) -> void:
+	FighterController.FighterVisuals.clear_cast_glow(fighter)
 	if fighter.cast_slot == CombatIds.SLOT_F:
 		# 对顶或友方抢先展开时，只退掉本次 F 临时赋予的无敌。
 		fighter.invuln_timer = maxf(0.0, fighter._pre_domain_invuln - fighter.cast_elapsed)
@@ -133,7 +138,7 @@ static func activate_domain(fighter: FighterController) -> bool:
 
 static func spawn_proj(fighter: FighterController, type: String, pos: Vector3, dir: Vector3,
 		spd: float, dmg: float, rad: float, life: float, kb: float, ku: float,
-		sil: float, pierce: bool, col: Color, homing: float = 0.0) -> bool:
+		sil: float, pierce: bool, col: Color, homing: float = 0.0, hit_kind: String = "") -> bool:
 	if not is_instance_valid(fighter.arena_ref) or not fighter.arena_ref.has_method("spawn_projectile"):
 		return false
 	var caster_chest: Vector3 = fighter.global_position + Vector3.UP * 1.25
@@ -149,7 +154,7 @@ static func spawn_proj(fighter: FighterController, type: String, pos: Vector3, d
 		"speed": spd, "damage": dmg, "radius": rad, "life": life, "knockback": kb,
 		"knockup": ku, "silence": sil, "pierce": pierce, "color": col,
 		"homing_target": foe_live if homing > 0.0 else null, "homing_strength": homing,
-		"grace_rids": sight.grace_rids,
+		"grace_rids": sight.grace_rids, "hit_kind": hit_kind,
 	}
 	var projectile: Projectile = fighter.arena_ref.spawn_projectile(params)
 	return is_instance_valid(projectile) and not projectile.is_queued_for_deletion()
@@ -173,6 +178,7 @@ static func check_surge_contact(fighter: FighterController) -> void:
 			continue
 		fighter._surge_pending = false
 		var p: Dictionary = Feel.get_skill_profile(fighter.char_id, CombatIds.SLOT_E)
+		p["mobility_only"] = true
 		var hit_pos: Vector3 = foe.global_position + Vector3.UP
 		var hit_dir: Vector3 = Feel.safe_hit_dir(Vector3.ZERO, fighter.dodge_dir, -fighter.global_basis.z)
 		fighter.arena_ref.trigger_local_hitstop(fighter, foe, p)
@@ -189,17 +195,27 @@ static func spawn_orbit_orbs(fighter: FighterController) -> void:
 	clear_orbit_orbs(fighter)
 	fighter.orbit_timer = 5.0
 	fighter.orbit_fire_timer = 0.4
+	var low: bool = fighter.arena_ref is ArenaMain and (fighter.arena_ref as ArenaMain)._is_low_perf()
+	var colors: Dictionary = VfxLib.combat_colors(CombatIds.CHAR_CHATGPT)
 	for i in range(4):
 		var orb: MeshInstance3D = MeshInstance3D.new()
 		var sphere: SphereMesh = SphereMesh.new()
 		sphere.radius = 0.30
 		sphere.height = 0.60
+		sphere.radial_segments = 16
+		sphere.rings = 8
 		var mat: StandardMaterial3D = StandardMaterial3D.new()
 		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		mat.albedo_color = Color(0.86, 0.96, 1.0)
 		orb.mesh = sphere
 		orb.material_override = mat
+		orb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		fighter.add_child(orb)
+		if not low:
+			var wing: MeshInstance3D = VfxLib.attach_motif(orb, CombatIds.CHAR_CHATGPT, colors.primary, colors.core)
+			if wing != null:
+				wing.scale = Vector3.ONE * 0.47
+				wing.rotation.x = 0.86
 		fighter.orbit_orbs.append(orb)
 
 static func update_orbit_orbs(fighter: FighterController, dt: float) -> void:
@@ -211,6 +227,8 @@ static func update_orbit_orbs(fighter: FighterController, dt: float) -> void:
 			continue
 		var ang: float = Time.get_ticks_msec() * 0.004 + float(i) * TAU / float(maxi(fighter.orbit_orbs.size(), 1))
 		orb.position = Vector3(cos(ang) * 1.65, 1.25 + sin(ang * 2.0) * 0.25, sin(ang) * 1.65)
+		orb.rotation.y = -ang
+		orb.scale = Vector3.ONE * (1.0 + 0.09 * sin(ang * 4.0))
 	if fighter.orbit_fire_timer <= 0.0:
 		var orb_target: FighterController = fighter._resolve_aim_target()
 		if orb_target == null:
@@ -219,6 +237,6 @@ static func update_orbit_orbs(fighter: FighterController, dt: float) -> void:
 			fighter.orbit_fire_timer = 0.85
 			var dir: Vector3 = fighter.get_aim_direction()
 			spawn_proj(fighter, "orb", fighter.global_position + Vector3(0, 1.4, 0) + dir * 1.4,
-					dir, 27.0, 39.0, 0.6, 2.2, 3.0, 0.8, 0.0, false, Color(0.82, 0.94, 1.0), 5.0)
+					dir, 27.0, 39.0, 0.6, 2.2, 3.0, 0.8, 0.0, false, Color(0.82, 0.94, 1.0), 5.0, Feel.HIT_KIND_PROJECTILE)
 	if fighter.orbit_timer <= 0.0:
 		clear_orbit_orbs(fighter)

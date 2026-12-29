@@ -4,6 +4,102 @@ extends RefCounted
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 
 
+# Vitals 负责硬直/脉冲；这里只管表现。优先沿用分段近战和不同弹体的细调数据。
+const PENDING_HIT := &"_arena_pending_hit"
+const MELEE_HANDOFF := &"_arena_melee_handoff"
+const BEAM_AT := &"_arena_beam_usec"
+const FEEDBACK := {
+	Feel.HIT_KIND_LIGHT: {"local_hitstop": 0.022, "local_time_scale": 0.28, "shake": 0.09,
+			"fov_kick": 0.55, "sfx": "hit_light", "sfx_pitch": 1.13, "sfx_db": 0.0},
+	Feel.HIT_KIND_HEAVY: {"local_hitstop": 0.078, "local_time_scale": 0.08, "shake": 0.48,
+			"fov_kick": 2.6, "sfx": "hit_heavy", "sfx_pitch": 0.87, "sfx_db": 2.5},
+	Feel.HIT_KIND_LAUNCH: {"local_hitstop": 0.053, "local_time_scale": 0.15, "shake": 0.32,
+			"fov_kick": 1.6, "sfx": "whoosh_heavy", "sfx_pitch": 1.26, "sfx_db": 0.5},
+	Feel.HIT_KIND_PROJECTILE: {"local_hitstop": 0.018, "local_time_scale": 0.30, "shake": 0.16,
+			"fov_kick": 0.45, "sfx": "hit_light", "sfx_pitch": 1.36, "sfx_db": -2.0},
+	Feel.HIT_KIND_BEAM: {"local_hitstop": 0.0, "local_time_scale": 1.0, "shake": 0.0,
+			"fov_kick": 0.0, "sfx": "whoosh_light", "sfx_pitch": 1.68, "sfx_db": -13.0},
+	Feel.HIT_KIND_SHOCKWAVE: {"local_hitstop": 0.072, "local_time_scale": 0.11, "shake": 0.56,
+			"fov_kick": 1.9, "sfx": "impact_domain", "sfx_pitch": 0.74, "sfx_db": -1.0},
+	Feel.HIT_KIND_GUARD: {"local_hitstop": 0.022, "local_time_scale": 0.28, "shake": 0.055,
+			"fov_kick": 0.25, "sfx": "shield", "sfx_pitch": 0.84, "sfx_db": -3.5},
+	Feel.HIT_KIND_KO: {"local_hitstop": 0.105, "local_time_scale": 0.06, "shake": 0.65,
+			"fov_kick": 3.2, "sfx": "hit_heavy", "sfx_pitch": 0.68, "sfx_db": -3.0},
+}
+
+
+static func get_feedback_profile(kind: String, source: Dictionary = {}) -> Dictionary:
+	if not FEEDBACK.has(kind):
+		kind = Feel.HIT_KIND_LIGHT
+	var p: Dictionary = FEEDBACK[kind].duplicate()
+	var reaction: Dictionary = Feel.get_hit_kind_profile(kind)
+	p["hit_kind"] = kind
+	p["flash_strength"] = reaction.flash_strength
+	p["black_flash_crit"] = kind == Feel.HIT_KIND_HEAVY
+	if kind in [Feel.HIT_KIND_LIGHT, Feel.HIT_KIND_HEAVY, Feel.HIT_KIND_PROJECTILE, Feel.HIT_KIND_SHOCKWAVE]:
+		if source.has("local_hitstop") or source.has("hitstop") or source.has("hit_hitstop"):
+			var local: Dictionary = Feel.get_local_hitstop_profile(source)
+			p.local_hitstop = local.local_hitstop
+			p.local_time_scale = local.local_time_scale
+		p.shake = source.get("shake", source.get("hit_shake", p.shake))
+		p.fov_kick = source.get("fov_kick", source.get("cast_fov_kick", p.fov_kick))
+		p.flash_strength = source.get("flash_strength", p.flash_strength)
+		p.sfx_pitch = source.get("sfx_pitch", p.sfx_pitch)
+		p.sfx_db = source.get("sfx_db", p.sfx_db)
+	if kind == Feel.HIT_KIND_SHOCKWAVE:
+		match source.get("skill_origin", ""):
+			"giant_whale", "whale_R":
+				p.sfx = "impact_whale"
+			"fengjin", "claude_R":
+				p.sfx = "impact_fengjin"
+	return p
+
+
+# 旧领域和客机 RPC 只有冲量。此时 take_hit 尚未返回，等控制器写完 last_hit_kind 再读取。
+# 仅保留这一帧的标量与向量，显式路径同步接管就移除，不在静态表里持有角色。
+static func note_legacy_hit(victim: FighterController, impulse: Vector3, heavy: bool) -> void:
+	victim.set_meta(PENDING_HIT, {"impulse": impulse, "heavy": heavy})
+
+
+static func clear_pending(victim: FighterController) -> void:
+	victim.remove_meta(PENDING_HIT)
+	victim.remove_meta(BEAM_AT)
+
+
+static func flush_pending_hits(arena: ArenaMain) -> void:
+	arena.remove_meta(MELEE_HANDOFF)
+	for victim: FighterController in arena.fighters:
+		if not ArenaMain._live(victim) or not victim.has_meta(PENDING_HIT):
+			continue
+		var event: Dictionary = victim.get_meta(PENDING_HIT)
+		victim.remove_meta(PENDING_HIT)
+		var kind: String = victim.last_hit_kind
+		var dir: Vector3 = event.get("impulse", victim.hit_direction)
+		var attacker: FighterController = victim.opponent if arena.fighters.size() == 2 else null
+		if not ArenaMain._live(attacker):
+			attacker = null
+		if victim.is_dead:
+			kind = Feel.HIT_KIND_KO
+			dir = victim.velocity
+		elif NetworkManager.is_lan_active() and not NetworkManager.is_hosting:
+			# 客机绝不重算伤害。权威命中包没有 hit_kind，优先匹配仍在场的弹体。
+			if not event.has("impulse"):
+				continue
+			var info: Dictionary = resolve_hit_direction_source(arena, victim)
+			var shielded: bool = victim.shield_timer > 0.0 or (is_instance_valid(victim._hit_light)
+					and victim._hit_light.light_color.is_equal_approx(Color(0.56, 0.95, 1.0)))
+			var distance: float = victim.global_position.distance_to(info.pos) if info.has("pos") else 999.0
+			kind = Feel.infer_hit_kind(str(info.get("hit_kind", "")), bool(event.heavy), dir.y,
+					Vector2(dir.x, dir.z).length(), shielded, victim.is_on_floor(), false, distance)
+			if info.has("owner"):
+				attacker = info.owner as FighterController
+		if kind == Feel.HIT_KIND_BEAM and arena.is_domain_active():
+			attacker = arena.get_domain_owner() as FighterController
+		if FEEDBACK.has(kind):
+			trigger_local_hitstop(arena, attacker, victim, {"hit_kind": kind, "hit_dir": dir})
+
+
+
 static func on_fighter_hp_changed_direction(arena: ArenaMain, hp: float, max_hp: float, victim: FighterController) -> void:
 	if not arena._arena_live() or not ArenaMain._live(victim):
 		return
@@ -12,6 +108,9 @@ static func on_fighter_hp_changed_direction(arena: ArenaMain, hp: float, max_hp:
 	arena._hp_watch_prev[id] = hp
 	if hp >= prev_hp - 0.001:
 		return
+	# hp_changed 早于 last_hit_kind；同步技能在下方 trigger_local_hitstop 中取消这次兜底。
+	if not victim.has_meta(PENDING_HIT) and (victim.flash_timer > 0.0 or hp <= 0.0):
+		victim.set_meta(PENDING_HIT, {})
 	var me: FighterController = arena.get_local_fighter()
 	if victim != me and not victim.is_local_player:
 		return
@@ -50,8 +149,9 @@ static func resolve_hit_direction_source(arena: ArenaMain, victim: FighterContro
 		else:
 			var back_dir := Vector3(best_proj.direction.x, 0.0, best_proj.direction.z)
 			src_pos = best_proj.global_position if back_dir.length_squared() < 0.01 else vpos - back_dir.normalized() * 10.0
-		var proj_heavy := best_proj.proj_type in ["giant_whale", "fengjin", "gemini_super_star"]
-		return {"found": true, "pos": src_pos, "heavy": proj_heavy}
+		var proj_heavy: bool = best_proj.hit_kind in [Feel.HIT_KIND_HEAVY, Feel.HIT_KIND_SHOCKWAVE, Feel.HIT_KIND_LAUNCH]
+		return {"found": true, "pos": src_pos, "heavy": proj_heavy, "hit_kind": best_proj.hit_kind,
+				"owner": best_proj.owner_fighter if ArenaMain._live(best_proj.owner_fighter) else null}
 
 	# 2. 近战/近身技能：选取附近最可能的敌方攻击者。
 	var best_foe: FighterController = null
@@ -85,6 +185,14 @@ static func punch_remaining(arena: ArenaMain) -> float:
 
 
 static func trigger_camera_punch(arena: ArenaMain, dir: Vector3, strength: float, fov_kick: float) -> void:
+	if arena.has_meta(MELEE_HANDOFF):
+		var handoff: Dictionary = arena.get_meta(MELEE_HANDOFF)
+		arena.remove_meta(MELEE_HANDOFF)
+		if handoff.has("dir") and dir.is_equal_approx(handoff.dir) and handoff.frame == Engine.get_process_frames() \
+				and is_equal_approx(strength, handoff.shake) and is_equal_approx(fov_kick, handoff.fov):
+			strength = handoff.resolved.shake
+			fov_kick = handoff.resolved.fov_kick
+			dir = _camera_dir(handoff.resolved.hit_kind, dir)
 	if not ArenaMain._live(arena.camera) or not AudioManager.camera_shake_enabled or arena.match_state in ["ko", "over"]:
 		return
 	if not is_finite(strength) or not is_finite(fov_kick):
@@ -116,6 +224,73 @@ static func on_fighter_perfect_dodge(arena: ArenaMain, f: FighterController) -> 
 
 
 static func trigger_local_hitstop(arena: ArenaMain, attacker: FighterController, victim: FighterController, profile: Dictionary) -> void:
+	if not arena._arena_live():
+		return
+	var kind: String = str(profile.get("hit_kind", ""))
+	if ArenaMain._live(victim) and FEEDBACK.has(kind):
+		victim.remove_meta(PENDING_HIT)
+		if victim.is_dead:
+			kind = Feel.HIT_KIND_KO
+		elif victim.shield_timer > 0.0:
+			kind = Feel.HIT_KIND_GUARD
+		elif kind == Feel.HIT_KIND_HEAVY and victim.last_hit_kind == Feel.HIT_KIND_LAUNCH:
+			kind = Feel.HIT_KIND_LAUNCH
+		if not arena.is_match_running() and (kind != Feel.HIT_KIND_KO or arena.match_state != "ko"):
+			return
+		var dir: Vector3 = profile.get("hit_dir", victim.hit_direction)
+		var char_id: String = str(profile.get("char_id", ""))
+		if ArenaMain._live(attacker):
+			if char_id.is_empty():
+				char_id = attacker.char_id
+			dir = Feel.safe_hit_dir(Vector3.ZERO, dir, victim.global_position - attacker.global_position)
+		dir = Feel.safe_hit_dir(Vector3.ZERO, dir, victim.global_basis.z)
+		if kind == Feel.HIT_KIND_BEAM:
+			if is_instance_valid(victim._hit_light):
+				victim._hit_light.light_energy = minf(0.42, victim._hit_light.light_energy)
+			var now: int = Time.get_ticks_usec()
+			if now - int(victim.get_meta(BEAM_AT, -50000)) < 50000:
+				return
+			victim.set_meta(BEAM_AT, now)
+		var p: Dictionary = get_feedback_profile(kind, profile)
+		var melee: bool = profile.has("ring_scale") and profile.has("spark_count")
+		if melee:
+			# FighterMelee 仍会紧跟一次旧爆发与首个目标的镜头调用。逐目标交接，不改共享的挥击字典。
+			arena.set_meta(MELEE_HANDOFF, {"pos": victim.global_position + Vector3.UP * 1.05,
+					"frame": Engine.get_process_frames(), "shake": profile.shake, "fov": profile.fov_kick, "resolved": p})
+		ArenaMain.CombatFx.spawn_kind_impact(arena, victim, kind, dir, char_id, profile)
+		if not melee and float(p.shake) > 0.0:
+			arena.trigger_camera_punch(_camera_dir(kind, dir), p.shake, p.fov_kick)
+		# 近战挥击、盾牌冷却和终局已有自己的主音，避免同一击重复占用声道。
+		var owns_sound: bool = (melee and kind in [Feel.HIT_KIND_LIGHT, Feel.HIT_KIND_HEAVY]) \
+				or (kind == Feel.HIT_KIND_GUARD and victim._shield_feedback_cd > 0.0) \
+				or (kind == Feel.HIT_KIND_KO and arena.match_state == "ko")
+		if not owns_sound:
+			victim._play_sfx(p.sfx, p.sfx_pitch, p.sfx_db)
+		_apply_stop(arena, attacker, victim, p)
+		return
+	# 旧接口还用于白翼音爆擦身、无伤演出及兼容性调用。无 hit_kind 时不补一次真实命中。
+	_apply_stop(arena, attacker, victim, profile)
+
+
+static func consume_melee_burst(arena: ArenaMain, pos: Vector3, dir: Vector3) -> bool:
+	if not arena.has_meta(MELEE_HANDOFF):
+		return false
+	var handoff: Dictionary = arena.get_meta(MELEE_HANDOFF)
+	if handoff.has("dir") or handoff.frame != Engine.get_process_frames() or not pos.is_equal_approx(handoff.pos):
+		return false
+	handoff["dir"] = dir
+	return true
+
+
+static func _camera_dir(kind: String, dir: Vector3) -> Vector3:
+	if kind == Feel.HIT_KIND_LAUNCH:
+		return Vector3.UP + dir * 0.32
+	if kind == Feel.HIT_KIND_SHOCKWAVE:
+		return Vector3.DOWN + dir * 0.16
+	return dir
+
+
+static func _apply_stop(arena: ArenaMain, attacker: FighterController, victim: FighterController, profile: Dictionary) -> void:
 	if not arena.is_match_running():
 		return
 	var local: Dictionary = Feel.get_local_hitstop_profile(profile)
@@ -134,12 +309,12 @@ static func trigger_local_hitstop(arena: ArenaMain, attacker: FighterController,
 	if victim_alive and victim != attacker:
 		victim.apply_local_hitstop(duration, rate, crit, flash)
 	if crit:
-		if victim_alive:
+		if victim_alive and not profile.has("hit_kind") and not profile.get("mobility_only", false):
 			var slash_yaw := attacker.rotation.y if attacker_alive else victim.rotation.y
 			arena.spawn_sword_slash_arc(victim.global_position + Vector3.UP * 1.15, slash_yaw, Color(1.0, 0.18, 0.14), true, true)
 		if is_instance_valid(arena.screen_fx) and not arena.screen_fx.is_queued_for_deletion():
 			arena.screen_fx.trigger_chromatic(4.8, Feel.BLACK_FLASH_CHROMATIC_SECONDS)
-		if GameState.mode != GameState.GameMode.TRAINING:
+		if not profile.has("hit_kind") and arena._allows_global_slowmo() and GameState.mode != GameState.GameMode.TRAINING:
 			arena.trigger_hitstop(minf(duration, ArenaMain.MAX_IMPACT_HITSTOP))
 
 

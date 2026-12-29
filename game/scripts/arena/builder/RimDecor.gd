@@ -1,13 +1,58 @@
 extends RefCounted
-## 围绕场地布置牌楼、灯柱与星海战旗。根节点留在原场景树，由 ArenaBuilder 管理阴影。
+## 围绕场地布置牌楼、灯柱与星海战旗。远景在注册前就禁投影，切画质也不回开。
 
 const StageThemes = preload("res://scripts/arena/builder/StageThemes.gd")
+const StageGuides = preload("res://scripts/arena/builder/StageGuides.gd")
 
 
 static func build_arches_and_pillars(arena: ArenaBuilder) -> void:
 	var lamp: StandardMaterial3D = _make_rim_lamp_material(arena)
 	_build_grand_arches(arena, lamp)
 	_build_torch_pillars(arena, lamp)
+	if arena._stage_mode == StageThemes.STAR_TEMPLE:
+		_build_pillar_halos(arena)
+
+
+static func _rim_mesh() -> MeshInstance3D:
+	var part := MeshInstance3D.new()
+	part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	return part
+
+
+# 单张 64² 径向衰减图、一次实例化绘制。贴近柱冠的暖晕和上方冷色星核相互分开。
+static func _build_pillar_halos(arena: ArenaBuilder) -> void:
+	var glow := GradientTexture2D.new()
+	glow.width = 64
+	glow.height = 64
+	glow.fill = GradientTexture2D.FILL_RADIAL
+	glow.fill_from = Vector2(0.5, 0.5)
+	glow.fill_to = Vector2(1.0, 0.5)
+	glow.gradient = Gradient.new()
+	glow.gradient.colors = PackedColorArray([Color.WHITE, Color(1, 1, 1, 0)])
+	glow.gradient.add_point(0.34, Color(1, 1, 1, 0.36))
+	glow.gradient.add_point(0.78, Color(1, 1, 1, 0.045))
+	var mat := StageGuides.make_inlay_material(arena, Color(1, 1, 1, 0.42))
+	mat.albedo_texture = glow
+	mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	mat.billboard_keep_scale = true
+	var batch := MultiMesh.new()
+	batch.transform_format = MultiMesh.TRANSFORM_3D
+	batch.use_colors = true
+	batch.mesh = QuadMesh.new()
+	batch.instance_count = arena.flames.size()
+	for i in range(batch.instance_count):
+		var pos := arena.pillars[i].transform * arena.flames[i].position
+		var extent := 3.3 if i % 2 == 0 else 2.65
+		batch.set_instance_transform(i, Transform3D(Basis.from_scale(Vector3.ONE * extent), pos))
+		batch.set_instance_color(i, Color(1.0, 0.66, 0.28))
+	var halos := MultiMeshInstance3D.new()
+	halos.multimesh = batch
+	halos.material_override = mat
+	halos.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	halos.extra_cull_margin = 2.0
+	StageGuides.attach_guide(arena.stage_root, halos, "PillarHalos")
+	arena._register_far_decor(halos)
 
 
 # 东/南/西/北 四座巨型能量牌楼（高 ~16m，360° 方位感）
@@ -17,10 +62,11 @@ static func _build_grand_arches(arena: ArenaBuilder, lamp: StandardMaterial3D) -
 		var ang: float = TAU * float(i) / 4.0
 		var arch := Node3D.new()
 		arch.position = Vector3(cos(ang) * arch_r, 0.0, sin(ang) * arch_r)
-		arch.rotation.y = -ang
+		# 局部 -Z 朝向场心，横梁沿切线，和战旗锚点一致。
+		arch.rotation.y = PI * 0.5 - ang
 
 		# 方底座
-		var base := MeshInstance3D.new()
+		var base := _rim_mesh()
 		var base_m := BoxMesh.new()
 		base_m.size = Vector3(9.2, 1.4, 3.2)
 		base.mesh = base_m
@@ -30,7 +76,7 @@ static func _build_grand_arches(arena: ArenaBuilder, lamp: StandardMaterial3D) -
 
 		# 双立柱（八棱 + 金箍环）
 		for side in [-1.0, 1.0]:
-			var col_mesh := MeshInstance3D.new()
+			var col_mesh := _rim_mesh()
 			var cm := CylinderMesh.new()
 			cm.top_radius = 0.58
 			cm.bottom_radius = 0.74
@@ -41,7 +87,7 @@ static func _build_grand_arches(arena: ArenaBuilder, lamp: StandardMaterial3D) -
 			col_mesh.material_override = arena._stone_mat
 			arch.add_child(col_mesh)
 
-			var band := MeshInstance3D.new()
+			var band := _rim_mesh()
 			var bm := CylinderMesh.new()
 			bm.top_radius = 0.80
 			bm.bottom_radius = 0.80
@@ -53,7 +99,7 @@ static func _build_grand_arches(arena: ArenaBuilder, lamp: StandardMaterial3D) -
 			arch.add_child(band)
 
 			# 柱础
-			var foot := MeshInstance3D.new()
+			var foot := _rim_mesh()
 			var fm := BoxMesh.new()
 			fm.size = Vector3(1.9, 0.8, 1.9)
 			foot.mesh = fm
@@ -62,7 +108,7 @@ static func _build_grand_arches(arena: ArenaBuilder, lamp: StandardMaterial3D) -
 			arch.add_child(foot)
 
 		# 横梁
-		var beam := MeshInstance3D.new()
+		var beam := _rim_mesh()
 		var beam_m := BoxMesh.new()
 		beam_m.size = Vector3(9.8, 1.7, 2.3)
 		beam.mesh = beam_m
@@ -71,7 +117,7 @@ static func _build_grand_arches(arena: ArenaBuilder, lamp: StandardMaterial3D) -
 		arch.add_child(beam)
 
 		# 顶部檐冠
-		var crest := MeshInstance3D.new()
+		var crest := _rim_mesh()
 		var crest_m := BoxMesh.new()
 		crest_m.size = Vector3(7.2, 0.9, 1.7)
 		crest.mesh = crest_m
@@ -80,7 +126,7 @@ static func _build_grand_arches(arena: ArenaBuilder, lamp: StandardMaterial3D) -
 		arch.add_child(crest)
 
 		# 梁上发光阵纹饰条（面向场内）
-		var strip := MeshInstance3D.new()
+		var strip := _rim_mesh()
 		var strip_m := BoxMesh.new()
 		strip_m.size = Vector3(7.6, 0.16, 0.10)
 		strip.mesh = strip_m
@@ -89,7 +135,7 @@ static func _build_grand_arches(arena: ArenaBuilder, lamp: StandardMaterial3D) -
 		arch.add_child(strip)
 
 		# 中央悬浮阵纹宝石（青/紫交替）
-		var gem := MeshInstance3D.new()
+		var gem := _rim_mesh()
 		var gm := SphereMesh.new()
 		gm.radius = 0.62
 		gm.height = 1.5
@@ -132,11 +178,10 @@ static func _lamp_segment(parent: Node3D, mat: StandardMaterial3D, y: float, bot
 	mesh.bottom_radius = bottom
 	mesh.top_radius = top
 	mesh.height = height
-	var part := MeshInstance3D.new()
+	var part := _rim_mesh()
 	part.mesh = mesh
 	part.material_override = mat
 	part.position.y = y
-	part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	parent.add_child(part)
 	return part
 
@@ -154,7 +199,7 @@ static func _build_torch_pillars(arena: ArenaBuilder, lamp: StandardMaterial3D) 
 		holder.rotation.y = -ang
 
 		# 底座双台阶
-		var step1 := MeshInstance3D.new()
+		var step1 := _rim_mesh()
 		var s1 := BoxMesh.new()
 		s1.size = Vector3(2.0, 0.36, 2.0)
 		step1.mesh = s1
@@ -162,7 +207,7 @@ static func _build_torch_pillars(arena: ArenaBuilder, lamp: StandardMaterial3D) 
 		step1.material_override = arena._stone_dark_mat
 		holder.add_child(step1)
 
-		var step2 := MeshInstance3D.new()
+		var step2 := _rim_mesh()
 		var s2 := BoxMesh.new()
 		s2.size = Vector3(1.5, 0.36, 1.5)
 		step2.mesh = s2
@@ -171,7 +216,7 @@ static func _build_torch_pillars(arena: ArenaBuilder, lamp: StandardMaterial3D) 
 		holder.add_child(step2)
 
 		# 八棱柱身
-		var shaft := MeshInstance3D.new()
+		var shaft := _rim_mesh()
 		var sm := CylinderMesh.new()
 		sm.top_radius = 0.44
 		sm.bottom_radius = 0.60
@@ -183,7 +228,7 @@ static func _build_torch_pillars(arena: ArenaBuilder, lamp: StandardMaterial3D) 
 		holder.add_child(shaft)
 
 		# 柱腰金属箍环
-		var band := MeshInstance3D.new()
+		var band := _rim_mesh()
 		var bm := CylinderMesh.new()
 		bm.top_radius = 0.66
 		bm.bottom_radius = 0.66
@@ -195,7 +240,7 @@ static func _build_torch_pillars(arena: ArenaBuilder, lamp: StandardMaterial3D) 
 		holder.add_child(band)
 
 		# 顶部悬浮火盆
-		var bowl := MeshInstance3D.new()
+		var bowl := _rim_mesh()
 		var bowl_m := CylinderMesh.new()
 		bowl_m.top_radius = 0.62
 		bowl_m.bottom_radius = 0.30
@@ -229,7 +274,7 @@ static func _build_torch_pillars(arena: ArenaBuilder, lamp: StandardMaterial3D) 
 				continue
 
 		# 暖金跳动火焰光球
-		var flame := MeshInstance3D.new()
+		var flame := _rim_mesh()
 		var fm := SphereMesh.new()
 		fm.radius = 0.36
 		fm.height = 0.80
@@ -244,7 +289,7 @@ static func _build_torch_pillars(arena: ArenaBuilder, lamp: StandardMaterial3D) 
 
 		# 高柱顶端再加一枚悬浮晶核
 		if i % 2 == 0:
-			var gem := MeshInstance3D.new()
+			var gem := _rim_mesh()
 			var gm := SphereMesh.new()
 			gm.radius = 0.42
 			gm.height = 1.05
@@ -257,7 +302,8 @@ static func _build_torch_pillars(arena: ArenaBuilder, lamp: StandardMaterial3D) 
 
 		# 向上飘浮的火星/灵光粒子
 		var sparks := GPUParticles3D.new()
-		sparks.amount = 22
+		sparks.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		sparks.amount = 8 if arena._decor_lightweight() else 16
 		sparks.lifetime = 1.9
 		sparks.randomness = 0.45
 		var pm := ParticleProcessMaterial.new()
@@ -324,11 +370,11 @@ void fragment() {
 
 
 static func _spawn_banner(arena: ArenaBuilder, anchor: Vector3, face_ang: float, mat: ShaderMaterial) -> void:
-	var b := MeshInstance3D.new()
+	var b := _rim_mesh()
 	var qm := QuadMesh.new()
 	qm.size = Vector2(1.35, 4.2)
-	qm.subdivide_width = 6
-	qm.subdivide_depth = 16
+	qm.subdivide_width = 2 if arena._decor_lightweight() else 4
+	qm.subdivide_depth = 6 if arena._decor_lightweight() else 12
 	b.mesh = qm
 	b.position = anchor + Vector3(0.0, -2.16, 0.0)
 	b.rotation.y = face_ang

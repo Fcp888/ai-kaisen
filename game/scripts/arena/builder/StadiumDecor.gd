@@ -1,6 +1,8 @@
 extends RefCounted
 ## 看台、星环、浮石和光尘只创建一次。赛博天际线也常驻，切场时由 ArenaBuilder 调整可见性与尺度。
 
+const TOWER_COUNT := 26
+
 
 static func build(arena: ArenaBuilder) -> void:
 	_build_stands_and_audience(arena)
@@ -12,7 +14,7 @@ static func build(arena: ArenaBuilder) -> void:
 static func _build_stands_and_audience(arena: ArenaBuilder) -> void:
 	var tier_data: Array[Vector2] = []  # x: 半径, y: 顶面高度
 	for tier in range(3):
-		var segs := 32
+		var segs := 24 if OS.has_feature("mobile") else 32
 		var r_tier: float = arena.arena_radius + 7.2 + float(tier) * 5.2
 		var h_tier: float = 2.4 + float(tier) * 2.5
 		var sm := StandardMaterial3D.new()
@@ -24,6 +26,7 @@ static func _build_stands_and_audience(arena: ArenaBuilder) -> void:
 		for i in range(segs):
 			var ang: float = TAU * float(i) / float(segs)
 			var blk := MeshInstance3D.new()
+			blk.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			blk.mesh = bm
 			blk.position = Vector3(cos(ang) * r_tier, h_tier * 0.5 - 0.4, sin(ang) * r_tier)
 			blk.rotation.y = -ang + PI * 0.5
@@ -36,7 +39,7 @@ static func _build_stands_and_audience(arena: ArenaBuilder) -> void:
 	lamp_mesh.radius = 0.11
 	lamp_mesh.height = 0.22
 	lamp_mesh.radial_segments = 6
-	lamp_mesh.rings = 4
+	lamp_mesh.rings = 2
 
 	var lamp_shader := Shader.new()
 	lamp_shader.code = """
@@ -56,7 +59,7 @@ void fragment() {
 	var lamp_mat := ShaderMaterial.new()
 	lamp_mat.shader = lamp_shader
 
-	var per_tier := 92
+	var per_tier := 56 if OS.has_feature("mobile") else 92
 	var total: int = per_tier * tier_data.size()
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
@@ -80,6 +83,7 @@ void fragment() {
 			idx += 1
 
 	var mmi := MultiMeshInstance3D.new()
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	mmi.multimesh = mm
 	mmi.material_override = lamp_mat
 	arena._stadium.add_child(mmi)
@@ -87,18 +91,20 @@ void fragment() {
 
 # 高空反向旋转双层星环 + 浮空碎石阵
 static func _build_sky_rings_and_rocks(arena: ArenaBuilder) -> void:
+	var mobile := OS.has_feature("mobile")
 	# 高空环形灯光灯带
 	var halo := MeshInstance3D.new()
+	halo.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var ht := TorusMesh.new()
 	ht.inner_radius = arena.arena_radius + 5.5
 	ht.outer_radius = arena.arena_radius + 6.1
-	ht.rings = 96
-	ht.ring_segments = 12
+	ht.rings = 64 if mobile else 96
+	ht.ring_segments = 5 if mobile else 8
 	var hmat := StandardMaterial3D.new()
 	hmat.albedo_color = Color(0.45, 0.65, 1.0)
 	hmat.emission_enabled = true
 	hmat.emission = Color(0.45, 0.68, 1.0)
-	hmat.emission_energy_multiplier = 2.0
+	hmat.emission_energy_multiplier = 0.88
 	halo.mesh = ht
 	halo.position.y = 22.5
 	halo.material_override = hmat
@@ -109,16 +115,17 @@ static func _build_sky_rings_and_rocks(arena: ArenaBuilder) -> void:
 	# 双层巨型星环（缓缓反向旋转）
 	for i in range(2):
 		var m := MeshInstance3D.new()
+		m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		var t := TorusMesh.new()
 		t.inner_radius = 26.0 + float(i) * 10.0
 		t.outer_radius = 26.3 + float(i) * 10.0
-		t.rings = 96
-		t.ring_segments = 8
+		t.rings = 64 if mobile else 96
+		t.ring_segments = 5 if mobile else 8
 		var mat := StandardMaterial3D.new()
 		mat.albedo_color = Color(0.55, 0.72, 1.0) if i == 0 else Color(0.85, 0.45, 1.0)
 		mat.emission_enabled = true
 		mat.emission = mat.albedo_color
-		mat.emission_energy_multiplier = 2.2
+		mat.emission_energy_multiplier = 1.06
 		m.mesh = t
 		m.position.y = 26.0 + float(i) * 6.0
 		m.rotation_degrees = Vector3(14.0 if i == 0 else -18.0, 0.0, 9.0 if i == 0 else -12.0)
@@ -136,12 +143,13 @@ static func _build_sky_rings_and_rocks(arena: ArenaBuilder) -> void:
 	rock_runemat.emission = Color(0.25, 0.60, 0.95)
 	rock_runemat.emission_energy_multiplier = 0.9
 
-	var rock_count := 22
+	var rock_count := 14 if mobile else 22
 	for i in range(rock_count):
 		var ang: float = TAU * float(i) / float(rock_count) + randf() * 0.25
 		var rr: float = randf_range(34.0, 48.0)
 		var ry: float = randf_range(8.0, 18.0)
 		var rock := MeshInstance3D.new()
+		rock.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		var pm := PrismMesh.new()
 		pm.size = Vector3(randf_range(0.55, 1.65), randf_range(0.7, 2.0), randf_range(0.55, 1.55))
 		rock.mesh = pm
@@ -158,7 +166,8 @@ static func _build_sky_rings_and_rocks(arena: ArenaBuilder) -> void:
 # 全场柔和悬浮灵能光尘
 static func _build_ambient_dust(arena: ArenaBuilder) -> void:
 	var dust := GPUParticles3D.new()
-	dust.amount = 260
+	dust.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	dust.amount = 96 if OS.has_feature("mobile") else 220
 	dust.lifetime = 12.0
 	dust.preprocess = 12.0
 	dust.randomness = 0.8
@@ -181,7 +190,7 @@ static func _build_ambient_dust(arena: ArenaBuilder) -> void:
 	dm.radius = 0.05
 	dm.height = 0.1
 	dm.radial_segments = 6
-	dm.rings = 3
+	dm.rings = 2
 	var dmat := StandardMaterial3D.new()
 	dmat.albedo_color = Color(0.75, 0.85, 1.0)
 	dmat.emission_enabled = true
@@ -191,6 +200,17 @@ static func _build_ambient_dust(arena: ArenaBuilder) -> void:
 	dust.draw_pass_1 = dm
 	dust.position.y = 7.0
 	arena._stadium.add_child(dust)
+
+
+# 常驻楼体由 ArenaBuilder 只缩放中心坐标。切场生成的窗面用完全相同的锚点与尺寸。
+static func tower_pose(index: int, layout_scale: float = 1.0) -> Transform3D:
+	var angle := TAU * index / TOWER_COUNT + sin(index * 2.1) * 0.06
+	var distance := (45.0 + (index * 7) % 18) * layout_scale
+	var width := 4.2 + (index * 5) % 6 * 0.9
+	var depth := 4.2 + (index * 3) % 5 * 0.8
+	var height := 18.0 + (index * 11) % 34
+	var center := Vector3(cos(angle) * distance, height * 0.5 - 14.0, sin(angle) * distance)
+	return Transform3D(Basis(Vector3.UP, -angle) * Basis.from_scale(Vector3(width, height, depth)), center)
 
 
 static func make_cyber_skyline(dim_mats: Array[StandardMaterial3D]) -> Node3D:
@@ -211,38 +231,20 @@ static func make_cyber_skyline(dim_mats: Array[StandardMaterial3D]) -> Node3D:
 	dim_mats.append(win_cyan)
 	dim_mats.append(win_purple)
 
-	var count := 26
-	for i in range(count):
-		var ang: float = TAU * float(i) / float(count) + sin(float(i) * 2.1) * 0.06
-		var dist: float = 45.0 + float((i * 7) % 18)
-		var tw: float = 4.2 + float((i * 5) % 6) * 0.9
-		var td: float = 4.2 + float((i * 3) % 5) * 0.8
-		var th: float = 18.0 + float((i * 11) % 34)
-		var holder := Node3D.new()
-		holder.position = Vector3(cos(ang) * dist, th * 0.5 - 14.0, sin(ang) * dist)
-		holder.rotation.y = -ang
+	var box := BoxMesh.new()
+	for i in range(TOWER_COUNT):
 		var body := MeshInstance3D.new()
-		var bm := BoxMesh.new()
-		bm.size = Vector3(tw, th, td)
-		body.mesh = bm
+		body.transform = tower_pose(i)
+		body.mesh = box
 		body.material_override = tower_mat
-		holder.add_child(body)
-		# 面向场内的细霓虹窗带与楼顶信标线
-		var wmat := win_cyan if i % 2 == 0 else win_purple
-		for s in range(3):
-			var strip := MeshInstance3D.new()
-			var sm := BoxMesh.new()
-			sm.size = Vector3(0.14, th * (0.28 + float((i + s) % 3) * 0.14), 0.12)
-			strip.mesh = sm
-			strip.material_override = wmat
-			strip.position = Vector3(-tw * 0.5 - 0.05, th * (0.14 - float(s) * 0.16), float(s - 1) * td * 0.28)
-			holder.add_child(strip)
+		body.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		skyline.add_child(body)
+		# 屋顶信标继承楼体尺寸，灯带厚度恒为 0.26m。
 		var roof := MeshInstance3D.new()
-		var rm := BoxMesh.new()
-		rm.size = Vector3(tw + 0.18, 0.26, td + 0.18)
-		roof.mesh = rm
-		roof.material_override = wmat
-		roof.position.y = th * 0.5
-		holder.add_child(roof)
-		skyline.add_child(holder)
+		roof.mesh = box
+		roof.material_override = win_cyan if i % 2 == 0 else win_purple
+		roof.position.y = 0.5
+		roof.scale = Vector3(1.03, 0.26 / body.scale.y, 1.03)
+		roof.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		body.add_child(roof)
 	return skyline

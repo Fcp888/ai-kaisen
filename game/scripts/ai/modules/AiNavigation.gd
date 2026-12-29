@@ -2,6 +2,7 @@ extends RefCounted
 ## 根据追击、领域、障碍和队友位置计算移动，统一写入水平速度与跑酷输入。
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
+const AiDomain = preload("res://scripts/ai/modules/AiDomain.gd")
 
 # 场地外墙和偏心结界共用软限速。逐渐把外向速度转为切向，避免越过单一阈值时来回翻向。
 static func steer_inside_circle(ai: FighterAI, dir: Vector3, center: Vector3, radius: float) -> Vector3:
@@ -28,16 +29,18 @@ static func spread_from_ally(ai: FighterAI, want: Vector3) -> Vector3:
 	if GameState.match_format != GameState.MatchFormat.TEAM_2V2 or not ai.fighter.arena_ref.has_method("get_fighters"):
 		return want
 	for cand in ai.fighter.arena_ref.get_fighters():
-		var ally := cand as FighterController
-		if not ai._live_other(ally) or ally.team_id != ai.fighter.team_id:
+		var ally: FighterController = cand as FighterController
+		if not ai._live_other(ally) or not GameState.are_allies(ally.team_id, ai.fighter.team_id, GameState.match_format):
 			continue
-		var gap := ai.fighter.global_position - ally.global_position
-		if gap.length_squared() >= 2.25:
+		var gap: Vector3 = ai.fighter.global_position - ally.global_position
+		var spacing: float = 4.8 if ai.difficulty >= 2 else 1.5
+		if absf(gap.y) > 2.0 or gap.length_squared() >= spacing * spacing:
 			return want
-		var lateral := gap.dot(ai._side)
-		if absf(lateral) < 0.01:
+		var lateral: float = gap.dot(ai._side)
+		if absf(lateral) < 0.15:
 			lateral = 1.0 if ai.fighter.fighter_slot > ally.fighter_slot else -1.0
-		return want + ai._side * signf(lateral) * want.length() * 0.28 * (1.0 - gap.length() / 1.5)
+		var weight: float = (1.15 if ai.difficulty >= 2 else 0.28) * (1.0 - gap.length() / spacing)
+		return want + ai._side * signf(lateral) * want.length() * weight
 	return want
 
 static func apply_movement(ai: FighterAI, delta: float, busy: bool, evac_dir: Vector3) -> void:
@@ -54,17 +57,21 @@ static func apply_movement(ai: FighterAI, delta: float, busy: bool, evac_dir: Ve
 
 	var enemy_domain: String = ai._enemy_domain_id()
 	var closed_inside: bool = ai._enemy_closed_barrier_active()
-
+	var hold_edge: bool = AiDomain.holding_enemy_edge(ai)
+	var own_open: bool = AiDomain.own_open_active(ai)
+	var closing: bool = AiDomain.approaching_cast(ai)
+	var escaping: bool = not ai._breakaway.is_zero_approx() and not ai._clash_active()
 	var executing: bool = ai._opponent_execute()
-	if ai._high_target() and ai._dist_flat < 10.5:
+	if ai._high_target() and ai._dist_flat < 10.5 and ai._obstacle_strafe_timer <= 0.0:
 		ai._pursuit_until = ai._clock + 0.65
 	var pursuing: bool = ai._clock < ai._pursuit_until and not closed_inside and evac_dir.is_zero_approx() \
-			and ai.slide_timer <= 0.0 and not ai._clash_active() and not ai._holding_open_edge() and ai._dist_flat < 12.0
+			and ai.slide_timer <= 0.0 and not ai._clash_active() and not hold_edge and not escaping and ai._dist_flat < 12.0
 	var spacing: bool = (ai.difficulty >= 3 and enemy_domain != "" and ai.fighter.domain_buff_id == ""
-			and ai.fighter.ult < 100.0 and not ai._clash_active() and not closed_inside)
+			and not ai._skill_ready(CombatIds.SLOT_F) and not ai._clash_active() and not closed_inside)
 	var press: bool = spacing and (ai._op.hp < ai._op.max_hp * 0.28 or ai.fighter.hp * ai._op.max_hp > ai._op.hp * ai.fighter.max_hp)
 	var pk: Node3D = null
-	if (not pursuing and not executing and not press and ai.move_mode != FighterAI.MOVE_SLIDE and ai.slide_timer <= 0.0
+	if (evac_dir.is_zero_approx() and not pursuing and not executing and not press and not hold_edge and not closing
+			and not ai._peeling and ai.move_mode != FighterAI.MOVE_SLIDE and ai.slide_timer <= 0.0
 			and ai.combo_left <= 0 and ai.pause_timer <= 0.0 and (ai.difficulty >= 2 or enemy_domain != CombatIds.CHAR_WHALE)):
 		pk = ai._find_needed_pickup()
 	if not evac_dir.is_zero_approx():
@@ -77,12 +84,31 @@ static func apply_movement(ai: FighterAI, delta: float, busy: bool, evac_dir: Ve
 		want = (ai._side * ai._obstacle_strafe_side * 0.85 + ai._dir * 0.25).normalized() * spd
 		accel = 18.0
 		anim = FighterAI.ANIM_RUN
+	elif escaping:
+		# 风柱由跑酷模块接管。只向脱围路线上能先拿到的晶石微调，不能为捡球折返。
+		var escape_dir: Vector3 = ai._breakaway
+		if is_instance_valid(pk):
+			var toward: Vector3 = pk.global_position - ai.fighter.global_position
+			toward.y = 0.0
+			if toward.normalized().dot(escape_dir) > 0.55:
+				escape_dir = (escape_dir + toward.normalized()).normalized()
+		want = escape_dir * spd
+		accel = 18.0
+		anim = FighterAI.ANIM_RUN
 	elif pursuing:
 		# 高台下先靠近可攀爬面，避免距离带把角色推出抓边范围。
 		want = (ai._dir + ai._side * ai.strafe_dir * 0.12).normalized() * spd
 		if ai._dist_flat < FighterAI.FACE_HUG:
 			want = ai._side * ai.strafe_dir * spd
 		anim = FighterAI.ANIM_RUN
+	elif closing or (ai._peeling and ai._dist_flat > 4.0):
+		# 不让常规距离带、残留后撤或沿途晶石挡住开阵与拆火路线。
+		var flank: float = 0.32 if ai._peeling else 0.08
+		want = (ai._dir + ai._side * ai.strafe_dir * flank).normalized() * spd
+		accel = 16.0
+		anim = FighterAI.ANIM_RUN
+		ai.slide_timer = 0.0
+		ai.move_mode = FighterAI.MOVE_APPROACH
 	elif ai._expect_domain() and not ai._cornered() and ai._dist_flat < 9.0 and ai.combo_left <= 0 and ai.slide_timer <= 0.0:
 		want = (-ai._dir + ai._side * ai.strafe_dir * 0.45).normalized() * spd
 		anim = FighterAI.ANIM_RUN
@@ -140,6 +166,10 @@ static func apply_movement(ai: FighterAI, delta: float, busy: bool, evac_dir: Ve
 		# 对顶期间（clash）：地狱难度放弃距离带，直接抢攻推线压制
 		elif ai._clash_active() and ai.difficulty >= 2:
 			want = (ai._dir + ai._side * ai.strafe_dir * 0.15).normalized() * spd
+		elif own_open and ai._dist_flat <= bmax + 3.0:
+			# 在角色自身射程带的外侧横移压制，临近偏心边界时转为沿圈走。
+			var adjust: float = clampf((ai._dist_flat - bmax) * 0.42, -0.85, 1.0)
+			want = (ai._side * ai.strafe_dir + ai._dir * adjust).normalized() * spd
 		elif spacing:
 			# 血量占优或可收尾时斜向压进，否则在中距游走，受逼近才侧闪。
 			var lateral := ai._side * ai.strafe_dir
@@ -190,8 +220,11 @@ static func apply_movement(ai: FighterAI, delta: float, busy: bool, evac_dir: Ve
 		else:
 			if ai.slide_timer <= 0.0:
 				want = spread_from_ally(ai, want)
+			if own_open and not executing and ai._dist_flat < ai._spacing.y + 4.0:
+				want = steer_inside_circle(ai, want, ai._domain_center_world(), ai._enemy_domain_radius())
 			want = steer_off_wall(ai, ai._avoid_closed_wall(want).normalized()) * want_len
-			want = ai._guard_open_edge(want)
+			if hold_edge:
+				want = AiDomain.guard_enemy_edge(ai, want)
 	if not want.is_finite():
 		want = Vector3.ZERO
 	ai._want_moving = want.length_squared() > 0.04

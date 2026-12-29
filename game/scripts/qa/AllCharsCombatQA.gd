@@ -7,6 +7,8 @@ const CHARS := GameState.CHAR_ORDER
 const BASIC_WAIT_FRAMES := {"Q": 38, "E": 45, "R": 42}
 const F_WAIT_FRAMES: int = 132
 const CombatFeelConfig = preload("res://scripts/combat/CombatFeelConfig.gd")
+const Feedback = preload("res://scripts/arena/main/ArenaHitFeedback.gd")
+const Visuals = preload("res://scripts/fighter/modules/FighterVisuals.gd")
 const STEP := 1.0 / 60.0
 
 var _matrix_size: int = STAGES.size() * CHARS.size()
@@ -18,6 +20,9 @@ var _passed_skills: int = 0
 var _passed_ai_stages := 0
 var _checks := 0
 var _failures := 0
+var _orphan_baseline: int = 0
+var _probes: Array[WeakRef] = []
+var _observed_kinds: Dictionary = {}
 
 func _check(ok: bool, label: String) -> void:
 	_checks += 1
@@ -26,7 +31,6 @@ func _check(ok: bool, label: String) -> void:
 		printerr("[AllCharsCombatQA] FAIL ", label)
 
 func _ready() -> void:
-	Engine.time_scale = 1.0
 	_started_msec = Time.get_ticks_msec()
 	call_deferred("_run_matrix")
 
@@ -35,7 +39,6 @@ func _process(_delta: float) -> void:
 		return
 	if Time.get_ticks_msec() - _started_msec >= _watchdog_msec:
 		_finished = true
-		Engine.time_scale = 1.0
 		printerr("[MATRIX] watchdog timeout after %d ms" % _watchdog_msec)
 		_stop_audio_now()
 		print("ALL_CHARS_COMBAT_QA=FAIL (total=%d/%d skills=%d)" % [_passed_combos, _matrix_size, _passed_skills])
@@ -44,6 +47,7 @@ func _process(_delta: float) -> void:
 func _run_matrix() -> void:
 	NetworkManager.close_connection()
 	await get_tree().process_frame
+	_orphan_baseline = int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT))
 	var packed: PackedScene = load("res://scenes/Arena.tscn") as PackedScene
 	if packed == null:
 		await _finish_qa()
@@ -109,7 +113,6 @@ func _run_matrix() -> void:
 	await _finish_qa()
 
 func _spawn_training_arena(packed: PackedScene, stage_id: String, char_id: String) -> ArenaMain:
-	Engine.time_scale = 1.0
 	NetworkManager.close_connection()
 	GameState.sync_lan_peers({}, 1)
 	GameState.mode = GameState.GameMode.TRAINING
@@ -152,6 +155,9 @@ func _exercise_basic_skill(arena: ArenaMain, slot: String, home1: Vector3, home2
 	var accepted: bool = p1.try_skill(slot)
 	if not accepted:
 		reasons.append("try_skill_false")
+	var ring: Visuals.StatusRing = p1._fighter_ring as Visuals.StatusRing
+	if not is_instance_valid(ring) or not is_instance_valid(ring.charge):
+		reasons.append("no_cast_glow")
 	if float(p1.cooldowns.get(slot, 0.0)) <= 0.0:
 		reasons.append("cd_not_started")
 	if absf(p1.mp - (200.0 - cost)) > 0.01:
@@ -159,6 +165,8 @@ func _exercise_basic_skill(arena: ArenaMain, slot: String, home1: Vector3, home2
 
 	var wait_frames: int = int(BASIC_WAIT_FRAMES.get(slot, 45))
 	var lost_hp := await _advance_frames(arena, wait_frames)
+	if is_instance_valid(ring) and is_instance_valid(ring.charge):
+		reasons.append("cast_glow_not_released")
 	if _mobility_only(p1, slot) and (lost_hp > 0.0 or p1.global_position.distance_to(home1) < 1.0):
 		reasons.append("mobility_damage_or_no_travel")
 
@@ -289,8 +297,16 @@ func _arena_and_boundary_ok(arena: ArenaMain, stage_id: String, expect_domain: b
 	return true
 
 func _cleanup_arena(arena: ArenaMain) -> void:
-	Engine.time_scale = 1.0
 	if arena != null and is_instance_valid(arena):
+		_probes.append(weakref(arena))
+		for f: FighterController in arena.fighters:
+			if is_instance_valid(f):
+				_probes.append(weakref(f))
+				if is_instance_valid(f._fighter_ring):
+					_probes.append(weakref(f._fighter_ring))
+		for layer: Dictionary in arena.fx_particles:
+			if layer.has("bound") and is_instance_valid(layer.node):
+				_probes.append(weakref(layer.node))
 		var old: Node = arena
 		if old.get_parent() != null:
 			old.get_parent().remove_child(old)
@@ -298,29 +314,49 @@ func _cleanup_arena(arena: ArenaMain) -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	await get_tree().physics_frame
-	Engine.time_scale = 1.0
+	var remaining: int = 0
+	for probe: WeakRef in _probes:
+		if probe.get_ref() != null:
+			remaining += 1
+	_check(remaining == 0, "arena teardown released %d probes, %d still live" % [_probes.size(), remaining])
+	_probes.clear()
 
 ## 受击反馈专项回归：单场验证 hit_kind 区分度 + 四方向符号 + 旧调用推断，再逐角色验证连招/受击恢复。
 func _hit_reaction_suite(packed: PackedScene) -> void:
 	var arena: ArenaMain = await _spawn_training_arena(packed, STAGES[0], CHARS[0])
 	if arena != null and is_instance_valid(arena) and arena.p1 != null and arena.p2 != null:
 		await _advance_frames(arena, 3)
+		for _i in 36:
+			if arena.p2.is_on_floor():
+				break
+			await get_tree().physics_frame
+		_check(arena.p2.is_on_floor(), "grounded heavy finisher fixture")
 		_assert_hit_kinds(arena.p1, arena.p2)
-		await _cleanup_arena(arena)
+		_assert_projectile_feedback(arena)
+		await _assert_visual_reset(arena)
+		_assert_ko_and_exit(arena)
+	else:
+		_check(false, "hit feedback fixture spawned")
+	await _cleanup_arena(arena)
+	_check(_observed_kinds.size() == 8, "all eight hit kinds produced their own mesh")
 	for char_id: String in CHARS:
 		arena = await _spawn_training_arena(packed, STAGES[0], char_id)
 		if arena == null or not is_instance_valid(arena) or arena.p1 == null or arena.p2 == null:
+			_check(false, "%s recovery fixture spawned" % char_id)
+			await _cleanup_arena(arena)
 			continue
 		await _advance_frames(arena, 3)
 		await _assert_combo_recovery(arena, arena.p1, arena.p2)
 		await _cleanup_arena(arena)
 
 func _assert_hit_kinds(attacker: FighterController, victim: FighterController) -> void:
+	var arena: ArenaMain = victim.arena_ref as ArenaMain
 	var kinds := ["light_slash", "heavy_finisher", "projectile", "beam_tick", "shockwave", "guard_shield", "launch_air"]
 	var hitstun := {}
 	var anims := {}
 	var pitch := {}
-	for kind in kinds:
+	for kind: String in kinds:
+		_prepare_feedback(arena, attacker)
 		victim.reset_for_new_round(victim.global_position, attacker.global_position)
 		victim.shield_timer = 1.0 if kind == "guard_shield" else 0.0
 		victim.hp = victim.max_hp
@@ -328,7 +364,11 @@ func _assert_hit_kinds(attacker: FighterController, victim: FighterController) -
 		var impulse := Vector3(0.0, 0.3, 3.0)
 		if kind == "launch_air":
 			impulse = Vector3(0.0, 6.0, 2.0)
-		victim.take_hit(30.0, impulse, kind in ["heavy_finisher", "shockwave", "launch_air"], attacker, 0.0, {"hit_kind": kind})
+		var applied: bool = victim.take_hit(30.0, impulse, kind in ["heavy_finisher", "shockwave", "launch_air"],
+				attacker, 0.0, {"hit_kind": kind})
+		_check(applied and victim.last_hit_kind == kind, kind + " accepted with correct reaction")
+		arena._update_fx(0.0)
+		_assert_dispatched(arena, attacker, victim, kind)
 		hitstun[kind] = victim.hitstun_duration
 		anims[kind] = victim.anim_cur
 		pitch[kind] = victim.spring_pitch_vel
@@ -372,6 +412,212 @@ func _assert_hit_kinds(attacker: FighterController, victim: FighterController) -
 	var infer_shock := str(victim._skeleton_rig.get_last_hit_reaction()["kind"])
 	_check(infer_proj == "projectile" and infer_beam == "beam_tick" and infer_shock == "shockwave",
 		"legacy take_hit calls infer projectile/beam_tick/shockwave kinds")
+
+func _prepare_feedback(arena: ArenaMain, attacker: FighterController) -> void:
+	arena._clear_round_fx()
+	arena._on_shake_changed(false)
+	arena.screen_fx.clear_all()
+	attacker.clear_local_hitstop()
+
+
+func _count_motif(arena: ArenaMain, kind: String) -> int:
+	var count: int = 0
+	for layer: Dictionary in arena.fx_particles:
+		if not layer.has("bound") or not ArenaMain._live(layer.node):
+			continue
+		var mesh: MeshInstance3D = layer.node as MeshInstance3D
+		if mesh != null and mesh.mesh != null and mesh.mesh.resource_name == kind:
+			count += 1
+			_probes.append(weakref(mesh))
+	return count
+
+
+func _assert_dispatched(arena: ArenaMain, attacker: FighterController, victim: FighterController, kind: String) -> void:
+	var p: Dictionary = Feedback.get_feedback_profile(kind)
+	var drawn: int = _count_motif(arena, kind)
+	_check(drawn == 1, kind + " spawned one matching impact layer")
+	if drawn == 1:
+		_observed_kinds[kind] = true
+	_check(not victim.has_meta(Feedback.PENDING_HIT), kind + " resolved exactly once")
+	var stops: bool = kind != "beam_tick"
+	_check(attacker.is_local_hitstop_active() == stops and victim.is_local_hitstop_active() == (stops and not victim.is_dead)
+			and is_zero_approx(arena.hitstop_timer), kind + " hitstop restricted to live participants")
+	if stops:
+		_check(is_equal_approx(attacker._local_hitstop_scale, float(p.local_time_scale)), kind + " local speed")
+	_check(str(p.sfx) in AudioManager.SFX_LIST and is_finite(float(p.sfx_pitch))
+			and float(p.sfx_pitch) > 0.0, kind + " valid audio cue and pitch")
+	var chromatic: bool = "chromatic" in arena.screen_fx.get_active_effects()
+	_check(chromatic == (kind == "heavy_finisher"), kind + " only heavy finisher requested black flash")
+	if AudioManager.camera_shake_enabled:
+		_check(is_equal_approx(arena._fov_peak, -float(p.fov_kick)), kind + " FOV strength")
+		if kind == "shockwave":
+			_check(arena._push.y < 0.0, "shockwave camera pulse points down")
+		if kind == "launch_air":
+			_check(arena._push.y > 0.0, "launch camera follows target upward")
+	if kind == "beam_tick":
+		_check(arena.fx_particles.size() == 1 and arena.shockwaves.is_empty() and arena._push.is_zero_approx()
+				and is_instance_valid(victim._hit_light) and victim._hit_light.light_energy <= 0.43,
+				"burn has one dim layer, no splash, stop or camera motion")
+	if kind == "guard_shield":
+		_check(victim._hit_light.light_color.b > victim._hit_light.light_color.r
+				and is_zero_approx(victim.hitstun_timer), "guard keeps cyan body light and zero hitstun")
+
+
+func _assert_projectile_feedback(arena: ArenaMain) -> void:
+	var a: FighterController = arena.p1
+	var b: FighterController = arena.p2
+	var home: Vector3 = b.global_position
+	var source: Vector3 = a.global_position
+	_prepare_feedback(arena, a)
+	b.reset_for_new_round(home, source)
+	# 故意给普通球不同于默认值的 beam_tick，不能只检查 setup 字段。
+	var bolt: Projectile = arena.spawn_projectile({"type": "orb", "owner": a, "arena": arena,
+			"pos": home + Vector3.UP * 0.95, "dir": Vector3.RIGHT, "speed": 0.0,
+			"damage": 9.0, "hit_kind": "beam_tick"})
+	_check(ArenaMain._live(bolt) and bolt.hit_kind == "beam_tick", "explicit type crossed projectile factory")
+	if ArenaMain._live(bolt):
+		_probes.append(weakref(bolt))
+		bolt._hit_fighters(arena.get_world_3d(), bolt.global_position)
+		_check(bolt.is_queued_for_deletion() and b.hp == b.max_hp - 9.0 and b.last_hit_kind == "beam_tick"
+				and b._skeleton_rig.get_last_hit_reaction().kind == "beam_tick",
+				"real projectile contact applied explicit type to vitals and skeleton")
+		arena._update_fx(0.0)
+		_assert_dispatched(arena, a, b, "beam_tick")
+		for i in 8:
+			arena.trigger_local_hitstop(a, b, {"hit_kind": "beam_tick", "black_flash_crit": true,
+					"local_hitstop": 0.1, "shake": 1.0})
+		_check(arena.fx_particles.size() <= 2 and arena.shockwaves.is_empty() and not a.is_local_hitstop_active()
+				and not b.is_local_hitstop_active() and arena.screen_fx.get_active_effects().is_empty(),
+				"burst of beam ticks is bounded and cannot inherit a critical stop")
+	for entry: Array in [["orb", "projectile"], ["vortex", "beam_tick"], ["giant_whale", "shockwave"],
+			["fengjin", "shockwave"], ["gemini_super_star", "heavy_finisher"], ["gemini_star", "projectile"]]:
+		var shot: Projectile = arena.spawn_projectile({"type": entry[0], "owner": a, "arena": arena,
+				"pos": home + Vector3.UP, "dir": Vector3.DOWN, "hit_kind": "invalid"})
+		_check(ArenaMain._live(shot) and shot.hit_kind == entry[1], str(entry[0]) + " fallback type")
+		if ArenaMain._live(shot):
+			shot.queue_free()
+	_prepare_feedback(arena, a)
+	b.reset_for_new_round(home, source)
+	b.shield_timer = 1.0
+	var heavy: Projectile = arena.spawn_projectile({"type": "orb", "owner": a, "arena": arena,
+			"pos": home + Vector3.UP, "damage": 20.0, "hit_kind": "heavy_finisher"})
+	if ArenaMain._live(heavy):
+		heavy._on_hit(b)
+		arena._update_fx(0.0)
+		_check(b.hp == b.max_hp - 5.0 and b.last_hit_kind == "guard_shield"
+				and _count_motif(arena, "heavy_finisher") == 0, "guard overrides explicit heavy and quarter damage survives")
+		_assert_dispatched(arena, a, b, "guard_shield")
+		heavy.queue_free()
+	else:
+		_check(false, "guard projectile fixture spawned")
+	_prepare_feedback(arena, a)
+	b.reset_for_new_round(home, source)
+	a.reset_for_new_round(source, home)
+
+
+func _assert_visual_reset(arena: ArenaMain) -> void:
+	var f: FighterController = arena.p2
+	var a: FighterController = arena.p1
+	var ring: Visuals.StatusRing = f._fighter_ring as Visuals.StatusRing
+	if not is_instance_valid(ring):
+		_check(false, "status ring missing")
+		return
+	var mat: StandardMaterial3D = ring.material_override as StandardMaterial3D
+	var other: StandardMaterial3D = a._fighter_ring.material_override as StandardMaterial3D
+	var original: Color = mat.albedo_color
+	var untouched: Color = other.albedo_color
+	f.hp = f.max_hp * 0.26
+	f.combo_count = 4
+	f._update_visual_status(STEP)
+	_check(not ring.warning and not is_instance_valid(ring.aura), "26% HP and 4 hits stay neutral")
+	f.hp = f.max_hp * 0.25
+	f.combo_count = 5
+	f._update_visual_status(0.16)
+	var first: float = ring.combo_glow
+	var tint: Color = mat.albedo_color
+	_check(ring.warning and is_instance_valid(ring.aura) and first > 0.0, "25% warning and 5-hit aura coexist")
+	f.combo_count = 10
+	f._update_visual_status(0.18)
+	_check(ring.combo_glow > first and not mat.albedo_color.is_equal_approx(tint)
+			and not mat.albedo_color.is_equal_approx(original), "10-hit glow intensifies while warning pulses")
+	_check(other != mat and other.albedo_color.is_equal_approx(untouched), "fighter materials are private")
+	f._dodge_invulnerable = true
+	f.invuln_timer = 0.3
+	f.dodge_dir = Vector3.RIGHT
+	var hp_before: float = f.hp
+	var hit: bool = f.take_hit(10.0, Vector3.LEFT, false, a)
+	var wave: MeshInstance3D = ring.dodge_wave
+	var has_echo: bool = f._ghosts.size() == Visuals.GHOST_LIMIT
+	if has_echo:
+		var echo: Visuals.DodgeEcho = f._ghosts[0] as Visuals.DodgeEcho
+		has_echo = echo != null and echo.visible and echo.perfect and is_instance_valid(echo.edge)
+	_check(not hit and f.hp == hp_before and has_echo and ArenaMain._live(wave),
+			"perfect dodge blocks damage, emits layered echo and directional wave")
+	f._spawn_dodge_ghost()
+	_check(ring.dodge_wave == wave, "trail sampling does not repeat the opening wave")
+	var local_probes: Array[WeakRef] = []
+	for fx in [wave, ring.aura, f._hit_light] + f._ghosts:
+		if is_instance_valid(fx):
+			local_probes.append(weakref(fx))
+	f.reset_for_new_round(f.global_position, a.global_position)
+	_check(f._ghosts.is_empty() and f._ghost_next == 0 and f._perfect_trail == 0.0 and not ring.perfect
+			and not ring.warning and ring.combo_glow == 0.0 and ring.aura == null and ring.dodge_wave == null
+			and f._hit_light == null and mat.albedo_color.is_equal_approx(original) and ring.scale == Vector3.ONE,
+			"reset clears every owned layer, restores ring and clears ghost cursor")
+	f._begin_cast("Q", Vector3.FORWARD)
+	if is_instance_valid(ring.charge):
+		local_probes.append(weakref(ring.charge))
+	f._abort_cast(false)
+	_check(ring.charge == null, "interrupted windup retires charge immediately")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var released: bool = local_probes.size() >= Visuals.GHOST_LIMIT + 4
+	for probe: WeakRef in local_probes:
+		released = released and probe.get_ref() == null
+	_check(released, "reset and abort freed all probed nodes before arena teardown")
+
+
+func _assert_ko_and_exit(arena: ArenaMain) -> void:
+	var a: FighterController = arena.p1
+	_prepare_feedback(arena, a)
+	# 独立第三人不接训练回满，不触发整场慢动作，测试真实致死结算与离树两条路径。
+	var extra: FighterController = FighterController.new()
+	arena.add_child(extra)
+	extra.setup_fighter("gemini", 2, false, true, arena)
+	extra.team_id = 2
+	extra.opponent = a
+	arena.fighters.append(extra)
+	_probes.append(weakref(extra))
+	var ring: Visuals.StatusRing = extra._fighter_ring as Visuals.StatusRing
+	extra.hp = 1.0
+	extra.combo_count = 10
+	extra._update_visual_status(0.3)
+	extra._perfect_trail = 0.4
+	extra._spawn_dodge_ghost()
+	var bolt: Projectile = arena.spawn_projectile({"type": "orb", "owner": a, "arena": arena,
+			"dir": Vector3.RIGHT, "damage": 20.0, "hit_kind": "projectile"})
+	if ArenaMain._live(bolt):
+		bolt._on_hit(extra)
+		arena._update_fx(0.0)
+		_assert_dispatched(arena, a, extra, "ko_blow")
+		_check(extra.is_dead and ring.closed and not ring.warning and ring.aura == null and ring.dodge_wave == null
+				and extra._ghosts.is_empty() and extra._hit_light == null and _count_motif(arena, "projectile") == 0,
+				"lethal projectile supersedes ordinary impact and clears combat layers")
+		bolt.queue_free()
+	else:
+		_check(false, "lethal projectile fixture spawned")
+	extra.reset_for_new_round(Vector3.ZERO, a.global_position)
+	extra.combo_count = 5
+	extra.hp = extra.max_hp * 0.2
+	extra._update_visual_status(0.2)
+	extra._perfect_trail = 0.4
+	extra._spawn_dodge_ghost()
+	arena.fighters.erase(extra)
+	arena.remove_child(extra)
+	_check(ring.closed and not ring.warning and ring.aura == null and ring.dodge_wave == null
+			and extra._ghosts.is_empty() and not extra.has_meta(Feedback.PENDING_HIT), "exit clears live transient state")
+	extra.free()
+
 
 func _hit_spring_signs(victim: FighterController, attacker: FighterController, dir: Vector3) -> Dictionary:
 	victim.reset_for_new_round(victim.global_position, attacker.global_position)
@@ -440,7 +686,6 @@ func _finish_qa() -> void:
 	if _finished:
 		return
 	_finished = true
-	Engine.time_scale = 1.0
 	NetworkManager.close_connection()
 	_stop_audio_now()
 	for _i in range(6):
@@ -450,6 +695,9 @@ func _finish_qa() -> void:
 		await get_tree().process_frame
 	_stop_audio_now()
 	GameState.mode = GameState.GameMode.VS_AI
+	var orphans: int = int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT))
+	_check(orphans <= _orphan_baseline, "no orphan node growth (%d -> %d)" % [_orphan_baseline, orphans])
+	print("[FEEDBACK] kinds=%d/8 orphan_delta=%d" % [_observed_kinds.size(), orphans - _orphan_baseline])
 	var all_ok := _passed_combos == _matrix_size and _passed_skills == _matrix_size * 4 and _passed_ai_stages == STAGES.size() and _failures == 0
 	print("ALL_CHARS_COMBAT_QA=%s (total=%d/%d skills=%d ai_stages=%d/%d checks=%d failures=%d)" % [
 		"PASS" if all_ok else "FAIL", _passed_combos, _matrix_size, _passed_skills, _passed_ai_stages, STAGES.size(),

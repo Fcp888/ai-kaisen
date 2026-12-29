@@ -10,11 +10,7 @@ class_name FighterAI
 ##   白龙娘 chatgpt ：游击压制；R 多模态环起手 → E 龙翼突进贴身 → 体术 4 连击 → 后撤滑步；F【领域】算力碾压
 ##   Gemini gemini  ：Q 紫星五连射；E 超新星群（4m~18m 爆发齐射）；R 四角星雨封走位；F【领域】多模态星穹
 ##
-## 【领域对抗 · 阵法对顶】检测对手领域展开后按难度概率开 F 对顶（25%/72%/95%/100%）；
-##   对顶期间（is_clash_active）更积极抢攻压制推线；无法对顶时按敌方领域类型调整策略：
-##   - 敌方「按量计费」：减少无意义绕圈乱跑（省血省蓝），倾向中距精准点射/抓时机反打
-##   - 敌方「合规审查」：主动错开 Q/E/R，绝不连续两次释放同一槽位
-##   - 敌方「算力碾压」：拉大距离避开近战连段，等待领域结束
+## 【领域对抗】开阵看自己槽位，反制看场上实际圆心、半径与捕获名单。对顶期间抢攻推线。
 ##
 ## 【拟人节奏】完整 2~4 段体术连招、连段后停顿 / 急停后撤滑步、绝不贴脸卡死
 ## 【七档难度】0 新手 / 1 标准 / 2 困难 / 3 炼狱 / 4 宗师（0~4 公平操作，无属性光环）/
@@ -59,16 +55,17 @@ const THINK_INTERVAL: Array[float] = [0.46, 0.26, 0.11, 0.045, 0.02, 0.02, 0.02]
 const SPEED_MUL: Array[float] = [0.76, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
 const TURN_SPEED: Array[float] = [9.0, 12.0, 16.0, 20.0, 24.0, 24.0, 24.0]
 ## 对来袭弹体的反应延迟（秒）
-const REACTION: Array[float] = [0.40, 0.20, 0.06, 0.02, 0.02, 0.02, 0.02]
+const REACTION: Array[float] = [0.40, 0.20, 0.14, 0.115, 0.09, 0.09, 0.09]
 ## 注意到普通弹体 / 巨型弹体（巨鲸、封禁、超新星大星）的概率
-const NOTICE_SMALL: Array[float] = [0.10, 0.55, 0.92, 1.0, 1.0, 1.0, 1.0]
-const NOTICE_BIG: Array[float] = [0.22, 0.80, 0.97, 1.0, 1.0, 1.0, 1.0]
+const NOTICE_SMALL: Array[float] = [0.10, 0.55, 0.72, 0.83, 0.90, 0.90, 0.90]
+const NOTICE_BIG: Array[float] = [0.22, 0.80, 0.85, 0.90, 0.95, 0.95, 0.95]
 ## 弹体还剩多久命中时才按闪避（越小越精准，越不容易被追踪弹绕回）
 const DODGE_TTI: Array[float] = [0.30, 0.34, 0.22, 0.22, 0.22, 0.22, 0.22]
 ## 看到对手出拳时用闪避 CANCEL 躲开的概率 / 出手时机 / 闪避后 AI 再决策锁（秒）
-const CANCEL_DODGE: Array[float] = [0.0, 0.16, 0.55, 0.88, 0.96, 0.96, 0.96]
-const DODGE_LEAD: Array[float] = [0.20, 0.16, 0.12, 0.12, 0.12, 0.12, 0.12]
-const DODGE_LOCK: Array[float] = [0.45, 0.45, 0.45, 0.22, 0.14, 0.14, 0.14]
+const CANCEL_DODGE: Array[float] = [0.0, 0.16, 0.48, 0.65, 0.78, 0.78, 0.78]
+const DODGE_LEAD: Array[float] = [0.20, 0.16, 0.12, 0.10, 0.085, 0.085, 0.085]
+const DODGE_LOCK: Array[float] = [0.45, 0.45, 0.52, 0.46, 0.40, 0.40, 0.40]
+const JUMP_CANCEL: Array[float] = [0.0, 0.0, 0.22, 0.40, 0.58, 0.58, 0.58]
 ## 体术连段段数范围 / 连段内出下一拳的停顿
 const COMBO_MIN: Array[int] = [1, 2, 3, 3, 3, 3, 3]
 const COMBO_MAX: Array[int] = [2, 3, 4, 4, 4, 4, 4]
@@ -121,7 +118,7 @@ var _mobility_e := false
 const REACH_LIGHT: float = 2.85      # 第 1~3 段体术判定距离（与 FighterController 一致）
 const REACH_HEAVY: float = 3.45      # 第 4 段终结技判定距离
 const ENGAGE_MARGIN: float = 0.35    # 出手前允许的余量（突进会再补一点距离）
-const MELEE_HIT_AT: float = 0.22     # 对手出拳剩余 state_timer ≤ 0.22 时判定命中
+const MELEE_HIT_PROGRESS: float = 0.34  # 与 FighterMelee.update_attack 的结算帧一致
 const FACE_HUG: float = 1.45         # 小于这个距离就主动退开，避免贴脸卡死
 const SCAN_INTERVAL: float = 0.03    # 弹体威胁扫描间隔
 const THREAT_SIGHT: float = 1.25     # 只关心 1.25 秒内会命中的弹体
@@ -174,8 +171,12 @@ var _threat_lat: Vector3 = Vector3.ZERO
 var _threat_big: bool = false
 var _threat_seen: Dictionary = {}     # 弹体 id -> [是否注意到, 首次看到的时间]
 var _dodge_lock: float = 0.0
+var _dodge_jump_after: float = -1.0   # 本次防御性地闪经过多少秒后允许跳取消
 var _opp_step_seen: int = -1
 var _opp_dodge_go: bool = false
+var _opp_react_at: float = 0.0
+var _peeling: bool = false            # 最近一次选敌时正在为队友拆火
+var _breakaway: Vector3 = Vector3.ZERO # 混战脱围方向，与选敌同步采样
 
 # —— 角色专属 / 杂项 ——
 var _ult_wait: float = 0.0            # 等硬直放大招已经等了多久
@@ -257,6 +258,7 @@ func _clear_target_intent() -> void:
 	_combo_landed = false
 	_opp_step_seen = -1
 	_opp_dodge_go = false
+	_opp_react_at = 0.0
 	_ult_wait = 0.0
 	_counter_window = 0.0
 	_escape_pad = null
@@ -285,6 +287,9 @@ func reset_timers() -> void:
 	_threat_big = false
 	_threat_seen.clear()
 	_dodge_lock = 0.0
+	_dodge_jump_after = -1.0
+	_peeling = false
+	_breakaway = Vector3.ZERO
 	_was_stunned = false
 	_clock = 0.0
 	_domain_dodge_at = 0.0
@@ -311,30 +316,7 @@ func _valid_enemy(f: FighterController) -> bool:
 	return _live_other(f) and not GameState.are_allies(fighter.team_id, f.team_id, GameState.match_format)
 
 func _pick_best_enemy() -> FighterController:
-	var arena: Node = fighter.arena_ref
-	if not is_instance_valid(arena) or not arena.has_method("get_fighters"):
-		return fighter.opponent if _valid_enemy(fighter.opponent) else null
-	var best: FighterController = null
-	var best_score := INF
-	var trapped := _enemy_closed_barrier_active()
-	var center := _domain_center_world() if trapped else Vector3.ZERO
-	var radius := _enemy_domain_radius() if trapped else 0.0
-	for cand in arena.get_fighters():
-		if not is_instance_valid(cand):
-			continue
-		var f := cand as FighterController
-		if not _valid_enemy(f):
-			continue
-		var score := fighter.global_position.distance_to(f.global_position) - (1.0 - clampf(f.hp / f.max_hp, 0.0, 1.0)) * 4.0
-		# 接近同分时维持当前目标，避免每轮思考都重选；圈外敌人仍可作为最后目标。
-		if f == fighter.opponent:
-			score -= 1.25
-		if trapped and Vector2(f.global_position.x - center.x, f.global_position.z - center.z).length() > radius:
-			score += radius
-		if score < best_score:
-			best_score = score
-			best = f
-	return best
+	return AiThreatEval.pick_best_enemy(self)
 
 func _physics_process(delta: float) -> void:
 	# —— 0. 安全闸门：任何一环无效都直接停手，绝不空引用 ——
@@ -417,28 +399,13 @@ func _physics_process(delta: float) -> void:
 	if busy:
 		fighter.wish_dir = Vector3.ZERO
 
-	# 开放领域（无结界壁）且自身未开大：tier >= 3 优先沿最短逃逸方向闪避/跑出圈外规避持续负面效果。
-	var evac_dir := _open_domain_evac_dir() if not busy and not _opponent_execute() else Vector3.ZERO
-	if evac_dir.length_squared() > 0.001:
-		combo_left = 0
-		pause_timer = 0.0
-		slide_timer = 0.0
-		_after_combo_timer = 0.0
-		_counter_window = 0.0
-		_want_moving = true
-		_stuck_timer = 0.0
-		_stuck_pos = fighter.global_position
-		fighter.wish_dir = Vector3.ZERO
-		if _clock >= _evac_dodge_at and _dodge_lock <= 0.0 and _dash_path_clear(evac_dir):
-			if fighter.try_dodge(evac_dir):
-				_evac_dodge_at = _clock + 0.85
-				_dodge_lock = maxf(DODGE_LOCK[difficulty], 0.50)
-				return
-		fighter.rotation.y = lerp_angle(fighter.rotation.y, atan2(-evac_dir.x, -evac_dir.z), minf(1.0, delta * TURN_SPEED[difficulty]))
-		_apply_movement(delta, false, evac_dir)
+	if difficulty >= 2 and AiDomain.try_counter(self):
 		return
-
+	if AiParkour.try_dodge_jump(self):
+		return
 	_tick_stuck_and_jump(delta, busy)
+	if not busy and AiDomain.try_evacuate(self, delta):
+		return
 
 	# —— 2. 体术命中确认（困难及以上：第三拳命中后取消成技能）——
 	_combo_landed = fighter.combo_count > _combo_seen
@@ -455,14 +422,7 @@ func _physics_process(delta: float) -> void:
 	if _try_evade(busy):
 		return
 
-	# 低血量时抢在常规思考和续段之前对顶，仍尊重受控、施法和闪避状态。
-	if difficulty >= 2 and not busy and fighter.hp < fighter.max_hp * 0.78 and fighter.ult >= 100.0:
-		if _domain_affects_me(fighter.arena_ref) and _can_cast(CombatIds.SLOT_F) and _cast(CombatIds.SLOT_F):
-			_ult_wait = 0.0
-			combo_left = 0
-			return
-
-	if difficulty >= 2 and not busy and _try_pad_escape(delta, recovered):
+	if difficulty >= 2 and not busy and not _peeling and _try_pad_escape(delta, recovered):
 		return
 
 	# —— 3.5 宗师及以上：抓对手闪避无敌尾帧，提前甩 Q/E 抓落地 ——
@@ -470,7 +430,7 @@ func _physics_process(delta: float) -> void:
 		return
 
 	# —— 4. 不受思考间隔限制的连携：闪避反击 / 连段续打 ——
-	if not busy:
+	if not busy and _breakaway.is_zero_approx():
 		if _counter_window > 0.0 and _dist_flat < 4.2:
 			_counter_window = 0.0
 			_start_combo(randi_range(2, 3))
@@ -501,7 +461,7 @@ func _physics_process(delta: float) -> void:
 	# 超大场远距（arena_r > 40m 且 _dist_flat > 24m）：节流前冲闪避赶路，快速跨过空旷地带而非原地踏步。
 	if (not busy and _giant_far_engage() and difficulty >= 1 and _clock >= _giant_dash_at and _dodge_lock <= 0.0
 			and fighter.is_on_floor() and pause_timer <= 0.0 and _obstacle_strafe_timer <= 0.0
-			and not _enemy_closed_barrier_active() and not _holding_open_edge() and not _cornered()):
+			and not _enemy_closed_barrier_active() and not AiDomain.holding_enemy_edge(self) and not _cornered()):
 		if _find_needed_pickup() == null:
 			var dash_dir := (_dir + _side * strafe_dir * 0.14).normalized()
 			if _dash_path_clear(dash_dir) and fighter.try_dodge(dash_dir):
@@ -720,7 +680,7 @@ func _clash_active() -> bool:
 	return AiDomain.clash_active(fighter)
 
 # ═══════════════════════ 技能可用性与释放 ═══════════════════════
-func _can_cast(slot: String) -> bool:
+func _skill_ready(slot: String) -> bool:
 	if not is_instance_valid(fighter) or fighter.silence_timer > 0.0 or fighter.hitstun_timer > 0.0:
 		return false
 	var cd := float(fighter.cooldowns.get(slot, 0.0))
@@ -733,7 +693,10 @@ func _can_cast(slot: String) -> bool:
 	if fighter.mp < float(sdata.get("cost", 0.0)):
 		return false
 	var ult_req: float = float(sdata.get("ult_req", 0.0))
-	if ult_req > 0.0 and fighter.ult < ult_req:
+	return ult_req <= 0.0 or fighter.ult >= ult_req
+
+func _can_cast(slot: String) -> bool:
+	if not _skill_ready(slot):
 		return false
 	if slot == CombatIds.SLOT_F:
 		var arena: Node = fighter.arena_ref
@@ -742,7 +705,7 @@ func _can_cast(slot: String) -> bool:
 		# 对顶取决于是否身陷敌方领域，与当前锁定目标（4P 中可能是第三人）的距离无关。
 		if arena.has_method("is_domain_active") and arena.is_domain_active():
 			return _domain_affects_me(arena)
-		return _dist_flat <= minf(GameState.get_domain_radius(), float(_tactics.get("ult_range", 18.0)))
+		return _dist_flat <= AiDomain.cast_range(self)
 	# 直接读取控制器记录。前摇被打断退款时 last_cast_slot 会一并回滚。
 	if slot == fighter.last_cast_slot and _enemy_domain_id() == CombatIds.CHAR_CLAUDE:
 		return false
@@ -770,7 +733,7 @@ func _cast(slot: String, aim: Vector3 = Vector3.ZERO, prop: StaticBody3D = null)
 					and ObstacleSight.evaluate_shot(fighter.get_world_3d(), start, predicted).blocked:
 				aim = (target - start).normalized()
 	elif slot == CombatIds.SLOT_E and _mobility_e:
-		if _holding_open_edge() or not _dash_path_clear(aim):
+		if AiDomain.holding_enemy_edge(self) or not _dash_path_clear(aim):
 			_begin_obstacle_strafe({})
 			return false
 	var previous := fighter.aim_dir_override
@@ -795,6 +758,10 @@ func _aim_at_opponent(proj_speed: float) -> Vector3:
 	if lead > 0.0 and proj_speed > 1.0:
 		var t: float = from.distance_to(to) / proj_speed
 		to += Vector3(_op.velocity.x, 0.0, _op.velocity.z) * t * lead
+		if difficulty >= 2 and AiTactics.launched(_op):
+			# 只外推可见的低重力滞空段，窗口结束后不再猜下落轨迹。
+			var hang: float = minf(_op.hitstun_timer, t + 0.18)
+			to.y += clampf((_op.velocity.y - 0.5 * _op.gravity * 0.42 * hang) * hang, -1.6, 2.0) * lead
 	if _mirroring_player() and (_dist_flat < 6.0 or _opponent_locked() or _op.dodge_recovery_timer > 0.0):
 		# 对手面向我方时，其左侧是我方的右侧。后闪沿射线向远处偏移。
 		var anticipation := clampf(_dist_flat / maxf(proj_speed, 1.0) * 5.0, 0.0, 1.0)
@@ -962,7 +929,8 @@ func _try_punish_dodge_end() -> bool:
 
 ## 宗师及以上残血斩杀判定：对手 HP < 28%
 func _opponent_execute() -> bool:
-	return difficulty >= DIFF_MASTER and _op != null and is_instance_valid(_op) and _op.max_hp > 0.0 and _op.hp < _op.max_hp * 0.28
+	return difficulty >= DIFF_MASTER and _breakaway.is_zero_approx() and is_instance_valid(_op) \
+			and _op.max_hp > 0.0 and _op.hp < _op.max_hp * 0.28
 
 func _think_execute() -> void:
 	AiTactics.think_execute(self)

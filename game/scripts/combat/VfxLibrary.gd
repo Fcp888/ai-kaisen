@@ -61,17 +61,8 @@ static func _live(node: Node) -> bool:
 static func _after(inst: Node3D, seconds: float, action: Callable) -> void:
 	if not _live(inst) or not action.is_valid():
 		return
-	# 先确认归属再启动。提前拆场时，未触发的 Timer 和连接都随特效销毁。
-	var timer := Timer.new()
-	timer.one_shot = true
-	inst.add_child(timer)
-	if not timer.is_inside_tree():
-		timer.free()
-		return
-	timer.timeout.connect(action, Object.CONNECT_ONE_SHOT)
-	# 门停止发射后仍会淡出，已触发的计时器无需等到整组特效销毁。
-	timer.timeout.connect(timer.queue_free, Object.CONNECT_ONE_SHOT)
-	timer.start(maxf(seconds, 0.01))
+	# 回调只活到特效节点销毁，提前退场不会遗留独立计时器。
+	inst.create_tween().tween_callback(action).set_delay(maxf(seconds, 0.01))
 
 
 static func _attach_and_auto_free(parent: Node, inst: Node3D, max_life: float) -> Node3D:
@@ -180,6 +171,185 @@ static func spawn_hit_spark(parent: Node, pos: Vector3, heavy: bool, char_id: St
 		return null
 	var gold := heavy or _spark_style(char_id) == "gold"
 	return _spawn("gold" if gold else "steel", parent, pos, 0.0, 1.15 if heavy else 0.85, 1.5)
+
+
+## 一层图形只提交一个三角面批次。局部 XY 画环，+Z 指向飞出方向，顶点色控制渐隐。
+class StrokeMesh extends ImmediateMesh:
+	func point(pos: Vector3, tint: Color) -> void:
+		surface_set_color(tint)
+		surface_add_vertex(pos)
+
+	func band(segments: int, radius: float, width: float, tint: Color, start: float = 0.0,
+			sweep: float = TAU, rise: float = 0.0, offset: Vector3 = Vector3.ZERO) -> void:
+		var prev: Vector3 = Vector3(cos(start), sin(start), 0.0)
+		var inside: Vector3 = offset + prev * (radius - width)
+		var outside: Vector3 = offset + prev * radius
+		var closed: bool = is_equal_approx(absf(sweep), TAU) and is_zero_approx(rise)
+		var last: Color = tint if closed else Color(tint, 0.0)
+		for i in range(1, segments + 1):
+			var t: float = float(i) / float(segments)
+			var angle: float = start + sweep * t
+			var radial: Vector3 = Vector3(cos(angle), sin(angle), 0.0)
+			var center: Vector3 = offset + Vector3.BACK * rise * t
+			var a: Vector3 = center + radial * (radius - width)
+			var b: Vector3 = center + radial * radius
+			var col: Color = tint if closed else Color(tint, tint.a * sin(PI * t))
+			point(inside, last)
+			point(outside, last)
+			point(a, col)
+			point(outside, last)
+			point(b, col)
+			point(a, col)
+			inside = a
+			outside = b
+			last = col
+
+	# 菱形切面，根部透明。第二个垂直切面保证横看、顺着弹道看都能读出方向。
+	func lance(start: Vector3, tip: Vector3, wing: Vector3, tint: Color) -> void:
+		var shoulder: Vector3 = start.lerp(tip, 0.32)
+		point(start, Color(tint, 0.0))
+		point(shoulder + wing, tint)
+		point(shoulder - wing, tint)
+		point(shoulder + wing, tint)
+		point(tip, Color(tint, 0.12))
+		point(shoulder - wing, tint)
+
+	func spray(count: int, reach: float, spread: float, width: float, primary: Color, core: Color) -> void:
+		for i in count:
+			var angle: float = float(i) * 2.39996
+			var radial: Vector3 = Vector3(cos(angle), sin(angle), 0.0)
+			var ray: Vector3 = radial * spread * (0.38 + 0.15 * (i % 5)) + Vector3.BACK * reach * (0.48 + 0.13 * (i % 7))
+			var tint: Color = core if i % 3 == 0 else primary
+			var tangent: Vector3 = radial.cross(Vector3.BACK) * width
+			lance(ray * 0.14, ray, tangent, tint)
+			if reach > 0.1:
+				lance(ray * 0.14, ray, ray.normalized().cross(tangent), tint)
+
+
+static func combat_colors(char_id: String) -> Dictionary:
+	var colors: Dictionary = CombatFeelConfig.get_accent_pair(char_id)
+	match char_id:
+		"whale":
+			colors.core = colors.rim
+		"claude":
+			colors.primary = Color("#ff5126")
+		"gemini":
+			colors.core = Color("#ffda74")
+	return colors
+
+
+## 施法、尾迹、接触点共用同一轮廓。只复用几何数据，不在角色模型或预设材质上写色。
+static func attach_motif(parent: Node3D, style: String, primary: Color, core: Color,
+		low_perf: bool = false) -> MeshInstance3D:
+	if not _live(parent):
+		return null
+	var mesh: StrokeMesh = StrokeMesh.new()
+	mesh.resource_name = style
+	var slices: int = 16 if low_perf else 32
+	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+	match style:
+		CombatFeelConfig.HIT_KIND_LIGHT:
+			mesh.lance(Vector3(-0.95, -0.48, 0), Vector3(1.05, 0.54, 0), Vector3(-0.045, 0.09, 0), core)
+			mesh.spray(5 if low_perf else 9, 1.25, 0.78, 0.035, primary, core)
+		CombatFeelConfig.HIT_KIND_HEAVY:
+			mesh.band(slices, 0.96, 0.21, Color("#210817"))
+			mesh.band(slices, 1.0, 0.07, primary)
+			mesh.band(slices, 0.72, 0.06, core)
+			mesh.spray(10 if low_perf else 21, 1.15, 1.35, 0.052, primary, core)
+		CombatFeelConfig.HIT_KIND_LAUNCH:
+			for i in 2:
+				mesh.band(slices, 0.76 - i * 0.18, 0.09, core if i else primary, PI * i, TAU * 1.35, 1.35)
+			mesh.spray(6 if low_perf else 12, 1.7, 0.64, 0.05, primary, core)
+		CombatFeelConfig.HIT_KIND_PROJECTILE:
+			mesh.band(slices, 0.76, 0.065, primary)
+			mesh.band(slices, 0.63, 0.028, core)
+			mesh.spray(5 if low_perf else 10, 1.68, 0.68, 0.032, primary, core)
+		CombatFeelConfig.HIT_KIND_BEAM:
+			for i in 2:
+				mesh.band(7, 0.72, 0.055, Color(core, 0.46), PI * i + 0.4, 1.7)
+			mesh.spray(3 if low_perf else 5, 0.48, 1.05, 0.044, primary, core)
+		CombatFeelConfig.HIT_KIND_SHOCKWAVE:
+			mesh.band(slices, 1.0, 0.044, primary)
+			for i in 6:
+				mesh.band(5, 0.92, 0.19, Color(core, 0.56), i * TAU / 6.0, 0.98, 0.075)
+			mesh.spray(10 if low_perf else 20, 0.08, 1.32, 0.04, primary, core)
+		CombatFeelConfig.HIT_KIND_GUARD:
+			mesh.band(6, 0.94, 0.055, primary)
+			mesh.band(6, 0.29, 0.042, core)
+			for i in 6:
+				var ang: float = (float(i) + 0.5) * TAU / 6.0
+				mesh.band(6, 0.26, 0.026, Color(primary, 0.72), 0.0, TAU, 0.0,
+						Vector3(cos(ang), sin(ang), 0.0) * 0.5)
+		CombatFeelConfig.HIT_KIND_KO:
+			mesh.band(slices, 1.0, 0.04, core)
+			mesh.band(slices, 0.83, 0.11, primary)
+			for i in 12:
+				mesh.band(3, 1.09, 0.14, core, i * TAU / 12.0, 0.42)
+			mesh.spray(16 if low_perf else 32, 2.1, 1.26, 0.032, primary, core)
+		"whale":
+			for i in 3:
+				mesh.band(slices, 1.0 - i * 0.19, 0.115 - i * 0.02, core if i == 1 else primary,
+						TAU * i / 3.0, 4.9, 0.35)
+		"claude":
+			mesh.band(4, 1.0, 0.11, primary, PI * 0.25)
+			mesh.band(4, 0.81, 0.035, core, PI * 0.25)
+			for i in 4:
+				mesh.band(4, 0.27, 0.09, core, PI * 0.25, TAU, 0.0, Vector3.RIGHT.rotated(Vector3.BACK, PI * i * 0.5) * 0.34)
+		"gemini":
+			mesh.band(4, 0.72, 0.07, primary)
+			for i in 4:
+				var spoke: Vector3 = Vector3.RIGHT.rotated(Vector3.BACK, PI * i * 0.5)
+				mesh.lance(-spoke * 0.28, spoke * 1.18, spoke.cross(Vector3.BACK) * 0.16, core)
+				mesh.lance(Vector3.ZERO, spoke.rotated(Vector3.BACK, PI * 0.25) * 0.7, spoke * 0.13, primary)
+		"chatgpt":
+			mesh.band(slices, 1.0, 0.04, core)
+			mesh.band(slices, 0.8, 0.075, primary)
+			for i in 2:
+				mesh.band(12, 1.12, 0.09, primary, PI * i - 0.85, 1.7, 0.16)
+		"dodge", "combo":
+			for i in 3:
+				mesh.band(10, 1.0, 0.075, primary, TAU * i / 3.0, 1.92, 0.16)
+				mesh.band(8, 0.88, 0.045, core, TAU * i / 3.0 + 0.38, 1.46, 0.26)
+		_:
+			mesh.band(slices, 1.0, 0.055, primary)
+	mesh.surface_end()
+	var mat: StandardMaterial3D = StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.vertex_color_use_as_albedo = true
+	mat.vertex_color_is_srgb = true
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	var layer: MeshInstance3D = MeshInstance3D.new()
+	layer.mesh = mesh
+	layer.material_override = mat
+	layer.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(layer)
+	return layer
+
+
+## 短效层在世界坐标展开。节点随父节点拆除，Tween 只绑定自身。
+static func spawn_pulse(parent: Node3D, style: String, pos: Vector3, axis: Vector3, primary: Color,
+		core: Color, radius: float, life: float, twist: float = 0.0, travel: float = 0.0,
+		low_perf: bool = false) -> MeshInstance3D:
+	if not pos.is_finite() or not is_finite(radius) or radius <= 0.0 or not is_finite(life) or life <= 0.0:
+		return null
+	var layer: MeshInstance3D = attach_motif(parent, style, primary, core, low_perf)
+	if layer == null:
+		return null
+	var normal: Vector3 = CombatFeelConfig.safe_hit_dir(Vector3.ZERO, axis)
+	layer.top_level = true
+	layer.global_position = pos
+	layer.quaternion = Quaternion(Vector3.BACK, normal)
+	layer.scale = Vector3.ONE * radius * 0.24
+	var tw: Tween = layer.create_tween().set_parallel()
+	tw.tween_property(layer, "scale", Vector3.ONE * radius, life).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	if not is_zero_approx(twist):
+		tw.tween_property(layer, "quaternion", layer.quaternion * Quaternion(Vector3.BACK, twist), life)
+	if not is_zero_approx(travel):
+		tw.tween_property(layer, "global_position", pos + normal * travel, life)
+	tw.tween_property(layer.material_override, "albedo_color:a", 0.0, life).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	tw.chain().tween_callback(layer.queue_free)
+	return layer
 
 
 ## 数据驱动火花风格：优先 GameState.CHARACTERS.spark_style，兼容 CombatFeelConfig 注册的自定义风格。

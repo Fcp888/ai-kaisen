@@ -3,8 +3,71 @@ extends RefCounted
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
+const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 const GHOST_LIFE := 0.24
 const GHOST_LIMIT := 3
+
+# 让每个角色自己的脚圈持有表现状态。换模时旧圈连同子层一起退场。
+class StatusRing extends MeshInstance3D:
+	var base_color: Color
+	var accent: Color
+	var phase: float = 0.0
+	var combo_glow: float = 0.0
+	var warning: bool = false
+	var perfect: bool = false
+	var closed: bool = false
+	var aura: MeshInstance3D
+	var charge: MeshInstance3D
+	var dodge_wave: MeshInstance3D
+
+
+class DodgeEcho extends MeshInstance3D:
+	var capsule: CapsuleMesh
+	var silhouette: MultiMeshInstance3D
+	var edge: MeshInstance3D
+	var age: float = 0.0
+	var perfect: bool = false
+
+
+static func _low_perf(fighter: FighterController) -> bool:
+	return fighter.arena_ref is ArenaMain and (fighter.arena_ref as ArenaMain)._is_low_perf()
+
+
+static func _retire(layer: Variant) -> void:
+	if is_instance_valid(layer) and not layer.is_queued_for_deletion():
+		layer.hide()
+		layer.queue_free()
+
+
+static func begin_cast_glow(fighter: FighterController) -> void:
+	var ring: StatusRing = fighter._fighter_ring as StatusRing
+	if not is_instance_valid(ring) or fighter.is_dead:
+		return
+	clear_cast_glow(fighter)
+	var colors: Dictionary = VfxLib.combat_colors(fighter.char_id)
+	ring.charge = VfxLib.attach_motif(ring, fighter.char_id, colors.primary, colors.core, _low_perf(fighter))
+	if ring.charge == null:
+		return
+	var axis: Vector3 = fighter.global_basis.inverse() * fighter.cast_aim
+	if fighter.cast_slot == CombatIds.SLOT_R:
+		axis = Vector3.UP
+	ring.charge.position = Vector3.UP * 1.04 + axis * 0.65
+	ring.charge.quaternion = Quaternion(Vector3.BACK, axis.normalized())
+	var size: float = 0.64 if fighter.cast_slot == CombatIds.SLOT_Q else 0.92
+	ring.charge.scale = Vector3.ONE * size
+	var mat: StandardMaterial3D = ring.charge.material_override as StandardMaterial3D
+	mat.albedo_color.a = 0.24
+	var tw: Tween = ring.charge.create_tween().set_parallel()
+	tw.tween_property(ring.charge, "scale", Vector3.ONE * 0.22, fighter.cast_release_at).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	tw.tween_property(mat, "albedo_color:a", 0.94, fighter.cast_release_at)
+	tw.chain().tween_callback(ring.charge.queue_free)
+
+
+static func clear_cast_glow(fighter: FighterController) -> void:
+	var ring: StatusRing = fighter._fighter_ring as StatusRing
+	if is_instance_valid(ring):
+		_retire(ring.charge)
+		ring.charge = null
 
 static func load_model(fighter: FighterController) -> void:
 	var path: String = str(fighter.char_info["model"])
@@ -23,7 +86,7 @@ static func load_model(fighter: FighterController) -> void:
 				fighter._play_anim("Idle", 0.05)
 
 static func build_indicators(fighter: FighterController) -> void:
-	var ring: MeshInstance3D = MeshInstance3D.new()
+	var ring: StatusRing = StatusRing.new()
 	var tm: TorusMesh = TorusMesh.new()
 	tm.inner_radius = 0.72
 	tm.outer_radius = 0.85
@@ -32,6 +95,9 @@ static func build_indicators(fighter: FighterController) -> void:
 	rm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	var base_c: Color = fighter.char_info.get("color", Color.WHITE)
 	rm.albedo_color = Color(base_c.r, base_c.g, base_c.b, 0.75)
+	ring.base_color = rm.albedo_color
+	ring.accent = fighter._character_accent()
+	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	ring.mesh = tm
 	ring.position.y = 0.06
 	ring.material_override = rm
@@ -45,7 +111,7 @@ static func build_indicators(fighter: FighterController) -> void:
 	var shmat: StandardMaterial3D = StandardMaterial3D.new()
 	shmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	shmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	shmat.albedo_color = Color(1.0, 0.36, 0.28, 0.28)
+	shmat.albedo_color = Color(0.18, 0.76, 1.0, 0.17)
 	shmat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	fighter.shield_mesh.mesh = sm
 	fighter.shield_mesh.position.y = 0.95
@@ -74,8 +140,101 @@ static func build_indicators(fighter: FighterController) -> void:
 	fighter.silence_label.position = Vector3(0, 2.38, 0)
 	fighter.silence_label.modulate = Color(1.0, 0.16, 0.22)
 	fighter.add_child(fighter.silence_label)
+	if not fighter.defeated.is_connected(_on_defeated):
+		fighter.defeated.connect(_on_defeated)
+	var on_exit: Callable = _on_exit.bind(fighter)
+	if not fighter.tree_exiting.is_connected(on_exit):
+		fighter.tree_exiting.connect(on_exit)
+
+static func _on_defeated(fighter: FighterController) -> void:
+	_clear_combat_status(fighter, true)
+
+
+static func _on_exit(fighter: FighterController) -> void:
+	_clear_combat_status(fighter, true)
+	ArenaMain.HitFeedback.clear_pending(fighter)
+
+
+static func _clear_combat_status(fighter: FighterController, closed: bool) -> void:
+	var ring: StatusRing = fighter._fighter_ring as StatusRing
+	if is_instance_valid(ring):
+		ring.closed = closed
+		ring.warning = false
+		ring.perfect = false
+		ring.combo_glow = 0.0
+		ring.phase = 0.0
+		ring.scale = Vector3.ONE
+		(ring.material_override as StandardMaterial3D).albedo_color = ring.base_color
+		clear_cast_glow(fighter)
+		_retire(ring.aura)
+		_retire(ring.dodge_wave)
+		ring.aura = null
+		ring.dodge_wave = null
+	for ghost: MeshInstance3D in fighter._ghosts:
+		_retire(ghost)
+	fighter._ghosts.clear()
+	fighter._ghost_next = 0
+	fighter._perfect_trail = 0.0
+	fighter.ghost_count = 0
+	fighter.ghost_timer = 0.0
+	fighter.flash_timer = 0.0
+	fighter._flash_until_usec = 0
+	_retire(fighter._hit_light)
+	fighter._hit_light = null
+	if is_instance_valid(fighter.shield_mesh):
+		fighter.shield_mesh.hide()
+		fighter.shield_mesh.rotation = Vector3.ZERO
+	if is_instance_valid(fighter.think_ring):
+		fighter.think_ring.hide()
+		fighter.think_ring.rotation = Vector3.ZERO
+	if is_instance_valid(fighter.silence_label):
+		fighter.silence_label.text = ""
+
+
+static func _update_aura(fighter: FighterController, ring: StatusRing, dt: float) -> void:
+	var target: float = 1.0 if fighter.combo_count >= 10 else (0.48 if fighter.combo_count >= 5 else 0.0)
+	var low_hp: bool = fighter.hp > 0.0 and fighter.hp <= fighter.max_hp * 0.25
+	if not low_hp and not ring.warning and target == 0.0 and ring.combo_glow == 0.0:
+		return
+	ring.phase = fposmod(ring.phase + dt, 20.0)
+	ring.warning = low_hp
+	ring.combo_glow = move_toward(ring.combo_glow, target, dt * 3.8)
+	var glow: float = ring.combo_glow
+	var pulse: float = 0.5 - 0.5 * cos(ring.phase * TAU * 1.8)
+	var tint: Color = ring.base_color.lerp(Color("#ffe183"), glow * 0.65)
+	if low_hp:
+		tint = tint.lerp(Color("#ff493c"), 0.34 + pulse * 0.45)
+		tint.a = 0.72 + 0.2 * pulse
+	ring.scale = Vector3.ONE * (1.0 + 0.045 * pulse if low_hp else 1.0)
+	(ring.material_override as StandardMaterial3D).albedo_color = tint
+	if glow <= 0.0:
+		_retire(ring.aura)
+		ring.aura = null
+		return
+	if not is_instance_valid(ring.aura):
+		ring.aura = VfxLib.attach_motif(ring, "combo", ring.accent, Color("#ffdc73"), _low_perf(fighter))
+		if ring.aura == null:
+			return
+		ring.aura.rotation.x = -PI * 0.5
+	ring.aura.rotate_object_local(Vector3.BACK, dt * (1.1 + glow * 2.1))
+	ring.aura.position.y = 0.09 + glow * 0.15
+	ring.aura.scale = Vector3.ONE * (0.94 + glow * 0.42 + pulse * 0.035)
+	var mat: StandardMaterial3D = ring.aura.material_override as StandardMaterial3D
+	mat.albedo_color = Color(Color.WHITE.lerp(Color("#ffcc68"), smoothstep(0.48, 1.0, glow)), glow * (0.56 + 0.14 * pulse))
+
 
 static func update_visual_status(fighter: FighterController, dt: float) -> void:
+	var ring: StatusRing = fighter._fighter_ring as StatusRing
+	if fighter.is_dead or fighter.state_name in ["ko", "victory"]:
+		if is_instance_valid(ring) and not ring.closed:
+			_clear_combat_status(fighter, true)
+		return
+	# reset_for_new_round 在所有状态清零后同步调用一次 dt=0。
+	if dt == 0.0 and fighter.combo_count == 0 and fighter._perfect_trail <= 0.0 and fighter.hp == fighter.max_hp:
+		_clear_combat_status(fighter, false)
+		ArenaMain.HitFeedback.clear_pending(fighter)
+	elif is_instance_valid(ring):
+		_update_aura(fighter, ring, dt)
 	if fighter.shield_mesh != null:
 		fighter.shield_mesh.visible = fighter.shield_timer > 0.0
 		fighter.shield_mesh.rotation.y += dt * 2.5
@@ -133,7 +292,79 @@ static func update_step_dust(fighter: FighterController, dt: float) -> void:
 		if is_instance_valid(fighter.arena_ref) and fighter.arena_ref.has_method("spawn_fx_burst"):
 			fighter.arena_ref.spawn_fx_burst(fighter.global_position + Vector3(0, 0.08, 0), Color(0.76, 0.82, 0.90), 2, 0.14, 0.22)
 
+static func _perfect_wave(fighter: FighterController, ring: StatusRing) -> void:
+	ring.perfect = true
+	var low: bool = _low_perf(fighter)
+	var axis: Vector3 = fighter.dodge_dir if not fighter.dodge_dir.is_zero_approx() else -fighter.global_basis.z
+	var cyan: Color = Color("#32ebff")
+	var gold: Color = Color("#ffdb70")
+	var center: Vector3 = fighter.global_position + Vector3.UP * 0.92
+	# Vitals 已有一层贴地环。这里的逆向撕裂环和升起的金边都归角色所有。
+	ring.dodge_wave = VfxLib.spawn_pulse(ring, "dodge", center, -axis, cyan, gold, 1.9, 0.28, 2.2, 0.8, low)
+	if not low and is_instance_valid(ring.dodge_wave):
+		VfxLib.spawn_pulse(ring.dodge_wave, "dodge", fighter.global_position + Vector3.UP * 0.18,
+				Vector3.UP, gold, cyan, 2.1, 0.26, -2.5, 1.45)
+
+
+# 快照只读骨骼局部姿态，一张 MultiMesh 画躯干和肢段，不复制 GLB、动画播放器或皮肤材质。
+static func _freeze_pose(ghost: DodgeEcho, skeleton: Skeleton3D) -> void:
+	var bones: int = skeleton.get_bone_count()
+	if bones == 0:
+		return
+	if not is_instance_valid(ghost.silhouette):
+		ghost.silhouette = MultiMeshInstance3D.new()
+		ghost.silhouette.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		ghost.silhouette.material_override = ghost.material_override
+		var body: SphereMesh = SphereMesh.new()
+		body.radial_segments = 8
+		body.rings = 4
+		var batch: MultiMesh = MultiMesh.new()
+		batch.transform_format = MultiMesh.TRANSFORM_3D
+		batch.mesh = body
+		batch.instance_count = bones
+		ghost.silhouette.multimesh = batch
+		ghost.add_child(ghost.silhouette)
+	var parts: MultiMesh = ghost.silhouette.multimesh
+	if parts.instance_count != bones:
+		parts.instance_count = bones
+	var count: int = 0
+	for i in bones:
+		var parent_index: int = skeleton.get_bone_parent(i)
+		if parent_index < 0:
+			continue
+		var key: String = String(skeleton.get_bone_name(i)).to_lower().get_slice(".", 0)
+		if key in ["pelvis", "skirt", "tail", "clavicle"]:
+			continue
+		var start: Vector3 = skeleton.get_bone_global_pose(parent_index).origin
+		var end: Vector3 = skeleton.get_bone_global_pose(i).origin
+		var length_vec: Vector3 = end - start
+		if not length_vec.is_finite() or length_vec.length_squared() < 0.00001:
+			continue
+		var size: float = 0.12
+		match key:
+			"head":
+				size = 0.31
+				start = end
+				end += Vector3.UP * 0.16
+				length_vec = end - start
+			"spine", "chest", "neck":
+				size = 0.34
+			"shin", "foot", "thigh":
+				size = 0.17
+		var basis: Basis = Basis(Quaternion(Vector3.UP, length_vec.normalized()))
+		basis *= Basis.from_scale(Vector3(size, length_vec.length() + size * 0.68, size))
+		parts.set_instance_transform(count, Transform3D(basis, start.lerp(end, 0.5)))
+		count += 1
+	parts.visible_instance_count = count
+	if count > 0:
+		ghost.mesh = null
+		ghost.silhouette.global_transform = skeleton.global_transform
+		ghost.silhouette.show()
+
+
 static func spawn_dodge_ghost(fighter: FighterController) -> void:
+	if not fighter.is_inside_tree() or fighter.is_dead or fighter.is_queued_for_deletion():
+		return
 	if fighter._ghosts.is_empty():
 		var cap: CapsuleMesh = CapsuleMesh.new()
 		cap.radius = 0.42
@@ -141,8 +372,8 @@ static func spawn_dodge_ghost(fighter: FighterController) -> void:
 		cap.radial_segments = 12
 		cap.rings = 4
 		for i in GHOST_LIMIT:
-			var ghost: MeshInstance3D = MeshInstance3D.new()
-			ghost.mesh = cap
+			var ghost: DodgeEcho = DodgeEcho.new()
+			ghost.capsule = cap
 			ghost.top_level = true
 			ghost.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			var mat: StandardMaterial3D = StandardMaterial3D.new()
@@ -152,27 +383,64 @@ static func spawn_dodge_ghost(fighter: FighterController) -> void:
 			ghost.hide()
 			fighter.add_child(ghost)
 			fighter._ghosts.append(ghost)
-	var echo: MeshInstance3D = fighter._ghosts[fighter._ghost_next]
+	var echo: DodgeEcho = fighter._ghosts[fighter._ghost_next] as DodgeEcho
 	fighter._ghost_next = (fighter._ghost_next + 1) % GHOST_LIMIT
 	var tint: Color = fighter._character_color()
-	if fighter._perfect_trail > 0.0:
-		tint = Color("#30efff") if fighter.ghost_count % 2 == 0 else Color("#ffda65")
-	(echo.material_override as StandardMaterial3D).albedo_color = Color(tint, 0.38)
-	# 残影定格在生成时的视觉姿态，沿用原胶囊网格和淡出池。
+	echo.perfect = fighter._perfect_trail > 0.0
+	echo.age = 0.0
+	echo.mesh = echo.capsule
+	if is_instance_valid(echo.silhouette):
+		echo.silhouette.hide()
+	if is_instance_valid(echo.edge):
+		echo.edge.hide()
 	var pose: Transform3D = (fighter.model_root.global_transform
 			if is_instance_valid(fighter.model_root) else fighter.global_transform)
 	echo.global_transform = pose.translated_local(Vector3.UP * 0.86)
+	if echo.perfect:
+		var ring: StatusRing = fighter._fighter_ring as StatusRing
+		if is_instance_valid(ring) and not ring.perfect:
+			_perfect_wave(fighter, ring)
+		tint = Color("#30efff") if fighter.ghost_count % 2 == 0 else Color("#ffda65")
+		var skeleton: Skeleton3D = fighter._skeleton_rig._skeleton
+		if not _low_perf(fighter) and is_instance_valid(skeleton):
+			_freeze_pose(echo, skeleton)
+		if not is_instance_valid(echo.edge):
+			echo.edge = VfxLib.attach_motif(echo, "dodge", Color("#78ffff"), Color("#ffdb70"), true)
+		if is_instance_valid(echo.edge):
+			echo.edge.scale = Vector3(0.57, 0.91, 0.6)
+			echo.edge.rotation.z = float(fighter.ghost_count) * 0.47
+			(echo.edge.material_override as StandardMaterial3D).albedo_color.a = 0.48
+			echo.edge.show()
+	(echo.material_override as StandardMaterial3D).albedo_color = Color(tint, 0.44 if echo.perfect else 0.32)
 	echo.show()
 	fighter.ghost_count += 1
 	fighter.ghost_timer = GHOST_LIFE / GHOST_LIMIT
 
+
 static func fade_ghosts(fighter: FighterController, delta: float) -> void:
-	for ghost in fighter._ghosts:
-		if ghost.visible:
-			var mat: StandardMaterial3D = ghost.material_override as StandardMaterial3D
-			mat.albedo_color.a = maxf(0.0, mat.albedo_color.a - 0.38 * delta / GHOST_LIFE)
-			if mat.albedo_color.a <= 0.0:
-				ghost.hide()
+	# 客机 _finish_ko(false) 不发 defeated。胜者也可能暂停物理帧，_process 仍在。
+	var ring: StatusRing = fighter._fighter_ring as StatusRing
+	if is_instance_valid(ring):
+		if fighter.is_dead or fighter.state_name == "victory" or (fighter.arena_ref is ArenaMain
+				and (fighter.arena_ref as ArenaMain).match_state in ["ko", "over"]):
+			if not ring.closed:
+				_clear_combat_status(fighter, true)
+			return
+		if fighter._perfect_trail <= 0.0:
+			ring.perfect = false
+	for node: MeshInstance3D in fighter._ghosts:
+		var ghost: DodgeEcho = node as DodgeEcho
+		if not is_instance_valid(ghost) or not ghost.visible:
+			continue
+		ghost.age += delta
+		var left: float = clampf(1.0 - ghost.age / GHOST_LIFE, 0.0, 1.0)
+		(ghost.material_override as StandardMaterial3D).albedo_color.a = left * (0.44 if ghost.perfect else 0.32)
+		if ghost.perfect and is_instance_valid(ghost.edge):
+			(ghost.edge.material_override as StandardMaterial3D).albedo_color.a = left * left * 0.48
+			ghost.edge.rotation.z += delta * 3.5
+		if left <= 0.0:
+			ghost.hide()
+
 
 static func spawn_dust(fighter: FighterController, pos: Vector3, col: Color, radius: float) -> void:
 	if not is_instance_valid(fighter.arena_ref):
@@ -197,14 +465,19 @@ static func flash_body(fighter: FighterController, duration: float, tint: Color,
 	fighter._hit_light.visible = true
 
 static func fade_flash(fighter: FighterController, now: int) -> void:
+	if fighter.flash_timer <= 0.0:
+		return
 	var left: float = clampf((fighter._flash_until_usec - now) / 1_000_000.0, 0.0, fighter.flash_timer)
 	if is_instance_valid(fighter._hit_light):
 		fighter._hit_light.light_energy *= left / fighter.flash_timer
 		fighter._hit_light.visible = left > 0.0
 	fighter.flash_timer = left
 
-# 沿击飞反方向在击中点迸出方向性火花：只复用 arena_ref.spawn_fx_burst，不新增网格资产。
+# 正式场景在受击结算后读真实类型。第三方场地保留 spawn_fx_burst 兼容路径。
 static func spawn_directional_hit_sparks(fighter: FighterController, impulse: Vector3, heavy: bool) -> void:
+	if fighter.arena_ref is ArenaMain:
+		ArenaMain.HitFeedback.note_legacy_hit(fighter, impulse, heavy)
+		return
 	if not is_instance_valid(fighter.arena_ref) or not fighter.arena_ref.has_method("spawn_fx_burst"):
 		return
 	var spray_dir: Vector3 = Vector3(-impulse.x, 0.0, -impulse.z)

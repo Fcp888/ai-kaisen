@@ -15,18 +15,28 @@ var _frame_count := 0
 var _flies := MultiMesh.new()
 var _fly_origins: Array[Vector3] = []
 var _wind_time := 0.0
+var _hills := DistantRidges.new()
+var _rays := MultiMesh.new()
+var _ray_mat := ShaderMaterial.new()
+var _lightweight := OS.has_feature("mobile")
 
 func setup(radius: float) -> void:
 	_rng.seed = 7314
 	_lamp = StageProps._material(Color(0.96, 0.68, 0.28), 0.0, 0.65, 0.55)
 	var stone := StageProps._material(Color(0.24, 0.29, 0.23), 0.0, 0.92)
-	var stalk := StageProps._material(Color(0.25, 0.48, 0.15), 0.0, 0.69)
-	var nodes := StageProps._material(Color(0.51, 0.62, 0.24), 0.0, 0.82)
-	var blades := StageProps._material(Color(0.34, 0.59, 0.19), 0.0, 0.82)
+	var stalk := StageProps._material(Color(0.21, 0.41, 0.22), 0.0, 0.69)
+	var nodes := StageProps._material(Color(0.44, 0.56, 0.29), 0.0, 0.82)
+	var blades := StageProps._material(Color(0.39, 0.62, 0.27), 0.0, 0.82)
+	blades.vertex_color_use_as_albedo = true
+	blades.cull_mode = BaseMaterial3D.CULL_DISABLED
 	var bark := StageProps._material(Color(0.25, 0.14, 0.08), 0.0, 0.91)
 	var pine := StageProps._material(Color(0.09, 0.31, 0.19), 0.0, 0.88)
 	var tips := StageProps._material(Color(0.17, 0.41, 0.21), 0.0, 0.86)
-	var pool := _lantern_pool()
+	var pools := MultiMesh.new()
+	pools.transform_format = MultiMesh.TRANSFORM_3D
+	pools.mesh = _lantern_pool()
+	pools.instance_count = 12
+	var pool_index := 0
 	for i in range(36):
 		var angle := TAU * i / 36.0
 		var out := Vector3.RIGHT.rotated(Vector3.UP, angle)
@@ -40,13 +50,16 @@ func setup(radius: float) -> void:
 			_put(stalk, base + axis.y * step * 5.0, axis, Vector3(0.13, step * 10.0, 0.13))
 			for k in range(1, 11):
 				var joint := base + axis.y * step * k
-				_put(nodes, joint, axis, Vector3(0.155, 0.085, 0.155))
+				if not _lightweight or k % 2 == 0:
+					_put(nodes, joint, axis, Vector3(0.155, 0.085, 0.155))
 				if k in [6, 8, 10]:
 					var yaw := _rng.randf_range(0, TAU)
 					for l in range(7):
 						var fan := Basis(Vector3.UP, yaw + l * 0.86) * Basis(Vector3.FORWARD, _rng.randf_range(0.85, 1.98))
 						var length := _rng.randf_range(1.0, 2.35)
-						_put(blades, joint + fan.y * length * 0.5, fan, Vector3(0.075, length, 0.24), 0.0)
+						# 保持两档使用相同随机序列，低配只减少上传叶片。
+						if not _lightweight or l % 2 == 0:
+							_put(blades, joint + fan.y * length * 0.5, fan, Vector3(0.075, length, 0.24), 0.0)
 		if i % 2 == 0:
 			var foot := out.rotated(Vector3.UP, 0.09) * (radius + 5.2) - Vector3.UP
 			var height := _rng.randf_range(7.0, 13.0)
@@ -60,24 +73,70 @@ func setup(radius: float) -> void:
 					_put(tips if tier >= 2 else pine, crown + plate.x * width * 0.45, plate, Vector3(width, 1.3, width * 0.72), 0.36)
 		if i % 3 == 0:
 			var foot := out * (radius + 1.0)
-			var glow := MeshInstance3D.new()
-			glow.mesh = pool
-			glow.position = foot + Vector3.UP * 0.03
-			glow.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			add_child(glow)
+			pools.set_instance_transform(pool_index, Transform3D(Basis.IDENTITY, foot + Vector3.UP * 0.03))
+			pool_index += 1
 			_put(stone, foot + Vector3.UP * 0.96, Basis.IDENTITY, Vector3(0.31, 1.92, 0.31))
 			_put(stone, foot + Vector3.UP * 1.92, Basis.IDENTITY, Vector3(0.76, 0.24, 0.76))
 			_put(_lamp, foot + Vector3.UP * 2.52, Basis.IDENTITY, Vector3(0.49, 0.96, 0.49))
 			_put(stone, foot + Vector3.UP * 3.27, Basis.IDENTITY, Vector3(0.98, 0.57, 0.98), 0.22)
 			_put(stone, foot + Vector3.UP * 3.68, Basis.IDENTITY, Vector3(0.17, 0.32, 0.17))
+	var glow := MultiMeshInstance3D.new()
+	glow.name = "LanternPools"
+	glow.multimesh = pools
+	glow.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(glow)
 	_moon_gate(radius, stone)
 	_flush()
 	_drift(radius)
-	var hills := DistantRidges.new()
-	hills.setup(radius, false)
-	add_child(hills)
+	_hills.setup(radius, false)
+	add_child(_hills)
+	_build_morning_rays(radius)
 	_build_fireflies(radius)
 	_build_reeds(radius, blades)
+
+
+# 掠过外圈竹梢的斜光，局部 X 沿切线，始终在场界外。透明度在四条边上收零。
+func _build_morning_rays(radius: float) -> void:
+	var shader := Shader.new()
+	shader.code = """
+shader_type spatial;
+render_mode unshaded, blend_add, depth_draw_never, cull_disabled;
+uniform float u_dim = 1.0;
+varying float strength;
+void vertex() {
+	float sway = sin(TIME * 0.21 + INSTANCE_CUSTOM.x);
+	VERTEX.x *= 1.32 - VERTEX.y * 0.68;
+	VERTEX.x += VERTEX.y * 1.55 + 0.07 * sway;
+	strength = (0.075 + 0.012 * sway) * INSTANCE_CUSTOM.y * u_dim;
+}
+void fragment() {
+	vec2 p = abs(UV * 2.0 - 1.0);
+	float edge = 1.0 - smoothstep(0.04, 1.0, p.x);
+	ALBEDO = mix(vec3(0.96, 0.76, 0.35), vec3(0.74, 0.82, 0.50), UV.y);
+	ALPHA = strength * edge * (1.0 - smoothstep(0.18, 1.0, p.y));
+}
+"""
+	_ray_mat.shader = shader
+	_rays.transform_format = MultiMesh.TRANSFORM_3D
+	_rays.use_custom_data = true
+	_rays.mesh = QuadMesh.new()
+	_rays.instance_count = 10
+	for i in range(_rays.instance_count):
+		var angle := TAU * i / _rays.instance_count + 0.16 * sin(i * 1.8)
+		var face := Basis(Vector3.UP, angle)
+		var near_sun := face.z.dot(Vector3(-0.48, 0.0, -0.82))
+		var pos := face.z * (radius + 3.7 + sin(i * 4.6)) + Vector3.UP * (8.8 + cos(angle * 3.0))
+		var axes := face * Basis.from_scale(Vector3(1.35 + 0.55 * cos(i * 4.2), 12.5, 1))
+		_rays.set_instance_transform(i, Transform3D(axes, pos))
+		_rays.set_instance_custom_data(i, Color(angle, 0.65 + near_sun * 0.35, 0, 1))
+	var rays := MultiMeshInstance3D.new()
+	rays.name = "MorningRays"
+	rays.multimesh = _rays
+	rays.material_override = _ray_mat
+	rays.extra_cull_margin = 3.0
+	rays.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(rays)
+
 
 func _frame_bar(wall: Transform3D, x: float, y: float, width: float, height: float, depth: float) -> Transform3D:
 	return wall * Transform3D(Basis.from_scale(Vector3(width, height, depth)), Vector3(x, y, 0))
@@ -135,7 +194,11 @@ func build_platform_frames(platforms: Array, low_perf: bool) -> void:
 	add_child(frames)
 
 func set_low_perf(enabled: bool) -> void:
-	_frames.visible_instance_count = _frame_count if enabled else -1
+	_lightweight = enabled or OS.has_feature("mobile")
+	_frames.visible_instance_count = _frame_count if _lightweight else -1
+	_rays.visible_instance_count = 0 if _lightweight else -1
+	_flies.visible_instance_count = 22 if _lightweight else -1
+	_reeds.visible_instance_count = 54 if _lightweight else -1
 
 func _build_fireflies(radius: float) -> void:
 	var mote := SphereMesh.new()
@@ -156,7 +219,7 @@ func _build_fireflies(radius: float) -> void:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 9912
 	for i in range(_flies.instance_count):
-		var angle := TAU * (i + rng.randf()) / _flies.instance_count
+		var angle := TAU * (i * 2 + (1 if i >= 22 else 0) + rng.randf()) / _flies.instance_count
 		var pos := Vector3.RIGHT.rotated(Vector3.UP, angle) * (radius + rng.randf_range(1.0, 3.6))
 		pos.y = rng.randf_range(0.75, 4.6)
 		_fly_origins.append(pos)
@@ -194,6 +257,7 @@ func _moon_gate(radius: float, stone: StandardMaterial3D) -> void:
 	arch.ring_segments = 8
 	var gate := MeshInstance3D.new()
 	gate.name = "MoonGate"
+	gate.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	gate.mesh = arch
 	gate.material_override = stone
 	gate.position = center
@@ -207,7 +271,7 @@ func _moon_gate(radius: float, stone: StandardMaterial3D) -> void:
 func _build_reeds(radius: float, mat: StandardMaterial3D) -> void:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	for i in range(15):
+	for i in range(8 if _lightweight else 15):
 		var axis := Basis(Vector3.UP, i * 2.4)
 		var root := axis.x * _rng.randf_range(0.04, 0.36)
 		var tip := root + axis.x * _rng.randf_range(0.1, 0.48) + Vector3.UP * _rng.randf_range(0.32, 0.91)
@@ -220,7 +284,7 @@ func _build_reeds(radius: float, mat: StandardMaterial3D) -> void:
 	_reeds.mesh = st.commit()
 	_reeds.instance_count = 108
 	for i in range(_reeds.instance_count):
-		var out := Vector3.RIGHT.rotated(Vector3.UP, TAU * i / 108.0)
+		var out := Vector3.RIGHT.rotated(Vector3.UP, TAU * (i * 2 + (1 if i >= 54 else 0)) / 108.0)
 		var pos := out * (radius + _rng.randf_range(0.1, 1.25))
 		var axes := Basis(Vector3.UP, _rng.randf_range(0, TAU)).scaled(Vector3.ONE * _rng.randf_range(0.64, 1.24))
 		_roots.append(Transform3D(axes, pos))
@@ -233,14 +297,14 @@ func _build_reeds(radius: float, mat: StandardMaterial3D) -> void:
 
 func _process(delta: float) -> void:
 	_wind_time += delta
-	for i in range(_fly_origins.size()):
+	for i in range(22 if _lightweight else _fly_origins.size()):
 		var phase := _wind_time * (0.44 + 0.05 * (i % 5)) + i * 2.4
 		var pos := _fly_origins[i] + Vector3(0.46 * cos(phase), 0.28 * sin(phase * 1.7), 0.38 * sin(phase))
 		var pulse := 0.72 + 0.28 * sin(phase * 2.6)
 		var tint := Color(0.72, 1.0, 0.58) if i % 3 == 0 else Color(1.0, 0.84, 0.46)
 		_flies.set_instance_color(i, tint.darkened(1.0 - pulse))
 		_flies.set_instance_transform(i, Transform3D(Basis.IDENTITY, pos))
-	for i in range(_roots.size()):
+	for i in range(54 if _lightweight else _roots.size()):
 		var pose := _roots[i]
 		pose.basis = pose.basis.rotated(Vector3.FORWARD, 0.13 * sin(_wind_time * 1.48 + pose.origin.x * 0.72))
 		_reeds.set_instance_transform(i, pose)
@@ -251,26 +315,48 @@ func _put(mat: StandardMaterial3D, pos: Vector3, axes: Basis, size: Vector3, tap
 		_batches[key] = {"mat": mat, "taper": taper, "poses": []}
 	_batches[key].poses.append(Transform3D(axes * Basis.from_scale(size), pos))
 
+# 竹叶沿中脊折成四个三角面，叶尖染暖，替代每片带底盖的七棱锥。
+func _blade_mesh() -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st.set_smooth_group(-1)
+	var mid := Vector3(0.68, -0.16, 0)
+	for side: float in [-1.0, 1.0]:
+		var wing := Vector3(0, -0.18, side * 0.80)
+		st.set_color(Color(0.34, 0.54, 0.47))
+		st.add_vertex(Vector3.DOWN * 0.5)
+		st.set_color(Color(0.67, 0.86, 0.62))
+		for point: Vector3 in [wing, mid, mid, wing]:
+			st.add_vertex(point)
+		st.set_color(Color(1.0, 0.96, 0.58))
+		st.add_vertex(Vector3.UP * 0.5)
+	st.generate_normals()
+	return st.commit()
+
+
 func _flush() -> void:
-	for batch in _batches.values():
+	for batch: Dictionary in _batches.values():
 		var mat: StandardMaterial3D = batch.mat
+		var taper: float = batch.taper
 		_tints[mat] = mat.albedo_color
 		var group := MultiMeshInstance3D.new()
 		var multi := MultiMesh.new()
 		multi.transform_format = MultiMesh.TRANSFORM_3D
-		multi.mesh = StageProps._cylinder(batch.taper, 1.0, 1.0, 7)
+		multi.mesh = _blade_mesh() if is_zero_approx(taper) else StageProps._cylinder(taper, 1.0, 1.0, 5 if _lightweight else 7)
 		multi.instance_count = batch.poses.size()
 		for i in range(multi.instance_count):
 			multi.set_instance_transform(i, batch.poses[i])
 		group.multimesh = multi
 		group.material_override = mat
+		group.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(group)
 	_batches.clear()
 
 func _drift(radius: float = 27.5) -> void:
 	var ext_scale: float = (radius / 27.5) if GameState.is_giant_radius(radius) else 1.0
 	var leaves := GPUParticles3D.new()
-	leaves.amount = 110
+	leaves.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	leaves.amount = 48 if _lightweight else 96
 	leaves.lifetime = 12.0
 	leaves.preprocess = 8.0
 	leaves.position.y = 12.0
@@ -293,6 +379,8 @@ func _drift(radius: float = 27.5) -> void:
 	add_child(leaves)
 
 func set_domain_dim(blend: float) -> void:
+	_hills.set_domain_dim(blend)
+	_ray_mat.set_shader_parameter("u_dim", lerpf(1.0, 0.1, blend))
 	for mat in _tints:
 		mat.albedo_color = _tints[mat].darkened(blend * 0.78)
 	_lamp.emission_energy_multiplier = 0.55 * (1.0 - blend)

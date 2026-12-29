@@ -1030,16 +1030,15 @@ static func _climb_strip(st: SurfaceTool, face: Basis, center: Vector3, width: f
 	st.add_vertex(c - x - y)
 
 
+static func climb_lip(theme: String) -> float:
+	return 0.23 if theme == "jade" else (0.19 if theme == "marble" else 0.07)
+
+
 static func tag_climbable(body: StaticBody3D, visual_parent: Node3D, size: Vector3, mat: StandardMaterial3D, theme: String) -> void:
 	body.add_to_group("climbable")
 	# 灯带贴在各主题挑檐的外侧，避免被玉石或大理石檐口遮住。
-	var lip := 0.07
-	var lip_y := size.y * 0.5 - 0.10
-	match theme:
-		"jade": lip = 0.23
-		"marble": lip = 0.19
-		"cyber": lip_y = size.y * 0.5 + 0.01
-		"frost": lip_y = size.y * 0.5 - 0.06
+	var lip := climb_lip(theme)
+	var lip_y := size.y * 0.5 - 0.13
 	# 四面导轨、抓点和台沿共用一个静态表面，亮度差写入顶点透明度。
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -1050,8 +1049,8 @@ static func tag_climbable(body: StaticBody3D, visual_parent: Node3D, size: Vecto
 		var span := size.x if side % 2 == 0 else size.z
 		var wall := (size.z if side % 2 == 0 else size.x) * 0.5
 		var ledge := Vector3(0, lip_y, wall + lip + 0.012)
-		_climb_strip(st, face, ledge, span * 0.86, 0.11, 0.16)
-		_climb_strip(st, face, ledge, span * 0.86, 0.045, 0.75)
+		_climb_strip(st, face, ledge, span * 0.96, 0.16, 0.16)
+		_climb_strip(st, face, ledge, span * 0.94, 0.073, 0.78)
 		var width := minf(span * 0.52, 2.2)
 		for direction in [-1.0, 1.0]:
 			var edge: float = direction * (span * 0.5 - (0.32 if theme == "cyber" else 0.085))
@@ -1066,4 +1065,4 @@ static func tag_climbable(body: StaticBody3D, visual_parent: Node3D, size: Vecto
 				var grip := Vector3(index * width * 0.35, elevation - absf(rise) * 0.5, wall + 0.014)
 				_climb_strip(st, face, grip, width * 0.28, 0.045, 0.65 if row < count - 1 else 1.0, rise)
 	st.index()
-	_part(visual_parent, st.commit(), mat, Vector3.ZERO)
+	_part(visual_parent, st.commit(), mat, Vector3.ZERO).name = "ClimbRails"
