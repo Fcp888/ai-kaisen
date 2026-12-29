@@ -32,6 +32,8 @@ var sfx_toggle: CheckButton
 var sfx_slider: HSlider
 var sfx_value_label: Label
 var haptics_btn: Button
+var camera_settings_btn: Button = null
+var _camera_panel: CameraSettingsPanel = null
 var shake_toggle: CheckButton
 var perf_mode_toggle: CheckButton
 
@@ -82,6 +84,9 @@ func _bind_settings_signals() -> void:
 
 func _exit_tree() -> void:
 	_release_modal_focus(false)
+	# 离树时收起内嵌镜头设置，重新挂树不得带着旧的打开状态重入。
+	if _camera_panel != null and is_instance_valid(_camera_panel):
+		_camera_panel.visible = false
 	if AudioManager.output_route_changed.is_connected(_sync_output_device_btn):
 		AudioManager.output_route_changed.disconnect(_sync_output_device_btn)
 	if GameState.haptics_changed.is_connected(_sync_haptics_btn):
@@ -151,6 +156,10 @@ func _build_ui() -> void:
 	shake_toggle = _make_toggle(vb, "镜头震动", "ShakeToggle", _on_shake_toggled)
 	haptics_btn = _make_touch_sub_button(shake_toggle.get_parent() as Control, "HapticsButton", Vector2(130, 32), 14, "手机按键与战斗震动，不影响镜头震动")
 	haptics_btn.pressed.connect(_on_haptics_pressed)
+	# 与触觉震动同行紧凑入口：不新增行、不撑高 SettingsCard（ResponsiveLayoutQA 高度红线）。
+	camera_settings_btn = _make_touch_sub_button(shake_toggle.get_parent() as Control, "CameraSettingsButton", Vector2(112, 32), 14, "人称 / 高度 / 距离 / 灵敏度 / Y 轴反转，实时生效并自动保存")
+	camera_settings_btn.text = "镜头设置 ▸"
+	camera_settings_btn.pressed.connect(_on_camera_settings_pressed)
 	perf_mode_toggle = _make_toggle(vb, "流畅画质（核显推荐）", "PerfModeToggle", _on_perf_mode_toggled)
 	touch_mode_btn = _make_touch_mode_button(vb)
 
@@ -251,6 +260,9 @@ func close_panel() -> void:
 func _close_with_sound(kind: String) -> void:
 	if not visible:
 		return
+	# 先收起叠在上层的镜头设置，避免父层隐藏后子 CanvasLayer 残留为孤儿模态。
+	if _camera_panel_open():
+		_camera_panel.close_panel()
 	_play_ui(kind)
 	save_settings()
 	visible = false
@@ -271,6 +283,7 @@ func load_settings() -> void:
 	var cfg := GameState.load_settings_config()
 	if cfg != null:
 		GameState.load_haptics(cfg)
+		GameState.load_camera_prefs(cfg)
 		if cfg.has_section_key(CFG_SECTION, "bgm_muted"):
 			bgm_enabled = not bool(cfg.get_value(CFG_SECTION, "bgm_muted"))
 		elif cfg.has_section_key(CFG_SECTION, "bgm_enabled"):
@@ -317,6 +330,7 @@ func save_settings() -> void:
 	cfg.set_value(CFG_SECTION, "sfx_muted", AudioManager.sfx_muted)
 	cfg.set_value(CFG_SECTION, "sfx_volume_db", AudioManager.sfx_volume_db)
 	cfg.set_value(CFG_SECTION, "camera_shake_enabled", AudioManager.camera_shake_enabled)
+	GameState.save_camera_prefs(cfg)
 	cfg.set_value(AudioManager.AUDIO_SETTINGS_SECTION, "output_device", AudioManager.output_device_pref)
 	if cfg.save(SAVE_PATH) != OK:
 		push_warning("设置保存失败")
@@ -329,6 +343,7 @@ func restore_defaults() -> void:
 	GameState.set_touch_control_mode(GameState.TouchControlMode.AUTO)
 	if GameState.has_method("set_touch_prefs"):
 		GameState.set_touch_prefs(1, false, 1)
+	GameState.reset_camera_prefs()
 	_apply_perf_mode()
 	AudioManager.set_sfx_muted(false)
 	AudioManager.set_sfx_volume_db(0.0)
@@ -410,6 +425,16 @@ func _sync_haptics_btn(enabled: bool) -> void:
 func _on_haptics_pressed() -> void:
 	GameState.set_haptics_enabled(not GameState.is_haptics_enabled())
 	_play_ui("confirm")
+
+func _on_camera_settings_pressed() -> void:
+	if _camera_panel == null or not is_instance_valid(_camera_panel):
+		_camera_panel = CameraSettingsPanel.new()
+		add_child(_camera_panel)
+	_camera_panel.open_panel()
+	_play_ui("confirm")
+
+func _camera_panel_open() -> bool:
+	return _camera_panel != null and is_instance_valid(_camera_panel) and _camera_panel.visible
 
 func _on_touch_mode_pressed() -> void:
 	var next_mode := (int(GameState.touch_control_mode) + 1) % 3
@@ -495,6 +520,9 @@ func _on_glow_toggled(button_pressed: bool) -> void:
 
 func _input(event: InputEvent) -> void:
 	if not visible or not (event is InputEventKey):
+		return
+	# 镜头设置叠在本层之上时，Esc 优先交给它关闭，本层保持打开。
+	if _camera_panel_open():
 		return
 	var ke := event as InputEventKey
 	if ke.pressed and not ke.echo and (ke.keycode == KEY_ESCAPE or ke.physical_keycode == KEY_ESCAPE):

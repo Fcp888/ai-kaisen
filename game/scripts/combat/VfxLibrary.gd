@@ -206,14 +206,63 @@ static func spawn_lightning_strike(parent: Node, pos: Vector3, scale_val: float 
 	return _spawn("lightning", parent, pos, 0.0, minf(scale_val, max_scale), 1.8)
 
 
-static func spawn_arcane_portal(parent: Node, pos: Vector3, yaw: float = 0.0, scale_val: float = 1.0, duration: float = 1.6, low_perf: bool = false) -> Node3D:
+static func spawn_arcane_portal(parent: Node, pos: Vector3, yaw: float = 0.0, scale_val: float = 1.0, duration: float = 1.6, low_perf: bool = false, tint_palette: Dictionary = {}) -> Node3D:
 	if low_perf:
 		return null
 	var hold := maxf(duration, 0.01)
 	var fx := _spawn("portal", parent, pos, yaw, scale_val, hold + 2.0)
 	if fx != null:
+		if not tint_palette.is_empty():
+			_apply_portal_tint(fx, tint_palette)
 		_after(fx, hold, Callable(fx, &"stop"))
 	return fx
+
+
+## 实例私有配色：Void / Swirl / Rim 材质先 duplicate 再写色，Motes 渐变与 Light 同步换色。
+## 绝不写回共享 .tscn 子资源，下一次默认召唤仍是原版紫色传送门。
+static func _apply_portal_tint(fx: Node3D, palette: Dictionary) -> void:
+	var layers: Array[Dictionary] = [
+		{"path": ^"Void", "core": "void_core", "mid": "void_mid", "edge": "void_edge"},
+		{"path": ^"Swirl", "core": "swirl_core", "mid": "swirl_mid", "edge": "swirl_edge"},
+		{"path": ^"Rim", "core": "rim_core", "mid": "rim_mid", "edge": "rim_edge"},
+	]
+	for layer: Dictionary in layers:
+		var mesh := fx.get_node_or_null(layer["path"]) as MeshInstance3D
+		if mesh == null or not (mesh.material_override is ShaderMaterial):
+			continue
+		var mat := (mesh.material_override as ShaderMaterial).duplicate() as ShaderMaterial
+		for pair: Array in [["color_core", layer["core"]], ["color_mid", layer["mid"]], ["color_edge", layer["edge"]]]:
+			var col: Variant = palette.get(pair[1])
+			if col is Color:
+				mat.set_shader_parameter(StringName(pair[0]), col)
+		mesh.material_override = mat
+	var motes := fx.get_node_or_null(^"Motes") as GPUParticles3D
+	if motes != null and motes.process_material is ParticleProcessMaterial:
+		var prev := motes.process_material as ParticleProcessMaterial
+		var pm := prev.duplicate(true) as ParticleProcessMaterial
+		var mote_col := Color(1.0, 0.56, 0.26, 1.0)
+		if palette.get("mote_color") is Color:
+			mote_col = palette["mote_color"]
+		# 保留首尾透明 alpha 0 -> 1 -> 1 -> 0 的原渐变节奏。
+		var grad := Gradient.new()
+		grad.offsets = PackedFloat32Array([0.0, 0.2, 0.6, 1.0])
+		grad.colors = PackedColorArray([
+			Color(mote_col.r, mote_col.g, mote_col.b, 0.0), mote_col, mote_col,
+			Color(mote_col.r, mote_col.g, mote_col.b, 0.0)])
+		var ramp := GradientTexture1D.new()
+		ramp.gradient = grad
+		ramp.width = 64
+		pm.color_ramp = ramp
+		motes.process_material = pm
+		# EmbersetEffect 用 _originals 延长被替换材质的寿命，防止共享粒子着色器随原材质提前释放。
+		var originals: Variant = fx.get("_originals")
+		if originals is Array:
+			(originals as Array).append(prev)
+	var light := fx.get_node_or_null(^"Light") as OmniLight3D
+	if light != null:
+		var light_col: Variant = palette.get("light_color")
+		if light_col is Color:
+			light.light_color = light_col
 
 
 static func spawn_loot_beam(parent: Node, pos: Vector3, scale_val: float = 0.85, low_perf: bool = false) -> Node3D:

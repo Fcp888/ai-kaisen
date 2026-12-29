@@ -94,6 +94,8 @@ func _run() -> void:
 		await _obstacle_occlusion_rules()
 		_screen_fx_and_domain_ripple()
 		await _ffa_targeting_and_mouse_camera()
+		await _camera_prefs_and_panel()
+		await _claude_portal_tint()
 	_cutin_touch_and_teardown()
 	arena.queue_free()
 	await get_tree().process_frame
@@ -1470,3 +1472,305 @@ func _ffa_targeting_and_mouse_camera() -> void:
 	GameState.mode = old_mode
 	GameState.selected_stage_id = old_stage
 	GameState.slot_chars = old_slots
+
+## 个性化镜头：GameState 单一数据源 / 持久化 / ArenaMain 五参数实时消费 / 面板交互与零泄漏销毁。
+## 全程备份并还原 user://settings.cfg 与内存默认值，不污染本机配置与后续测试。
+func _camera_prefs_and_panel() -> void:
+	var cfg_abs := ProjectSettings.globalize_path(GameState.SETTINGS_PATH)
+	var had_cfg := FileAccess.file_exists(GameState.SETTINGS_PATH)
+	var cfg_backup := FileAccess.get_file_as_bytes(GameState.SETTINGS_PATH) if had_cfg else PackedByteArray()
+	var old_lock := player.lock_on
+
+	GameState.reset_camera_prefs()
+	_check(GameState.camera_view_mode == GameState.CameraViewMode.THIRD_PERSON and GameState.camera_height_level == 1
+		and GameState.camera_distance_level == 1 and is_equal_approx(GameState.camera_sensitivity, 1.0)
+		and not GameState.camera_invert_y, "camera prefs default to third-person / mid height / mid distance / 1.0 sens")
+	_check(GameState.get_camera_view_label() == "第三人称（标准）" and GameState.get_camera_height_label() == "中视角"
+		and GameState.get_camera_distance_label() == "中", "camera default labels")
+
+	var events: Array[int] = []
+	var cb := func() -> void: events.append(1)
+	GameState.camera_prefs_changed.connect(cb)
+	GameState.set_camera_prefs(GameState.CameraViewMode.OVER_SHOULDER, 2, 0, 1.5, true)
+	_check(GameState.camera_view_mode == GameState.CameraViewMode.OVER_SHOULDER and GameState.camera_height_level == 2
+		and GameState.camera_distance_level == 0 and is_equal_approx(GameState.camera_sensitivity, 1.5)
+		and GameState.camera_invert_y and events.size() == 1, "set_camera_prefs applies and emits once")
+	_check(GameState.get_camera_view_label() == "越肩近景" and GameState.get_camera_height_label() == "高视角"
+		and GameState.get_camera_distance_label() == "近", "camera non-default labels")
+	var saved := ConfigFile.new()
+	_check(saved.load(GameState.SETTINGS_PATH) == OK
+		and int(saved.get_value(GameState.SETTINGS_SECTION, "camera_view_mode", -1)) == GameState.CameraViewMode.OVER_SHOULDER
+		and int(saved.get_value(GameState.SETTINGS_SECTION, "camera_height_level", -1)) == 2
+		and int(saved.get_value(GameState.SETTINGS_SECTION, "camera_distance_level", -1)) == 0
+		and is_equal_approx(float(saved.get_value(GameState.SETTINGS_SECTION, "camera_sensitivity", 0.0)), 1.5)
+		and bool(saved.get_value(GameState.SETTINGS_SECTION, "camera_invert_y", false)) == true,
+		"camera prefs persisted to user://settings.cfg")
+	GameState.set_camera_prefs(9, -3, 7, 99.0, true)
+	_check(GameState.camera_view_mode == GameState.CameraViewMode.FIRST_PERSON and GameState.camera_height_level == 0
+		and GameState.camera_distance_level == 2 and is_equal_approx(GameState.camera_sensitivity, GameState.CAMERA_SENS_MAX),
+		"camera prefs clamp out-of-range values")
+	GameState.set_camera_prefs(0, 1, 1, NAN, false)
+	_check(is_equal_approx(GameState.camera_sensitivity, 1.0), "non-finite sensitivity falls back to 1.0")
+	GameState.reset_camera_prefs()
+	_check(GameState.camera_view_mode == 0 and GameState.camera_height_level == 1 and GameState.camera_distance_level == 1
+		and is_equal_approx(GameState.camera_sensitivity, 1.0) and not GameState.camera_invert_y,
+		"reset_camera_prefs restores defaults")
+	GameState.camera_prefs_changed.disconnect(cb)
+
+	# ArenaMain 实时消费：默认机位不变 / 越肩拉近 / 第一人称隐藏头模并切回恢复 / 高度 / 距离。
+	player.reset_for_new_round(Vector3(-4.0, 0.05, 0.0), Vector3(4.0, 0.05, 0.0))
+	dummy.reset_for_new_round(Vector3(4.0, 0.05, 0.0), Vector3(-4.0, 0.05, 0.0))
+	player.set_lock_on(true, false)
+	arena.cam_user_yaw = 0.0
+	arena.cam_user_pitch = -0.22
+	GameState.reset_camera_prefs()
+	arena._update_camera(0.0, true)
+	var base_pos := arena.camera.global_position
+	var base_dist := base_pos.distance_to(player.global_position)
+	_check(player.model_root.visible, "default third-person keeps local model visible")
+	arena._update_camera(0.0, true)
+	_check(arena.camera.global_position.is_equal_approx(base_pos), "default camera params identical after re-update")
+
+	GameState.set_camera_prefs(GameState.CameraViewMode.OVER_SHOULDER, 1, 1, 1.0, false)
+	arena._update_camera(0.0, true)
+	var os_pos := arena.camera.global_position
+	_check(not os_pos.is_equal_approx(base_pos) and os_pos.distance_to(player.global_position) < base_dist,
+		"over-shoulder pulls camera closer than default third-person")
+
+	GameState.set_camera_prefs(GameState.CameraViewMode.FIRST_PERSON, 1, 1, 1.0, false)
+	arena._update_camera(0.0, true)
+	var eye := player.global_position + Vector3.UP * 1.56
+	_check(not player.model_root.visible and arena.camera.global_position.distance_to(eye) < 0.6,
+		"first-person sits at eye height and hides local model")
+	GameState.set_camera_prefs(GameState.CameraViewMode.THIRD_PERSON, 1, 1, 1.0, false)
+	arena._update_camera(0.0, true)
+	_check(player.model_root.visible and arena.camera.global_position.distance_to(eye) > 1.0,
+		"switching back to third-person restores local model visibility")
+
+	GameState.set_camera_prefs(0, 0, 1, 1.0, false)
+	arena._update_camera(0.0, true)
+	var low_y := arena.camera.global_position.y
+	GameState.set_camera_prefs(0, 2, 1, 1.0, false)
+	arena._update_camera(0.0, true)
+	var high_y := arena.camera.global_position.y
+	_check(high_y > low_y + 1.0, "high camera level sits above low level")
+	GameState.set_camera_prefs(0, 1, 0, 1.0, false)
+	arena._update_camera(0.0, true)
+	var near_dist := arena.camera.global_position.distance_to(player.global_position)
+	GameState.set_camera_prefs(0, 1, 2, 1.0, false)
+	arena._update_camera(0.0, true)
+	var far_dist := arena.camera.global_position.distance_to(player.global_position)
+	_check(far_dist > near_dist + 0.5, "far camera distance sits beyond near distance")
+
+	# 灵敏度与 Y 轴反转：鼠标与触控两条输入路径均实时消费。
+	GameState.reset_camera_prefs()
+	player.set_lock_on(false, false)
+	arena.free_cam_yaw = 0.0
+	arena.cam_user_yaw = 0.0
+	arena.cam_user_pitch = -0.22
+	arena._update_camera(0.0, true)
+	arena.apply_mouse_camera_delta(Vector2(100.0, 0.0))
+	var yaw_s1 := arena.cam_user_yaw
+	arena.cam_user_yaw = 0.0
+	GameState.set_camera_prefs(0, 1, 1, 2.0, false)
+	arena.apply_mouse_camera_delta(Vector2(100.0, 0.0))
+	var yaw_s2 := arena.cam_user_yaw
+	_check(absf(yaw_s1) > 0.1 and is_equal_approx(yaw_s2, yaw_s1 * 2.0), "mouse yaw scales with camera sensitivity")
+	GameState.set_camera_prefs(0, 1, 1, 1.0, false)
+	arena.cam_user_pitch = 0.0
+	arena.apply_mouse_camera_delta(Vector2(0.0, 100.0))
+	var pitch_normal := arena.cam_user_pitch
+	arena.cam_user_pitch = 0.0
+	GameState.set_camera_prefs(0, 1, 1, 1.0, true)
+	arena.apply_mouse_camera_delta(Vector2(0.0, 100.0))
+	var pitch_inverted := arena.cam_user_pitch
+	_check(pitch_normal < 0.0 and pitch_inverted > 0.0 and is_equal_approx(pitch_normal, -pitch_inverted),
+		"invert Y flips vertical pitch input sign")
+	GameState.set_camera_prefs(0, 1, 1, 1.0, false)
+	arena.cam_user_yaw = 0.0
+	arena.cam_user_pitch = 0.0
+	arena._on_touch_camera_dragged(Vector2(100.0, 50.0))
+	var touch_yaw := arena.cam_user_yaw
+	var touch_pitch := arena.cam_user_pitch
+	arena.cam_user_yaw = 0.0
+	arena.cam_user_pitch = 0.0
+	GameState.set_camera_prefs(0, 1, 1, 1.5, true)
+	arena._on_touch_camera_dragged(Vector2(100.0, 50.0))
+	_check(is_equal_approx(arena.cam_user_yaw, touch_yaw * 1.5) and is_equal_approx(arena.cam_user_pitch, -touch_pitch * 1.5),
+		"touch camera drag honors sensitivity and invert Y")
+	GameState.reset_camera_prefs()
+	player.set_lock_on(old_lock, false)
+	arena.cam_user_yaw = 0.0
+	arena.cam_user_pitch = -0.22
+	arena._update_camera(0.0, true)
+
+	# CameraSettingsPanel：打开 / 关闭 / 按钮循环 / 滑块 / 恢复默认 / Esc / 销毁零泄漏。
+	var panel := CameraSettingsPanel.new()
+	add_child(panel)
+	await get_tree().process_frame
+	_check(not panel.visible and panel.layer == 32, "camera panel starts hidden on layer 32")
+	var closed_sig := {"n": 0}
+	var closed_cb := func() -> void: closed_sig["n"] = int(closed_sig["n"]) + 1
+	panel.closed.connect(closed_cb)
+	panel.open_panel()
+	await get_tree().process_frame
+	var card := panel.find_child("CameraSettingsCard", true, false) as Control
+	_check(panel.visible and card != null and card.size.y <= 520.0,
+		"camera panel card height <= 520 (h=%.0f)" % (card.size.y if card != null else -1.0))
+	var vbtn := panel.find_child("CameraViewButton", true, false) as Button
+	var hbtn := panel.find_child("CameraHeightButton", true, false) as Button
+	var dbtn := panel.find_child("CameraDistButton", true, false) as Button
+	var slider := panel.find_child("CameraSensSlider", true, false) as HSlider
+	var invert := panel.find_child("CameraInvertYToggle", true, false) as CheckButton
+	_check(vbtn != null and hbtn != null and dbtn != null and slider != null and invert != null,
+		"camera panel exposes all five controls")
+	if vbtn != null and hbtn != null and dbtn != null and slider != null and invert != null:
+		GameState.reset_camera_prefs()
+		panel._sync_controls()
+		vbtn.pressed.emit()
+		_check(GameState.camera_view_mode == GameState.CameraViewMode.OVER_SHOULDER and vbtn.text == "越肩近景",
+			"view button cycles to over-shoulder")
+		vbtn.pressed.emit()
+		_check(GameState.camera_view_mode == GameState.CameraViewMode.FIRST_PERSON and dbtn.disabled,
+			"view button cycles to first-person and disables distance")
+		vbtn.pressed.emit()
+		_check(GameState.camera_view_mode == GameState.CameraViewMode.THIRD_PERSON and not dbtn.disabled,
+			"view button wraps to third-person and re-enables distance")
+		hbtn.pressed.emit()
+		_check(GameState.camera_height_level == 2 and hbtn.text == "高视角", "height button cycles mid -> high")
+		dbtn.pressed.emit()
+		_check(GameState.camera_distance_level == 2 and dbtn.text == "远", "distance button cycles mid -> far")
+		slider.value = 1.5
+		_check(is_equal_approx(GameState.camera_sensitivity, 1.5) and panel.sens_readout.text.contains("150%"),
+			"sensitivity slider applies 1.5x and updates readout")
+		invert.button_pressed = true
+		_check(GameState.camera_invert_y and invert.text == "反转 Y 轴", "invert toggle enables Y inversion")
+		panel.restore_defaults()
+		_check(GameState.camera_view_mode == 0 and GameState.camera_height_level == 1 and GameState.camera_distance_level == 1
+			and is_equal_approx(GameState.camera_sensitivity, 1.0) and not GameState.camera_invert_y,
+			"panel restore_defaults resets all camera prefs")
+		var saved2 := ConfigFile.new()
+		_check(saved2.load(GameState.SETTINGS_PATH) == OK
+			and int(saved2.get_value(GameState.SETTINGS_SECTION, "camera_view_mode", -1)) == 0
+			and is_equal_approx(float(saved2.get_value(GameState.SETTINGS_SECTION, "camera_sensitivity", 0.0)), 1.0),
+			"panel restore_defaults persists defaults")
+		panel.close_panel()
+		_check(not panel.visible and int(closed_sig["n"]) == 1, "close_panel hides and emits closed once")
+		panel.open_panel()
+		var esc := InputEventKey.new()
+		esc.keycode = KEY_ESCAPE
+		esc.pressed = true
+		panel._input(esc)
+		_check(not panel.visible and int(closed_sig["n"]) == 2, "Esc closes camera panel")
+	panel.closed.disconnect(closed_cb)
+	remove_child(panel)
+	_check(not GameState.camera_prefs_changed.is_connected(panel._sync_controls)
+		and not get_viewport().size_changed.is_connected(panel._apply_safe_area),
+		"camera panel exit disconnects prefs and resize listeners")
+	panel.free()
+	await get_tree().process_frame
+
+	# 还原内存默认值与原始配置文件字节。
+	GameState.reset_camera_prefs()
+	if had_cfg:
+		var wf := FileAccess.open(GameState.SETTINGS_PATH, FileAccess.WRITE)
+		if wf != null:
+			wf.store_buffer(cfg_backup)
+			wf.close()
+	elif FileAccess.file_exists(GameState.SETTINGS_PATH):
+		DirAccess.remove_absolute(cfg_abs)
+
+## 克劳德领域传送门橙红配色：实例私有材质 / 渐变 / 灯光，且不污染下一次默认紫色传送门。
+func _claude_portal_tint() -> void:
+	var palette := {
+		"void_core": Color(0.94, 0.36, 0.16, 1.0),
+		"void_mid": Color(0.45, 0.11, 0.05, 1.0),
+		"void_edge": Color(0.06, 0.01, 0.01, 1.0),
+		"swirl_core": Color(1.0, 0.88, 0.64, 1.0),
+		"swirl_mid": Color(0.96, 0.44, 0.20, 1.0),
+		"swirl_edge": Color(0.80, 0.16, 0.10, 1.0),
+		"rim_core": Color(1.0, 0.90, 0.68, 1.0),
+		"rim_mid": Color(0.95, 0.48, 0.24, 1.0),
+		"rim_edge": Color(0.82, 0.18, 0.12, 1.0),
+		"mote_color": Color(1.0, 0.56, 0.26, 1.0),
+		"light_color": Color(0.96, 0.44, 0.22, 1.0),
+	}
+	var fx := VfxLibrary.spawn_arcane_portal(arena, Vector3.UP * 2.0, 0.0, 1.0, 1.6, false, palette)
+	_check(fx != null, "claude tinted portal spawns")
+	if fx == null:
+		return
+	var tint_ok := true
+	for layer: Dictionary in [
+		{"path": ^"Void", "core": palette["void_core"], "mid": palette["void_mid"], "edge": palette["void_edge"]},
+		{"path": ^"Swirl", "core": palette["swirl_core"], "mid": palette["swirl_mid"], "edge": palette["swirl_edge"]},
+		{"path": ^"Rim", "core": palette["rim_core"], "mid": palette["rim_mid"], "edge": palette["rim_edge"]},
+	]:
+		var mesh := fx.get_node_or_null(layer["path"]) as MeshInstance3D
+		if mesh == null or not (mesh.material_override is ShaderMaterial):
+			tint_ok = false
+			continue
+		var mat := mesh.material_override as ShaderMaterial
+		var core: Color = mat.get_shader_parameter(&"color_core")
+		var mid: Color = mat.get_shader_parameter(&"color_mid")
+		var edge: Color = mat.get_shader_parameter(&"color_edge")
+		tint_ok = tint_ok and core.is_equal_approx(layer["core"]) and mid.is_equal_approx(layer["mid"]) \
+			and edge.is_equal_approx(layer["edge"]) and core.r > core.b
+	_check(tint_ok, "claude portal Void/Swirl/Rim materials are orange-red")
+	var light := fx.get_node_or_null(^"Light") as OmniLight3D
+	_check(light != null and light.light_color.is_equal_approx(palette["light_color"]), "claude portal light is orange-red")
+	var motes := fx.get_node_or_null(^"Motes") as GPUParticles3D
+	var mote_ok := false
+	if motes != null and motes.process_material is ParticleProcessMaterial:
+		var pm := motes.process_material as ParticleProcessMaterial
+		var ramp := pm.color_ramp as GradientTexture1D
+		if ramp != null and ramp.gradient != null:
+			var cols := ramp.gradient.colors
+			mote_ok = cols.size() == 4 and cols[1].is_equal_approx(palette["mote_color"]) \
+				and is_zero_approx(cols[0].a) and is_zero_approx(cols[3].a) \
+				and is_equal_approx(cols[1].a, 1.0) and is_equal_approx(cols[2].a, 1.0)
+	_check(mote_ok, "claude portal motes ramp is orange with 0->1->1->0 alpha")
+	# 共享资源零污染：下一次默认传送门仍是原版紫色。
+	var fx2 := VfxLibrary.spawn_arcane_portal(arena, Vector3.UP * 2.0, 0.0, 1.0, 1.6, false)
+	var default_ok := false
+	if fx2 != null:
+		var void2 := fx2.get_node_or_null(^"Void") as MeshInstance3D
+		var mat2: ShaderMaterial = null
+		if void2 != null and void2.material_override is ShaderMaterial:
+			mat2 = void2.material_override as ShaderMaterial
+		if mat2 != null:
+			var core2: Color = mat2.get_shader_parameter(&"color_core")
+			default_ok = core2.b > core2.r
+		var motes2 := fx2.get_node_or_null(^"Motes") as GPUParticles3D
+		if motes2 != null and motes2.process_material is ParticleProcessMaterial:
+			var ramp2 := (motes2.process_material as ParticleProcessMaterial).color_ramp as GradientTexture1D
+			if ramp2 != null and ramp2.gradient != null and ramp2.gradient.colors.size() >= 2:
+				default_ok = default_ok and ramp2.gradient.colors[1].b > ramp2.gradient.colors[1].r
+		_check(default_ok and fx2 != fx, "default portal after tint stays purple (shared resource unpolluted)")
+		fx2.queue_free()
+	fx.queue_free()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	# ArenaMain 路由：claude 施法者走橙红，其余角色保持默认紫。
+	var old_char := dummy.char_id
+	dummy.char_id = "claude"
+	var before_count := _portal_children().size()
+	arena._spawn_domain_portal(dummy)
+	var portals := _portal_children()
+	var routed_ok := false
+	if portals.size() > before_count:
+		var newest: Node3D = portals[portals.size() - 1]
+		var vm := newest.get_node_or_null(^"Void") as MeshInstance3D
+		if vm != null and vm.material_override is ShaderMaterial:
+			var vc: Color = (vm.material_override as ShaderMaterial).get_shader_parameter(&"color_core")
+			routed_ok = vc.is_equal_approx(Color(0.94, 0.36, 0.16, 1.0))
+		newest.queue_free()
+	dummy.char_id = old_char
+	_check(routed_ok, "ArenaMain._spawn_domain_portal routes claude to orange-red palette")
+	await get_tree().process_frame
+
+func _portal_children() -> Array[Node3D]:
+	var out: Array[Node3D] = []
+	for child in arena.get_children():
+		if child is Node3D and child.scene_file_path.ends_with("arcane_portal.tscn") and not child.is_queued_for_deletion():
+			out.append(child as Node3D)
+	return out

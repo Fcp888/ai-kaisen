@@ -24,11 +24,17 @@ enum GameMode {
 signal touch_mode_changed(active: bool)
 signal touch_prefs_changed()
 signal haptics_changed(enabled: bool)
+signal camera_prefs_changed()
 
 enum MatchFormat { DUEL_1V1, FFA_4P, TEAM_2V2 }
 enum DomainBarrierMode { CLOSED, OPEN }
 enum ArenaScaleMode { STANDARD, GIANT }
 enum TouchControlMode { AUTO, ALWAYS_ON, ALWAYS_OFF }
+enum CameraViewMode { THIRD_PERSON, OVER_SHOULDER, FIRST_PERSON }
+
+const CAMERA_SENS_MIN: float = 0.40
+const CAMERA_SENS_MAX: float = 2.20
+const CAMERA_SENS_DEFAULT: float = 1.0
 
 const STAGE_META := {
 	"star_temple": {"id": "star_temple", "name": "星海神殿", "tag": "经典升级", "accent": Color(0.42, 0.78, 1.0), "bgm_mood": "星海回响", "short_tag": "星晶掩体 · 星轨弹跳阵"},
@@ -64,6 +70,12 @@ var arena_scale_mode: int = ArenaScaleMode.STANDARD:
 	set(value):
 		arena_scale_mode = ArenaScaleMode.GIANT if value == ArenaScaleMode.GIANT else ArenaScaleMode.STANDARD
 var haptics_enabled: bool = true
+# 个性化镜头偏好（单一数据源）：默认第三人称 / 中高度 / 中距离 / 1.0 灵敏度 / 不反转 Y。
+var camera_view_mode: int = CameraViewMode.THIRD_PERSON
+var camera_height_level: int = 1  # 0=低 1=中（默认） 2=高
+var camera_distance_level: int = 1  # 0=近 1=中（默认） 2=远
+var camera_sensitivity: float = CAMERA_SENS_DEFAULT
+var camera_invert_y: bool = false
 var touch_control_mode: TouchControlMode = TouchControlMode.AUTO
 var touch_opacity_level: int = 1  # 0=100% 清晰 1=80% 均衡（默认） 2=58% 轻透
 var touch_scale_level: int = 1  # 0=紧凑 85%  1=标准 100%  2=大号 115%
@@ -258,6 +270,7 @@ func _ready() -> void:
 	var cfg := load_settings_config()
 	if cfg != null:
 		load_haptics(cfg)
+		load_camera_prefs(cfg)
 
 # 首次启动允许新建，读取失败时禁止用空配置覆盖原文件。
 func load_settings_config() -> ConfigFile:
@@ -286,6 +299,77 @@ func set_haptics_enabled(enabled: bool) -> void:
 
 func is_haptics_enabled() -> bool:
 	return haptics_enabled
+
+# ====================== 个性化镜头偏好 ======================
+
+func load_camera_prefs(cfg: ConfigFile) -> void:
+	apply_camera_prefs(
+		int(cfg.get_value(SETTINGS_SECTION, "camera_view_mode", CameraViewMode.THIRD_PERSON)),
+		int(cfg.get_value(SETTINGS_SECTION, "camera_height_level", 1)),
+		int(cfg.get_value(SETTINGS_SECTION, "camera_distance_level", 1)),
+		float(cfg.get_value(SETTINGS_SECTION, "camera_sensitivity", CAMERA_SENS_DEFAULT)),
+		bool(cfg.get_value(SETTINGS_SECTION, "camera_invert_y", false)))
+
+func save_camera_prefs(cfg: ConfigFile) -> void:
+	cfg.set_value(SETTINGS_SECTION, "camera_view_mode", camera_view_mode)
+	cfg.set_value(SETTINGS_SECTION, "camera_height_level", camera_height_level)
+	cfg.set_value(SETTINGS_SECTION, "camera_distance_level", camera_distance_level)
+	cfg.set_value(SETTINGS_SECTION, "camera_sensitivity", camera_sensitivity)
+	cfg.set_value(SETTINGS_SECTION, "camera_invert_y", camera_invert_y)
+
+# 加载和批量恢复默认时只同步内存，避免额外写盘；非法值安全钳制，NaN 灵敏度回退默认。
+func apply_camera_prefs(view: int, height_lvl: int, dist_lvl: int, sens: float, invert_y: bool) -> void:
+	var v := clampi(view, CameraViewMode.THIRD_PERSON, CameraViewMode.FIRST_PERSON)
+	var h := clampi(height_lvl, 0, 2)
+	var d := clampi(dist_lvl, 0, 2)
+	var s := clampf(sens, CAMERA_SENS_MIN, CAMERA_SENS_MAX) if is_finite(sens) else CAMERA_SENS_DEFAULT
+	var changed := camera_view_mode != v or camera_height_level != h or camera_distance_level != d \
+		or not is_equal_approx(camera_sensitivity, s) or camera_invert_y != invert_y
+	camera_view_mode = v
+	camera_height_level = h
+	camera_distance_level = d
+	camera_sensitivity = s
+	camera_invert_y = invert_y
+	if changed:
+		camera_prefs_changed.emit()
+
+func set_camera_prefs(view: int, height_lvl: int, dist_lvl: int, sens: float, invert_y: bool) -> void:
+	apply_camera_prefs(view, height_lvl, dist_lvl, sens, invert_y)
+	var cfg := load_settings_config()
+	if cfg != null:
+		save_camera_prefs(cfg)
+		if cfg.save(SETTINGS_PATH) != OK:
+			push_warning("镜头设置保存失败")
+
+func reset_camera_prefs() -> void:
+	apply_camera_prefs(CameraViewMode.THIRD_PERSON, 1, 1, CAMERA_SENS_DEFAULT, false)
+
+func get_camera_view_label() -> String:
+	match camera_view_mode:
+		CameraViewMode.OVER_SHOULDER:
+			return "越肩近景"
+		CameraViewMode.FIRST_PERSON:
+			return "第一人称"
+		_:
+			return "第三人称（标准）"
+
+func get_camera_height_label() -> String:
+	match camera_height_level:
+		0:
+			return "低视角"
+		2:
+			return "高视角"
+		_:
+			return "中视角"
+
+func get_camera_distance_label() -> String:
+	match camera_distance_level:
+		0:
+			return "近"
+		2:
+			return "远"
+		_:
+			return "中"
 
 func set_best_of(bo: int) -> void:
 	var goal := 2 if bo == 3 else 1

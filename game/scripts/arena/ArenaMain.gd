@@ -88,6 +88,7 @@ var _reticle_diamond: MeshInstance3D = null
 var _reticle_ring: MeshInstance3D = null
 var _reticle_mat: StandardMaterial3D = null
 var soft_lock_target: FighterController = null
+var _fp_hidden_fighter: FighterController = null
 var _last_unlock_ms: int = -100000
 var _last_unlocked_target: FighterController = null
 var _last_wheel_switch_ms: int = -100000
@@ -669,6 +670,57 @@ func _toggle_in_match_settings() -> void:
 		get_tree().paused = true
 	settings_panel.open_panel()
 
+## 战斗内镜头设置（F4 / HUD 左下角按钮）：与键位面板一致不暂停战斗，
+## 打开即释放鼠标指针并屏蔽触控层，关闭后由 _sync_mouse_capture 按上下文恢复捕获。
+func _toggle_camera_settings() -> void:
+	if not _arena_live() or not _live(hud) or not _live(hud.camera_settings_panel):
+		return
+	var panel := hud.camera_settings_panel
+	if panel.visible:
+		panel.close_panel()
+		return
+	if match_state in ["ko", "over"] or hud.result_panel.visible or KeybindManager.is_rebind_open:
+		return
+	if _live(settings_panel) and settings_panel.visible:
+		settings_panel.close_panel()
+	if hud.help_card_visible():
+		hud.toggle_help_card()
+	_clear_local_virtual_move()
+	if DisplayServer.get_name() != "headless":
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	panel.open_panel()
+
+func _camera_height_offset() -> float:
+	match GameState.camera_height_level:
+		0:
+			return -0.85
+		2:
+			return 1.25
+		_:
+			return 0.0
+
+func _camera_distance_factor() -> float:
+	match GameState.camera_distance_level:
+		0:
+			return 0.82
+		2:
+			return 1.26
+		_:
+			return 1.0
+
+## 第一人称隐藏本地头模防挡镜头；切回第三人称 / 越肩、观战、KO / 胜利环绕或退场时务必恢复可见。
+func _sync_first_person_model(me: FighterController, hide: bool) -> void:
+	if hide and _live(me) and is_instance_valid(me.model_root):
+		if _fp_hidden_fighter != null and _fp_hidden_fighter != me:
+			if is_instance_valid(_fp_hidden_fighter) and is_instance_valid(_fp_hidden_fighter.model_root):
+				_fp_hidden_fighter.model_root.visible = true
+		me.model_root.visible = false
+		_fp_hidden_fighter = me
+	elif _fp_hidden_fighter != null:
+		if is_instance_valid(_fp_hidden_fighter) and is_instance_valid(_fp_hidden_fighter.model_root):
+			_fp_hidden_fighter.model_root.visible = true
+		_fp_hidden_fighter = null
+
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
 		_window_focused = false
@@ -718,12 +770,14 @@ func apply_mouse_camera_delta(rel: Vector2) -> void:
 	var me := get_local_fighter()
 	var locked_active := _live(me) and me.is_soft_locked() and not _can_spectate_local(me)
 	_cam_mouse_idle_time = 0.0
+	var sens := GameState.camera_sensitivity
+	var pitch_input := rel.y * (-1.0 if GameState.camera_invert_y else 1.0)
 	if locked_active:
-		cam_user_yaw = clampf(cam_user_yaw - rel.x * MOUSE_YAW_SENS, -LOCK_CAM_YAW_LIMIT, LOCK_CAM_YAW_LIMIT)
-		cam_user_pitch = clampf(cam_user_pitch - rel.y * MOUSE_PITCH_SENS, -0.48, 0.30)
+		cam_user_yaw = clampf(cam_user_yaw - rel.x * MOUSE_YAW_SENS * sens, -LOCK_CAM_YAW_LIMIT, LOCK_CAM_YAW_LIMIT)
+		cam_user_pitch = clampf(cam_user_pitch - pitch_input * MOUSE_PITCH_SENS * sens, -0.48, 0.30)
 	else:
-		cam_user_yaw = wrapf(cam_user_yaw - rel.x * MOUSE_YAW_SENS, -PI, PI)
-		cam_user_pitch = clampf(cam_user_pitch - rel.y * MOUSE_PITCH_SENS, -0.55, 0.36)
+		cam_user_yaw = wrapf(cam_user_yaw - rel.x * MOUSE_YAW_SENS * sens, -PI, PI)
+		cam_user_pitch = clampf(cam_user_pitch - pitch_input * MOUSE_PITCH_SENS * sens, -0.55, 0.36)
 
 func _on_settings_closed() -> void:
 	if not _arena_live():
@@ -746,6 +800,9 @@ func _touch_settings_or_keybind_open() -> bool:
 	if hud != null and is_instance_valid(hud):
 		var kb_panel: Variant = hud.get("keybind_panel")
 		if _live(kb_panel) and kb_panel.visible:
+			return true
+		var cam_panel: Variant = hud.get("camera_settings_panel")
+		if _live(cam_panel) and cam_panel.visible:
 			return true
 	return false
 
@@ -794,12 +851,14 @@ func _on_touch_camera_dragged(delta: Vector2) -> void:
 	var me := get_local_fighter()
 	var locked_active := _live(me) and me.is_soft_locked() and not _can_spectate_local(me)
 	_cam_mouse_idle_time = 0.0
+	var sens := GameState.camera_sensitivity
+	var pitch_input := delta.y * (-1.0 if GameState.camera_invert_y else 1.0)
 	if locked_active:
-		cam_user_yaw = clampf(cam_user_yaw - delta.x * 0.0065, -LOCK_CAM_YAW_LIMIT, LOCK_CAM_YAW_LIMIT)
-		cam_user_pitch = clampf(cam_user_pitch - delta.y * 0.0045, -0.48, 0.30)
+		cam_user_yaw = clampf(cam_user_yaw - delta.x * 0.0065 * sens, -LOCK_CAM_YAW_LIMIT, LOCK_CAM_YAW_LIMIT)
+		cam_user_pitch = clampf(cam_user_pitch - pitch_input * 0.0045 * sens, -0.48, 0.30)
 	else:
-		cam_user_yaw = wrapf(cam_user_yaw - delta.x * 0.0065, -PI, PI)
-		cam_user_pitch = clampf(cam_user_pitch - delta.y * 0.0045, -0.55, 0.36)
+		cam_user_yaw = wrapf(cam_user_yaw - delta.x * 0.0065 * sens, -PI, PI)
+		cam_user_pitch = clampf(cam_user_pitch - pitch_input * 0.0045 * sens, -0.55, 0.36)
 
 func _on_glow_changed(enabled: bool) -> void:
 	if not _arena_live() or not _live(arena_builder):
@@ -824,7 +883,9 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_ESCAPE or event.physical_keycode == KEY_ESCAPE:
 			get_viewport().set_input_as_handled()
-			if _live(hud.keybind_panel) and hud.keybind_panel.visible:
+			if _live(hud.camera_settings_panel) and hud.camera_settings_panel.visible:
+				hud.camera_settings_panel.close_panel()
+			elif _live(hud.keybind_panel) and hud.keybind_panel.visible:
 				hud.keybind_panel.close_panel()
 			elif hud.help_card_visible():
 				hud.toggle_help_card()
@@ -837,6 +898,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			if not settings_panel.visible and hud.has_method("toggle_help_card"):
 				hud.toggle_help_card()
 				get_viewport().set_input_as_handled()
+			return
+		if event.keycode == KEY_F4 or event.physical_keycode == KEY_F4:
+			get_viewport().set_input_as_handled()
+			_toggle_camera_settings()
 			return
 	if KeybindManager.is_rebind_open or settings_panel.visible:
 		return
@@ -1353,6 +1418,7 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		return
 	var me := get_local_fighter()
 	if not _live(me):
+		_sync_first_person_model(null, false)
 		lock_reticle.hide()
 		return
 	_update_spectator_state()
@@ -1364,6 +1430,7 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		anchor = _ko_loser
 	var origin := anchor.global_position
 	if not origin.is_finite():
+		_sync_first_person_model(null, false)
 		lock_reticle.hide()
 		return
 	var foe := anchor.opponent
@@ -1419,6 +1486,13 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 	_giant_cam_pull = lerpf(_giant_cam_pull, 2.8 * far_t, pull_w)
 	_giant_cam_lift = lerpf(_giant_cam_lift, 0.9 * far_t, pull_w)
 
+	# 个性化镜头偏好：默认档位（第三人称 + 中高度 + 中距离）系数为 1.0 / 0.0，机位与改前完全一致。
+	var view_mode: int = GameState.camera_view_mode
+	var over_shoulder: bool = view_mode == GameState.CameraViewMode.OVER_SHOULDER
+	var first_person: bool = view_mode == GameState.CameraViewMode.FIRST_PERSON and not spectating and not finishing
+	var height_off := _camera_height_offset()
+	var dist_factor := _camera_distance_factor()
+
 	var desired_pos: Vector3
 	var desired_look := origin + Vector3.UP * 1.35
 	if tracking or spectating:
@@ -1444,6 +1518,13 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 			cam_h += 1.0 if spectating else 1.4
 		cam_dist += _giant_cam_pull
 		cam_h += _giant_cam_lift
+		if not spectating and not finishing:
+			if over_shoulder:
+				cam_dist *= 0.72
+				shoulder = 1.38
+				cam_h -= 0.55
+			cam_dist *= dist_factor
+			cam_h += height_off
 		desired_pos = origin + back * cam_dist + Vector3.UP.cross(back) * shoulder + Vector3.UP * cam_h
 		# 超远距离不把焦点推到半个场地外，近身仍然按双方实际距离取景。
 		desired_look -= back * minf(flat_dist * weight, cam_dist)
@@ -1454,11 +1535,25 @@ func _update_camera(delta: float, initial: bool = false) -> void:
 		var flat := Vector3(origin.x, 0.0, origin.z)
 		var along := flat.dot(back)
 		var wall_dist := sqrt(maxf(0.0, along * along + max_cam_r * max_cam_r - flat.length_squared())) - along
-		var base_dist := clampf(wall_dist, 0.0, 8.6)
+		var base_dist := clampf(wall_dist, 0.0, 8.6) * dist_factor
 		var horiz_dist := base_dist * cos(pitch_clamped)
-		var cam_h := clampf(3.5 - sin(pitch_clamped) * 5.0, 1.45, 7.6)
-		desired_pos = origin + back * horiz_dist + Vector3.UP * cam_h
+		var cam_h := clampf(3.5 - sin(pitch_clamped) * 5.0, 1.45, 7.6) + height_off
+		var free_shoulder := 0.0
+		if over_shoulder:
+			horiz_dist *= 0.72
+			cam_h -= 0.55
+			free_shoulder = 1.38
+		desired_pos = origin + back * horiz_dist + Vector3.UP.cross(back) * free_shoulder + Vector3.UP * cam_h
 		desired_look = origin + Vector3.UP * (1.42 + sin(pitch_clamped) * 2.6) - back * 4.5
+
+	if first_person:
+		# 眼部机位：高度档仅做 ±0.12m 微调；朝向锁敌目标或镜头前方。
+		desired_pos = origin + Vector3.UP * (1.56 + float(GameState.camera_height_level - 1) * 0.12) - back * 0.24
+		if has_target:
+			desired_look = foe.global_position + Vector3.UP * 1.35
+		else:
+			desired_look = origin + Vector3.UP * 1.5 - back * 8.0
+	_sync_first_person_model(me, first_person)
 
 	var pivot := origin + Vector3.UP * 1.5
 	desired_pos = _camera_bounds(desired_pos, max_cam_r)
@@ -1642,7 +1737,23 @@ func is_domain_debuff_active_on(target: Node) -> bool:
 func _spawn_domain_portal(caster: FighterController) -> void:
 	var yaw := caster.global_rotation.y
 	var caster_pos := caster.global_position + Vector3.BACK.rotated(Vector3.UP, yaw) * 1.2
-	VfxLib.spawn_arcane_portal(self, caster_pos, yaw, 1.35, 1.8, _is_low_perf())
+	# 克劳德专属暖橙红漩涡（匹配建模 #E8824A / Color(0.94,0.32,0.28)）；其余角色保持默认紫。
+	var tint: Dictionary = {}
+	if caster.char_id == CombatIds.CHAR_CLAUDE:
+		tint = {
+			"void_core": Color(0.94, 0.36, 0.16, 1.0),
+			"void_mid": Color(0.45, 0.11, 0.05, 1.0),
+			"void_edge": Color(0.06, 0.01, 0.01, 1.0),
+			"swirl_core": Color(1.0, 0.88, 0.64, 1.0),
+			"swirl_mid": Color(0.96, 0.44, 0.20, 1.0),
+			"swirl_edge": Color(0.80, 0.16, 0.10, 1.0),
+			"rim_core": Color(1.0, 0.90, 0.68, 1.0),
+			"rim_mid": Color(0.95, 0.48, 0.24, 1.0),
+			"rim_edge": Color(0.82, 0.18, 0.12, 1.0),
+			"mote_color": Color(1.0, 0.56, 0.26, 1.0),
+			"light_color": Color(0.96, 0.44, 0.22, 1.0),
+		}
+	VfxLib.spawn_arcane_portal(self, caster_pos, yaw, 1.35, 1.8, _is_low_perf(), tint)
 
 ## 3D 世界坐标 → 屏幕归一化 UV（钳制 [0.15, 0.85]）；相机无效或点在相机背后时回退屏幕中心。
 func _world_to_screen_uv(world_pos: Vector3) -> Vector2:
@@ -2940,6 +3051,10 @@ func _exit_tree() -> void:
 	soft_lock_target = null
 	_last_unlocked_target = null
 	_reticle_mat = null
+	# 第一人称隐藏的头模在退场前务必恢复，避免角色以隐形状态进入下一场景。
+	if _fp_hidden_fighter != null and is_instance_valid(_fp_hidden_fighter) and is_instance_valid(_fp_hidden_fighter.model_root):
+		_fp_hidden_fighter.model_root.visible = true
+	_fp_hidden_fighter = null
 	if DisplayServer.get_name() != "headless":
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	# 只兜底回收本场创建、已失去父节点的对象，已被重新挂载的节点归新父节点管理。
@@ -2947,6 +3062,7 @@ func _exit_tree() -> void:
 		_reticle_diamond, _reticle_ring, _stage_fireflies, settings_panel, hud]
 	if is_instance_valid(hud):
 		owned.append(hud.keybind_panel)
+		owned.append(hud.camera_settings_panel)
 	owned.append_array(fighters)
 	owned.append_array(ai_controllers)
 	for node in owned:

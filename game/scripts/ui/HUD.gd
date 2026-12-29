@@ -196,6 +196,7 @@ var melee_title_label: Label = null
 var hint_line1: Label = null
 var hint_line2: Label = null
 var keybind_panel: KeybindPanel = null
+var camera_settings_panel: CameraSettingsPanel = null
 var lock_badge: PanelContainer = null
 var lock_badge_label: Label = null
 var air_badge: PanelContainer = null
@@ -207,6 +208,7 @@ const AIR_BORDER_DASH_ONLY = HudHints.AIR_BORDER_DASH_ONLY
 const AIR_BORDER_EMPTY = HudHints.AIR_BORDER_EMPTY
 
 var keybind_btn: Button = null
+var camera_settings_btn: Button = null
 var melee_disc: SkillDisc = null
 var _hint_bg: PanelContainer = null
 var _is_locked_ui: bool = true
@@ -248,6 +250,9 @@ func _ready() -> void:
 	keybind_panel = KeybindPanel.new()
 	add_child(keybind_panel)
 	keybind_panel.visibility_changed.connect(_refresh_touch_active)
+	camera_settings_panel = CameraSettingsPanel.new()
+	add_child(camera_settings_panel)
+	camera_settings_panel.visibility_changed.connect(_refresh_touch_active)
 	KeybindManager.bindings_changed.connect(_refresh_keybind_labels)
 	_refresh_keybind_labels()
 	_apply_safe_area()
@@ -288,6 +293,8 @@ func _exit_tree() -> void:
 		GameState.touch_mode_changed.disconnect(_on_touch_mode_changed)
 	if is_instance_valid(keybind_panel) and keybind_panel.visibility_changed.is_connected(_refresh_touch_active):
 		keybind_panel.visibility_changed.disconnect(_refresh_touch_active)
+	if is_instance_valid(camera_settings_panel) and camera_settings_panel.visibility_changed.is_connected(_refresh_touch_active):
+		camera_settings_panel.visibility_changed.disconnect(_refresh_touch_active)
 	var vp := get_viewport()
 	if is_instance_valid(vp) and vp.size_changed.is_connected(_on_viewport_size_changed):
 		vp.size_changed.disconnect(_on_viewport_size_changed)
@@ -343,6 +350,8 @@ func _apply_touch_mode(enabled: bool) -> void:
 		_hint_bg.visible = not enabled
 	if keybind_btn != null:
 		keybind_btn.visible = not enabled
+	if camera_settings_btn != null:
+		camera_settings_btn.visible = not enabled
 	if lock_badge != null:
 		lock_badge.visible = not enabled
 	_apply_touch_top_buttons(enabled)
@@ -397,7 +406,7 @@ func set_modal_blocked(blocked: bool) -> void:
 	_refresh_touch_active()
 
 func _touch_blocked() -> bool:
-	return _cutin_dimmed or _cinematic or _modal_blocked or (result_panel != null and result_panel.visible) or help_card_visible() or (keybind_panel != null and keybind_panel.visible)
+	return _cutin_dimmed or _cinematic or _modal_blocked or (result_panel != null and result_panel.visible) or help_card_visible() or (keybind_panel != null and keybind_panel.visible) or (camera_settings_panel != null and camera_settings_panel.visible)
 
 ## 统一刷新触控层开关：过场暗场 / 特写 KO / 结算卡 / 帮助卡时强制 reset_touches 并隐藏，防止卡键
 func _refresh_touch_active() -> void:
@@ -546,6 +555,12 @@ func _build_hints(root: Control) -> void:
 		AudioManager.play("ui_click")
 		if keybind_panel:
 			keybind_panel.open_panel()
+	)
+	camera_settings_btn = hints.camera_settings_btn
+	camera_settings_btn.pressed.connect(func():
+		AudioManager.play("ui_click")
+		if camera_settings_panel:
+			camera_settings_panel.open_panel()
 	)
 	air_badge = hints.air_badge
 	air_badge_label = hints.air_badge_label

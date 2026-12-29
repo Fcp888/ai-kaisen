@@ -15,6 +15,7 @@ var hint_line2: Label
 var lock_badge: PanelContainer
 var lock_badge_label: Label
 var keybind_btn: Button
+var camera_settings_btn: Button
 var air_badge: PanelContainer
 var air_badge_label: Label
 var air_badge_style: StyleBoxFlat
@@ -24,6 +25,7 @@ func build(root: Control) -> void:
 	_build_lock_badge(root)
 	_build_keybind_button(root)
 	_build_air_badge(root)
+	_build_camera_settings_button(root)
 
 func _build_hints(root: Control) -> void:
 	# ── 左下角：低存在感精简操作提示条 + 正上方「锁敌徽章 / 键位设置」 ──
@@ -109,6 +111,34 @@ func _build_air_badge(root: Control) -> void:
 	air_badge_label.add_theme_color_override("font_color", Color(0.80, 0.92, 1.0))
 	air_badge.add_child(air_badge_label)
 	root.add_child(air_badge)
+
+func _build_camera_settings_button(root: Control) -> void:
+	# ── 镜头设置快捷键钮：空中徽章右侧安全空位（444..538, -108..-78，94×30）──
+	# 与锁敌徽章(24..204)、键位按钮(214..308)、空中徽章(318..434)、底部提示条(-66..-20)、
+	# 左下雷达(x36..160, y≤-120) 均零矩形重叠；触控模式下与键位按钮一起自动隐藏。
+	camera_settings_btn = Button.new()
+	camera_settings_btn.name = "CameraSettingsHudButton"
+	camera_settings_btn.text = "镜头设置"
+	camera_settings_btn.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	camera_settings_btn.offset_left = 444; camera_settings_btn.offset_top = -108; camera_settings_btn.offset_right = 538; camera_settings_btn.offset_bottom = -78
+	camera_settings_btn.mouse_filter = Control.MOUSE_FILTER_STOP
+	camera_settings_btn.focus_mode = Control.FOCUS_NONE
+	camera_settings_btn.tooltip_text = "个性化镜头：人称 / 高度 / 距离 / 灵敏度 / Y 轴反转（F4 快捷开关，实时生效并保存）"
+	camera_settings_btn.add_theme_font_size_override("font_size", 12)
+	camera_settings_btn.add_theme_color_override("font_color", Color(1.0, 0.90, 0.62))
+	camera_settings_btn.add_theme_color_override("font_hover_color", Color(1.0, 0.95, 0.78))
+	camera_settings_btn.add_theme_color_override("font_pressed_color", Color(1.0, 0.84, 0.40))
+	var cs := HudStyle.frame(Color(0.12, 0.09, 0.03, 0.88), Color(0.95, 0.78, 0.34, 0.72), 1, 6)
+	var cs_hover := cs.duplicate() as StyleBoxFlat
+	cs_hover.bg_color = Color(0.20, 0.15, 0.05, 0.94)
+	cs_hover.border_color = Color(1.0, 0.88, 0.50, 0.96)
+	var cs_pressed := cs.duplicate() as StyleBoxFlat
+	cs_pressed.bg_color = Color(0.16, 0.12, 0.04, 0.96)
+	camera_settings_btn.add_theme_stylebox_override("normal", cs)
+	camera_settings_btn.add_theme_stylebox_override("hover", cs_hover)
+	camera_settings_btn.add_theme_stylebox_override("pressed", cs_pressed)
+	camera_settings_btn.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	root.add_child(camera_settings_btn)
 
 static func _badge_label(outline_alpha: float) -> Label:
 	var label := HudStyle.centered_label(12)
