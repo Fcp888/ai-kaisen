@@ -4,37 +4,8 @@ class_name MainMenu
 
 enum Page { HOME, ROSTER, LAN }
 
-const FIGHTER_PLAYSTYLES := {
-	"whale": "控场 · 强拉扯",
-	"claude": "封技 · 反打型",
-	"chatgpt": "突进 · 高韧性",
-	"gemini": "高速 · 爆发型",
-}
-# 900×1100 原图的头顶均在 y≈83，按各自的脸部中线取景，保留头饰和肩部。
-# 最窄的取景比例 720/264 仍宽于紧凑卡的 120/47，等比铺满时只裁左右。
-const PORTRAIT_HEAD_REGIONS := {
-	"whale": Rect2(43, 60, 720, 232),
-	"claude": Rect2(90, 60, 720, 216),
-	"chatgpt": Rect2(76, 60, 720, 252),
-	"gemini": Rect2(85, 60, 720, 264),
-}
 # 分辨率无关的通用顶部头肩归一化裁剪（新角色缺失 portrait_crop_uv 时的兜底）。
 const GENERIC_PORTRAIT_UV := Rect2(0.08, 0.055, 0.80, 0.23)
-const PORTRAIT_BASE_SIZE := Vector2(900, 1100)
-const STAGE_BGM_MOODS := {
-	"star_temple": "星海回响",
-	"sky_islands": "云海仙笛",
-	"cyber_tower": "算力脉冲",
-	"frost_citadel": "寒阁霜鸣",
-	"bamboo_valley": "青竹晚风",
-}
-const STAGE_SHORT_TAGS := {
-	"star_temple": "星晶掩体 · 星轨弹跳阵",
-	"sky_islands": "高空浮桥 · 4风柱",
-	"cyber_tower": "散热核心爆炸 · 重力跃迁台",
-	"frost_citadel": "双层冰桥 · 寒风跃迁阵",
-	"bamboo_valley": "竹谷栈桥 · 5座攀爬高台",
-}
 const LAN_SCAN_DOTS: Array[String] = [".", "..", "..."]
 
 const ROSTER_DIFF_NAMES: Array[String] = ["新手", "标准", "困难", "炼狱", "宗师", "魔王", "镜影"]
@@ -53,12 +24,6 @@ var roster_mode: GameState.GameMode = GameState.GameMode.VS_AI
 
 # ---- 3D 展示台 ----
 const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
-const SHOWCASE_COLORS := {
-	"whale": Color("#38B6FF"),
-	"claude": Color("#E8824A"),
-	"chatgpt": Color("#2ED5A8"),
-	"gemini": Color("#9E7BFF"),
-}
 var rim: DirectionalLight3D
 var ring_mat: StandardMaterial3D
 var _gold_ring_mesh: MeshInstance3D
@@ -826,16 +791,12 @@ func _load_portrait(cid: String) -> Texture2D:
 	var size: Vector2 = source.get_size()
 	if size.x <= 0.0 or size.y <= 0.0:
 		return source
-	# 分辨率无关归一化 UV 裁剪：优先角色数据 portrait_crop_uv；内置角色回退到等价像素区
-	# （900×1100 下与原裁剪完全一致）；全新角色用通用顶部头肩默认。任意分辨率 PNG 自动居中露脸。
+	# 分辨率无关归一化 UV 裁剪：唯一真源为 GameState.CHARACTERS[id].portrait_crop_uv；全新角色回退通用顶部头肩。
 	var uid := str(info.get("id", cid))
 	var uv: Rect2 = GENERIC_PORTRAIT_UV
 	var data_uv: Variant = GameState.CHARACTERS.get(uid, {}).get("portrait_crop_uv")
 	if data_uv is Rect2:
 		uv = data_uv
-	elif PORTRAIT_HEAD_REGIONS.has(uid):
-		var px: Rect2 = PORTRAIT_HEAD_REGIONS[uid]
-		uv = Rect2(px.position / PORTRAIT_BASE_SIZE, px.size / PORTRAIT_BASE_SIZE)
 	var region := Rect2(uv.position * size, uv.size * size)
 	# 安全 clamp 到纹理边界内，永不越界。
 	region.position.x = clampf(region.position.x, 0.0, size.x)
@@ -847,11 +808,11 @@ func _load_portrait(cid: String) -> Texture2D:
 	thumbnail.region = region
 	return thumbnail
 
-# ---- 单一真源读取助手：优先 GameState（并行写入安全 .get 回退），常量表仅作内置默认。 ----
+# ---- 单一真源读取助手：统一从 GameState 读取，杜绝本地重复表。 ----
 
 func _fighter_playstyle(info: Dictionary) -> String:
 	var uid := str(info.get("id", ""))
-	var fallback := str(FIGHTER_PLAYSTYLES.get(uid, info.get("tag", "均衡 · 全能型")))
+	var fallback := str(info.get("tag", "均衡 · 全能型"))
 	return str(GameState.CHARACTERS.get(uid, {}).get("playstyle", fallback))
 
 func _showcase_color(char_id: String, fallback: Color) -> Color:
@@ -860,14 +821,13 @@ func _showcase_color(char_id: String, fallback: Color) -> Color:
 		return data
 	if data is String and String(data).is_valid_html_color():
 		return Color(data)
-	return SHOWCASE_COLORS.get(char_id, fallback)
+	return fallback
 
 func _stage_bgm_mood(sid: String) -> String:
-	return str(GameState.STAGE_META.get(sid, {}).get("bgm_mood", STAGE_BGM_MOODS.get(sid, "")))
+	return str(GameState.STAGE_META.get(sid, {}).get("bgm_mood", ""))
 
 func _stage_short_tag(sid: String, fallback: String = "") -> String:
-	var default_tag := str(STAGE_SHORT_TAGS.get(sid, fallback))
-	return str(GameState.STAGE_META.get(sid, {}).get("short_tag", default_tag))
+	return str(GameState.STAGE_META.get(sid, {}).get("short_tag", fallback))
 
 # ====================== 构建全部 UI ======================
 func _build_ui() -> void:

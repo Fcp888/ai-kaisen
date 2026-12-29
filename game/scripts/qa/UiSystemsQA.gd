@@ -558,9 +558,8 @@ func _menu_portraits() -> void:
 			and region.end.x <= size.x + 0.5 and region.end.y <= size.y + 0.5,
 			cid + " portrait region within atlas bounds")
 		check(region.end.y <= size.y * 0.5, cid + " portrait region in top head area")
-		var expected: Rect2 = MainMenu.PORTRAIT_HEAD_REGIONS[cid]
-		var scale: Vector2 = size / Vector2(900, 1100)
-		check(region.is_equal_approx(Rect2(expected.position * scale, expected.size * scale)),
+		var expected_uv: Rect2 = GameState.CHARACTERS[cid]["portrait_crop_uv"]
+		check(region.is_equal_approx(Rect2(expected_uv.position * size, expected_uv.size * size)),
 			cid + " portrait region matches declared head region")
 	menu.free()
 

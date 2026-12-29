@@ -553,6 +553,19 @@ def check_stage_and_ai() -> int:
             errors += 1
         else:
             print("         OK  StageProps.gd Area3D collision_mask = 3（覆盖角色 layer 2）")
+
+    # 校验 README.md 版本号与 GameState.APP_VERSION 同步，杜绝文档落后发版
+    gs_path = GAME_DIR / "scripts/autoload/GameState.gd"
+    readme_path = PROJECT_ROOT / "README.md"
+    if gs_path.is_file() and readme_path.is_file():
+        m_ver = re.search(r'const\s+APP_VERSION\s*:\s*String\s*=\s*"([^"]+)"', gs_path.read_text(encoding="utf-8"))
+        if m_ver:
+            ver = m_ver.group(1)
+            if ver not in readme_path.read_text(encoding="utf-8"):
+                print(f"  [ERROR] README.md 未包含当前版本号 {ver}（与 GameState.APP_VERSION 脱节）")
+                errors += 1
+            else:
+                print(f"         OK  README.md 版本号与 GameState.APP_VERSION ({ver}) 同步")
     return errors
 
 
