@@ -6,6 +6,9 @@ static func on_fighter_defeated(arena: ArenaMain, loser: FighterController) -> v
 	if not arena._arena_live() or not ArenaMain._live(loser) \
 			or not ArenaMain._live(arena.hud) or not ArenaMain._live(arena.p1) or arena.match_state in ["over", "ko"]:
 		return
+	# 联机局内仅房主裁决退场与胜负，并通过可靠 RPC 同步全房，杜绝 1v1 双赢与 4P AI 生死分裂。
+	if NetworkManager.is_lan_active() and not NetworkManager.is_hosting:
+		return
 	var alive: Array[FighterController] = []
 	var alive_teams: Array[int] = []
 	for f in arena.fighters:
@@ -14,29 +17,53 @@ static func on_fighter_defeated(arena: ArenaMain, loser: FighterController) -> v
 			if f.team_id not in alive_teams:
 				alive_teams.append(f.team_id)
 	var finished := (alive_teams.size() <= 1) if GameState.match_format == GameState.MatchFormat.TEAM_2V2 else (alive.size() <= 1)
+	var winner_slot := -1
+	if finished and not alive.is_empty():
+		winner_slot = alive[0].fighter_slot
+		if alive[0].team_id == arena.p1.team_id:
+			GameState.round_wins_p1 += 1
+		else:
+			GameState.round_wins_p2 += 1
+	if NetworkManager.is_lan_active() and NetworkManager.is_hosting and not arena.multiplayer.get_peers().is_empty():
+		arena.rpc("_rpc_match_defeated", loser.fighter_slot, finished, winner_slot, GameState.round_wins_p1, GameState.round_wins_p2)
+	_apply_defeat_outcome(arena, loser, finished, alive[0] if (finished and not alive.is_empty()) else null)
+
+
+static func apply_authoritative_defeat(arena: ArenaMain, loser_slot: int, finished: bool, winner_slot: int, wins_p1: int, wins_p2: int) -> void:
+	if not arena._arena_live() or not ArenaMain._live(arena.hud) or arena.match_state in ["over", "ko"]:
+		return
+	var loser: FighterController = arena.get_fighter_by_slot(loser_slot)
+	if ArenaMain._live(loser) and not loser.is_dead:
+		loser.hp = 0.0
+		loser.hp_changed.emit(0.0, loser.max_hp)
+		loser._finish_ko(false)
+	GameState.round_wins_p1 = wins_p1
+	GameState.round_wins_p2 = wins_p2
+	var winner: FighterController = arena.get_fighter_by_slot(winner_slot) if winner_slot >= 0 else null
+	_apply_defeat_outcome(arena, loser, finished, winner)
+
+
+static func _apply_defeat_outcome(arena: ArenaMain, loser: FighterController, finished: bool, winner: FighterController) -> void:
 	if not finished:
-		var loser_name := str(GameState.get_char(loser.char_id)["short"])
-		arena.hud.show_banner("%s 退场！" % loser_name, Color(1.0, 0.45, 0.40), 1.1)
-		if arena.hud != null and arena.hud.has_method("push_event"):
-			arena.hud.push_event("%s 退场！" % loser_name, Color("#ff6b61"))
+		if ArenaMain._live(loser):
+			var loser_name := str(GameState.get_char(loser.char_id)["short"])
+			arena.hud.show_banner("%s 退场！" % loser_name, Color(1.0, 0.45, 0.40), 1.1)
+			if arena.hud != null and arena.hud.has_method("push_event"):
+				arena.hud.push_event("%s 退场！" % loser_name, Color("#ff6b61"))
 		return
 	if ArenaMain._live(arena.settings_panel):
 		arena.settings_panel.close_panel()
 	arena._clear_local_virtual_move()
 	arena._clear_spectate()
-	if alive.is_empty():
+	if not ArenaMain._live(winner):
 		arena.match_state = "over"
 		arena._show_match_result("平局", "", "平")
 		return
-	arena._winner = alive[0]
+	arena._winner = winner
 	arena._ko_loser = loser
-	if arena.hud != null and arena.hud.has_method("push_event"):
+	if arena.hud != null and arena.hud.has_method("push_event") and ArenaMain._live(loser):
 		arena.hud.push_event("%s 击倒 %s！" %
 				[GameState.get_char(arena._winner.char_id)["short"], GameState.get_char(loser.char_id)["short"]], Color("#ff6b61"))
-	if arena._winner.team_id == arena.p1.team_id:
-		GameState.round_wins_p1 += 1
-	else:
-		GameState.round_wins_p2 += 1
 	arena._sync_score()
 	arena.match_state = "ko"
 	AudioManager.play_ko_impact()
@@ -49,17 +76,18 @@ static func on_fighter_defeated(arena: ArenaMain, loser: FighterController) -> v
 	arena.add_screen_shake(0.45)
 	arena.trigger_fov_punch(-5.5)
 	# KO 终结瞬间：轻微全屏冲击波 + 径向模糊（以倒地方屏幕 UV 为圆心）。
-	if is_instance_valid(arena.screen_fx):
+	if is_instance_valid(arena.screen_fx) and ArenaMain._live(loser):
 		var ko_uv: Vector2 = arena._world_to_screen_uv(loser.global_position + Vector3.UP * 1.0)
 		arena.screen_fx.trigger_shockwave(ko_uv, 0.55, 0.05, 0.025)
 		arena.screen_fx.trigger_radial_blur(ko_uv, 0.045, 0.36)
 	arena._fov_release_at = arena._ko_started + 1100
 	if arena.hud.has_method("set_cinematic_ko"):
 		arena.hud.set_cinematic_ko(true)
-	for f in alive:
-		f.set_physics_process(false)
-		f.stop_round_actions()
-		f.invuln_timer = 10.0
+	for f in arena.fighters:
+		if ArenaMain._live(f) and not f.is_dead:
+			f.set_physics_process(false)
+			f.stop_round_actions()
+			f.invuln_timer = 10.0
 	arena._clear_attacks()
 	arena.hud.clear_domain_badges()
 	arena.hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)

@@ -33,7 +33,8 @@ static func handle_player_input(fighter: FighterController, _dt: float) -> void:
 		dodge_hint = Vector3(fighter.velocity.x, 0.0, fighter.velocity.z)
 	if action_just_pressed("jump"):
 		fighter._parkour_jump_edge = true
-		if fighter.parkour == null or not fighter.parkour.is_busy():
+		# 闪避状态下 step_traversal 被排除，跑酷不会接管这次跳跃：必须直接入缓冲，避免蹬墙宽限期内吞键。
+		if fighter.parkour == null or not fighter.parkour.is_busy() or fighter.state_name == "dodge":
 			buffer_action(fighter, "jump", Vector3.ZERO)
 	if action_just_pressed("dodge"):
 		buffer_action(fighter, "dodge", dodge_hint)
@@ -61,7 +62,8 @@ static func trigger_virtual_action(fighter: FighterController, action: String) -
 		"jump":
 			fighter._parkour_jump_edge = true
 			fighter._virtual_jump_pending = true
-			if fighter.parkour == null or not fighter.parkour.is_busy():
+			# 与键盘路径一致：闪避中跑酷不会接管跳跃，直接入缓冲避免吞键。
+			if fighter.parkour == null or not fighter.parkour.is_busy() or fighter.state_name == "dodge":
 				buffer_action(fighter, "jump", Vector3.ZERO)
 		"dodge":
 			var dodge_hint: Vector3 = fighter.wish_dir

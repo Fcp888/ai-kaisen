@@ -93,6 +93,8 @@ static func resolve_melee_hit(fighter: FighterController) -> void:
 			return
 	var hit_any: bool = false
 	var p: Dictionary = Feel.get_melee_profile(fighter.attack_step)
+	# 第 4 段终结重击走 heavy_finisher，1~3 段平 A 走 light_slash，让受击反应按段差异化。
+	p["hit_kind"] = Feel.HIT_KIND_HEAVY if fighter.attack_step == 4 else Feel.HIT_KIND_LIGHT
 	var palette: Dictionary = Feel.get_accent_pair(fighter.char_id)
 	var my_chest: Vector3 = fighter.global_position + Vector3(0, 1.05, 0)
 	for cand in fighter._combat_targets():

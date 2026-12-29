@@ -10,6 +10,7 @@ signal start_match_signal(p1_char: String, p2_char: String)
 signal ping_updated(ms: int)
 signal lobby_updated(peers: Dictionary, stage_id: String, fmt: int)
 signal match_config_changed(stage_id: String, fmt: int)
+signal slot_configs_updated()
 
 const DEFAULT_PORT := 27890
 const RECENT_LAN_PATH := "user://lan_recent.cfg"
@@ -17,7 +18,12 @@ const RECENT_LAN_PATH := "user://lan_recent.cfg"
 var last_error_msg: String = ""
 var _netmasks: Dictionary = {}
 var peer: ENetMultiplayerPeer = null
-const ROOM_TTL_MS := 3500
+const ROOM_TTL_MS := 5500
+const DISCOVERY_MULTICAST := "239.255.27.89"
+const PROBE_TAG := "AI_FIGHT_PROBE_V1"
+const BROADCAST_INTERVAL := 0.75
+const PROBE_INTERVAL := 3.5
+const PROBES_PER_FRAME := 16
 const HANDSHAKE_TIMEOUT_MS := 10000
 const MAX_DISCOVERED_ROOMS := 64
 var _join_deadline_ms := 0
@@ -31,6 +37,17 @@ const PING_MAX_MS := 9999
 var _discovery_until_ms: int = 0
 var _udp_listen: PacketPeerUDP = null
 var _udp_send: PacketPeerUDP = null
+var _udp_iface_senders: Dictionary = {}  # 本机 IPv4 -> 绑定该地址的临时端口
+var _udp_receivers: Array[PacketPeerUDP] = []
+var _lan_interfaces: Dictionary = {}  # 私网 IPv4 -> 系统接口名
+var _udp_broadcasts: Dictionary = {}  # 本机 IPv4 -> 该接口的广播及组播目标
+var _lan_discovery_active: bool = false
+var _probe_timer: float = 0.0
+var _probe_packet: PackedByteArray = ('{"tag": "%s"}' % PROBE_TAG).to_utf8_buffer()
+var _probe_queue: PackedStringArray = PackedStringArray()
+var _probe_senders: Array[PacketPeerUDP] = []
+var _probe_index: int = 0
+var _probe_recent_ip: String = ""
 var _broadcast_timer: float = 0.0
 var _ping_timer: float = 0.0
 var _match_started: bool = false
@@ -57,12 +74,79 @@ func _ready() -> void:
 	multiplayer.server_disconnected.connect(_on_server_disconnected)
 	_setup_udp_listener()
 
+func _get_lan_interfaces() -> Dictionary:
+	var addresses: PackedStringArray = IP.get_local_addresses()
+	var names := {}
+	for iface: Dictionary in IP.get_local_interfaces():
+		for ip: String in iface.get("addresses", []):
+			names[ip] = str(iface.get("name", ""))
+			if not addresses.has(ip):
+				addresses.append(ip)
+	var lan := {}
+	# 复用菜单的 RFC1918 筛选，排除回环、链路本地和 Clash 的 198.18.0.0/15。
+	for ip: String in GameState.rank_lan_ips(addresses):
+		lan[ip] = names.get(ip, "")
+	return lan
+
 func _setup_udp_listener() -> void:
-	if _udp_listen == null:
-		_udp_listen = PacketPeerUDP.new()
-		_udp_listen.set_broadcast_enabled(true)
-	if not _udp_listen.is_bound():
-		_udp_listen.bind(GameState.DISCOVERY_PORT)
+	var interfaces := _get_lan_interfaces()
+	if interfaces != _lan_interfaces:
+		# 切热点或续租后不能继续使用旧地址的套接字和组播成员关系。
+		_close_udp_sockets()
+		_lan_interfaces = interfaces
+	if _udp_listen != null and _udp_listen.is_bound():
+		return
+	_udp_listen = PacketPeerUDP.new()
+	_udp_listen.set_broadcast_enabled(true)
+	if _udp_listen.bind(GameState.DISCOVERY_PORT, "0.0.0.0") != OK:
+		_udp_listen.close()
+		_udp_listen = null
+		return
+	_udp_receivers.push_front(_udp_listen)
+	var joined := {}
+	for iface_name: String in _lan_interfaces.values():
+		if not iface_name.is_empty() and not joined.has(iface_name):
+			# 组播是额外入口，不支持它的网卡仍可收发广播和单播。
+			_udp_listen.join_multicast_group(DISCOVERY_MULTICAST, iface_name)
+			joined[iface_name] = true
+
+func _setup_udp_senders() -> void:
+	if _udp_send != null:
+		return
+	_netmasks = _read_netmasks()
+	_udp_send = PacketPeerUDP.new()
+	_udp_send.set_broadcast_enabled(true)
+	_udp_receivers.append(_udp_send)
+	if _lan_interfaces.is_empty():
+		_udp_broadcasts[""] = _broadcast_targets()
+	for ip: String in _lan_interfaces:
+		_udp_broadcasts[ip] = _broadcast_targets(ip)
+		var sender := PacketPeerUDP.new()
+		sender.set_broadcast_enabled(true)
+		if sender.bind(0, ip) == OK:
+			_udp_iface_senders[ip] = sender
+			_udp_receivers.append(sender)
+		else:
+			sender.close()
+
+func _close_udp_sockets() -> void:
+	_udp_receivers.clear()
+	_probe_queue.clear()
+	_probe_senders.clear()
+	_probe_index = 0
+	_probe_recent_ip = ""
+	for sender: PacketPeerUDP in _udp_iface_senders.values():
+		sender.close()
+	_udp_iface_senders.clear()
+	_udp_broadcasts.clear()
+	if _udp_send != null:
+		_udp_send.close()
+		_udp_send = null
+	if _udp_listen != null:
+		_udp_listen.close()
+		_udp_listen = null
+	_netmasks.clear()
+	_lan_interfaces.clear()
 
 static func _valid_room_stamp(room: Variant) -> bool:
 	if not room is Dictionary or not room.get("ip") is String or not _is_canonical_ipv4(room["ip"]):
@@ -92,10 +176,19 @@ func get_discovered_rooms_sorted() -> Array:
 	)
 	return rooms
 
+func set_lan_discovery_active(active: bool) -> void:
+	_lan_discovery_active = active
+	if active:
+		refresh_discovery()
+	elif not is_hosting:
+		_discovery_until_ms = 0
+		_probe_timer = 0.0
+		_close_udp_sockets()
+
 func refresh_discovery() -> void:
-	_setup_udp_listener()
-	# UDP 常驻监听，主动刷新后才显示一个房间有效期的搜寻提示。
-	_discovery_until_ms = Time.get_ticks_msec() + ROOM_TTL_MS if _udp_listen.is_bound() else 0
+	if peer == null and not is_hosting and not is_client_connected:
+		_start_probe_round()
+		_discovery_until_ms = Time.get_ticks_msec() + ROOM_TTL_MS if _udp_listen != null or _udp_send != null else 0
 	_prune_rooms()
 	rooms_updated.emit(discovered_rooms.values())
 
@@ -109,13 +202,7 @@ func _exit_tree() -> void:
 		_disconnect_if_connected(api.connection_failed, _on_connection_failed)
 		_disconnect_if_connected(api.server_disconnected, _on_server_disconnected)
 	_close_peer(api)
-	if is_instance_valid(_udp_listen):
-		_udp_listen.close()
-	_udp_listen = null
-	if is_instance_valid(_udp_send):
-		_udp_send.close()
-	_udp_send = null
-	_netmasks.clear()
+	_close_udp_sockets()
 	discovered_rooms.clear()
 	lobby_peers.clear()
 	peer_pings.clear()
@@ -133,7 +220,7 @@ func _close_peer(api: MultiplayerAPI) -> void:
 	if is_instance_valid(closing):
 		closing.close()
 
-# Godot 4.4 只列出地址。Windows 开房时读取一次相邻的 IPv4 / 掩码行，不依赖系统语言。
+# Godot 4.4 只列出地址。Windows 只在创建发送套接字时读取掩码。
 func _read_netmasks() -> Dictionary:
 	var masks := {}
 	if OS.get_name() != "Windows":
@@ -142,30 +229,118 @@ func _read_netmasks() -> Dictionary:
 	var exe := OS.get_environment("SystemRoot").path_join("System32/ipconfig.exe")
 	if OS.execute(exe, [], output) != 0 or output.is_empty():
 		return masks
+	return _parse_netmasks(str(output[0]))
+
+static func _parse_netmasks(output: String) -> Dictionary:
+	var masks := {}
 	var previous := ""
-	for line in str(output[0]).split("\n"):
-		var value := line.get_slice(": ", 1).strip_edges()
-		if value.begins_with("255.") and previous.is_valid_ip_address():
-			masks[previous] = value
-		previous = value
+	for line in output.split("\n"):
+		var separator := line.find(":")
+		if separator < 0:
+			continue
+		var value := line.substr(separator + 1).strip_edges()
+		value = value.get_slice("(", 0).strip_edges()
+		if value.begins_with("255.") and GameState._valid_ipv4_parts(value.split(".")):
+			if not previous.is_empty():
+				masks[previous] = value
+				previous = ""
+		elif _is_canonical_ipv4(value):
+			# 空行、IPv6、适配器说明不能冲掉上一条 IPv4。
+			previous = value
 	return masks
 
-func _broadcast_targets() -> Dictionary:
-	var targets := {"255.255.255.255": true}
-	for iface in IP.get_local_interfaces():
-		for ip: String in iface.get("addresses", []):
-			if ip.contains(":") or ip.begins_with("127.") or ip.begins_with("169.254.") or not ip.is_valid_ip_address():
-				continue
-			var parts := ip.split(".")
-			targets["%s.%s.%s.255" % [parts[0], parts[1], parts[2]]] = true
-			var mask := str(iface.get("netmask", _netmasks.get(ip, "")))
-			if mask.contains(":") or not mask.is_valid_ip_address() or mask in ["255.255.255.254", "255.255.255.255"]:
-				continue
-			var octets := mask.split(".")
-			for i in range(4):
-				parts[i] = str(int(parts[i]) | (255 ^ int(octets[i])))
-			targets[".".join(parts)] = true
+func _broadcast_targets(local_ip: String = "") -> Dictionary:
+	var targets := {"255.255.255.255": true, DISCOVERY_MULTICAST: true}
+	for ip: String in _lan_interfaces:
+		if not local_ip.is_empty() and local_ip != ip:
+			continue
+		var parts := ip.split(".")
+		targets["%s.%s.%s.255" % [parts[0], parts[1], parts[2]]] = true
+		var mask: String = _netmasks.get(ip, "")
+		if mask.is_empty() or mask in ["255.255.255.254", "255.255.255.255"]:
+			continue
+		var octets := mask.split(".")
+		for i in range(4):
+			parts[i] = str(int(parts[i]) | (255 ^ int(octets[i])))
+		targets[".".join(parts)] = true
 	return targets
+
+func _send_udp(sender: PacketPeerUDP, target: String, packet: PackedByteArray, port: int = GameState.DISCOVERY_PORT) -> void:
+	if sender.set_dest_address(target, port) == OK:
+		sender.put_packet(packet)
+
+func _broadcast_room() -> void:
+	var payload := JSON.stringify(build_discovery_payload()).to_utf8_buffer()
+	for ip: String in _udp_broadcasts:
+		var sender: PacketPeerUDP = _udp_iface_senders.get(ip, _udp_send)
+		for target: String in _udp_broadcasts[ip]:
+			_send_udp(sender, target, payload)
+
+func _queue_probe(sender: PacketPeerUDP, target: String) -> void:
+	_probe_senders.append(sender)
+	_probe_queue.append(target)
+
+func _start_probe_round() -> void:
+	_probe_timer = 0.0
+	_setup_udp_listener()
+	if DisplayServer.get_name() == "headless":
+		return
+	_setup_udp_senders()
+	var recent := load_recent_ip()
+	_probe_index = 0
+	# 网卡和最近 IP 不变时只回绕游标。发包时不拼字符串、不移除队首、不重复编码 JSON。
+	if not _probe_queue.is_empty() and recent == _probe_recent_ip:
+		return
+	_probe_recent_ip = recent
+	_probe_queue.clear()
+	_probe_senders.clear()
+	var subnets := {}
+	for ip: String in _udp_broadcasts:
+		var sender: PacketPeerUDP = _udp_iface_senders.get(ip, _udp_send)
+		for target: String in _udp_broadcasts[ip]:
+			_queue_probe(sender, target)
+		if ip.is_empty():
+			continue
+		var prefix := ip.left(ip.rfind(".") + 1)
+		if not subnets.has(prefix) or sender != _udp_send:
+			subnets[prefix] = sender
+	# 相同 /24 只探测一次。优先热点网关和仍在本地子网内的上次直连地址。
+	for prefix: String in subnets:
+		var gateway := prefix + "1"
+		if not _lan_interfaces.has(gateway):
+			_queue_probe(subnets[prefix], gateway)
+		if recent.begins_with(prefix) and recent != gateway and not _lan_interfaces.has(recent) \
+				and not recent.ends_with(".0") and not recent.ends_with(".255"):
+			_queue_probe(subnets[prefix], recent)
+	for suffix in range(2, 255):
+		for prefix: String in subnets:
+			var target := prefix + str(suffix)
+			if target != recent and not _lan_interfaces.has(target):
+				_queue_probe(subnets[prefix], target)
+
+func _process_discovery(delta: float) -> void:
+	if is_hosting and peer != null and not peer.refuse_new_connections:
+		_probe_timer += delta
+		if _probe_timer >= PROBE_INTERVAL:
+			_probe_timer = 0.0
+			_setup_udp_listener()
+			_setup_udp_senders()
+		_broadcast_timer += delta
+		if _broadcast_timer >= BROADCAST_INTERVAL:
+			_broadcast_timer = 0.0
+			_broadcast_room()
+		return
+	if peer != null or is_hosting or is_client_connected or DisplayServer.get_name() == "headless":
+		return
+	if _lan_discovery_active:
+		_probe_timer += delta
+		if _probe_timer >= PROBE_INTERVAL and _probe_index >= _probe_queue.size():
+			_start_probe_round()
+	# 手动刷新也能单独完成一轮。所有网卡、广播和单播共用一帧预算。
+	var stop := mini(_probe_index + PROBES_PER_FRAME, _probe_queue.size())
+	while _probe_index < stop:
+		_send_udp(_probe_senders[_probe_index], _probe_queue[_probe_index], _probe_packet)
+		_probe_index += 1
 
 func start_host(rname: String = "") -> Error:
 	close_connection()
@@ -181,16 +356,14 @@ func start_host(rname: String = "") -> Error:
 		peer = null
 		return err
 	multiplayer.multiplayer_peer = peer
-	_netmasks = _read_netmasks()
+	_setup_udp_listener()
+	_setup_udp_senders()
 	is_hosting = true
 	is_client_connected = false
 	GameState.mode = GameState.GameMode.LAN_HOST
 	_room_barrier = GameState.domain_barrier_mode
 	_room_scale = GameState.arena_scale_mode
 	lobby_peers[1] = {"char": GameState.local_char_id, "slot": 0}
-	if _udp_send == null:
-		_udp_send = PacketPeerUDP.new()
-		_udp_send.set_broadcast_enabled(true)
 	_refresh_lobby()
 	return OK
 
@@ -198,7 +371,7 @@ func retry_last_join() -> Error:
 	return join_host(last_join_ip, _last_join_port)
 
 func get_firewall_help_text() -> String:
-	return "若连不上：① 确认同一 WiFi/热点 ② 允许游戏通过 Windows 防火墙（端口 27890 UDP）"
+	return "若连不上：① 确认同一 WiFi/热点 ② 允许游戏通过 Windows 防火墙（UDP 27890 联机、27891 搜房）"
 
 static func parse_invite_endpoint(raw: String) -> Dictionary:
 	var fallback_port := DEFAULT_PORT
@@ -301,14 +474,14 @@ func join_host(ip: String, port: int = GameState.DEFAULT_PORT) -> Error:
 
 func close_connection() -> void:
 	_discovery_until_ms = 0
+	_lan_discovery_active = false
+	_probe_timer = 0.0
 	var had_ping := not peer_pings.is_empty() or current_ping_ms != 0
 	var had_lobby: bool = not lobby_peers.is_empty()
 	_join_deadline_ms = 0
 	_choice_deadlines.clear()
 	_close_peer(multiplayer)
-	if _udp_send != null:
-		_udp_send.close()
-		_udp_send = null
+	_close_udp_sockets()
 	is_hosting = false
 	is_client_connected = false
 	remote_peer_id = 0
@@ -327,8 +500,10 @@ func close_connection() -> void:
 	if GameState.mode == GameState.GameMode.LAN_HOST or GameState.mode == GameState.GameMode.LAN_CLIENT:
 		GameState.mode = GameState.GameMode.VS_AI
 	if had_lobby:
+		GameState.reset_slot_customizations()
 		GameState.sync_lan_peers(lobby_peers, 1)
 		_emit_lobby()
+		slot_configs_updated.emit()
 	if had_ping and peer == null:
 		ping_updated.emit(0)
 
@@ -430,43 +605,46 @@ func _check_handshakes(now: int) -> void:
 				peer.disconnect_peer(id, true)
 			_on_peer_disconnected(id)
 
-func _process(delta: float) -> void:
-	_check_handshakes(Time.get_ticks_msec())
-	_sync_room_modes()
-	# 主机每 1.0s 广播一次房间信息（仅在等待中或房间阶段）
-	if is_hosting and peer != null and not peer.refuse_new_connections and _udp_send != null:
-		_broadcast_timer += delta
-		if _broadcast_timer >= 1.0:
-			_broadcast_timer = 0.0
-			var payload := JSON.stringify(build_discovery_payload()).to_utf8_buffer()
-			for target in _broadcast_targets():
-				if _udp_send.set_dest_address(target, GameState.DISCOVERY_PORT) == OK:
-					_udp_send.put_packet(payload)
+func _reply_to_probe(src_ip: String, src_port: int) -> void:
+	if not is_hosting or peer == null or peer.refuse_new_connections or _match_started:
+		return
+	if _udp_listen == null or src_port < 1 or src_port > 65535:
+		return
+	# 从发现端口原路回包，兼容只放行请求对应回包的防火墙。两个目标相同时只回一次。
+	var payload := JSON.stringify(build_discovery_payload()).to_utf8_buffer()
+	_send_udp(_udp_listen, src_ip, payload, src_port)
+	if src_port != GameState.DISCOVERY_PORT:
+		_send_udp(_udp_listen, src_ip, payload)
 
-	# 客户端监听 UDP 局域网房间广播
+func _poll_discovery() -> void:
 	var changed := _prune_rooms()
-	if _udp_listen != null and _udp_listen.is_bound():
-		# 单帧限量，避免局域网广播风暴把主循环卡死；剩余包留到下一帧。
-		var budget := DISCOVERY_PACKETS_PER_FRAME
-		while _udp_listen.get_available_packet_count() > 0 and budget > 0:
+	# 固定监听端口和探测源端口都要收包。所有套接字共享单帧接收上限。
+	var budget := DISCOVERY_PACKETS_PER_FRAME
+	for socket: PacketPeerUDP in _udp_receivers:
+		if not socket.is_bound() or (is_hosting and socket != _udp_listen):
+			continue
+		while budget > 0 and socket.get_available_packet_count() > 0:
 			budget -= 1
-			var packet := _udp_listen.get_packet()
-			var src_ip := _udp_listen.get_packet_ip()
+			var packet := socket.get_packet()
+			var src_ip := socket.get_packet_ip()
 			if packet.is_empty() or packet.size() > 2048 or not _is_canonical_ipv4(src_ip):
 				continue
-			if discovered_rooms.size() >= MAX_DISCOVERED_ROOMS and not discovered_rooms.has(src_ip):
+			if is_hosting and _lan_interfaces.has(src_ip):
 				continue
 			var raw := packet.get_string_from_utf8()
 			if raw.is_empty():
-				continue
-			# 不让房主点击自己的广播，导致先关房再连接自己。
-			if is_hosting and src_ip in IP.get_local_addresses():
 				continue
 			var json := JSON.new()
 			if json.parse(raw) != OK or not json.data is Dictionary:
 				continue
 			var info: Dictionary = json.data
+			if info.get("tag") == PROBE_TAG:
+				if socket == _udp_listen:
+					_reply_to_probe(src_ip, socket.get_packet_port())
+				continue
 			if not info.get("tag") is String or info["tag"] != "AI_FIGHT_ROOM_V1":
+				continue
+			if discovered_rooms.size() >= MAX_DISCOVERED_ROOMS and not discovered_rooms.has(src_ip):
 				continue
 			# 赛制是三值枚举，只接受已知值；非法值回落到单挑而不是被截断成 4P。
 			var raw_fmt := _to_int_safe(info.get("format", GameState.MatchFormat.DUEL_1V1))
@@ -501,6 +679,12 @@ func _process(delta: float) -> void:
 	if changed:
 		rooms_updated.emit(discovered_rooms.values())
 
+func _process(delta: float) -> void:
+	_check_handshakes(Time.get_ticks_msec())
+	_sync_room_modes()
+	_process_discovery(delta)
+	_poll_discovery()
+
 	# 实时 Ping 测量
 	if is_lan_active() and remote_peer_id != 0:
 		_ping_timer += delta
@@ -512,6 +696,110 @@ func _process(delta: float) -> void:
 					_ping_sent[id] = now_ms
 					rpc_id(id, "_rpc_ping", now_ms)
 
+func get_slot_owner_peer_id(slot: int) -> int:
+	for id: int in lobby_peers:
+		var entry: Dictionary = lobby_peers[id]
+		if int(entry.get("slot", -1)) == slot:
+			return id
+	return 0
+
+func _build_slot_config_payload() -> Dictionary:
+	var chars: Array[String] = []
+	var barriers: Array[int] = []
+	var diffs: Array[int] = []
+	var b_custom: Array[bool] = []
+	var d_custom: Array[bool] = []
+	var c_custom: Array[bool] = []
+	for s in range(MAX_FIGHTERS):
+		chars.append(GameState.slot_chars[s] if s < GameState.slot_chars.size() else GameState.DEFAULT_SLOT_CHARS[s])
+		barriers.append(GameState.get_slot_domain_barrier(s))
+		diffs.append(GameState.get_slot_ai_difficulty(s))
+		b_custom.append(GameState.is_slot_barrier_customized(s))
+		d_custom.append(GameState._slot_diff_custom[s] if s < GameState._slot_diff_custom.size() else false)
+		c_custom.append(GameState.is_slot_char_customized(s))
+	return {
+		"chars": chars,
+		"barriers": barriers,
+		"diffs": diffs,
+		"b_custom": b_custom,
+		"d_custom": d_custom,
+		"c_custom": c_custom,
+	}
+
+func _publish_slot_configs() -> void:
+	var cfg := _build_slot_config_payload()
+	if is_hosting and peer != null and multiplayer.multiplayer_peer != null:
+		rpc("_rpc_sync_slot_configs", cfg["chars"], cfg["barriers"], cfg["diffs"], cfg["b_custom"], cfg["d_custom"], cfg["c_custom"])
+	else:
+		slot_configs_updated.emit()
+
+@rpc("authority", "call_local", "reliable")
+func _rpc_sync_slot_configs(chars: Array, barriers: Array, diffs: Array, b_custom: Array = [], d_custom: Array = [], c_custom: Array = []) -> void:
+	if chars.size() < MAX_FIGHTERS or barriers.size() < MAX_FIGHTERS or diffs.size() < MAX_FIGHTERS:
+		return
+	for s in range(MAX_FIGHTERS):
+		var cid := str(chars[s])
+		var is_c_custom: bool = bool(c_custom[s]) if s < c_custom.size() else false
+		if GameState.CHARACTERS.has(cid) and get_slot_owner_peer_id(s) == 0:
+			GameState.set_slot_char(s, cid, is_c_custom)
+		var b_mode := _normalize_barrier_mode(barriers[s])
+		var is_b_custom: bool = bool(b_custom[s]) if s < b_custom.size() else true
+		GameState.set_slot_domain_barrier(s, b_mode, is_b_custom)
+		var d_val := clampi(_to_int_safe(diffs[s]), 0, GameState.AI_DIFFICULTY_MAX)
+		var is_d_custom: bool = bool(d_custom[s]) if s < d_custom.size() else true
+		GameState.set_slot_ai_difficulty(s, d_val, is_d_custom)
+	slot_configs_updated.emit()
+
+func send_barrier_choice(mode_val: int) -> void:
+	if _match_started:
+		return
+	var norm := _normalize_barrier_mode(mode_val)
+	GameState.set_local_domain_barrier(norm)
+	if is_hosting:
+		GameState.set_slot_domain_barrier(0, norm, true)
+		_publish_slot_configs()
+	elif (is_client_connected and peer != null
+			and peer.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTED
+			and multiplayer.get_peers().has(1)):
+		rpc_id(1, "_rpc_sync_player_barrier", norm)
+	else:
+		slot_configs_updated.emit()
+
+@rpc("any_peer", "reliable")
+func _rpc_sync_player_barrier(mode_val: int) -> void:
+	var sender: int = multiplayer.get_remote_sender_id()
+	if not is_hosting or _match_started or not lobby_peers.has(sender):
+		return
+	var slot: int = int(lobby_peers[sender].get("slot", -1))
+	if slot < 0 or slot >= MAX_FIGHTERS:
+		return
+	GameState.set_slot_domain_barrier(slot, _normalize_barrier_mode(mode_val), true)
+	_publish_slot_configs()
+
+func host_set_ai_slot_char(slot: int, char_id: String) -> void:
+	if _match_started or slot < 0 or slot >= MAX_FIGHTERS or not GameState.CHARACTERS.has(char_id):
+		return
+	if is_lan_active() and (not is_hosting or get_slot_owner_peer_id(slot) != 0):
+		return
+	GameState.set_slot_char(slot, char_id, true)
+	_publish_slot_configs()
+
+func host_set_ai_slot_difficulty(slot: int, diff: int) -> void:
+	if _match_started or slot < 0 or slot >= MAX_FIGHTERS:
+		return
+	if is_lan_active() and (not is_hosting or get_slot_owner_peer_id(slot) != 0):
+		return
+	GameState.set_slot_ai_difficulty(slot, clampi(diff, 0, GameState.AI_DIFFICULTY_MAX), true)
+	_publish_slot_configs()
+
+func host_set_ai_slot_barrier(slot: int, mode_val: int) -> void:
+	if _match_started or slot < 0 or slot >= MAX_FIGHTERS:
+		return
+	if is_lan_active() and (not is_hosting or get_slot_owner_peer_id(slot) != 0):
+		return
+	GameState.set_slot_domain_barrier(slot, _normalize_barrier_mode(mode_val), true)
+	_publish_slot_configs()
+
 func _on_peer_connected(id: int) -> void:
 	if is_hosting:
 		if _match_started or lobby_peers.size() >= GameState.get_expected_fighter_count():
@@ -522,6 +810,8 @@ func _on_peer_connected(id: int) -> void:
 		lobby_peers[id] = {"char": "", "slot": lobby_peers.size()}
 		rpc_id(id, "_rpc_sync_match_config", GameState.selected_stage_id, GameState.match_format, GameState.domain_barrier_mode, GameState.arena_scale_mode)
 		_publish_lobby()
+		var cfg := _build_slot_config_payload()
+		rpc_id(id, "_rpc_sync_slot_configs", cfg["chars"], cfg["barriers"], cfg["diffs"], cfg["b_custom"], cfg["d_custom"], cfg["c_custom"])
 	elif id == 1:
 		# connected_to_server 与 peer_connected(1) 只通知旧 UI 一次。
 		_on_connected_to_server()
@@ -542,7 +832,24 @@ func _on_peer_disconnected(id: int) -> void:
 		for entry: Dictionary in lobby_peers.values():
 			if entry["slot"] > vacated:
 				entry["slot"] -= 1
+		if vacated >= 0 and vacated < MAX_FIGHTERS - 1:
+			# 六组槽位数组必须整体平移，否则 AI 自定义角色/难度/领域会与槽位错位。
+			for s in range(vacated, MAX_FIGHTERS - 1):
+				GameState.slot_domain_barriers[s] = GameState.slot_domain_barriers[s + 1]
+				GameState._slot_barrier_custom[s] = GameState._slot_barrier_custom[s + 1]
+				GameState.slot_chars[s] = GameState.slot_chars[s + 1]
+				GameState._slot_char_custom[s] = GameState._slot_char_custom[s + 1]
+				GameState.slot_ai_difficulties[s] = GameState.slot_ai_difficulties[s + 1]
+				GameState._slot_diff_custom[s] = GameState._slot_diff_custom[s + 1]
+			GameState.slot_domain_barriers[MAX_FIGHTERS - 1] = GameState.domain_barrier_mode
+			GameState._slot_barrier_custom[MAX_FIGHTERS - 1] = false
+			GameState.slot_chars[MAX_FIGHTERS - 1] = GameState.DEFAULT_SLOT_CHARS[MAX_FIGHTERS - 1]
+			GameState._slot_char_custom[MAX_FIGHTERS - 1] = false
+			GameState.slot_ai_difficulties[MAX_FIGHTERS - 1] = GameState.ai_difficulty
+			GameState._slot_diff_custom[MAX_FIGHTERS - 1] = false
 	_publish_lobby()
+	if not _match_started:
+		_publish_slot_configs()
 	peer_disconnected_game.emit(id)
 
 func _on_connected_to_server() -> void:
@@ -551,6 +858,7 @@ func _on_connected_to_server() -> void:
 	is_client_connected = true
 	remote_peer_id = 1
 	rpc_id(1, "_rpc_sync_char", GameState.local_char_id)
+	rpc_id(1, "_rpc_sync_player_barrier", GameState.get_local_domain_barrier())
 	peer_connected_game.emit(1)
 
 func _on_connection_failed() -> void:
@@ -730,11 +1038,18 @@ func host_start_match() -> void:
 		remaining.erase(entry["char"])
 	GameState.sync_lan_peers(lobby_peers, 1)
 	var slots: Array[Dictionary] = GameState.get_match_roster()
+	# 先扣除已手动指定的 AI 角色，再仅对未手动指定的 AI 槽位自动补位去重。
+	for fighter: Dictionary in slots:
+		if fighter["is_ai"] and GameState.is_slot_char_customized(int(fighter["slot"])):
+			remaining.erase(fighter["char_id"])
 	for fighter: Dictionary in slots:
 		if fighter["is_ai"]:
-			if not remaining.has(fighter["char_id"]):
-				fighter["char_id"] = remaining[0]
-			remaining.erase(fighter["char_id"])
+			var s_idx: int = int(fighter["slot"])
+			if not GameState.is_slot_char_customized(s_idx):
+				if not remaining.has(fighter["char_id"]) and not remaining.is_empty():
+					fighter["char_id"] = remaining[0]
+				remaining.erase(fighter["char_id"])
+			GameState.slot_chars[s_idx] = fighter["char_id"]
 	rpc("_rpc_start_match_v2", slots, GameState.selected_stage_id, GameState.match_format, GameState.domain_barrier_mode, GameState.arena_scale_mode)
 
 # 原子验收完整快照。失败时不清大厅、不改 AI 选角，也不发开赛信号。
@@ -765,14 +1080,20 @@ func _rpc_start_match_v2(slots: Array, stage_id: String, fmt: int, barrier_mode:
 	_join_deadline_ms = 0
 	_match_started = true
 	lobby_peers = humans
-	for fighter: Dictionary in slots:
-		if fighter["peer_id"] == 0:
-			GameState.slot_chars[fighter["slot"]] = fighter["char_id"]
 	var next_barrier := _normalize_barrier_mode(barrier_mode)
 	var next_scale := _normalize_arena_scale_mode(scale_mode)
 	if stage_id != GameState.selected_stage_id or fmt != GameState.match_format or next_barrier != GameState.domain_barrier_mode or next_scale != GameState.arena_scale_mode:
 		_apply_match_config(stage_id, fmt, next_barrier, next_scale)
+	for fighter: Dictionary in slots:
+		var s_idx: int = int(fighter["slot"])
+		if fighter["peer_id"] == 0:
+			GameState.slot_chars[s_idx] = fighter["char_id"]
+		if fighter.has("barrier_mode"):
+			GameState.set_slot_domain_barrier(s_idx, _normalize_barrier_mode(fighter["barrier_mode"]), true)
+		if fighter.has("ai_difficulty"):
+			GameState.set_slot_ai_difficulty(s_idx, clampi(_to_int_safe(fighter["ai_difficulty"]), 0, GameState.AI_DIFFICULTY_MAX), true)
 	_refresh_lobby()
+	slot_configs_updated.emit()
 	start_match_signal.emit(slots[0]["char_id"], slots[1]["char_id"])
 
 @rpc("authority", "call_local", "reliable")

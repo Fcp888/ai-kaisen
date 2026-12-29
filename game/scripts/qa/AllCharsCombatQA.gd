@@ -6,6 +6,8 @@ const STAGES := StageCatalog.STAGE_ORDER
 const CHARS := GameState.CHAR_ORDER
 const BASIC_WAIT_FRAMES := {"Q": 38, "E": 45, "R": 42}
 const F_WAIT_FRAMES: int = 132
+const CombatFeelConfig = preload("res://scripts/combat/CombatFeelConfig.gd")
+const STEP := 1.0 / 60.0
 
 var _matrix_size: int = STAGES.size() * CHARS.size()
 var _watchdog_msec: int = STAGES.size() * CHARS.size() * 12000
@@ -14,6 +16,14 @@ var _started_msec: int = 0
 var _passed_combos: int = 0
 var _passed_skills: int = 0
 var _passed_ai_stages := 0
+var _checks := 0
+var _failures := 0
+
+func _check(ok: bool, label: String) -> void:
+	_checks += 1
+	if not ok:
+		_failures += 1
+		printerr("[AllCharsCombatQA] FAIL ", label)
 
 func _ready() -> void:
 	Engine.time_scale = 1.0
@@ -38,6 +48,9 @@ func _run_matrix() -> void:
 	if packed == null:
 		await _finish_qa()
 		return
+
+	# 受击反馈专项：多类型 hit_kind 区分度 + 四方向符号 + 旧调用推断 + 连招恢复。
+	await _hit_reaction_suite(packed)
 
 	for stage_id: String in STAGES:
 		for char_id: String in CHARS:
@@ -287,6 +300,117 @@ func _cleanup_arena(arena: ArenaMain) -> void:
 	await get_tree().physics_frame
 	Engine.time_scale = 1.0
 
+## 受击反馈专项回归：单场验证 hit_kind 区分度 + 四方向符号 + 旧调用推断，再逐角色验证连招/受击恢复。
+func _hit_reaction_suite(packed: PackedScene) -> void:
+	var arena: ArenaMain = await _spawn_training_arena(packed, STAGES[0], CHARS[0])
+	if arena != null and is_instance_valid(arena) and arena.p1 != null and arena.p2 != null:
+		await _advance_frames(arena, 3)
+		_assert_hit_kinds(arena.p1, arena.p2)
+		await _cleanup_arena(arena)
+	for char_id: String in CHARS:
+		arena = await _spawn_training_arena(packed, STAGES[0], char_id)
+		if arena == null or not is_instance_valid(arena) or arena.p1 == null or arena.p2 == null:
+			continue
+		await _advance_frames(arena, 3)
+		await _assert_combo_recovery(arena, arena.p1, arena.p2)
+		await _cleanup_arena(arena)
+
+func _assert_hit_kinds(attacker: FighterController, victim: FighterController) -> void:
+	var kinds := ["light_slash", "heavy_finisher", "projectile", "beam_tick", "shockwave", "guard_shield", "launch_air"]
+	var hitstun := {}
+	var anims := {}
+	var pitch := {}
+	for kind in kinds:
+		victim.reset_for_new_round(victim.global_position, attacker.global_position)
+		victim.shield_timer = 1.0 if kind == "guard_shield" else 0.0
+		victim.hp = victim.max_hp
+		victim.anim_cur = "Idle"
+		var impulse := Vector3(0.0, 0.3, 3.0)
+		if kind == "launch_air":
+			impulse = Vector3(0.0, 6.0, 2.0)
+		victim.take_hit(30.0, impulse, kind in ["heavy_finisher", "shockwave", "launch_air"], attacker, 0.0, {"hit_kind": kind})
+		hitstun[kind] = victim.hitstun_duration
+		anims[kind] = victim.anim_cur
+		pitch[kind] = victim.spring_pitch_vel
+	var distinct: bool = hitstun["light_slash"] < hitstun["heavy_finisher"] and hitstun["heavy_finisher"] < hitstun["launch_air"]
+	distinct = distinct and hitstun["shockwave"] > hitstun["heavy_finisher"]
+	distinct = distinct and anims["light_slash"] == "Hit_Light" and anims["heavy_finisher"] == "Hit_Heavy"
+	distinct = distinct and anims["beam_tick"] == "Idle"  # beam 不重播命中片，杜绝连跳鬼畜
+	distinct = distinct and is_zero_approx(hitstun["guard_shield"])  # 格挡零硬直
+	distinct = distinct and absf(pitch["shockwave"]) > absf(pitch["light_slash"])
+	_check(distinct, "hit kinds produce distinguishable hitstun/anim/spring params")
+
+	var profs := {}
+	for kind in kinds:
+		profs[kind] = CombatFeelConfig.get_hit_kind_profile(kind)
+	var data_driven: bool = profs["light_slash"]["pitch"] != profs["heavy_finisher"]["pitch"] \
+		and str(profs["beam_tick"]["anim"]) == "" and is_zero_approx(float(profs["guard_shield"]["hitstun"])) \
+		and profs["launch_air"]["lift"] > profs["shockwave"]["lift"]
+	_check(data_driven, "hit kind profiles are data-driven and mutually distinct")
+
+	# 四方向受击：正面后仰 / 背后前扑 / 左甩右 / 右甩左。
+	var front := _hit_spring_signs(victim, attacker, Vector3(0.0, 0.2, 1.0))
+	var back := _hit_spring_signs(victim, attacker, Vector3(0.0, 0.2, -1.0))
+	var left := _hit_spring_signs(victim, attacker, Vector3(1.0, 0.2, 0.0))
+	var right := _hit_spring_signs(victim, attacker, Vector3(-1.0, 0.2, 0.0))
+	_check(front["pitch"] > 0.0 and back["pitch"] < 0.0, "front hit leans backward / back hit leans forward")
+	_check(left["roll"] < 0.0 and right["roll"] > 0.0, "left hit swings right / right hit swings left")
+	# 叠加骨骼脉冲方向符号一致。
+	var rig_front := _hit_rig_signs(victim, attacker, Vector3(0.0, 0.2, 1.0))
+	var rig_back := _hit_rig_signs(victim, attacker, Vector3(0.0, 0.2, -1.0))
+	_check(rig_front["pitch"] > 0.0 and rig_back["pitch"] < 0.0, "skeleton chest impulse flips sign front/back")
+
+	# 未显式指定 hit_kind 的旧调用也能智能推断（弹幕 / 灼烧 / 冲击波）。
+	victim.reset_for_new_round(victim.global_position, attacker.global_position)
+	victim.take_hit(30.0, Vector3(0.0, 1.0, 4.0), false, attacker)
+	var infer_proj := str(victim._skeleton_rig.get_last_hit_reaction()["kind"])
+	victim.reset_for_new_round(victim.global_position, attacker.global_position)
+	victim.take_hit(12.0, Vector3(0.0, 0.2, 0.0), false, attacker)
+	var infer_beam := str(victim._skeleton_rig.get_last_hit_reaction()["kind"])
+	victim.reset_for_new_round(victim.global_position, attacker.global_position)
+	victim.take_hit(60.0, Vector3(0.0, 5.0, 0.0), true, attacker)
+	var infer_shock := str(victim._skeleton_rig.get_last_hit_reaction()["kind"])
+	_check(infer_proj == "projectile" and infer_beam == "beam_tick" and infer_shock == "shockwave",
+		"legacy take_hit calls infer projectile/beam_tick/shockwave kinds")
+
+func _hit_spring_signs(victim: FighterController, attacker: FighterController, dir: Vector3) -> Dictionary:
+	victim.reset_for_new_round(victim.global_position, attacker.global_position)
+	victim.rotation.y = 0.0
+	victim.take_hit(30.0, dir, false, attacker, 0.0, {"hit_kind": "light_slash"})
+	return {"pitch": victim.spring_pitch_vel, "roll": victim.spring_roll_vel, "yaw": victim.spring_yaw_vel}
+
+func _hit_rig_signs(victim: FighterController, attacker: FighterController, dir: Vector3) -> Dictionary:
+	victim.reset_for_new_round(victim.global_position, attacker.global_position)
+	victim.rotation.y = 0.0
+	victim.take_hit(30.0, dir, false, attacker, 0.0, {"hit_kind": "heavy_finisher"})
+	var r: Dictionary = victim._skeleton_rig.get_last_hit_reaction()
+	return {"pitch": float(r["pitch"]), "roll": float(r["roll"]), "yaw": float(r["yaw"])}
+
+func _assert_combo_recovery(arena: ArenaMain, p1: FighterController, p2: FighterController) -> void:
+	p1.reset_for_new_round(p1.global_position, p2.global_position)
+	p1.hp = p1.max_hp
+	p1.attack_step = 0
+	var chain_ok := true
+	for expected_step in range(1, 5):
+		if not p1.try_attack():
+			chain_ok = false
+			break
+		if p1.attack_step != expected_step:
+			chain_ok = false
+		# 推进到超过最长一段的 62% 取消窗口，让下一段可衔接。
+		await _advance_frames(arena, 34)
+	# 等第 4 段终结收招。
+	await _advance_frames(arena, 30)
+	chain_ok = chain_ok and p1.state_name in ["idle", "run", "jump"]
+	p1.reset_for_new_round(p1.global_position, p2.global_position)
+	p1.take_hit(30.0, Vector3(0.0, 0.3, 3.0), false, p2)
+	var hit_ok: bool = p1.state_name == "hit" and p1.hitstun_timer > 0.0
+	await _advance_frames(arena, 40)
+	hit_ok = hit_ok and p1.state_name in ["idle", "run", "jump"] and p1.hitstun_timer <= 0.0
+	hit_ok = hit_ok and is_finite(p1.spring_pitch) and is_finite(p1.spring_roll) \
+		and is_finite(p1.velocity.x) and is_finite(p1.velocity.z)
+	_check(chain_ok and hit_ok, "%s 4-step combo completes and post-hit recovers cleanly" % p1.char_id)
+
 func _check_ai_cover(arena: ArenaMain) -> bool:
 	if arena == null or not is_instance_valid(arena) or not is_instance_valid(arena.p1) or not is_instance_valid(arena.p2):
 		return false
@@ -326,9 +450,10 @@ func _finish_qa() -> void:
 		await get_tree().process_frame
 	_stop_audio_now()
 	GameState.mode = GameState.GameMode.VS_AI
-	var all_ok := _passed_combos == _matrix_size and _passed_skills == _matrix_size * 4 and _passed_ai_stages == STAGES.size()
-	print("ALL_CHARS_COMBAT_QA=%s (total=%d/%d skills=%d ai_stages=%d/%d)" % [
+	var all_ok := _passed_combos == _matrix_size and _passed_skills == _matrix_size * 4 and _passed_ai_stages == STAGES.size() and _failures == 0
+	print("ALL_CHARS_COMBAT_QA=%s (total=%d/%d skills=%d ai_stages=%d/%d checks=%d failures=%d)" % [
 		"PASS" if all_ok else "FAIL", _passed_combos, _matrix_size, _passed_skills, _passed_ai_stages, STAGES.size(),
+		_checks, _failures,
 	])
 	get_tree().quit(0 if all_ok else 1)
 

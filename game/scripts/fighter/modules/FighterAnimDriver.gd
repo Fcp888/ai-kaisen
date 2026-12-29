@@ -189,6 +189,7 @@ static func play_attack_anim(fighter: FighterController, p: float) -> void:
 	var tempo: float = 0.90 + 0.34 * smoothstep(0.07, 0.27, p) - 0.38 * smoothstep(0.36, 0.68, p)
 	if fighter.attack_step == 4:
 		tempo = 0.95 + 0.40 * smoothstep(0.02, 0.22, p) - 0.59 * smoothstep(0.22, 0.44, p)
+	tempo *= 1.0 + char_attack_bias(fighter.char_id)
 	var clip_length: float = get_clip_length(fighter.anim_player, clip)
 	if clip_length > 0.0:
 		tempo *= clip_length / maxf(fighter.attack_duration, 0.01)
@@ -196,6 +197,19 @@ static func play_attack_anim(fighter: FighterController, p: float) -> void:
 	if p == 0.0 and clip == "Melee_4" and clip_length > 0.0 and is_instance_valid(fighter.anim_player):
 		# 原片第 16/32 帧伸腿。淡入时从蓄力第 3 帧起播，p=0.34 时接近第 16 帧。
 		fighter.anim_player.seek(clip_length * (3.0 / 32.0), false)
+
+
+# 每位角色的普攻发力节奏偏差：鲸偏沉、ChatGPT 更脆快、Gemini 带旋踢的加速度。
+static func char_attack_bias(char_id: String) -> float:
+	match char_id:
+		CombatIds.CHAR_WHALE:
+			return 0.045
+		CombatIds.CHAR_CHATGPT:
+			return -0.035
+		CombatIds.CHAR_GEMINI:
+			return 0.02
+		_:
+			return 0.0
 
 static func skill_clip(fighter: FighterController, slot: String) -> String:
 	if slot == CombatIds.SLOT_F:

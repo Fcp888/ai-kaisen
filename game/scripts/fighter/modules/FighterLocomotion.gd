@@ -2,6 +2,23 @@ extends RefCounted
 ## 移动、制动、闪避、落地与重力曲线。实际滑移和跑酷交接由控制器按物理帧顺序执行。
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
+const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+
+## 起跳接管（_perform_jump 入口调用）。从闪避取消进跳跃时：
+## - 回收闪避无敌/收势残留（只回收闪避来源的无敌，不动出生保护、领域无敌等其他来源）；
+## - 继承水平冲刺惯性但封顶 2 倍移速，手感丝滑且不会飞出场地。
+static func begin_jump(fighter: FighterController) -> void:
+	if fighter._dodge_invulnerable:
+		fighter._dodge_invulnerable = false
+		fighter.invuln_timer = 0.0
+	fighter.dodge_elapsed = 0.0
+	fighter.dodge_recovery_timer = 0.0
+	var flat := Vector3(fighter.velocity.x, 0.0, fighter.velocity.z)
+	var cap := fighter.move_speed * 2.0
+	if flat.length() > cap:
+		flat = flat.normalized() * cap
+	fighter.velocity.x = flat.x
+	fighter.velocity.z = flat.z
 
 static func update_locomotion(fighter: FighterController, dt: float) -> void:
 	if fighter.hitstun_timer <= 0.0 and fighter.state_name == "hit":
@@ -115,6 +132,10 @@ static func current_gravity_scale(fighter: FighterController, dt: float) -> floa
 	# - 空中 dodge 前 0.22s：重力系数 0.12，下坠速度不低于 -1.2，实现水平凌空闪现。
 	# - 空中 attack / 空中 cast（释放与攻击有效窗口内）：重力系数 0.24，下坠限速 >= -2.6。
 	if not fighter.is_on_floor():
+		# launch_air 空中挑飞低重力滞空：受击被挑空时短暂低重力 + 下坠限速防瞬间砸地，便于追击连段。
+		if fighter.hitstun_timer > 0.0 and fighter.last_hit_kind == Feel.HIT_KIND_LAUNCH:
+			fighter.velocity.y = maxf(fighter.velocity.y, -4.5)
+			return 0.42
 		if fighter.state_name == "dodge" and fighter.dodge_elapsed < 0.22:
 			fighter.velocity.y = maxf(fighter.velocity.y, -1.2)
 			return 0.12

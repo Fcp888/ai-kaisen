@@ -3,7 +3,7 @@ extends Node
 
 const SETTINGS_PATH := "user://settings.cfg"
 const SETTINGS_SECTION := "settings"
-const APP_VERSION: String = "v0.15.4"
+const APP_VERSION: String = "v0.15.5"
 const ARENA_RADIUS: float = 25.5   # 直径 51m ≈ 人物占地宽度 (1.7m) 的 30 倍 (1:30 大圆形角斗场!)
 const DOMAIN_RADIUS_CLOSED: float = 17.5
 const DOMAIN_RADIUS_OPEN: float = 25.5
@@ -12,6 +12,7 @@ const CHAR_FOOTPRINT: float = 1.7
 const DEFAULT_PORT: int = 27890
 const DISCOVERY_PORT: int = 27891
 const AI_DIFFICULTY_MAX := 6
+const AI_DIFF_NAMES: Array[String] = ["新手", "标准", "困难", "炼狱", "宗师", "魔王", "镜影"]
 const DEFAULT_SLOT_CHARS: Array[String] = ["whale", "chatgpt", "claude", "gemini"]
 
 enum GameMode {
@@ -63,9 +64,18 @@ var match_format: MatchFormat = MatchFormat.DUEL_1V1:
 		if match_format != next:
 			match_format = next
 			reset_round_scores()
+# 全局设置仍是未单独选择的槽位的默认值。显式选择即使和默认值相同也要保留。
+var slot_domain_barriers: Array[int] = [DomainBarrierMode.CLOSED, DomainBarrierMode.CLOSED, DomainBarrierMode.CLOSED, DomainBarrierMode.CLOSED]
+var slot_ai_difficulties: Array[int] = [1, 1, 1, 1]
+var _slot_barrier_custom: Array[bool] = [false, false, false, false]
+var _slot_diff_custom: Array[bool] = [false, false, false, false]
+var _slot_char_custom: Array[bool] = [false, false, false, false]
 var domain_barrier_mode: int = DomainBarrierMode.CLOSED:
 	set(value):
 		domain_barrier_mode = DomainBarrierMode.OPEN if value == DomainBarrierMode.OPEN else DomainBarrierMode.CLOSED
+		for slot in range(slot_domain_barriers.size()):
+			if not _slot_barrier_custom[slot]:
+				slot_domain_barriers[slot] = domain_barrier_mode
 var arena_scale_mode: int = ArenaScaleMode.STANDARD:
 	set(value):
 		arena_scale_mode = ArenaScaleMode.GIANT if value == ArenaScaleMode.GIANT else ArenaScaleMode.STANDARD
@@ -91,15 +101,18 @@ var local_char_id: String:
 	get:
 		return _slot_char(_local_slot)
 	set(value):
-		_set_slot_char(_local_slot, value)
+		set_slot_char(_local_slot, value, false)
 var remote_char_id: String:
 	get:
 		return _slot_char(1 if _local_slot == 0 else 0)
 	set(value):
-		_set_slot_char(1 if _local_slot == 0 else 0, value)
+		set_slot_char(1 if _local_slot == 0 else 0, value, false)
 var ai_difficulty: int = 1:
 	set(value):
 		ai_difficulty = clampi(value, 0, AI_DIFFICULTY_MAX)
+		for slot in range(slot_ai_difficulties.size()):
+			if not _slot_diff_custom[slot]:
+				slot_ai_difficulties[slot] = ai_difficulty
 var match_rounds_to_win: int = 1:
 	set(value):
 		match_rounds_to_win = clampi(value, 1, 2)
@@ -464,8 +477,44 @@ func get_domain_radius(mode: Variant = -1) -> float:
 	# 与联机配置一致，只有显式 OPEN 才使用开放半径。
 	return DOMAIN_RADIUS_OPEN if m == DomainBarrierMode.OPEN else DOMAIN_RADIUS_CLOSED
 
-func is_closed_domain() -> bool:
+func get_slot_domain_barrier(slot: int) -> int:
+	if slot < 0 or slot >= slot_domain_barriers.size():
+		return domain_barrier_mode
+	return slot_domain_barriers[slot]
+
+func set_slot_domain_barrier(slot: int, mode_val: int, custom: bool = true) -> void:
+	if slot < 0 or slot >= slot_domain_barriers.size():
+		return
+	slot_domain_barriers[slot] = DomainBarrierMode.OPEN if mode_val == DomainBarrierMode.OPEN else DomainBarrierMode.CLOSED
+	_slot_barrier_custom[slot] = custom
+
+func is_slot_barrier_customized(slot: int) -> bool:
+	return slot >= 0 and slot < _slot_barrier_custom.size() and _slot_barrier_custom[slot]
+
+func get_local_domain_barrier() -> int:
+	return get_slot_domain_barrier(_local_slot)
+
+func set_local_domain_barrier(mode_val: int) -> void:
+	set_slot_domain_barrier(_local_slot, mode_val, true)
+
+func is_closed_domain(slot: int = -1) -> bool:
+	if slot >= 0 and slot < 4:
+		return get_slot_domain_barrier(slot) != DomainBarrierMode.OPEN
 	return domain_barrier_mode != DomainBarrierMode.OPEN
+
+func get_slot_ai_difficulty(slot: int) -> int:
+	if slot < 0 or slot >= slot_ai_difficulties.size():
+		return ai_difficulty
+	return slot_ai_difficulties[slot]
+
+func set_slot_ai_difficulty(slot: int, diff: int, custom: bool = true) -> void:
+	if slot < 0 or slot >= slot_ai_difficulties.size():
+		return
+	slot_ai_difficulties[slot] = clampi(diff, 0, AI_DIFFICULTY_MAX)
+	_slot_diff_custom[slot] = custom
+
+func get_ai_difficulty_name(diff: int) -> String:
+	return AI_DIFF_NAMES[clampi(diff, 0, AI_DIFFICULTY_MAX)]
 
 # 角色 / 舞台元数据安全读取：未知 id 返回默认结构，新增角色 / 舞台不崩溃。
 func get_character_meta(id: String) -> Dictionary:
@@ -512,12 +561,24 @@ func _slot_char(slot: int) -> String:
 		return slot_chars[slot]
 	return DEFAULT_SLOT_CHARS[slot]
 
-func _set_slot_char(slot: int, choice: String) -> void:
-	if slot < 0 or slot >= DEFAULT_SLOT_CHARS.size() or not CHARACTERS.has(choice):
+func set_slot_char(slot: int, char_id: String, custom: bool = true) -> void:
+	if slot < 0 or slot >= DEFAULT_SLOT_CHARS.size() or not CHARACTERS.has(char_id):
 		return
 	while slot_chars.size() < DEFAULT_SLOT_CHARS.size():
 		slot_chars.append(DEFAULT_SLOT_CHARS[slot_chars.size()])
-	slot_chars[slot] = choice
+	slot_chars[slot] = char_id
+	_slot_char_custom[slot] = custom
+
+func is_slot_char_customized(slot: int) -> bool:
+	return slot >= 0 and slot < _slot_char_custom.size() and _slot_char_custom[slot]
+
+func reset_slot_customizations() -> void:
+	_slot_barrier_custom.fill(false)
+	_slot_diff_custom.fill(false)
+	_slot_char_custom.fill(false)
+	slot_domain_barriers.fill(domain_barrier_mode)
+	slot_ai_difficulties.fill(ai_difficulty)
+	slot_chars.assign(DEFAULT_SLOT_CHARS)
 
 func sync_lan_peers(peers: Dictionary, local_peer_id: int) -> void:
 	# 先按槽重建归属，再应用选角。重复归属由较小 peer_id 胜出，和字典迭代顺序无关。
@@ -550,7 +611,7 @@ func sync_lan_peers(peers: Dictionary, local_peer_id: int) -> void:
 		if id > 0:
 			var choice: Variant = peers[id].get("char")
 			if choice is String:
-				_set_slot_char(slot, choice)
+				set_slot_char(slot, choice, false)
 
 func get_match_roster() -> Array[Dictionary]:
 	var roster: Array[Dictionary] = []
@@ -562,6 +623,8 @@ func get_match_roster() -> Array[Dictionary]:
 		roster.append({
 			"slot": slot, "char_id": _slot_char(slot), "team": team,
 			"peer_id": _slot_peers[slot], "is_ai": _slot_peers[slot] == 0,
+			"barrier_mode": get_slot_domain_barrier(slot),
+			"ai_difficulty": get_slot_ai_difficulty(slot),
 		})
 	return roster
 

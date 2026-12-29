@@ -460,7 +460,7 @@ static func resolve_cutin_path(char_id: String) -> String:
 static func has_cutin(char_id: String) -> bool:
 	return resolve_cutin_path(char_id) != ""
 
-func try_play(char_id: String, clash_counter: bool = false) -> bool:
+func try_play(char_id: String, clash_counter: bool = false, caster_slot: int = -1) -> bool:
 	if not is_inside_tree() or is_queued_for_deletion() or not is_instance_valid(_player):
 		return false
 	stop_cutin()
@@ -468,7 +468,7 @@ func try_play(char_id: String, clash_counter: bool = false) -> bool:
 		return false
 	var path := resolve_cutin_path(char_id)
 	if path == "":
-		_play_banner_cutin(char_id, clash_counter)
+		_play_banner_cutin(char_id, clash_counter, caster_slot)
 		return false
 	var stream: VideoStream = null
 	if path.begins_with("res://"):
@@ -478,7 +478,7 @@ func try_play(char_id: String, clash_counter: bool = false) -> bool:
 		ogv.file = path
 		stream = ogv
 	if stream == null:
-		_play_banner_cutin(char_id, clash_counter)
+		_play_banner_cutin(char_id, clash_counter, caster_slot)
 		return false
 	_layout_banner()
 	_backdrop.visible = true
@@ -517,14 +517,46 @@ func _move_speedlines(progress: float) -> void:
 			continue
 		_speedlines[i].position = Vector2(phase * span, -44.0)
 
-func _is_closed_domain_mode() -> bool:
+## 释放者形态回退链：显式槽位 → 开阵瞬间缓存（ArenaDomainFlow 在 try_play 前已按释放者槽位写入）
+## → 当前领域释放者槽位 → 已激活结界的 is_closed_barrier → 全局默认。
+## 混合局（同局内封闭/开放共存）角标不再被全局 domain_barrier_mode 误标。
+func _is_closed_domain_mode(caster_slot: int = -1) -> bool:
+	if caster_slot >= 0 and GameState.has_method("is_closed_domain"):
+		return bool(GameState.is_closed_domain(caster_slot))
+	var arena := get_parent()
+	if arena != null and is_instance_valid(arena) and "_active_domain_closed_cache" in arena:
+		return bool(arena.get("_active_domain_closed_cache"))
+	var owner_slot := _current_domain_owner_slot(arena)
+	if owner_slot >= 0 and GameState.has_method("is_closed_domain"):
+		return bool(GameState.is_closed_domain(owner_slot))
+	var barrier_closed: Variant = _active_barrier_closed(arena)
+	if barrier_closed != null:
+		return bool(barrier_closed)
 	if GameState.has_method("is_closed_domain"):
 		return bool(GameState.call("is_closed_domain"))
 	var mode_v: Variant = GameState.get("domain_barrier_mode")
 	return true if mode_v == null else int(mode_v) == 0
 
-func _apply_domain_mode_badge(clash_counter: bool = false) -> void:
-	var closed := _is_closed_domain_mode()
+## 当前领域释放者的 fighter_slot；领域未激活或释放者失效时返回 -1。
+func _current_domain_owner_slot(arena: Node) -> int:
+	if arena == null or not is_instance_valid(arena) or not arena.has_method("get_domain_owner"):
+		return -1
+	var owner: Variant = arena.call("get_domain_owner")
+	if owner == null or not is_instance_valid(owner) or not ("fighter_slot" in owner):
+		return -1
+	return int(owner.get("fighter_slot"))
+
+## 已激活结界的 is_closed_barrier；领域未激活时返回 null 交由下一级回退。
+func _active_barrier_closed(arena: Node) -> Variant:
+	if arena == null or not is_instance_valid(arena) or not ("domain_overlay" in arena):
+		return null
+	var overlay: Variant = arena.get("domain_overlay")
+	if overlay == null or not is_instance_valid(overlay) or not bool(overlay.get("is_active")):
+		return null
+	return overlay.get("is_closed_barrier")
+
+func _apply_domain_mode_badge(clash_counter: bool = false, caster_slot: int = -1) -> void:
+	var closed := _is_closed_domain_mode(caster_slot)
 	if clash_counter:
 		_banner_mode_tag.text = "【阵法对顶 · 争夺主权】"
 		_banner_mode_tag.add_theme_color_override("font_color", Color("#ffe07a"))
@@ -546,7 +578,7 @@ func _apply_domain_mode_badge(clash_counter: bool = false) -> void:
 	box.content_margin_bottom = 1.0
 	_banner_mode_badge.add_theme_stylebox_override("panel", box)
 
-func _play_banner_cutin(char_id: String, clash_counter: bool = false) -> void:
+func _play_banner_cutin(char_id: String, clash_counter: bool = false, caster_slot: int = -1) -> void:
 	if not is_inside_tree() or not is_instance_valid(_banner_wrap) or is_queued_for_deletion():
 		return
 	if _banner_active:
@@ -557,7 +589,7 @@ func _play_banner_cutin(char_id: String, clash_counter: bool = false) -> void:
 	var palette: Array = _cutin_palette(char_id, d_info)
 	var pri: Color = palette[0]
 	var sec: Color = palette[1]
-	_apply_domain_mode_badge(clash_counter)
+	_apply_domain_mode_badge(clash_counter, caster_slot)
 	_banner_rule.text = _cutin_rule(char_id, d_info)
 	_banner_rule.visible = not _banner_rule.text.is_empty()
 	_banner_rule.add_theme_color_override("font_color", sec.lerp(Color("#e4eafa"), 0.70))

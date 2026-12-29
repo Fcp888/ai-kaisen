@@ -43,10 +43,10 @@ static func activate_domain(arena: ArenaMain, caster: FighterController, center:
 	if arena.domain_overlay.is_active:
 		return _start_clash(arena, caster, cid, d_col)
 
-	# 读取模式开关（兼容旧版 GameState 缺少 helper / 字段的情况）。
+	# 按施法者槽位读取独立领域形态（单人未自定义时自动跟随全局 domain_barrier_mode，联机与多人局允许封闭与开放共存）。
 	var closed: bool = true
 	if GameState.has_method("is_closed_domain"):
-		closed = bool(GameState.call("is_closed_domain"))
+		closed = bool(GameState.is_closed_domain(caster.fighter_slot))
 	else:
 		var mode_v: Variant = GameState.get("domain_barrier_mode")
 		closed = int(mode_v) != 1 if mode_v != null else true

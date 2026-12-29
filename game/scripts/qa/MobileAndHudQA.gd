@@ -227,6 +227,59 @@ func _check_giant_domain_badges(arena: ArenaMain) -> void:
 	GameState.domain_barrier_mode = old_barrier
 	arena.set_process(was_processing)
 
+## 领域开场横幅按槽位汇总 + 顶栏 KO 置灰/复活还原回归（v0.11.6）
+func _check_intro_barrier_and_ko(arena: ArenaMain) -> void:
+	var hud := arena.hud
+	var p1 := arena.p1
+	var p2 := arena.p2
+	var p3 := FighterController.new()
+	var p4 := FighterController.new()
+	p3.is_local_player = false
+	p4.is_local_player = false
+	p3.fighter_slot = 2
+	p4.fighter_slot = 3
+	var old_p1_mode: int = p1.domain_barrier_mode
+	var old_p2_mode: int = p2.domain_barrier_mode
+	var roster: Array[FighterController] = [p1, p2, p3, p4]
+	var closed := GameState.DomainBarrierMode.CLOSED
+	var open := GameState.DomainBarrierMode.OPEN
+	var cases := [
+		[[closed, closed, closed, closed], "封闭结界"],
+		[[open, open, open, open], "开放领域"],
+		[[closed, open, closed, open], "混合领域"],
+	]
+	var intro_ok := true
+	for c: Array in cases:
+		var modes: Array = c[0]
+		for i in range(4):
+			roster[i].domain_barrier_mode = int(modes[i])
+		hud.bind_all_fighters(roster)
+		var txt := hud._intro_barrier_text()
+		if txt != str(c[1]):
+			intro_ok = false
+	_expect(intro_ok, "领域开场横幅按槽位汇总：4P 全封闭/全开放/混合封闭+开放分别输出 封闭结界/开放领域/混合领域")
+	# 双人局顶栏 KO 置灰与复活还原
+	hud.bind_fighters(p1, p2)
+	var header: Control = hud.p1_name.get_parent() as Control
+	var base := hud._p1_base_title
+	var bars: Array = [hud.p1_hp, hud.p1_mp, hud.p1_ult]
+	var ko_gray := Color(0.58, 0.62, 0.68, 0.72)
+	p1.is_dead = true
+	p1.hp = 0.0
+	HUD.HudRoster.sync_top_bar_ko(header, hud.p1_name, bars, p1, base)
+	var ko_ok := hud.p1_name.text == base + " [KO]" and header.modulate == ko_gray \
+			and hud.p1_hp.modulate == ko_gray and hud.p1_mp.modulate == ko_gray and hud.p1_ult.modulate == ko_gray
+	p1.is_dead = false
+	p1.hp = p1.max_hp
+	HUD.HudRoster.sync_top_bar_ko(header, hud.p1_name, bars, p1, base)
+	var revive_ok := hud.p1_name.text == base and header.modulate == Color.WHITE \
+			and hud.p1_hp.modulate == Color.WHITE and hud.p1_mp.modulate == Color.WHITE and hud.p1_ult.modulate == Color.WHITE
+	_expect(ko_ok and revive_ok, "顶栏 KO：阵亡时姓名加 [KO] 且头部与三根血条灰化，复活后标题与调制色完整还原")
+	p1.domain_barrier_mode = old_p1_mode
+	p2.domain_barrier_mode = old_p2_mode
+	p3.free()
+	p4.free()
+
 func _touch_circles_clear(tc: MobileTouchControls, safe: Rect2) -> bool:
 	if tc._aux_buttons.size() != 4 or tc._skill_hit_circles.size() != 5:
 		return false
@@ -535,6 +588,32 @@ func _run() -> void:
 	mtc._input(t2_up)
 	_expect(cam_drag_ok and single_ok and acts.count("camera_recenter") == 1,
 		"右侧空白区单击或点按后拖动超过 30px 不回正，快速双击仅回正一次")
+
+	# 3.0b 跳跃 / 闪避副按键交替触发：闪避按住时另一指立即点跳跃双触发，同指快速交替不互锁（v0.11.6）
+	var jump_btn: Dictionary = {}
+	var dodge_btn: Dictionary = {}
+	for btn: Dictionary in mtc._aux_buttons:
+		if str(btn["action"]) == "jump":
+			jump_btn = btn
+		elif str(btn["action"]) == "dodge":
+			dodge_btn = btn
+	var alt_ok := not jump_btn.is_empty() and not dodge_btn.is_empty()
+	if alt_ok:
+		var acts_before := acts.size()
+		_touch(mtc, 8, dodge_btn["center"])
+		_touch(mtc, 9, jump_btn["center"])
+		var both_held: bool = mtc._button_fingers.get(8) == "dodge" and mtc._button_fingers.get(9) == "jump"
+		_touch(mtc, 8, dodge_btn["center"], false)
+		_touch(mtc, 9, jump_btn["center"], false)
+		for tap_action: String in ["jump", "dodge", "jump"]:
+			var center: Vector2 = jump_btn["center"] if tap_action == "jump" else dodge_btn["center"]
+			_touch(mtc, 8, center)
+			_touch(mtc, 8, center, false)
+		alt_ok = both_held and mtc._button_fingers.is_empty() and mtc._stick_finger == -1 \
+				and acts.size() == acts_before + 5 \
+				and acts.slice(acts_before) == ["dodge", "jump", "jump", "dodge", "jump"]
+	_expect(alt_ok, "跳跃/闪避副按键：闪避按住时另一指跳跃双触发，同指跳闪跳交替按序透传且无互锁残留")
+	mtc.reset_touches()
 
 	# 3.1 触控透明度 3 档与浮动摇杆落盘/归零/回位（v0.11.3）
 	var expected_alphas: Array[float] = [1.0, 0.8, 0.58]
@@ -906,6 +985,7 @@ func _run() -> void:
 	p3.free()
 	p4.free()
 	_expect(suffix_ok, "四人侧卡显示 [封]，封禁解除后恢复原始标题")
+	_check_intro_barrier_and_ko(arena)
 	await _check_giant_radar(arena)
 	await _check_giant_domain_badges(arena)
 	await _check_air_charge_badge(arena)

@@ -1167,7 +1167,7 @@ func _fighter_ground_position(fighter: Node) -> Vector3:
 	return Vector3(pos.x, 0.0, pos.z)
 
 
-func activate(caster: Node, center: Vector3, duration: float = 6.0, char_id: String = "", radius_override: float = -1.0, closed_barrier: bool = true) -> void:
+func activate(caster: Node, center: Vector3, duration: float = 6.0, char_id: String = "", radius_override: float = -1.0, closed_barrier: bool = true, caster_slot: int = -1) -> void:
 	owner_fighter = caster
 	challenger_fighter = null
 	active_char_id = char_id if not char_id.is_empty() else _fighter_id(caster)
@@ -1176,12 +1176,25 @@ func activate(caster: Node, center: Vector3, duration: float = 6.0, char_id: Str
 	if not center_pos.is_finite():
 		center_pos = _fighter_ground_position(caster)
 	clash_active = false
+	# 混合局：释放者槽位独立选择封闭/开放。显式 closed_barrier 优先（调用方已知每槽形态），
+	# 未传槽位时从 caster.fighter_slot 反推，最后才回退全局默认，避免全局模式覆盖槽位独立选择。
+	var slot := caster_slot
+	if slot < 0 and caster != null and is_instance_valid(caster) and "fighter_slot" in caster:
+		slot = int(caster.get("fighter_slot"))
 	if is_finite(radius_override) and radius_override > 0.0:
 		active_radius = clampf(radius_override, 4.0, GameState.ARENA_RADIUS_GIANT)
 		is_closed_barrier = closed_barrier
 	else:
-		active_radius = GameState.get_domain_radius()
-		is_closed_barrier = closed_barrier and GameState.is_closed_domain()
+		var closed := closed_barrier
+		var radius_mode: int = -1
+		if slot >= 0 and GameState.has_method("get_slot_domain_barrier"):
+			radius_mode = int(GameState.get_slot_domain_barrier(slot))
+			if GameState.has_method("is_closed_domain"):
+				closed = closed_barrier and bool(GameState.is_closed_domain(slot))
+		elif GameState.has_method("is_closed_domain"):
+			closed = closed_barrier and bool(GameState.is_closed_domain())
+		active_radius = GameState.get_domain_radius(radius_mode)
+		is_closed_barrier = closed
 	expand = 0.0
 	_begin(duration)
 

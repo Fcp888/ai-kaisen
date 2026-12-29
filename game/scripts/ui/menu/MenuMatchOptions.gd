@@ -23,6 +23,8 @@ func is_locked() -> bool:
 	return bool(_lock_check.call())
 
 func get_domain_barrier_mode() -> int:
+	if GameState.has_method("get_local_domain_barrier"):
+		return clampi(int(GameState.get_local_domain_barrier()), 0, 1)
 	var v: Variant = GameState.get("domain_barrier_mode")
 	return clampi(int(v), 0, 1) if v != null else 0
 
@@ -31,10 +33,15 @@ func get_arena_scale_mode() -> int:
 	return clampi(int(v), 0, 1) if v != null else 0
 
 func set_domain_barrier_mode(value: int) -> void:
-	if is_locked():
-		return
+	# 每位玩家都可独立选择自己的封闭/开放领域，联机客机端也不再锁死！
 	AudioManager.play("ui_click", -2.0)
-	GameState.set("domain_barrier_mode", clampi(value, 0, 1))
+	var clamped := clampi(value, 0, 1)
+	if NetworkManager.is_lan_active():
+		NetworkManager.send_barrier_choice(clamped)
+	else:
+		if GameState.has_method("set_local_domain_barrier"):
+			GameState.set_local_domain_barrier(clamped)
+		GameState.set("domain_barrier_mode", clamped)
 	refresh_domain_scale_btns()
 
 func set_arena_scale_mode(value: int) -> void:
@@ -49,14 +56,14 @@ func build_domain_scale_switches(row_height: int = 28) -> HBoxContainer:
 	row.add_theme_constant_override("separation", 4)
 
 	var d_lbl := Label.new()
-	d_lbl.text = "领域"
+	d_lbl.text = "我的领域"
 	d_lbl.add_theme_font_size_override("font_size", 12)
 	d_lbl.add_theme_color_override("font_color", Color("#e6c77a"))
 	row.add_child(d_lbl)
 
 	var domain_specs := [
-		{"value": 0, "text": "封闭结界", "btn_name": "DomainClosedBtn", "tip": "半径约 17.5m，困住圈内敌方，圈外敌方不会被拉入。"},
-		{"value": 1, "text": "开放领域", "btn_name": "DomainOpenBtn", "tip": "半径约 25.5m，无结界壁，双方可自由出入。"},
+		{"value": 0, "text": "封闭结界", "btn_name": "DomainClosedBtn", "tip": "仅对本人生效：半径约 17.5m，困住圈内敌方，同局允许与其他玩家开放领域共存。"},
+		{"value": 1, "text": "开放领域", "btn_name": "DomainOpenBtn", "tip": "仅对本人生效：半径约 25.5m，无结界壁可自由进出，同局允许与封闭结界共存。"},
 	]
 	for spec in domain_specs:
 		var btn := Button.new()
@@ -119,7 +126,7 @@ func domain_scale_combo_info() -> Dictionary:
 	var d_name := "封闭结界" if d_mode == 0 else "开放领域"
 	var d_radius := GameState.get_domain_radius(d_mode)
 	var s_name := "标准 1×" if s_mode == 0 else "超大 4.5×"
-	var meaning := "困住圈内敌方" if d_mode == 0 else "双方可自由出入"
+	var meaning := "困住圈内敌方（每人独立选）" if d_mode == 0 else "双方可自由出入（每人独立选）"
 	var tip := "领域固定在施法点，场地变大时领域半径不变。"
 	var tint := Color("#f0d286") if d_mode == 0 else Color("#93e5c5")
 	if s_mode == 1:

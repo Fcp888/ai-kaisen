@@ -27,6 +27,8 @@ signal air_charges_changed(jumps_left: int, max_jumps: int, air_dashes_left: int
 @export var char_id: String = CombatIds.CHAR_WHALE
 @export var is_local_player: bool = true
 @export var is_ai: bool = false
+var owner_peer_id: int = 0
+var domain_barrier_mode: int = GameState.DomainBarrierMode.CLOSED
 var team_id: int = 0
 var parkour: ParkourController = null
 var _parkour_jump_edge: bool = false
@@ -203,6 +205,8 @@ var _pre_domain_invuln := 0.0
 var _pre_domain_dodge := false
 var hit_direction: Vector3 = Vector3.ZERO
 var hitstun_duration: float = 0.0
+## 最近一次命中生效的受击类型（Feel.HIT_KIND_*）；空中挑飞低重力滞空（FighterLocomotion）据此判定。
+var last_hit_kind: String = ""
 
 #region 角色装配和回合重置
 func _init() -> void:
@@ -306,6 +310,7 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	hitstun_timer = 0.0
 	hitstun_duration = 0.0
 	hit_direction = Vector3.ZERO
+	last_hit_kind = ""
 	silence_timer = 0.0
 	overload_timer = 0.0
 	status_popup_cooldown = 0.0
@@ -413,7 +418,7 @@ func _physics_process(delta: float) -> void:
 	if orbit_timer > 0.0:
 		_update_orbit_orbs(dt)
 
-	if NetworkManager.is_lan_active() and not is_local_player:
+	if not _is_lan_sim_owner():
 		_tick_remote_action(dt)
 		var old_pos: Vector3 = global_position
 		global_position = global_position.lerp(net_target_pos, minf(1.0, dt * 18.0))
@@ -561,7 +566,7 @@ func set_virtual_move(vec: Vector2) -> void:
 
 # 单一取消规则源：try_dodge / try_attack / try_skill / _can_jump 全部经此判定当前状态能否进入 action。
 # idle/run/jump/hit(硬直结束)：全动作即时可用。
-# dodge：skill 在 0.12s 后可取消；jump 在 0.14s 后可取消；attack 保持基线 state_timer <= 0.09 契约。
+# dodge：jump 全程随时可跳取消（无前置锁定延迟，残留在 FighterLocomotion.begin_jump 统一回收）；skill 在 0.12s 后可取消；attack 保持基线 state_timer <= 0.09 契约。
 # attack：命中帧已生效后可取消接 skill/jump/dodge；进度 >= 0.62 可接下一段 attack。
 # cast：cast_fired 且 cast_elapsed >= cast_release_at + 0.14 后可取消后摇接 dodge/jump/attack/skill。
 # climb：attack/skill/dodge 一律先脱离墙面（由调用方执行 parkour.cancel_traversal(0.18)）。
@@ -586,7 +591,8 @@ func _can_cancel_into(action: String) -> bool:
 				"skill":
 					return dodge_elapsed >= 0.12
 				"jump":
-					return dodge_elapsed >= 0.14
+					# 闪避全程随时可跳取消：地面闪避起跳算地面跳，空中闪避起跳只要 jumps_left > 0 即衔接二段跳。
+					return true
 				"dodge":
 					return false
 				_:
@@ -620,6 +626,8 @@ func _can_jump() -> bool:
 
 func _perform_jump() -> void:
 	_prepare_action()
+	# 从闪避取消进跳跃：回收无敌/收势残留并继承（封顶的）水平冲刺惯性。
+	FighterLocomotion.begin_jump(self)
 	var coyote: bool = _coyote_timer > 0.0 and not is_on_floor()
 	var ground_jump: bool = is_on_floor() or coyote
 	var second_jump: bool = not ground_jump
@@ -785,7 +793,7 @@ func try_dodge(dir_hint: Vector3) -> bool:
 	_play_dodge_anim(0.0)
 	AudioManager.play("dodge", -1.0)
 	_emit_air_charges()
-	if NetworkManager.is_lan_active() and is_local_player:
+	if NetworkManager.is_lan_active() and _is_lan_sim_owner():
 		rpc("_rpc_anim_event", "dodge", global_position, rotation.y, dodge_dir)
 	return true
 
@@ -820,7 +828,7 @@ func try_attack() -> bool:
 	velocity.z *= 0.55
 	spring_yaw_vel += -0.7 if attack_step % 2 == 1 else 0.7
 	_play_attack_anim(0.0)
-	if NetworkManager.is_lan_active() and is_local_player:
+	if NetworkManager.is_lan_active() and _is_lan_sim_owner():
 		rpc("_rpc_anim_event", "attack_%d" % attack_step, global_position, rotation.y, Vector3.ZERO)
 	if _is_domain_debuff_live(CombatIds.CHAR_WHALE):
 		take_domain_drain(6.0, 3.0)
@@ -862,9 +870,33 @@ func try_skill(slot: String) -> bool:
 				return false
 
 	_prepare_action()
+	_apply_skill_resource_cost(slot)
+	var aim_target := _resolve_aim_target()
+	if aim_target != null and not is_ai and not lock_on:
+		opponent = aim_target
+	elif not is_ai and not lock_on:
+		_face_free_input()
+	var aim: Vector3 = get_aim_direction()
+	if not Vector2(aim.x, aim.z).is_zero_approx():
+		rotation.y = atan2(-aim.x, -aim.z)
+	remote_action_only = false
+	_begin_cast(slot, aim)
+	if NetworkManager.is_lan_active() and _is_lan_sim_owner():
+		rpc("_rpc_skill_event", slot, global_position, rotation.y, aim, GameState.get_slot_domain_barrier(fighter_slot))
+	if _is_domain_debuff_live(CombatIds.CHAR_WHALE) and slot != CombatIds.SLOT_F:
+		take_domain_drain(16.0, 8.0)
+	return true
+
+## 扣除技能资源并记录前摇退款快照。本地 try_skill 与房主权威镜像 _rpc_skill_event 共用，
+## 保证房主端对客机施放的 mp/ult/CD 权威扣减，杜绝客机蓝/大招被 150ms 权威同步冲回（白嫖技能）。
+func _apply_skill_resource_cost(slot: String) -> void:
+	var skills: Dictionary = char_info.get("skills", {})
+	var sdata: Dictionary = skills.get(slot, {})
+	var cost: float = float(sdata.get("cost", 0.0))
+	var ult_req: float = float(sdata.get("ult_req", 0.0))
 	var ult_before: float = ult
 	var prev_last_cast: String = last_cast_slot
-	mp -= cost
+	mp = maxf(0.0, mp - cost)
 	if ult_req > 0.0:
 		ult = 0.0
 		_ult_was_full = false
@@ -879,21 +911,6 @@ func try_skill(slot: String) -> bool:
 		"ult_before": ult_before,
 		"prev_last_cast": prev_last_cast,
 	}
-	var aim_target := _resolve_aim_target()
-	if aim_target != null and not is_ai and not lock_on:
-		opponent = aim_target
-	elif not is_ai and not lock_on:
-		_face_free_input()
-	var aim: Vector3 = get_aim_direction()
-	if not Vector2(aim.x, aim.z).is_zero_approx():
-		rotation.y = atan2(-aim.x, -aim.z)
-	remote_action_only = false
-	_begin_cast(slot, aim)
-	if NetworkManager.is_lan_active() and is_local_player:
-		rpc("_rpc_skill_event", slot, global_position, rotation.y, aim)
-	if _is_domain_debuff_live(CombatIds.CHAR_WHALE) and slot != CombatIds.SLOT_F:
-		take_domain_drain(16.0, 8.0)
-	return true
 
 func _has_cast_context() -> bool:
 	return (not is_dead and hp > 0.0 and is_inside_tree() and not is_queued_for_deletion()
@@ -939,7 +956,7 @@ func stop_round_actions() -> void:
 	if is_instance_valid(parkour) and (parkour.is_climbing or parkour.is_mantling):
 		parkour.cancel_traversal()
 
-func _finish_ko() -> void:
+func _finish_ko(emit_signal: bool = true) -> void:
 	if is_dead:
 		return
 	is_dead = true
@@ -951,7 +968,8 @@ func _finish_ko() -> void:
 	_skeleton_rig.reset_for_round()
 	_play_anim("KO_Death", 0.08, 1.0)
 	AudioManager.play("ko", 3.0)
-	defeated.emit(self)
+	if emit_signal:
+		defeated.emit(self)
 
 func play_victory() -> void:
 	stop_round_actions()
@@ -965,6 +983,22 @@ func play_victory() -> void:
 #endregion
 
 #region 联机同步和远端动作
+func _is_lan_sim_owner() -> bool:
+	if not NetworkManager.is_lan_active():
+		return true
+	if is_ai:
+		return NetworkManager.is_hosting
+	return is_local_player
+
+func _valid_net_sender(sender: int) -> bool:
+	if sender <= 0:
+		return false
+	if is_ai:
+		return sender == 1
+	if owner_peer_id > 0:
+		return sender == owner_peer_id or sender == 1
+	return true
+
 func _tick_remote_action(dt: float) -> void:
 	if state_name == "attack":
 		attack_elapsed += dt
@@ -972,8 +1006,11 @@ func _tick_remote_action(dt: float) -> void:
 		var p: float = clampf(attack_elapsed / maxf(attack_duration, 0.01), 0.0, 1.0)
 		if p >= 0.24 and not attack_active_started:
 			_begin_attack_active()
-		if p >= 0.34:
+		if p >= 0.34 and not attack_hit_done:
 			attack_hit_done = true
+			# 联机局内房主权威裁决客机近战判定，避免两端各算各的导致结局分裂。
+			if NetworkManager.is_lan_active() and NetworkManager.is_hosting:
+				_resolve_melee_hit()
 		_play_attack_anim(p)
 		if p >= 1.0:
 			state_name = "idle"
@@ -1004,42 +1041,121 @@ func _tick_remote_action(dt: float) -> void:
 		state_timer = 0.0
 
 func _broadcast_net_state(dt: float) -> void:
-	if not NetworkManager.is_lan_active() or not is_local_player or multiplayer.get_peers().is_empty():
+	if not NetworkManager.is_lan_active() or not _is_lan_sim_owner() or multiplayer.get_peers().is_empty():
 		return
 	net_sync_timer += dt
 	if net_sync_timer >= 0.033:
 		net_sync_timer = 0.0
-		rpc("_rpc_sync_state", global_position, rotation.y, anim_cur, hp, mp, ult)
+		rpc("_rpc_sync_state", global_position, rotation.y, anim_cur, hp, mp, ult, is_dead, invuln_timer > 0.0)
 
 @rpc("any_peer", "unreliable_ordered")
-func _rpc_sync_state(pos: Vector3, yaw: float, anim: String, rhp: float, rmp: float, rult: float) -> void:
-	if is_dead or not pos.is_finite() or not is_finite(yaw) or not is_finite(rhp) or not is_finite(rmp) or not is_finite(rult):
+func _rpc_sync_state(pos: Vector3, yaw: float, anim: String, rhp: float, rmp: float, rult: float, rdead: bool = false, rinvuln: bool = false) -> void:
+	var sender := multiplayer.get_remote_sender_id()
+	if not _valid_net_sender(sender):
 		return
-	net_target_pos = pos
-	net_target_yaw = yaw
-	if anim != "" and anim != anim_cur:
-		_play_anim(anim, 0.08, 1.0)
-	if absf(rhp - hp) > 1.0:
-		hp = rhp
+	if not pos.is_finite() or not is_finite(yaw) or not is_finite(rhp) or not is_finite(rmp) or not is_finite(rult):
+		return
+	if not is_dead:
+		net_target_pos = pos
+		net_target_yaw = yaw
+		if anim != "" and anim != anim_cur:
+			_play_anim(anim, 0.08, 1.0)
+	# 房主是血量与生死的唯一真源：房主只采纳客机的位置/动画/闪避无敌窗口，绝不被客机旧血量覆写。
+	if NetworkManager.is_hosting:
+		if rinvuln and not is_dead:
+			invuln_timer = maxf(invuln_timer, 0.08)
+		return
+	if sender == 1:
+		if absf(rhp - hp) > 0.5:
+			hp = clampf(rhp, 0.0, max_hp)
+			hp_changed.emit(hp, max_hp)
+		mp = clampf(rmp, 0.0, max_mp)
+		ult = clampf(rult, 0.0, max_ult)
+		if rdead and not is_dead:
+			hp = 0.0
+			hp_changed.emit(0.0, max_hp)
+			_finish_ko(false)
+
+@rpc("authority", "reliable")
+func _rpc_apply_auth_hit(new_hp: float, new_mp: float, new_ult: float, dmg_shown: int, impulse: Vector3, heavy: bool, silence_dur: float, attacker_slot: int, is_now_dead: bool, shield_reduced: bool = false) -> void:
+	if NetworkManager.is_hosting or not is_finite(new_hp) or not is_finite(new_mp) or not is_finite(new_ult):
+		return
+	hp = clampf(new_hp, 0.0, max_hp)
+	mp = clampf(new_mp, 0.0, max_mp)
+	ult = clampf(new_ult, 0.0, max_ult)
+	hp_changed.emit(hp, max_hp)
+	mp_changed.emit(mp, max_mp)
+	ult_changed.emit(ult, max_ult)
+	if silence_dur > 0.0:
+		silence_timer = maxf(silence_timer, silence_dur)
+		show_combat_status("封禁!", Color("#ff3455"))
+		state_badge_changed.emit("封禁中！", Color(1.0, 0.16, 0.22))
+	if shield_reduced:
+		_flash_body(0.11, Color(0.56, 0.95, 1.0), 1.55)
+	else:
+		_flash_body(0.11 if heavy else 0.075, Color.WHITE, 4.0 if heavy else 2.5)
+	var safe_imp := impulse if impulse.is_finite() else Vector3.ZERO
+	_spawn_directional_hit_sparks(safe_imp, heavy)
+	if dmg_shown > 0 and is_instance_valid(arena_ref) and arena_ref.has_method("spawn_damage_text"):
+		arena_ref.spawn_damage_text(global_position + Vector3(0, 2.05, 0), dmg_shown, heavy, silence_dur > 0.0)
+	if attacker_slot >= 0 and is_instance_valid(arena_ref) and arena_ref.has_method("get_fighters"):
+		for f in arena_ref.get_fighters():
+			if f is FighterController and (f as FighterController).fighter_slot == attacker_slot:
+				(f as FighterController).total_damage_dealt += float(maxi(dmg_shown, 0))
+				break
+	if not is_dead and shield_timer <= 0.0 and not is_now_dead:
+		velocity = safe_imp
+		hitstun_timer = 0.42 if heavy else 0.18
+		hitstun_duration = hitstun_timer
+		state_name = "hit"
+		state_timer = hitstun_timer
+		last_hit_kind = Feel.infer_hit_kind("", heavy, safe_imp.y,
+				Vector2(safe_imp.x, safe_imp.z).length(), shield_reduced, is_on_floor(), is_now_dead, 999.0)
+		_play_anim("Hit_Heavy" if heavy else "Hit_Light", 0.035, 1.55, true)
+	if is_now_dead and not is_dead:
+		_finish_ko(false)
+
+@rpc("authority", "reliable")
+func _rpc_apply_auth_vitals(new_hp: float, new_mp: float, new_ult: float, is_now_dead: bool, silence_t: float = 0.0, overload_t: float = 0.0, status_msg: String = "", status_col: Color = Color.WHITE) -> void:
+	if NetworkManager.is_hosting or not is_finite(new_hp) or not is_finite(new_mp) or not is_finite(new_ult):
+		return
+	var hp_diff := absf(new_hp - hp)
+	hp = clampf(new_hp, 0.0, max_hp)
+	mp = clampf(new_mp, 0.0, max_mp)
+	ult = clampf(new_ult, 0.0, max_ult)
+	if hp_diff > 0.25 or is_now_dead:
 		hp_changed.emit(hp, max_hp)
-	mp = rmp
-	ult = rult
+	mp_changed.emit(mp, max_mp)
+	ult_changed.emit(ult, max_ult)
+	silence_timer = maxf(0.0, silence_t)
+	overload_timer = maxf(0.0, overload_t)
+	if not status_msg.is_empty():
+		show_combat_status(status_msg, status_col)
+	if is_now_dead and not is_dead:
+		_finish_ko(false)
 
 @rpc("any_peer", "reliable")
 func _rpc_anim_event(ev: String, pos: Vector3, yaw: float, _extra: Vector3) -> void:
+	var sender := multiplayer.get_remote_sender_id()
+	if not _valid_net_sender(sender):
+		return
 	if not _has_cast_context() or not pos.is_finite() or not is_finite(yaw):
 		return
 	if ev != "dodge" and not ev.begins_with("attack_"):
 		return
 	_prepare_action()
 	global_position = pos
+	net_target_pos = pos
 	rotation.y = yaw
+	net_target_yaw = yaw
 	remote_action_only = true
 	if ev == "dodge":
 		state_name = "dodge"
 		dodge_duration = 0.32
 		dodge_elapsed = 0.0
 		state_timer = dodge_duration
+		_dodge_invulnerable = true
+		invuln_timer = 0.36
 		ghost_timer = 0.0
 		ghost_count = 0
 		dodge_dir = _flat_dodge_direction(_extra if _extra.length_squared() > 0.01 else Vector3.ZERO)
@@ -1048,7 +1164,7 @@ func _rpc_anim_event(ev: String, pos: Vector3, yaw: float, _extra: Vector3) -> v
 		_play_dodge_anim(0.0)
 		AudioManager.play("dodge", -1.0)
 	elif ev.begins_with("attack_"):
-		attack_step = int(ev.split("_")[1])
+		attack_step = clampi(int(ev.split("_")[1]), 1, 4)
 		attack_elapsed = 0.0
 		attack_duration = _attack_duration(attack_step)
 		state_timer = attack_duration
@@ -1058,13 +1174,24 @@ func _rpc_anim_event(ev: String, pos: Vector3, yaw: float, _extra: Vector3) -> v
 		_play_attack_anim(0.0)
 
 @rpc("any_peer", "reliable")
-func _rpc_skill_event(slot: String, pos: Vector3, yaw: float, aim: Vector3) -> void:
+func _rpc_skill_event(slot: String, pos: Vector3, yaw: float, aim: Vector3, barrier_mode: int = -1) -> void:
+	var sender := multiplayer.get_remote_sender_id()
+	if not _valid_net_sender(sender):
+		return
 	if not _has_cast_context() or not cooldowns.has(slot) or not pos.is_finite() or not is_finite(yaw) or not aim.is_finite():
 		return
+	if barrier_mode == GameState.DomainBarrierMode.CLOSED or barrier_mode == GameState.DomainBarrierMode.OPEN:
+		domain_barrier_mode = barrier_mode
+		GameState.set_slot_domain_barrier(fighter_slot, barrier_mode, true)
 	_prepare_action()
 	global_position = pos
+	net_target_pos = pos
 	rotation.y = yaw
+	net_target_yaw = yaw
 	remote_action_only = true
+	if NetworkManager.is_hosting:
+		# 房主权威：客机施放的技能在此镜像扣减 mp/ult/CD，避免客机资源被 150ms 权威同步冲回。
+		_apply_skill_resource_cost(slot)
 	_begin_cast(slot, aim)
 #endregion
 
@@ -1190,8 +1317,26 @@ func _on_perfect_dodge(_attacker: Node) -> void:
 	FighterVitals.on_perfect_dodge(self, _attacker)
 
 ## 返回本次是否实际扣血。训练木桩可能在 hp_changed 回调中立即补满，不能事后比较血量。
+## 命中成功时同步记录受击类型，供空中挑飞低重力滞空（FighterLocomotion）消费。
 func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, silence_dur: float = 0.0, melee: Dictionary = {}) -> bool:
-	return FighterVitals.take_hit(self, amount, impulse, heavy, attacker, silence_dur, melee)
+	var kind := _infer_hit_kind(amount, impulse, heavy, attacker, melee)
+	if FighterVitals.take_hit(self, amount, impulse, heavy, attacker, silence_dur, melee):
+		last_hit_kind = kind
+		return true
+	return false
+
+## 与 FighterVitals.take_hit 内部的 infer_hit_kind 保持同一输入（护盾/致死/来源距离/落地状态），
+## 供控制器在命中结算成功后记录受击类型，避免破坏 FightVitals 的权威扣血路径。
+func _infer_hit_kind(amount: float, impulse: Vector3, heavy: bool, attacker: Node, melee: Dictionary) -> String:
+	var damage_mul: float = 0.65 if domain_buff_id == CombatIds.CHAR_CLAUDE else 1.0
+	if shield_timer > 0.0:
+		damage_mul = minf(damage_mul, 0.25)
+	var lethal: bool = (hp - amount * damage_mul) <= 0.0
+	var dist := 999.0
+	if attacker is Node3D and attacker != self:
+		dist = global_position.distance_to((attacker as Node3D).global_position)
+	return Feel.infer_hit_kind(str(melee.get("hit_kind", "")), heavy, impulse.y,
+			Vector2(impulse.x, impulse.z).length(), shield_timer > 0.0, is_on_floor(), lethal, dist)
 
 func take_domain_drain(hp_dmg: float, mp_loss: float) -> void:
 	FighterVitals.take_domain_drain(self, hp_dmg, mp_loss)

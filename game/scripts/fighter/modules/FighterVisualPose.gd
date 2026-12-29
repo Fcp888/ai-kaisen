@@ -2,6 +2,7 @@ extends RefCounted
 ## 测量实际速度和转向，用弹簧驱动模型根节点。姿态只写入 model_root，不改变碰撞体。
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
+const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const LANDING_SQUASH_TIME := 0.12
 const MIN_STRETCH := -0.055
 const MAX_STRETCH := 0.045
@@ -170,11 +171,17 @@ static func update_procedural_body_lean(fighter: FighterController, dt: float) -
 	elif fighter.hitstun_timer > 0.0:
 		var local_hit: Vector3 = to_local_space * fighter.hit_direction
 		var p: float = 1.0 - clampf(fighter.hitstun_timer / maxf(fighter.hitstun_duration, 0.01), 0.0, 1.0)
-		var recoil: float = (0.20 if fighter.hitstun_duration > 0.3 else 0.145) * (1.0 - smoothstep(0.04, 0.85, p))
+		# 受击持续后仰幅度按 hit_kind 差异化：重击/挑空/冲击波更大幅度，弹幕/灼烧轻微。
+		var lean_scale: float = 1.0
+		if fighter._skeleton_rig != null:
+			var kind: String = str(fighter._skeleton_rig.get("_hit_kind"))
+			if not kind.is_empty():
+				lean_scale = float(Feel.get_hit_kind_profile(kind).get("lean", 1.0))
+		var recoil: float = (0.20 if fighter.hitstun_duration > 0.3 else 0.145) * lean_scale * (1.0 - smoothstep(0.04, 0.85, p))
 		target_pitch = (0.5 if local_hit.is_zero_approx() else local_hit.z) * recoil
 		target_roll = -local_hit.x * recoil
 		target_yaw = local_hit.x * recoil * 0.52
-		target_stretch = -0.045 * (1.0 - p)
+		target_stretch = -0.045 * lean_scale * (1.0 - p)
 
 	if moving and fighter.landing_timer > 0.0:
 		var absorb: float = fighter.landing_impact * smoothstep(0.08, FighterController.LANDING_TIME, fighter.landing_timer)

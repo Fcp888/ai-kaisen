@@ -164,6 +164,8 @@ var p1_ult: ProgressBar
 var p2_ult: ProgressBar
 var p1_name: Label
 var p2_name: Label
+var _p1_base_title: String = ""
+var _p2_base_title: String = ""
 var timer_label: Label
 var _spectator_hint: Label = null
 var ping_label: Label
@@ -707,6 +709,8 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 		(p2_hp as CombatHealthBar).reset_state()
 	HudRoster.bind_top_bar(p1, p1_name, p1_hp, _local_fighter, p1, all_fighters.size())
 	HudRoster.bind_top_bar(p2, p2_name, p2_hp, _local_fighter, p1, all_fighters.size())
+	_p1_base_title = HudRoster.fighter_title(p1, all_fighters.size())
+	_p2_base_title = HudRoster.fighter_title(p2, all_fighters.size())
 	_update_status_badges()
 	set_lock_mode(_local_fighter.lock_on)
 	_local_fighter.combo_changed.connect(_on_combo_changed)
@@ -821,10 +825,12 @@ func _update_bars(delta: float) -> void:
 		HudMeters.set_meter(p1_mp, p1.mp, p1.max_mp)
 		HudMeters.set_meter(p1_ult, p1.ult, p1.max_ult)
 		_sync_hp_visual_state(p1, p1_hp, p1_hp_ghost, true)
+		HudRoster.sync_top_bar_ko(p1_name.get_parent() as Control, p1_name, [p1_hp, p1_mp, p1_ult], p1, _p1_base_title)
 	if p2 and is_instance_valid(p2):
 		HudMeters.set_meter(p2_hp, p2.hp, p2.max_hp)
 		HudMeters.set_meter(p2_ult, p2.ult, p2.max_ult)
 		_sync_hp_visual_state(p2, p2_hp, p2_hp_ghost, false)
+		HudRoster.sync_top_bar_ko(p2_name.get_parent() as Control, p2_name, [p2_hp, p2_ult], p2, _p2_base_title)
 
 	var me := _valid_local_fighter()
 	if not _plates.is_empty():
@@ -1042,8 +1048,27 @@ func show_stage_intro(stage_name: String, subtitle: String) -> void:
 	if is_instance_valid(_stage_intro):
 		_stage_intro.hide()
 		_stage_intro.queue_free()
-	_stage_intro = HudStageInfo.show_intro(_safe_root, stage_name, subtitle)
+	_stage_intro = HudStageInfo.show_intro(_safe_root, stage_name, subtitle, _intro_barrier_text())
 	_layout_spectator_hint()
+
+## 开场结界说明按场上角色实际槽位形态汇总：全封闭/全开放如实标注，混合局标「混合领域」，
+## 不再写死读全局 GameState.domain_barrier_mode 而漏掉各释放者自己的封闭/开放选择。
+func _intro_barrier_text() -> String:
+	var closed := 0
+	var open := 0
+	for f in all_fighters:
+		if is_instance_valid(f):
+			if f.domain_barrier_mode == GameState.DomainBarrierMode.OPEN:
+				open += 1
+			else:
+				closed += 1
+	if closed > 0 and open > 0:
+		return "混合领域"
+	if open > 0:
+		return "开放领域"
+	if closed > 0:
+		return "封闭结界"
+	return "封闭结界" if GameState.domain_barrier_mode == GameState.DomainBarrierMode.CLOSED else "开放领域"
 
 func set_stage_label(stage_name: String, fmt_label: String) -> void:
 	_stage_caption = "%s · %s" % [stage_name, fmt_label]

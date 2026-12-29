@@ -137,6 +137,7 @@ var _ko_started := 0
 var _bgm_ducked := false
 var _last_cutin_dim := false
 var _next_lan_badge_ms := 0
+var _next_lan_vitals_ms := 0
 var _next_minimap_ms: int = 0
 var _winner: FighterController
 var _ko_loser: FighterController
@@ -327,6 +328,10 @@ func _spawn_fighters() -> void:
 		f.rotation.y = atan2(-f.position.x, -f.position.z)
 		add_child(f)
 		f.setup_fighter(cid, slot, is_local, is_ai_slot, self)
+		f.owner_peer_id = peer_id
+		f.domain_barrier_mode = int(entry.get("barrier_mode", GameState.get_slot_domain_barrier(slot)))
+		f.net_target_pos = f.global_position
+		f.net_target_yaw = f.rotation.y
 		f.team_id = team
 		f.defeated.connect(_on_fighter_defeated)
 		f.hp_changed.connect(_on_fighter_hp_changed_direction.bind(f))
@@ -339,10 +344,12 @@ func _spawn_fighters() -> void:
 		_hp_watch_prev[f.get_instance_id()] = f.hp
 		fighters.append(f)
 
-		if is_ai_slot:
+		# 联机局内仅房主创建并驱动 AI，客机只同步房主的 AI 状态与招式；每个 AI 槽位采用独立难度。
+		if is_ai_slot and (not is_lan or NetworkManager.is_hosting):
 			var ai := FighterAI.new()
 			add_child(ai)
-			ai.setup(f, 0 if GameState.mode == GameState.GameMode.TRAINING else GameState.ai_difficulty)
+			var slot_diff: int = 0 if GameState.mode == GameState.GameMode.TRAINING else int(entry.get("ai_difficulty", GameState.get_slot_ai_difficulty(slot)))
+			ai.setup(f, slot_diff)
 			ai_controllers.append(ai)
 
 	p1 = fighters[0] if fighters.size() > 0 else null
@@ -376,6 +383,9 @@ func _on_stage_prop_broken(prop: Node3D, pos: Vector3, kind: String, _drop: Stri
 	spawn_fx_burst(pos + Vector3(0, 1.2, 0), Color(1.0, 0.56, 0.24) if is_core else Color(0.42, 0.90, 1.0), 20, 0.45, 0.55)
 	if is_core:
 		add_screen_shake(0.42)
+		# 联机局内散热核心爆炸的过载/伤害由房主权威结算，客机只播特效，杜绝双端过载状态漂移。
+		if NetworkManager.is_lan_active() and not NetworkManager.is_hosting:
+			return
 		for f in get_fighters():
 			if f == null or not is_instance_valid(f) or f.is_dead:
 				continue
@@ -745,6 +755,13 @@ func _sync_match_hud() -> void:
 			_next_lan_badge_ms = now + 500
 			if hud != null and hud.has_method("set_lan_status_badge"):
 				hud.call("set_lan_status_badge", NetworkManager.get_status_badge_text())
+		# 房主每 150ms 兜底向全房同步所有角色的权威血蓝/生死/状态，防止任何角色血条或状态漂移。
+		if NetworkManager.is_lan_active() and NetworkManager.is_hosting and match_state == "fighting" \
+				and now >= _next_lan_vitals_ms and not multiplayer.get_peers().is_empty():
+			_next_lan_vitals_ms = now + 150
+			for f in fighters:
+				if _live(f):
+					f.rpc("_rpc_apply_auth_vitals", f.hp, f.mp, f.ult, f.is_dead, f.silence_timer, f.overload_timer, "", Color.WHITE)
 	# 战术雷达小地图：50ms（0.05s）节流同步；has_method + call 保护，兼容 HUD 并行接口。
 	var now_ms := Time.get_ticks_msec()
 	if now_ms >= _next_minimap_ms:
@@ -1209,6 +1226,18 @@ func _on_peer_left(_id: int) -> void:
 	if _live(settings_panel):
 		settings_panel.close_panel()
 	_show_match_result("对手已断开连接", "点击返回大厅重新建房或单人开打")
+
+func get_fighter_by_slot(slot: int) -> FighterController:
+	for f in fighters:
+		if _live(f) and f.fighter_slot == slot:
+			return f
+	return null
+
+@rpc("authority", "reliable")
+func _rpc_match_defeated(loser_slot: int, finished: bool, winner_slot: int, wins_p1: int, wins_p2: int) -> void:
+	if not _arena_live() or NetworkManager.is_hosting:
+		return
+	MatchFlow.apply_authoritative_defeat(self, loser_slot, finished, winner_slot, wins_p1, wins_p2)
 
 func _on_lan_rematch_started(_p1_char: String, _p2_char: String) -> void:
 	if not _arena_live() or not NetworkManager.is_lan_active() or NetworkManager.is_hosting:

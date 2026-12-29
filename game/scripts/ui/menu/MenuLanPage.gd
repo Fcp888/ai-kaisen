@@ -26,6 +26,11 @@ var lan_slot_bars: Array[ColorRect] = []
 var lan_slot_heads: Array[Label] = []
 var lan_slot_owners: Array[Label] = []
 var lan_slot_chars: Array[Label] = []
+var lan_slot_meta: Array[Label] = []
+var lan_slot_ai_bars: Array[HBoxContainer] = []
+var lan_slot_ai_char_btns: Array[Button] = []
+var lan_slot_ai_diff_btns: Array[Button] = []
+var lan_slot_ai_barrier_btns: Array[Button] = []
 var lan_status_label: Label = null
 var lan_start_btn: Button = null
 
@@ -334,6 +339,11 @@ func _build_lobby(vb: VBoxContainer, compact: bool) -> void:
 	lan_slot_heads.clear()
 	lan_slot_owners.clear()
 	lan_slot_chars.clear()
+	lan_slot_meta.clear()
+	lan_slot_ai_bars.clear()
+	lan_slot_ai_char_btns.clear()
+	lan_slot_ai_diff_btns.clear()
+	lan_slot_ai_barrier_btns.clear()
 	for slot_idx in range(4):
 		lan_slots_grid.add_child(make_lan_slot_card(slot_idx, compact))
 
@@ -410,12 +420,68 @@ func make_lan_slot_card(slot_idx: int, compact: bool = false) -> PanelContainer:
 	char_l.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vb.add_child(char_l)
 
+	var meta_l := Label.new()
+	meta_l.text = "封闭"
+	meta_l.add_theme_font_size_override("font_size", 10)
+	meta_l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	meta_l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(meta_l)
+
+	# AI 槽位专属微调条（房主/未入房预览可单独指定每个 AI 的角色、难度、领域形态）
+	var ai_bar := HBoxContainer.new()
+	ai_bar.add_theme_constant_override("separation", 3)
+	ai_bar.visible = false
+	var s_fixed := slot_idx
+	var b_char := _make_slot_mini_btn("换角", "点击为该 AI 单独切换出战角色", func():
+		AudioManager.play("ui_click", -3.0)
+		var cur_c := GameState.slot_chars[s_fixed] if s_fixed < GameState.slot_chars.size() else "whale"
+		var idx := GameState.CHAR_ORDER.find(cur_c)
+		var next_c: String = GameState.CHAR_ORDER[(idx + 1) % GameState.CHAR_ORDER.size()]
+		NetworkManager.host_set_ai_slot_char(s_fixed, next_c)
+		refresh_lan_lobby()
+	)
+	var b_diff := _make_slot_mini_btn("标准", "点击为该 AI 单独循环切换难度（新手→标准→困难→炼狱→宗师→魔王→镜影）", func():
+		AudioManager.play("ui_click", -3.0)
+		var next_d := (GameState.get_slot_ai_difficulty(s_fixed) + 1) % (GameState.AI_DIFFICULTY_MAX + 1)
+		NetworkManager.host_set_ai_slot_difficulty(s_fixed, next_d)
+		refresh_lan_lobby()
+	)
+	var b_bar := _make_slot_mini_btn("封闭", "点击为该 AI 单独切换封闭结界 / 开放领域", func():
+		AudioManager.play("ui_click", -3.0)
+		var cur_b := GameState.get_slot_domain_barrier(s_fixed)
+		var next_b := GameState.DomainBarrierMode.OPEN if cur_b == GameState.DomainBarrierMode.CLOSED else GameState.DomainBarrierMode.CLOSED
+		NetworkManager.host_set_ai_slot_barrier(s_fixed, next_b)
+		refresh_lan_lobby()
+	)
+	ai_bar.add_child(b_char)
+	ai_bar.add_child(b_diff)
+	ai_bar.add_child(b_bar)
+	vb.add_child(ai_bar)
+
 	lan_slot_cards.append(card)
 	lan_slot_bars.append(bar)
 	lan_slot_heads.append(head)
 	lan_slot_owners.append(owner_l)
 	lan_slot_chars.append(char_l)
+	lan_slot_meta.append(meta_l)
+	lan_slot_ai_bars.append(ai_bar)
+	lan_slot_ai_char_btns.append(b_char)
+	lan_slot_ai_diff_btns.append(b_diff)
+	lan_slot_ai_barrier_btns.append(b_bar)
 	return card
+
+func _make_slot_mini_btn(txt: String, tip: String, cb: Callable) -> Button:
+	var btn := Button.new()
+	btn.text = txt
+	btn.tooltip_text = tip
+	btn.custom_minimum_size = Vector2(0, 20)
+	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	btn.clip_text = true
+	btn.add_theme_font_size_override("font_size", 10)
+	btn.add_theme_color_override("font_color", Color(0.92, 0.96, 1.0))
+	MenuStyle.style_button(btn, Color(0.10, 0.16, 0.28, 0.92), Color(0.16, 0.26, 0.42, 1.0), Color(0.45, 0.72, 0.96, 0.55), Color(0.82, 0.94, 1.0, 0.95), 4)
+	btn.pressed.connect(cb)
+	return btn
 
 func refresh_lan_ip() -> String:
 	var ips := GameState.get_lan_ips()
@@ -503,14 +569,18 @@ func compute_lan_slot_states(fmt: int, peers: Dictionary) -> Array[Dictionary]:
 				owner_txt = "本机"
 				owner_col = Color(0.52, 0.98, 0.72)
 				cid = GameState.local_char_id
-			if not remaining.has(cid):
-				cid = str(remaining[0]) if not remaining.is_empty() else str(GameState.CHAR_ORDER[s % GameState.CHAR_ORDER.size()])
-			remaining.erase(cid)
+			elif not GameState.is_slot_char_customized(s):
+				if not remaining.has(cid):
+					cid = str(remaining[0]) if not remaining.is_empty() else str(GameState.CHAR_ORDER[s % GameState.CHAR_ORDER.size()])
+				remaining.erase(cid)
 
 		states.append({
 			"active": active, "team": team_txt, "team_col": team_col,
 			"owner": owner_txt, "owner_col": owner_col, "char_id": cid,
 			"peer_id": int(slot_to_peer.get(s, 0)),
+			"is_ai": active and int(slot_to_peer.get(s, 0)) == 0 and (in_room or s != 0),
+			"barrier": GameState.get_slot_domain_barrier(s),
+			"ai_diff": GameState.get_slot_ai_difficulty(s),
 		})
 	return states
 
@@ -529,8 +599,12 @@ func refresh_lan_lobby() -> void:
 	var fmt := int(GameState.match_format)
 	var peers: Dictionary = NetworkManager.lobby_peers
 	var locked: bool = _options.is_locked()
-	for btn: Button in _options.lan_stage_btns.values() + _options.lan_fmt_btns.values() + _options.domain_mode_btns + _options.arena_scale_btns:
+	# 场地、赛制与场地面积仍归房主；「我的领域」对全员放开，各自独立选择封闭/开放。
+	for btn: Button in _options.lan_stage_btns.values() + _options.lan_fmt_btns.values() + _options.arena_scale_btns:
 		btn.disabled = locked
+	for d_btn: Button in _options.domain_mode_btns:
+		d_btn.disabled = false
+	_options.refresh_domain_scale_btns()
 	if _options.lan_fmt_btns.has(GameState.MatchFormat.DUEL_1V1):
 		_options.lan_fmt_btns[GameState.MatchFormat.DUEL_1V1].disabled = locked or peers.size() > 2
 
@@ -550,6 +624,7 @@ func refresh_lan_lobby() -> void:
 
 func _refresh_slots(fmt: int, peers: Dictionary) -> void:
 	var states: Array[Dictionary] = compute_lan_slot_states(fmt, peers)
+	var can_edit_ai: bool = not _options.is_locked()
 	for s in range(mini(4, lan_slot_cards.size())):
 		var st: Dictionary = states[s]
 		var card: PanelContainer = lan_slot_cards[s]
@@ -557,6 +632,8 @@ func _refresh_slots(fmt: int, peers: Dictionary) -> void:
 		var head: Label = lan_slot_heads[s]
 		var owner_l: Label = lan_slot_owners[s]
 		var char_l: Label = lan_slot_chars[s]
+		var meta_l: Label = lan_slot_meta[s] if s < lan_slot_meta.size() else null
+		var ai_bar: HBoxContainer = lan_slot_ai_bars[s] if s < lan_slot_ai_bars.size() else null
 		var active: bool = st["active"]
 		var team_col: Color = st["team_col"]
 
@@ -569,6 +646,10 @@ func _refresh_slots(fmt: int, peers: Dictionary) -> void:
 			owner_l.add_theme_color_override("font_color", Color(0.50, 0.54, 0.62))
 			char_l.text = "—"
 			char_l.add_theme_color_override("font_color", Color(0.42, 0.45, 0.52))
+			if meta_l != null:
+				meta_l.text = ""
+			if ai_bar != null:
+				ai_bar.visible = false
 			continue
 
 		var cid: String = st["char_id"]
@@ -598,6 +679,20 @@ func _refresh_slots(fmt: int, peers: Dictionary) -> void:
 		owner_l.add_theme_color_override("font_color", owner_color)
 		char_l.text = str(info["short"])
 		char_l.add_theme_color_override("font_color", acc.lightened(0.12))
+
+		var b_mode: int = int(st.get("barrier", GameState.DomainBarrierMode.CLOSED))
+		var b_txt := "开放" if b_mode == GameState.DomainBarrierMode.OPEN else "封闭"
+		var b_col := Color("#93e5c5") if b_mode == GameState.DomainBarrierMode.OPEN else Color("#f0d286")
+		var is_ai_slot: bool = bool(st.get("is_ai", false))
+		var d_name := GameState.get_ai_difficulty_name(int(st.get("ai_diff", 1)))
+		if meta_l != null:
+			meta_l.text = ("%s · %s领域" % [d_name, b_txt]) if is_ai_slot else ("%s领域" % b_txt)
+			meta_l.add_theme_color_override("font_color", b_col)
+		if ai_bar != null:
+			ai_bar.visible = is_ai_slot and can_edit_ai
+			if ai_bar.visible:
+				lan_slot_ai_diff_btns[s].text = d_name
+				lan_slot_ai_barrier_btns[s].text = b_txt
 
 func _refresh_start_button(fmt: int, peers: Dictionary) -> void:
 	if lan_start_btn != null:

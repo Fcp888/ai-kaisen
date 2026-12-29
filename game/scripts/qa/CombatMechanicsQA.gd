@@ -90,6 +90,7 @@ func _run() -> void:
 		_domain_cutin_custom_char()
 		_skill_interrupt_refund()
 		await _air_cancel_and_charges()
+		await _dodge_jump_bidirectional()
 		_cast_and_round_edges()
 		await _obstacle_occlusion_rules()
 		_screen_fx_and_domain_ripple()
@@ -917,19 +918,19 @@ func _air_cancel_and_charges() -> void:
 		player._physics_process(STEP)
 	_check(player.is_on_floor() and player.jumps_left == 2 and player.air_dashes_left == 1,
 		"landing refills air charges to 2/1")
-	# 闪避不再被 0.32s 锁死：0.12s 后可接技能、0.14s 后可接跳。
+	# 闪避取消窗口：技能仍需 0.12s 前摇；跳跃从第 1 帧（dodge_elapsed == 0）起即可随时取消，不再有 0.14s 锁。
 	player.cooldowns["Q"] = 0.0
 	player.mp = player.max_mp
 	player.try_dodge(Vector3.RIGHT)
 	player.dodge_elapsed = 0.05
-	_check(not player._can_cancel_into("skill") and not player._can_cancel_into("jump"),
-		"early dodge still locked")
+	_check(not player._can_cancel_into("skill") and player._can_cancel_into("jump"),
+		"dodge allows jump cancel from frame zero while skill stays locked")
 	player.dodge_elapsed = 0.15
 	_check(player.try_skill("Q"), "skill cancels dodge after 0.15s")
 	player.state_name = "dodge"
-	player.dodge_elapsed = 0.15
-	player.state_timer = 0.17
-	_check(player._can_jump(), "jump cancels dodge after 0.15s")
+	player.dodge_elapsed = 0.05
+	player.state_timer = 0.27
+	_check(player._can_jump(), "jump cancels dodge from frame zero")
 	# 施法释放后摇（cast_release_at + 0.16）可取消接闪避/攻击/跳/技能。
 	player.state_name = "idle"
 	player.cooldowns["Q"] = 0.0
@@ -965,6 +966,168 @@ func _air_cancel_and_charges() -> void:
 	_check(player.try_skill("Q"), "skill exits climb")
 	_check(not player.parkour.is_climbing and player.state_name == "cast", "skill detaches wall identically")
 	player.air_charges_changed.disconnect(cb)
+	player.reset_for_new_round(spawn, face)
+
+## 闪避 ↔ 跳跃双向即时衔接回归：
+## 地面闪避第 1 帧/中段按跳立即取消进跳跃（清理无敌与收势、继承封顶惯性、保留二段跳）；
+## 起跳第 1 帧/上升期/下落期/二段跳后按闪避立即触发空中闪避（抑制坠落速度）；
+## 完整连段「地面起跳 → 空中闪避 → 闪避中立即二段跳」流畅成功；
+## 触屏虚拟按键 trigger_virtual_action 与键盘同权；落地后双配额回满。
+func _dodge_jump_bidirectional() -> void:
+	var spawn := Vector3(-4.0, 0.05, 0.0)
+	var face := Vector3(4.0, 0.05, 0.0)
+	arena.match_state = "fighting"
+
+	# —— 地面闪避 → 跳：第 1 帧（dodge_elapsed == 0）与中段按跳均立即取消进入跳跃 ——
+	player.reset_for_new_round(spawn, face)
+	dummy.reset_for_new_round(face, spawn)
+	for _i in range(3):
+		await get_tree().physics_frame
+	player.try_dodge(Vector3.RIGHT)
+	_check(player.state_name == "dodge" and player.dodge_elapsed == 0.0 and player._dodge_invulnerable,
+		"ground dodge entered with invulnerability at frame zero")
+	_check(player._can_cancel_into("jump") and player._can_jump(), "jump cancel available at dodge frame zero")
+	player._perform_jump()
+	_check(player.state_name == "jump" and player.jumps_left == 1 and player.velocity.y > 9.5,
+		"frame-zero dodge cancels into a full ground jump keeping the double jump")
+	_check(not player._dodge_invulnerable and player.invuln_timer == 0.0 and player.dodge_elapsed == 0.0
+		and player.dodge_recovery_timer == 0.0, "dodge invuln/elapsed/recovery fully cleared on jump cancel")
+
+	# 中段闪避跳：继承水平冲刺惯性（方向一致、速度封顶 2 倍移速）。
+	player.reset_for_new_round(spawn, face)
+	for _i in range(3):
+		await get_tree().physics_frame
+	player.try_dodge(Vector3.RIGHT)
+	player._update_dodge(STEP * 6.0)
+	var dash_flat := Vector2(player.velocity.x, player.velocity.z)
+	player._perform_jump()
+	var jump_flat := Vector2(player.velocity.x, player.velocity.z)
+	_check(player.state_name == "jump" and player.jumps_left == 1 and dash_flat.length() > 1.0
+		and jump_flat.dot(dash_flat) > 0.0 and jump_flat.length() <= player.move_speed * 2.0 + 0.001,
+		"mid-dodge jump keeps dash inertia with capped speed")
+
+	# —— 跳跃 → 闪避：起跳第 1 帧 / 上升期 / 下落期 / 二段跳后全部即时触发空中闪避 ——
+	# 起跳第 1 帧（takeoff_timer > 0 且仍在上冲）。
+	player.reset_for_new_round(spawn, face)
+	for _i in range(3):
+		await get_tree().physics_frame
+	player._perform_jump()
+	_check(player.takeoff_timer > 0.0 and player.velocity.y > 0.0, "takeoff window open at jump frame zero")
+	var dodge_t0 := player.try_dodge(Vector3.RIGHT)
+	_check(dodge_t0 and player.state_name == "dodge", "dodge triggers inside the takeoff window")
+
+	# 上升期（takeoff 已结束、速度仍向上）。
+	player.reset_for_new_round(spawn, face)
+	for _i in range(3):
+		await get_tree().physics_frame
+	player._perform_jump()
+	for _i in range(12):
+		player._physics_process(STEP)
+	_check(not player.is_on_floor() and player.takeoff_timer == 0.0 and player.velocity.y > 0.0,
+		"rising phase past takeoff")
+	player.air_dashes_left = FighterController.MAX_AIR_DASHES
+	var dodge_rise := player.try_dodge(Vector3.RIGHT)
+	_check(dodge_rise and player.state_name == "dodge" and player.air_dashes_left == 0,
+		"air dodge fires during rise and consumes the air quota")
+
+	# 下落期：空中闪避立即抑制坠落速度。
+	player.reset_for_new_round(spawn, face)
+	for _i in range(3):
+		await get_tree().physics_frame
+	player._perform_jump()
+	for _i in range(40):
+		player._physics_process(STEP)
+	_check(not player.is_on_floor() and player.velocity.y < 0.0, "falling phase reached")
+	player.air_dashes_left = FighterController.MAX_AIR_DASHES
+	var dodge_fall := player.try_dodge(Vector3.RIGHT)
+	_check(dodge_fall and player.state_name == "dodge", "air dodge fires during fall")
+	player._physics_process(STEP)
+	_check(player.velocity.y >= -1.26 and player.velocity.y <= -1.14,
+		"air dodge suppresses falling speed on the trigger frame")
+
+	# 二段跳后按闪避。
+	player.reset_for_new_round(spawn, face)
+	for _i in range(3):
+		await get_tree().physics_frame
+	player._perform_jump()
+	player._coyote_timer = 0.0
+	player._physics_process(STEP)
+	player._physics_process(STEP)
+	player._perform_jump()
+	_check(player.jumps_left == 0 and player.velocity.y > 9.0, "double jump executed mid-air")
+	player.air_dashes_left = FighterController.MAX_AIR_DASHES
+	var dodge_dj := player.try_dodge(Vector3.RIGHT)
+	_check(dodge_dj and player.state_name == "dodge" and player.air_dashes_left == 0,
+		"air dodge fires right after the double jump")
+
+	# —— 完整连段：地面起跳 → 空中闪避 → 闪避中立即二段跳 ——
+	player.reset_for_new_round(spawn, face)
+	for _i in range(3):
+		await get_tree().physics_frame
+	player._perform_jump()
+	player._coyote_timer = 0.0
+	player._physics_process(STEP)
+	player._physics_process(STEP)
+	_check(not player.is_on_floor() and player.jumps_left == 1, "chain: airborne with one jump left")
+	player.try_dodge(Vector3.RIGHT)
+	player._update_dodge(STEP)
+	var chain_dash := Vector2(player.velocity.x, player.velocity.z)
+	_check(player.state_name == "dodge" and player.air_dashes_left == 0 and chain_dash.length() > 1.0,
+		"chain: air dodge active with clear horizontal displacement")
+	var chain_can := player._can_jump()
+	player._perform_jump()
+	var chain_flat := Vector2(player.velocity.x, player.velocity.z)
+	_check(chain_can and player.state_name == "jump" and player.jumps_left == 0 and player.velocity.y > 9.0
+		and chain_flat.dot(chain_dash) > 0.0 and not player._dodge_invulnerable,
+		"chain: jump cancels the air dodge immediately, consumes the last jump, keeps dash momentum")
+
+	# —— 触屏虚拟按键 trigger_virtual_action：与键盘同权的双向即时衔接 ——
+	player.reset_for_new_round(spawn, face)
+	dummy.reset_for_new_round(face, spawn)
+	player.input_buffer.clear()
+	for _i in range(3):
+		await get_tree().physics_frame
+	player.trigger_virtual_action("jump")
+	await get_tree().physics_frame
+	_check(player.jumps_left == 1 and player.velocity.y > 9.0, "virtual jump executes at once")
+	for _i in range(8):
+		await get_tree().physics_frame
+	player.trigger_virtual_action("dodge")
+	await get_tree().physics_frame
+	_check(player.state_name == "dodge" and player.air_dashes_left == 0,
+		"virtual air dodge fires mid-jump without delay")
+	player.trigger_virtual_action("jump")
+	await get_tree().physics_frame
+	_check(player.state_name == "jump" and player.jumps_left == 0 and player.velocity.y > 9.0,
+		"virtual jump cancels the air dodge into a double jump")
+	# 落地后双配额回满。
+	player.global_position = Vector3(spawn.x, 0.05, spawn.z)
+	player.velocity = Vector3.ZERO
+	player.state_name = "jump"
+	for _i in range(10):
+		await get_tree().physics_frame
+	_check(player.is_on_floor() and player.jumps_left == 2 and player.air_dashes_left == 1,
+		"landing refills both air quotas after the virtual chain")
+
+	# —— 蹬墙宽限期内空中闪避中按跳：跳必须入缓冲（旧逻辑被 parkour.is_busy() 吞键）——
+	player.reset_for_new_round(spawn, face)
+	for _i in range(3):
+		await get_tree().physics_frame
+	player.global_position = spawn + Vector3(0, 2.0, 0)
+	player.velocity = Vector3.ZERO
+	player._physics_process(STEP)
+	_check(not player.is_on_floor(), "airborne fixture for wall-grace swallow case")
+	player.try_dodge(Vector3.RIGHT)
+	player.parkour._wall_grace = ParkourController.WALL_JUMP_GRACE
+	player.input_buffer.clear()
+	player.trigger_virtual_action("jump")
+	var grace_buffered := false
+	for entry in player.input_buffer:
+		if str(entry["action"]) == "jump":
+			grace_buffered = true
+	_check(player.parkour.is_busy() and grace_buffered,
+		"jump is buffered during dodge even when parkour is busy in the wall-jump grace window")
+	player.parkour.cancel_traversal()
 	player.reset_for_new_round(spawn, face)
 
 func _cast_and_round_edges() -> void:

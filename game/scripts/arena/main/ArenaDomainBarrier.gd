@@ -23,11 +23,19 @@ static func get_active_domain_radius(arena: ArenaMain) -> float:
 	return arena._game_state_domain_radius(arena.is_domain_closed_barrier())
 
 
-static func is_domain_closed_barrier(arena: ArenaMain) -> bool:
+static func is_domain_closed_barrier(arena: ArenaMain, slot: int = -1) -> bool:
+	if slot >= 0 and GameState.has_method("is_closed_domain"):
+		return bool(GameState.is_closed_domain(slot))
 	if arena.domain_overlay != null and is_instance_valid(arena.domain_overlay) and arena.domain_overlay.is_active:
 		var ov_closed: Variant = arena.domain_overlay.get("is_closed_barrier")
 		if ov_closed != null:
 			return bool(ov_closed)
+	# 混合局：领域已结束但释放者仍保留时（坍缩结算等），按释放者槽位读独立形态，而非全局默认。
+	if arena.domain_overlay != null and is_instance_valid(arena.domain_overlay) \
+			and arena.domain_overlay.owner_fighter != null and is_instance_valid(arena.domain_overlay.owner_fighter):
+		var owner: Node = arena.domain_overlay.owner_fighter
+		if "fighter_slot" in owner and GameState.has_method("is_closed_domain"):
+			return bool(GameState.is_closed_domain(int(owner.get("fighter_slot"))))
 	if GameState.has_method("is_closed_domain"):
 		return bool(GameState.call("is_closed_domain"))
 	var mode_v: Variant = GameState.get("domain_barrier_mode")

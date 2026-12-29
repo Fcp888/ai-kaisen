@@ -53,6 +53,8 @@ func _run() -> void:
 	await _free_arena()
 	await _run_giant_offcenter_domain_case()
 	await _free_arena()
+	await _run_mixed_domain_case()
+	await _free_arena()
 	_restore_defaults()
 	AudioManager.stop_all_audio()
 	# 允许无头音频混音器释放已停止的 WAV 播放。
@@ -562,3 +564,88 @@ func _check_retarget() -> void:
 	last.is_dead = true
 	ai._physics_process(1.0 / 60.0)
 	_check(ai._op == null and actor.opponent == null and actor.wish_dir.is_zero_approx(), "2v2 无敌人时清空目标与移动输入")
+
+# ---------------------------------------------------------------------------
+# 6. 混合局：同局内 slot 0 与 slot 1 独立选择封闭/开放，双形态共存互不污染
+# ---------------------------------------------------------------------------
+func _run_mixed_domain_case() -> void:
+	print("[DomainModesQA] ===== 6. 混合局封闭/开放共存（slot 0 vs slot 1 独立形态） =====")
+	GameState.arena_scale_mode = GameState.ArenaScaleMode.STANDARD
+	# 全局默认 CLOSED，slot 1 显式覆盖为 OPEN —— 混合局的关键：全局模式不得干扰槽位独立选择。
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
+	GameState.set_slot_domain_barrier(0, GameState.DomainBarrierMode.CLOSED, true)
+	GameState.set_slot_domain_barrier(1, GameState.DomainBarrierMode.OPEN, true)
+	if not await _spawn_arena():
+		_check(false, "加载 Arena.tscn（混合领域场景）")
+		return
+	_check(GameState.get_slot_domain_barrier(0) == GameState.DomainBarrierMode.CLOSED
+		and GameState.get_slot_domain_barrier(1) == GameState.DomainBarrierMode.OPEN,
+		"混合局配置：slot0=CLOSED / slot1=OPEN 已生效且未被重置")
+	var overlay := arena.domain_overlay
+	var p1 := arena.p1
+	var p2 := arena.p2
+	_check(p1.fighter_slot == 0 and p2.fighter_slot == 1, "DUEL_1V1 槽位映射 p1=slot0 / p2=slot1")
+
+	# 6a) slot 0（CLOSED）展开 → 封闭结界 17.5m，特写角标「封闭结界」
+	arena.activate_domain(p1, p1.global_position)
+	await get_tree().process_frame
+	await get_tree().physics_frame
+	_check(overlay.is_active and overlay.owner_fighter == p1, "6a slot0 展开后领域激活且释放者为 p1")
+	_check(is_equal_approx(overlay.active_radius, GameState.DOMAIN_RADIUS_CLOSED),
+		"6a slot0(CLOSED) active_radius=%.2fm ≈ 17.5m" % overlay.active_radius)
+	_check(overlay.is_closed_barrier and arena.is_domain_closed_barrier(), "6a slot0(CLOSED) is_closed_barrier == true（overlay + ArenaDomainBarrier 一致）")
+	_check(arena.domain_cutin._banner_mode_tag.text == "【封闭结界 · 困敌】",
+		"6a DomainCutin 角标显示封闭结界（实际=%s）" % arena.domain_cutin._banner_mode_tag.text)
+	overlay.cancel_all()
+	await get_tree().process_frame
+	await get_tree().physics_frame
+
+	# 6b) slot 1（OPEN）展开 → 开放领域 25.5m，特写角标「开放领域」
+	arena.activate_domain(p2, p2.global_position)
+	await get_tree().process_frame
+	await get_tree().physics_frame
+	_check(overlay.is_active and overlay.owner_fighter == p2, "6b slot1 展开后领域激活且释放者为 p2")
+	_check(is_equal_approx(overlay.active_radius, GameState.DOMAIN_RADIUS_OPEN),
+		"6b slot1(OPEN) active_radius=%.2fm ≈ 25.5m" % overlay.active_radius)
+	_check(not overlay.is_closed_barrier and not arena.is_domain_closed_barrier(), "6b slot1(OPEN) is_closed_barrier == false（overlay + ArenaDomainBarrier 一致）")
+	_check(arena.domain_cutin._banner_mode_tag.text == "【开放领域 · 无壁】",
+		"6b DomainCutin 角标显示开放领域（实际=%s）" % arena.domain_cutin._banner_mode_tag.text)
+	_check(GameState.get_slot_domain_barrier(0) == GameState.DomainBarrierMode.CLOSED
+		and GameState.get_slot_domain_barrier(1) == GameState.DomainBarrierMode.OPEN
+		and GameState.domain_barrier_mode == GameState.DomainBarrierMode.CLOSED,
+		"6b 两次展开后槽位与全局配置互不污染")
+	overlay.cancel_all()
+	await get_tree().process_frame
+	await get_tree().physics_frame
+
+	# 6c) 反向：slot 0 = OPEN、slot 1 = CLOSED，双形态独立生效
+	GameState.set_slot_domain_barrier(0, GameState.DomainBarrierMode.OPEN, true)
+	GameState.set_slot_domain_barrier(1, GameState.DomainBarrierMode.CLOSED, true)
+	arena.activate_domain(p1, p1.global_position)
+	await get_tree().process_frame
+	await get_tree().physics_frame
+	_check(overlay.is_active and not overlay.is_closed_barrier
+		and is_equal_approx(overlay.active_radius, GameState.DOMAIN_RADIUS_OPEN),
+		"6c 反向 slot0(OPEN) → is_closed_barrier=false, r=%.2fm ≈ 25.5m" % overlay.active_radius)
+	_check(arena.domain_cutin._banner_mode_tag.text == "【开放领域 · 无壁】",
+		"6c DomainCutin 角标显示开放领域（实际=%s）" % arena.domain_cutin._banner_mode_tag.text)
+	overlay.cancel_all()
+	await get_tree().process_frame
+	await get_tree().physics_frame
+	arena.activate_domain(p2, p2.global_position)
+	await get_tree().process_frame
+	await get_tree().physics_frame
+	_check(overlay.is_active and overlay.is_closed_barrier
+		and is_equal_approx(overlay.active_radius, GameState.DOMAIN_RADIUS_CLOSED),
+		"6c 反向 slot1(CLOSED) → is_closed_barrier=true, r=%.2fm ≈ 17.5m" % overlay.active_radius)
+	_check(arena.domain_cutin._banner_mode_tag.text == "【封闭结界 · 困敌】",
+		"6c DomainCutin 角标显示封闭结界（实际=%s）" % arena.domain_cutin._banner_mode_tag.text)
+	_check(GameState.get_slot_domain_barrier(0) == GameState.DomainBarrierMode.OPEN
+		and GameState.get_slot_domain_barrier(1) == GameState.DomainBarrierMode.CLOSED
+		and GameState.domain_barrier_mode == GameState.DomainBarrierMode.CLOSED,
+		"6c 反向后槽位独立选择保持，全局默认未被污染")
+	overlay.cancel_all()
+	await get_tree().process_frame
+	# 恢复槽位定制与全局默认，避免污染其他用例。
+	GameState.reset_slot_customizations()
+	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED

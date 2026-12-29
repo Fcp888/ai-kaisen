@@ -394,6 +394,12 @@ func _ready() -> void:
 	NetworkManager.match_config_changed.connect(_on_match_config_changed)
 	NetworkManager.lobby_updated.connect(_on_lobby_updated)
 	NetworkManager.ping_updated.connect(_on_ping_updated)
+	if NetworkManager.has_signal("slot_configs_updated"):
+		NetworkManager.slot_configs_updated.connect(_on_slot_configs_updated)
+
+func _on_slot_configs_updated() -> void:
+	_options.refresh_domain_scale_btns()
+	_refresh_lan_lobby()
 
 func _on_ping_updated(_ms: int) -> void:
 	if current_page == Page.LAN:
@@ -414,6 +420,8 @@ func _launch_arena() -> void:
 	if _scene_change_requested:
 		return
 	_scene_change_requested = true
+	if NetworkManager.has_method("set_lan_discovery_active"):
+		NetworkManager.set_lan_discovery_active(false)
 	# 触控拖拽与预览动画不再需要；场景切换前先停手，避免帧末前继续响应输入。
 	_cancel_stage_drag()
 	var err: Error = get_tree().change_scene_to_file("res://scenes/Arena.tscn")
@@ -446,6 +454,10 @@ func _exit_tree() -> void:
 	_disconnect_if_connected(NetworkManager.match_config_changed, _on_match_config_changed)
 	_disconnect_if_connected(NetworkManager.lobby_updated, _on_lobby_updated)
 	_disconnect_if_connected(NetworkManager.ping_updated, _on_ping_updated)
+	if NetworkManager.has_signal("slot_configs_updated"):
+		_disconnect_if_connected(NetworkManager.slot_configs_updated, _on_slot_configs_updated)
+	if NetworkManager.has_method("set_lan_discovery_active"):
+		NetworkManager.set_lan_discovery_active(false)
 
 func _on_start_match_rpc(_p1: String, _p2: String) -> void:
 	if current_page == Page.LAN and NetworkManager.is_lan_active():
@@ -487,6 +499,8 @@ func _switch_page(target: Page, animate: bool = true) -> void:
 		active_panel_tween.custom_step(1.0)
 	active_panel_tween = null
 	if current_page == Page.LAN and target != Page.LAN:
+		if NetworkManager.has_method("set_lan_discovery_active"):
+			NetworkManager.set_lan_discovery_active(false)
 		if NetworkManager.peer != null or GameState.mode in [GameState.GameMode.LAN_CLIENT, GameState.GameMode.LAN_HOST]:
 			NetworkManager.close_connection()
 		_set_lan_status("准备就绪：建房或加入房间后即可开战。")
@@ -515,7 +529,10 @@ func _switch_page(target: Page, animate: bool = true) -> void:
 	_refresh_stage_fmt_btns()
 	if is_lan:
 		_refresh_lan_ip()
-		NetworkManager.refresh_discovery()
+		if NetworkManager.has_method("set_lan_discovery_active"):
+			NetworkManager.set_lan_discovery_active(true)
+		else:
+			NetworkManager.refresh_discovery()
 	if animate:
 		var active_ctrl: Control = page_home if is_home else (page_roster if is_roster else page_lan)
 		active_ctrl.modulate.a = 0.0
@@ -1068,9 +1085,17 @@ func _on_peer_connected(id: int) -> void:
 
 func _on_peer_disconnected(id: int) -> void:
 	_lan.on_peer_disconnected(id)
+	_resume_lan_discovery_if_idle()
 
 func _on_conn_failed() -> void:
 	_lan.on_conn_failed()
+	_resume_lan_discovery_if_idle()
+
+# join_host/close_connection 会关闭探活；连接失败或掉线后仍停留在联机页时恢复自动搜房。
+func _resume_lan_discovery_if_idle() -> void:
+	if current_page == Page.LAN and not NetworkManager.is_hosting and not NetworkManager.is_client_connected \
+			and NetworkManager.has_method("set_lan_discovery_active"):
+		NetworkManager.set_lan_discovery_active(true)
 
 # 头像读取无需等待 _ready，裸实例也能使用。
 func _fighter_portrait_texture(cid: String) -> Texture2D:

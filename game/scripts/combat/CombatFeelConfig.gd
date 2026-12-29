@@ -223,6 +223,107 @@ const PROJECTILE_PROFILES := {
 }
 
 
+# ---------------------------------------------------------------------------
+# 多类型受击反馈（数据驱动，拒绝零散 if 堆砌）
+# ---------------------------------------------------------------------------
+const HIT_KIND_LIGHT := "light_slash"
+const HIT_KIND_HEAVY := "heavy_finisher"
+const HIT_KIND_LAUNCH := "launch_air"
+const HIT_KIND_PROJECTILE := "projectile"
+const HIT_KIND_BEAM := "beam_tick"
+const HIT_KIND_SHOCKWAVE := "shockwave"
+const HIT_KIND_GUARD := "guard_shield"
+const HIT_KIND_KO := "ko_blow"
+
+## 每类受击的姿态/弹簧/骨骼/视觉参数。
+## hitstun 秒；pitch/roll/yaw 为局部空间弹簧冲量倍率（方向由 local_hit.z/.x 的符号决定）；
+## spine_pitch/spine_roll/head_roll 为叠加骨骼脉冲幅度（弧度级）；anim 为空表示纯程序化、不重播命中片段（防连跳鬼畜）。
+const HIT_PROFILES := {
+	HIT_KIND_LIGHT: {
+		"hitstun": 0.18, "anim": "Hit_Light", "anim_speed": 1.55, "lean": 1.0,
+		"pitch": 1.8, "roll": 1.5, "yaw": 0.9, "stretch": -0.055, "stretch_vel": -0.8, "lift": 0.0,
+		"spine_pitch": 0.12, "spine_roll": 0.18, "head_roll": 0.30,
+		"flash_duration": 0.075, "flash_strength": 0.48, "dust": 0.65, "spark_heavy": false, "shake": 0.0,
+	},
+	HIT_KIND_HEAVY: {
+		"hitstun": 0.42, "anim": "Hit_Heavy", "anim_speed": 1.35, "lean": 1.9,
+		"pitch": 3.4, "roll": 2.0, "yaw": 1.2, "stretch": -0.095, "stretch_vel": -1.4, "lift": 0.02,
+		"spine_pitch": 0.30, "spine_roll": 0.28, "head_roll": 0.55,
+		"flash_duration": 0.115, "flash_strength": 0.85, "dust": 1.2, "spark_heavy": true, "shake": 0.10,
+	},
+	HIT_KIND_LAUNCH: {
+		"hitstun": 0.50, "anim": "Hit_Heavy", "anim_speed": 0.9, "lean": 1.4,
+		"pitch": 2.6, "roll": 0.6, "yaw": 0.4, "stretch": -0.06, "stretch_vel": -1.0, "lift": 0.12,
+		"spine_pitch": 0.35, "spine_roll": 0.12, "head_roll": 0.24,
+		"flash_duration": 0.09, "flash_strength": 0.7, "dust": 0.0, "spark_heavy": true, "shake": 0.06,
+	},
+	HIT_KIND_PROJECTILE: {
+		"hitstun": 0.16, "anim": "Hit_Light", "anim_speed": 1.4, "lean": 0.7,
+		"pitch": 1.1, "roll": 1.0, "yaw": 0.5, "stretch": -0.04, "stretch_vel": -0.6, "lift": 0.0,
+		"spine_pitch": 0.08, "spine_roll": 0.12, "head_roll": 0.22,
+		"flash_duration": 0.06, "flash_strength": 0.4, "dust": 0.0, "spark_heavy": false, "shake": 0.0,
+	},
+	HIT_KIND_BEAM: {
+		"hitstun": 0.10, "anim": "", "anim_speed": 1.0, "lean": 0.3,
+		"pitch": 0.3, "roll": 0.25, "yaw": 0.2, "stretch": -0.02, "stretch_vel": -0.3, "lift": 0.0,
+		"spine_pitch": 0.03, "spine_roll": 0.05, "head_roll": 0.10,
+		"flash_duration": 0.05, "flash_strength": 0.35, "dust": 0.0, "spark_heavy": false, "shake": 0.0,
+	},
+	HIT_KIND_SHOCKWAVE: {
+		"hitstun": 0.45, "anim": "Hit_Heavy", "anim_speed": 1.2, "lean": 1.7,
+		"pitch": 2.6, "roll": 1.8, "yaw": 1.0, "stretch": -0.11, "stretch_vel": -1.6, "lift": 0.06,
+		"spine_pitch": 0.26, "spine_roll": 0.30, "head_roll": 0.60,
+		"flash_duration": 0.10, "flash_strength": 0.8, "dust": 1.5, "spark_heavy": true, "shake": 0.16,
+	},
+	HIT_KIND_GUARD: {
+		"hitstun": 0.0, "anim": "", "anim_speed": 1.0, "lean": 0.3,
+		"pitch": 0.25, "roll": 0.15, "yaw": 0.1, "stretch": 0.0, "stretch_vel": -0.2, "lift": 0.0,
+		"spine_pitch": 0.04, "spine_roll": 0.06, "head_roll": 0.08,
+		"flash_duration": 0.11, "flash_strength": 0.0, "dust": 0.0, "spark_heavy": false, "shake": 0.0,
+	},
+	HIT_KIND_KO: {
+		"hitstun": 0.0, "anim": "", "anim_speed": 1.0, "lean": 2.2,
+		"pitch": 4.0, "roll": 2.2, "yaw": 1.4, "stretch": -0.12, "stretch_vel": -2.0, "lift": 0.10,
+		"spine_pitch": 0.40, "spine_roll": 0.35, "head_roll": 0.70,
+		"flash_duration": 0.13, "flash_strength": 0.95, "dust": 1.6, "spark_heavy": true, "shake": 0.22,
+	},
+}
+
+## 超出该距离且非重击视为远程弹幕；重击竖直击退超过该值视为范围冲击波。
+const HIT_MELEE_REACH := 3.6
+const HIT_KNOCKUP_SHOCKWAVE := 4.0
+
+static func get_hit_kind_profile(kind: String) -> Dictionary:
+	return HIT_PROFILES.get(kind.strip_edges().to_lower(), HIT_PROFILES[HIT_KIND_LIGHT]).duplicate()
+
+## 未显式指定 hit_kind 的旧调用兜底：按 heavy / knockup.y / 水平冲量 / 护盾 / 是否落地 / 致死 / 来源距离自动归类，
+## 绝不退化为千篇一律的单一受击。
+static func infer_hit_kind(explicit: String, heavy: bool, knockup_y: float, horizontal_impulse: float,
+		shield_active: bool, is_on_floor: bool, will_die: bool, attacker_distance: float) -> String:
+	if not explicit.is_empty() and HIT_PROFILES.has(explicit):
+		# 护盾生效时无论原始类型都按格挡表现；空中被终结重击自动升级为挑空受击。
+		if shield_active:
+			return HIT_KIND_GUARD
+		if explicit == HIT_KIND_HEAVY and not is_on_floor:
+			return HIT_KIND_LAUNCH
+		return explicit
+	if will_die:
+		return HIT_KIND_KO
+	if shield_active:
+		return HIT_KIND_GUARD
+	if heavy:
+		if knockup_y >= HIT_KNOCKUP_SHOCKWAVE:
+			return HIT_KIND_SHOCKWAVE
+		if not is_on_floor:
+			return HIT_KIND_LAUNCH
+		return HIT_KIND_HEAVY
+	if horizontal_impulse < 1.0:
+		return HIT_KIND_BEAM
+	if attacker_distance > HIT_MELEE_REACH:
+		return HIT_KIND_PROJECTILE
+	return HIT_KIND_LIGHT
+
+
 ## 运行时扩展与内置常量分开。只收扁平值，避免静态表持有节点、资源或外部容器。
 static var _characters: Dictionary = {}
 

@@ -35,6 +35,22 @@ static func bind_top_bar(f: FighterController, label: Label, hp: ProgressBar, lo
 	var fill := hp.get_theme_stylebox("fill") as StyleBoxFlat
 	fill.bg_color = color
 
+## 顶部双血条 KO 置灰：与侧卡 update_extra_title 一致，阵亡角色姓名加 [KO] 并整体灰化，
+## 复活/重绑（reset_field 不重绑 HUD）由逐帧同步自动还原。只在状态变化时写节点，避免每帧冗余赋值。
+static func sync_top_bar_ko(header: Control, name_label: Label, bars: Array, f: FighterController, base_title: String) -> void:
+	if not is_instance_valid(name_label):
+		return
+	var is_ko := is_instance_valid(f) and (f.is_dead or f.hp <= 0.0)
+	var target := base_title + (" [KO]" if is_ko else "")
+	if name_label.text != target:
+		name_label.text = target
+	var mod := Color(0.58, 0.62, 0.68, 0.72) if is_ko else Color.WHITE
+	if is_instance_valid(header) and header.modulate != mod:
+		header.modulate = mod
+	for b: Control in bars:
+		if is_instance_valid(b) and b.modulate != mod:
+			b.modulate = mod
+
 static func make_card_stack(root: Control) -> VBoxContainer:
 	# 4 人混战 / 2v2 精简侧边小血条（仅 >2 人时显示）
 	var extra_cards_box := VBoxContainer.new()

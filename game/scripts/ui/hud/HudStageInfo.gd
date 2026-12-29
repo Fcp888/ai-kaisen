@@ -18,10 +18,12 @@ static func get_ping_quality_color(ping_ms: int) -> Color:
 		return Color("#FFD166")
 	return Color("#FF6B6B")
 
-static func show_intro(root: Control, stage_name: String, subtitle: String) -> Label:
+static func show_intro(root: Control, stage_name: String, subtitle: String, domain_txt: String = "") -> Label:
 	var intro_label := Label.new()
 	intro_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var domain_txt := "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
+	# 调用方（HUD）按场上角色实际槽位形态传入；未传时才回退全局默认，避免混合封闭/开放局误读。
+	if domain_txt.is_empty():
+		domain_txt = "封闭结界" if _get_domain_barrier_mode() == 0 else "开放领域"
 	var scale_txt := " · 超大场" if arena_scale_mode() == 1 else ""
 	intro_label.text = "%s    │    %s · %s%s" % [stage_name, subtitle, domain_txt, scale_txt]
 	intro_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
