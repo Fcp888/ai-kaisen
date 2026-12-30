@@ -481,10 +481,12 @@ def check_stage_and_ai() -> int:
         ),
         "autoload/GameState.gd": (
             (r'(?m)^func\s+set_best_of\s*\(', "set_best_of"),
-            (r'"frost_citadel"\s*:\s*\{[^}]*"id"\s*:\s*"frost_citadel"', "舞台注册"),
-            (r'"bamboo_valley"\s*:\s*\{[^}]*"id"\s*:\s*"bamboo_valley"', "青竹林谷舞台注册"),
             (r'\bget_stage_order\(\)[^\n]*\s+return\s+(?:StageCatalog\.get_all_ids\(\)|\[[^\]]*"frost_citadel")', "选场顺序"),
             (r'\bget_stage_order\(\)[^\n]*\s+return\s+(?:StageCatalog\.get_all_ids\(\)|\[[^\]]*"bamboo_valley")', "青竹林谷选场顺序"),
+        ),
+        "autoload/state/CharacterCatalog.gd": (
+            (r'"frost_citadel"\s*:\s*\{[^}]*"id"\s*:\s*"frost_citadel"', "舞台注册"),
+            (r'"bamboo_valley"\s*:\s*\{[^}]*"id"\s*:\s*"bamboo_valley"', "青竹林谷舞台注册"),
         ),
         "arena/ArenaBuilder.gd": (
             (r'"frost_citadel"\s*:\s*return\s+3\b', "舞台模式 3"),

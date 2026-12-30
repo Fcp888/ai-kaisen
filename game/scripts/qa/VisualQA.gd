@@ -1,11 +1,15 @@
 extends Node
-## v0.3 确定性实机 GPU 8 场景验收器：大厅 / 星海神殿 / 4 大国漫修仙大阵 / 阵法对顶 / 技能2(巨鲸+封禁)
+## v0.3 确定性实机 GPU 8 场景验收器 + Wave D 动态多点位实战验收
 
-var out_dir: String = "D:/antigravity spacework/AI娘化3D格斗/assets/qa/"
+const DynamicQa = preload("res://scripts/qa/DynamicQaChoreography.gd")
+
+var out_dir: String = ""
 var stage: int = 0
 var wait_sec: float = 0.0
 var cur_scene: Node = null
+var obs_cam: Camera3D = null
 var busy: bool = true
+var _failed: bool = false
 
 static func open_scene(tree: SceneTree, path: String) -> Node:
 	var packed := load(path) as PackedScene
@@ -45,16 +49,24 @@ static func finish_qa(runner: Node, exit_code: int) -> void:
 	runner.queue_free()
 
 func _ready() -> void:
+	out_dir = ProjectSettings.globalize_path("res://../assets/qa/").simplify_path()
+	if not out_dir.ends_with("/"):
+		out_dir += "/"
 	DirAccess.make_dir_recursive_absolute(out_dir)
 	await _swap_to_menu()
 	busy = false
 
 func _free_cur_scene() -> void:
-	var old := cur_scene
+	var old: Node = cur_scene
 	cur_scene = null
 	release_scene(old)
+	if is_instance_valid(obs_cam):
+		obs_cam.free()
+	obs_cam = null
 
 func _finish(error: String = "") -> void:
+	if not error.is_empty():
+		_failed = true
 	set_process(false)
 	_free_cur_scene()
 	if error.is_empty():
@@ -189,5 +201,7 @@ func _advance() -> void:
 			wait_sec = 0.42
 			stage = 14
 		14:
-			if await _capture("qa_08_combat_skills.png"):
+			if not await _capture("qa_08_combat_skills.png"):
+				return
+			if await DynamicQa.run_all(self):
 				_finish()

@@ -10,20 +10,9 @@
     "game/scripts/qa/StageParkourTest.gd": "baseline 282 <= default_qa_limit 600 (318 lines headroom already)"
   },
   "ratchet_caps": {
-    "game/scripts/qa/MobileAndHudQA.gd": 1309,
-    "game/scripts/ui/HUD.gd": 927,
-    "game/scripts/qa/UiSystemsQA.gd": 920,
-    "game/scripts/autoload/AudioManager.gd": 900,
-    "game/scripts/ui/DomainCutin.gd": 887,
-    "game/scripts/ui/MobileTouchControls.gd": 827,
-    "game/scripts/arena/main/ArenaCameraRig.gd": 823,
-    "game/scripts/ui/SettingsPanel.gd": 808,
-    "game/scripts/autoload/GameState.gd": 741,
     "game/scripts/qa/AllCharsCombatQA.gd": 725,
     "game/scripts/qa/ResponsiveLayoutQA.gd": 720,
-    "game/scripts/ui/menu/MenuShowcase3D.gd": 702,
-    "game/scripts/ui/KeybindPanel.gd": 683,
-    "game/scripts/qa/StageVisualQA.gd": 674,
+    "game/scripts/qa/StageVisualQA.gd": 672,
     "game/scripts/fighter/FighterController.gd": 651,
     "game/scripts/qa/DomainModesQA.gd": 651,
     "game/scripts/fighter/ParkourController.gd": 617,
@@ -35,9 +24,13 @@
     "game/scripts/combat/VfxLibrary.gd": 571,
     "game/scripts/fighter/modules/FighterVisuals.gd": 543,
     "game/scripts/autoload/NetworkManager.gd": 531,
-    "game/scripts/ui/menu/MenuRosterPage.gd": 531
+    "game/scripts/ui/menu/MenuRosterPage.gd": 531,
+    "game/scripts/ui/HUD.gd": 518,
+    "game/scripts/ui/DomainCutin.gd": 472,
+    "game/scripts/autoload/AudioManager.gd": 458,
+    "game/scripts/ui/MobileTouchControls.gd": 454
   },
   "temporary_headroom_notes": {
-    "note": "Tightened to exact post-Wave-A/B/C v0.16.1 baseline (zero >1K production monoliths!)"
+    "note": "Tightened to exact post-Wave-D/E v0.16.2 baseline (max prod=623 lines, max QA=709 lines!)"
   }
 }

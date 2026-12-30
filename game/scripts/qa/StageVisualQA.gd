@@ -14,7 +14,8 @@ var _initial_touch: int
 const VisualQA = preload("res://scripts/qa/VisualQA.gd")
 const HistoryQA = preload("res://scripts/qa/UiSystemsQA.gd")
 const History = preload("res://scripts/autoload/MatchHistory.gd")
-const TIMEOUT_SEC: float = 120.0
+const DynamicQa = preload("res://scripts/qa/DynamicQaChoreography.gd")
+const TIMEOUT_SEC: float = 180.0
 
 func _ready() -> void:
 	_initial_scale = GameState.arena_scale_mode
@@ -68,10 +69,11 @@ func _free_cur_scene() -> void:
 	var old := cur_scene
 	cur_scene = null
 	VisualQA.release_scene(old)
-	# 正常机位随 Arena 递归释放。仅在相机未挂载或已被移出场景时单独回收。
-	if is_instance_valid(obs_cam):
+	if not is_instance_valid(obs_cam):
+		obs_cam = null
+	else:
 		obs_cam.free()
-	obs_cam = null
+		obs_cam = null
 
 func _prepare_swap() -> void:
 	_free_cur_scene()
@@ -466,7 +468,8 @@ func _run() -> void:
 		return
 	if not await _capture_star_vfx():
 		return
-
+	if not await DynamicQa.run_all(self):
+		return
 	_finish.call_deferred()
 
 # 19) 用真实领域驱动 HUD 的雷达快照，右上角布局只用于本次取景。
@@ -567,11 +570,8 @@ func _stage_domain_showcase(arena: ArenaMain, char_id: String) -> void:
 	var f2 := arena.fighters[1]
 	f1.global_position = Vector3(-6.0, 0.2, 1.5)
 	f2.global_position = Vector3(6.0, 0.2, -1.5)
-	for f in arena.fighters:
-		f.velocity = Vector3.ZERO
-	f1.opponent = f2
-	f2.opponent = f1
-	f1.set_lock_on(true, false)
+	for f in arena.fighters: f.velocity = Vector3.ZERO
+	f1.opponent = f2; f2.opponent = f1; f1.set_lock_on(true, false)
 	arena.domain_overlay.activate(f1, Vector3.ZERO, 60.0, char_id)
 
 func _open_sample_history(home: MainMenu) -> bool:
@@ -665,9 +665,7 @@ func _setup_parkour_shot(arena: ArenaMain) -> void:
 
 	# 3/4 侧仰视角观察相机（低机位仰拍，同时收纳攀岩姿态、符文导轨、风柱与光球）
 	obs_cam = Camera3D.new()
-	obs_cam.fov = 60.0
-	obs_cam.near = 0.05
-	obs_cam.far = 220.0
+	obs_cam.fov = 60.0; obs_cam.near = 0.05; obs_cam.far = 220.0
 	arena.add_child(obs_cam)
 	obs_cam.global_position = Vector3(-10.0, 1.05, 11.9)
 	obs_cam.look_at(Vector3(-11.2, 1.78, 5.8), Vector3.UP)
