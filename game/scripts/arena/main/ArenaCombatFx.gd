@@ -7,6 +7,71 @@ const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 
 
+const _SKILL_MARK_KINDS := {
+	Feel.HIT_KIND_PROJECTILE: true,
+	Feel.HIT_KIND_SHOCKWAVE: true,
+	Feel.HIT_KIND_LAUNCH: true,
+	Feel.HIT_KIND_HEAVY: true,
+}
+
+static var _sphere_mesh: SphereMesh = null
+static var _shockwave_torus: TorusMesh = null
+static var _dust_torus: TorusMesh = null
+static var _slash_torus_heavy: TorusMesh = null
+static var _slash_torus_light: TorusMesh = null
+
+
+static func _shared_sphere_mesh() -> SphereMesh:
+	if _sphere_mesh == null:
+		var sp := SphereMesh.new()
+		sp.radius = 1.0
+		sp.height = 2.0
+		sp.radial_segments = 6
+		sp.rings = 4
+		_sphere_mesh = sp
+	return _sphere_mesh
+
+
+static func _shared_shockwave_torus() -> TorusMesh:
+	if _shockwave_torus == null:
+		var tm := TorusMesh.new()
+		tm.inner_radius = 0.72
+		tm.outer_radius = 1.0
+		_shockwave_torus = tm
+	return _shockwave_torus
+
+
+static func _shared_dust_torus() -> TorusMesh:
+	if _dust_torus == null:
+		var tm := TorusMesh.new()
+		tm.inner_radius = 0.55
+		tm.outer_radius = 0.95
+		tm.rings = 24
+		tm.ring_segments = 6
+		_dust_torus = tm
+	return _dust_torus
+
+
+static func _shared_slash_torus(heavy: bool) -> TorusMesh:
+	if heavy:
+		if _slash_torus_heavy == null:
+			var tm := TorusMesh.new()
+			tm.inner_radius = 1.15
+			tm.outer_radius = 1.55
+			tm.rings = 32
+			tm.ring_segments = 6
+			_slash_torus_heavy = tm
+		return _slash_torus_heavy
+	if _slash_torus_light == null:
+		var tm := TorusMesh.new()
+		tm.inner_radius = 0.75
+		tm.outer_radius = 0.98
+		tm.rings = 32
+		tm.ring_segments = 6
+		_slash_torus_light = tm
+	return _slash_torus_light
+
+
 # 保留场地的回合清场入口；插值、自然寿命交给每层自己的 Tween。
 static func _track(arena: ArenaMain, layer: Node3D) -> void:
 	if ArenaMain._live(layer):
@@ -135,8 +200,7 @@ static func spawn_kind_impact(arena: ArenaMain, victim: FighterController, kind:
 			_track(arena, VfxLib.spawn_pulse(arena, "ring", pos, Vector3.UP, core, core, 4.8, 0.34, 0.0, 0.55, low))
 	_track(arena, VfxLib.spawn_pulse(arena, kind, pos, dir, primary, core, radius, life, twist, travel, low))
 	# 只在真正穿透或冲击时叠加施法者的印记，防御和持续伤害永远不吃这一层。
-	if not low and char_id in CombatIds.ALL_CHARS and kind in [Feel.HIT_KIND_PROJECTILE, Feel.HIT_KIND_SHOCKWAVE,
-			Feel.HIT_KIND_LAUNCH, Feel.HIT_KIND_HEAVY] and source.has("skill_origin"):
+	if not low and _SKILL_MARK_KINDS.has(kind) and source.has("skill_origin") and char_id in CombatIds.ALL_CHARS:
 		var mark_pos: Vector3 = victim.global_position + Vector3.UP
 		var spin: float = 2.4 if char_id == CombatIds.CHAR_WHALE else 0.0
 		_track(arena, VfxLib.spawn_pulse(arena, char_id, mark_pos, axis, colors.primary, colors.core,
@@ -158,9 +222,9 @@ static func spawn_combat_burst(arena: ArenaMain, pos: Vector3, dir: Vector3,
 	for i in range(ring_count + 1):
 		var radius := ring_scale * (0.85 if i == 0 else 1.3 + 0.48 * i)
 		arena.spawn_shockwave(pos + axis * (0.16 * i), white if i == 0 else primary.lerp(core, 0.18 * (i - 1)), radius, 0.16 + 0.085 * i)
-		var ring: MeshInstance3D = arena.shockwaves.back()["node"]
-		ring.quaternion = Quaternion(Vector3.UP, axis)
-		ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if not arena.shockwaves.is_empty():
+			var ring: MeshInstance3D = arena.shockwaves.back()["node"]
+			ring.quaternion = Quaternion(Vector3.UP, axis)
 	if ground_ripple:
 		arena.spawn_dust_ring(Vector3(pos.x, 0.09, pos.z), primary, ring_scale * 2.65)
 	var shard := PrismMesh.new()
@@ -170,6 +234,7 @@ static func spawn_combat_burst(arena: ArenaMain, pos: Vector3, dir: Vector3,
 		side = Vector3.RIGHT
 	var up := side.cross(axis)
 	var count := ceili(spark_count * 0.5) if low else spark_count
+	var speed_scale := sqrt(maxf(ring_scale, 0.01))
 	for i in range(count):
 		var angle := i * 2.39996
 		var radial := side * cos(angle) + up * sin(angle)
@@ -178,7 +243,8 @@ static func spawn_combat_burst(arena: ArenaMain, pos: Vector3, dir: Vector3,
 		var mat := StandardMaterial3D.new()
 		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		mat.albedo_color = [white, core, primary][i % 3]
+		var rem := i % 3
+		mat.albedo_color = white if rem == 0 else (core if rem == 1 else primary)
 		m.mesh = shard
 		m.material_override = mat
 		m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -186,7 +252,7 @@ static func spawn_combat_burst(arena: ArenaMain, pos: Vector3, dir: Vector3,
 		m.position = pos + ray * 0.42
 		arena.add_child(m)
 		var life := 0.22 + (i % 7) * 0.025
-		arena.fx_particles.append({"node": m, "mat": mat, "vel": ray * (8.0 + i % 9) * sqrt(ring_scale),
+		arena.fx_particles.append({"node": m, "mat": mat, "vel": ray * (8.0 + i % 9) * speed_scale,
 			"life": life, "max_life": life})
 
 
@@ -194,7 +260,7 @@ static func spawn_fx_burst(arena: ArenaMain, pos: Vector3, color: Color, count: 
 	if not arena._arena_live():
 		return
 	# Vitals 与领域旧接口还会在胸口请求两组小球。已由同一次受击接管时只画一批灼烧火星。
-	if count in [3, 4] and size_s <= 0.18:
+	if (count == 3 or count == 4) and size_s <= 0.18:
 		for target: FighterController in arena.fighters:
 			if ArenaMain._live(target) and target.has_meta(ArenaMain.HitFeedback.PENDING_HIT) \
 					and pos.is_equal_approx(target.global_position + Vector3.UP * 1.2):
@@ -207,25 +273,25 @@ static func spawn_fx_burst(arena: ArenaMain, pos: Vector3, color: Color, count: 
 			if f.cast_slot == CombatIds.SLOT_E and f.cast_fired and pos.is_equal_approx(f.global_position + Vector3.UP):
 				arena.spawn_skill_cast_burst(f, CombatIds.CHAR_CHATGPT, CombatIds.SLOT_E)
 				return
+	var sp := _shared_sphere_mesh()
+	var safe_life := maxf(life, 0.05)
 	for i in range(count):
 		var m := MeshInstance3D.new()
-		var sp := SphereMesh.new()
-		sp.radius = size_s * randf_range(0.5, 1.1)
-		sp.height = sp.radius * 2.0
-		sp.radial_segments = 6
-		sp.rings = 4
+		var base_r := maxf(size_s * randf_range(0.5, 1.1), 0.02)
 		var mat := StandardMaterial3D.new()
 		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		mat.albedo_color = color
 		m.mesh = sp
 		m.material_override = mat
+		m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		m.position = pos
+		m.scale = Vector3.ONE * base_r
 		arena.add_child(m)
 		arena.fx_particles.append({
 			"node": m, "mat": mat,
 			"vel": Vector3(randf_range(-7.5, 7.5), randf_range(1.5, 8.5), randf_range(-7.5, 7.5)),
-			"life": life * randf_range(0.7, 1.25), "max_life": life,
+			"life": safe_life * randf_range(0.7, 1.25), "max_life": safe_life, "base_scale": base_r,
 		})
 
 
@@ -233,15 +299,13 @@ static func spawn_shockwave(arena: ArenaMain, pos: Vector3, color: Color, max_r:
 	if not arena._arena_live():
 		return
 	var m := MeshInstance3D.new()
-	var tm := TorusMesh.new()
-	tm.inner_radius = 0.72
-	tm.outer_radius = 1.0
 	var mat := StandardMaterial3D.new()
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	mat.albedo_color = Color(color.r, color.g, color.b, 0.9)
-	m.mesh = tm
+	m.mesh = _shared_shockwave_torus()
 	m.material_override = mat
+	m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	m.position = pos
 	m.scale = Vector3(0.4, 0.25, 0.4)
 	arena.add_child(m)
@@ -255,17 +319,13 @@ static func spawn_slash_arc(arena: ArenaMain, pos: Vector3, yaw: float, color: C
 	if heavy:
 		arena.spawn_sword_slash_arc(pos, yaw, color, true, false)
 	var m := MeshInstance3D.new()
-	var tm := TorusMesh.new()
-	tm.inner_radius = 1.15 if heavy else 0.75
-	tm.outer_radius = 1.55 if heavy else 0.98
-	tm.rings = 32
-	tm.ring_segments = 6
 	var mat := StandardMaterial3D.new()
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	mat.albedo_color = Color(color.r, color.g, color.b, 0.88)
-	m.mesh = tm
+	m.mesh = _shared_slash_torus(heavy)
 	m.material_override = mat
+	m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	m.position = pos
 	m.rotation = Vector3(randf_range(-0.3, 0.3), yaw, 0.35 if heavy else -0.25)
 	m.scale = Vector3(1.0, 0.14, 1.0)
@@ -277,17 +337,13 @@ static func spawn_dust_ring(arena: ArenaMain, pos: Vector3, color: Color, max_r:
 	if not arena._arena_live():
 		return
 	var m := MeshInstance3D.new()
-	var tm := TorusMesh.new()
-	tm.inner_radius = 0.55
-	tm.outer_radius = 0.95
-	tm.rings = 24
-	tm.ring_segments = 6
 	var mat := StandardMaterial3D.new()
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	mat.albedo_color = Color(color.r, color.g, color.b, 0.45)
-	m.mesh = tm
+	m.mesh = _shared_dust_torus()
 	m.material_override = mat
+	m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	m.position = Vector3(pos.x, maxf(0.08, pos.y), pos.z)
 	m.scale = Vector3(0.35, 0.16, 0.35)
 	arena.add_child(m)
@@ -297,46 +353,58 @@ static func spawn_dust_ring(arena: ArenaMain, pos: Vector3, color: Color, max_r:
 
 static func update(arena: ArenaMain, delta: float) -> void:
 	ArenaMain.HitFeedback.flush_pending_hits(arena)
-	for i in range(arena.fx_particles.size() - 1, -1, -1):
-		var p: Dictionary = arena.fx_particles[i]
+	var particles := arena.fx_particles
+	for i in range(particles.size() - 1, -1, -1):
+		var p: Dictionary = particles[i]
+		var node_v: Variant = p["node"]
 		if p.has("bound"):
-			if not ArenaMain._live(p["node"]):
-				arena._retire_fx(p["node"])
-				arena.fx_particles.remove_at(i)
+			if not ArenaMain._live(node_v):
+				arena._retire_fx(node_v)
+				particles.remove_at(i)
 			continue
-		p["life"] = float(p["life"]) - delta
-		if float(p["life"]) <= 0.0 or not ArenaMain._live(p["node"]):
-			arena._retire_fx(p["node"])
-			arena.fx_particles.remove_at(i)
+		var life_left := float(p["life"]) - delta
+		p["life"] = life_left
+		if life_left <= 0.0 or not ArenaMain._live(node_v):
+			arena._retire_fx(node_v)
+			particles.remove_at(i)
 			continue
-		var m: MeshInstance3D = p["node"]
+		var m: MeshInstance3D = node_v
 		var v: Vector3 = p["vel"]
 		v.y -= 14.0 * delta
 		p["vel"] = v
 		m.position += v * delta
-		var t := float(p["life"]) / float(p["max_life"])
-		m.scale = Vector3.ONE * t
-		p["mat"].albedo_color.a = t
-	for i in range(arena.shockwaves.size() - 1, -1, -1):
-		var s: Dictionary = arena.shockwaves[i]
-		s["age"] = float(s["age"]) + delta
-		var t := float(s["age"]) / maxf(0.0001, float(s["dur"]))
-		if t >= 1.0 or not ArenaMain._live(s["node"]):
-			arena._retire_fx(s["node"])
-			arena.shockwaves.remove_at(i)
+		var t := clampf(life_left / maxf(0.0001, float(p["max_life"])), 0.0, 1.0)
+		var sc := t * float(p.get("base_scale", 1.0))
+		m.scale = Vector3(sc, sc, sc)
+		(p["mat"] as StandardMaterial3D).albedo_color.a = t
+	var waves := arena.shockwaves
+	for i in range(waves.size() - 1, -1, -1):
+		var s: Dictionary = waves[i]
+		var age := float(s["age"]) + delta
+		s["age"] = age
+		var t := age / maxf(0.0001, float(s["dur"]))
+		var node_v: Variant = s["node"]
+		if t >= 1.0 or not ArenaMain._live(node_v):
+			arena._retire_fx(node_v)
+			waves.remove_at(i)
 			continue
-		var m: MeshInstance3D = s["node"]
-		var r := lerpf(0.6, float(s["max_r"]), 1.0 - pow(1.0 - t, 3.0))
+		var m: MeshInstance3D = node_v
+		var inv_t := 1.0 - t
+		var r := lerpf(0.6, float(s["max_r"]), 1.0 - inv_t * inv_t * inv_t)
 		m.scale = Vector3(r, float(s.get("thickness", 0.25)), r)
-		s["mat"].albedo_color.a = (1.0 - t) * float(s.get("peak_alpha", 0.9))
-	for i in range(arena.slash_arcs.size() - 1, -1, -1):
-		var a: Dictionary = arena.slash_arcs[i]
-		a["age"] = float(a["age"]) + delta
-		var t := float(a["age"]) / maxf(0.0001, float(a["dur"]))
-		if t >= 1.0 or not ArenaMain._live(a["node"]):
-			arena._retire_fx(a["node"])
-			arena.slash_arcs.remove_at(i)
+		(s["mat"] as StandardMaterial3D).albedo_color.a = inv_t * float(s.get("peak_alpha", 0.9))
+	var arcs := arena.slash_arcs
+	for i in range(arcs.size() - 1, -1, -1):
+		var a: Dictionary = arcs[i]
+		var age := float(a["age"]) + delta
+		a["age"] = age
+		var t := age / maxf(0.0001, float(a["dur"]))
+		var node_v: Variant = a["node"]
+		if t >= 1.0 or not ArenaMain._live(node_v):
+			arena._retire_fx(node_v)
+			arcs.remove_at(i)
 			continue
-		var m: MeshInstance3D = a["node"]
-		m.scale = Vector3(1.0 + t * 0.85, 0.14, 1.0 + t * 0.85)
-		a["mat"].albedo_color.a = (1.0 - t) * 0.9
+		var m: MeshInstance3D = node_v
+		var xy := 1.0 + t * 0.85
+		m.scale = Vector3(xy, 0.14, xy)
+		(a["mat"] as StandardMaterial3D).albedo_color.a = (1.0 - t) * 0.9

@@ -7,8 +7,13 @@ const FOV_OUT := 2.0
 const ARM_APPROACH := 0.55
 const ARM_HOLD := 0.075
 const ARM_RELEASE_RATE := 5.5
+const COVER_DISTANCE := 3.0
 const PIVOT_DROPS := [0.0, 0.35, 0.7, 1.0]
 const SWITCH_TIME := 0.65
+const SWITCH_ACCEL := 55.0
+const SWITCH_START := 1.5
+const SWITCH_SPEED := 8.5
+const SETTLE_SQ := 0.000001
 
 # 每台相机独立持有，不在静态表中保留角色、场景或物理空间。
 class Motion:
@@ -23,6 +28,11 @@ class Motion:
 	var slew_sign := 0.0
 	var first_person := false
 	var lock_pitch := 0.0
+	var hold_bearing := false
+	var pivot_drop := 0.0
+	var pivot_blocked := false
+	var follow_origin := Vector3.ZERO
+	var anchor_id := 0
 
 
 static func _motion(camera: Camera3D) -> Motion:
@@ -33,7 +43,11 @@ static func _motion(camera: Camera3D) -> Motion:
 
 ## 临界阻尼弹簧从静止位移释放的解析解。低帧率、顿帧都不会过冲。
 static func _spring(peak: float, age: float, frequency: float) -> float:
-	var t := clampf(age * frequency, 0.0, 16.0)
+	if not is_finite(peak) or absf(peak) < 0.001:
+		return 0.0
+	var t := maxf(age * frequency, 0.0)
+	if not is_finite(t) or t >= 16.0:
+		return 0.0
 	var value := peak * (1.0 + t) * exp(-t)
 	return value if absf(value) >= 0.001 else 0.0
 
@@ -62,14 +76,18 @@ static func advance_fov(arena: ArenaMain, delta: float = 0.0) -> float:
 		motion.peak = 0.0
 		motion.offset = 0.0
 	else:
-		if is_finite(delta) and delta > 0.0:
+		if motion.peak != 0.0 and is_finite(delta) and delta > 0.0:
 			motion.age = minf(motion.age + delta, 2.0)
 		var extra := _spring(motion.peak, motion.age, motion.frequency)
+		if extra == 0.0:
+			motion.peak = 0.0
 		# 命中和挑飞快速释放，领域展开略慢；KO 的 release_at 在定格结束后才到达。
 		var peak := clampf(arena._fov_peak, -FOV_IN, 0.0) if is_finite(arena._fov_peak) else 0.0
-		var age := maxf(0.0, float(Time.get_ticks_msec() - arena._fov_release_at) * 0.001)
-		var rate := 13.0 if peak < -3.2 else (20.0 if peak <= -1.2 else 31.0)
-		var hit := _spring(peak, age, rate)
+		var hit := 0.0
+		if peak < 0.0:
+			var age := maxf(0.0, float(Time.get_ticks_msec() - arena._fov_release_at) * 0.001)
+			var rate := 13.0 if peak < -3.2 else (20.0 if peak <= -1.2 else 31.0)
+			hit = _spring(peak, age, rate)
 		if hit < -0.1 and extra > 0.0:
 			# 命中打断冲刺，不能在命中结束后重新弹远。
 			motion.peak = 0.0
@@ -77,7 +95,9 @@ static func advance_fov(arena: ArenaMain, delta: float = 0.0) -> float:
 		var value := minf(extra, hit) if extra <= 0.0 else extra + hit
 		var gain := 0.45 if motion.first_person else 1.0
 		motion.offset = clampf(value, -FOV_IN, FOV_OUT) * gain
-	arena.camera.fov = base + motion.offset
+	var fov := base + motion.offset
+	if arena.camera.fov != fov:
+		arena.camera.fov = fov
 	return arena.camera.fov
 
 
@@ -90,18 +110,17 @@ static func get_camera_feedback(arena: ArenaMain) -> Dictionary:
 
 
 static func get_camera_aim_direction(arena: ArenaMain, _from_pos: Vector3) -> Vector3:
-	var flat_fwd := Vector3(-sin(arena._camera_yaw), 0.0, -cos(arena._camera_yaw))
-	if ArenaMain._live(arena.camera) and arena.camera.is_inside_tree() and arena.camera.global_transform.is_finite():
-		var cf := -arena.camera.global_transform.basis.z
+	if not is_instance_valid(arena):
+		return Vector3.FORWARD
+	var yaw := arena._camera_yaw if is_finite(arena._camera_yaw) else 0.0
+	var flat_fwd := Vector3(-sin(yaw), 0.0, -cos(yaw))
+	if ArenaMain._live(arena.camera):
+		var cf := -arena.camera.global_basis.z
 		cf.y = 0.0
-		if cf.length_squared() > 0.0001:
+		if is_finite(cf.length_squared()) and cf.length_squared() > 0.0001:
 			flat_fwd = cf.normalized()
-	if flat_fwd.length_squared() < 0.0001:
-		flat_fwd = Vector3.FORWARD
-	else:
-		flat_fwd = flat_fwd.normalized()
 	# 中性俯角 (-0.22) 对应水平平射，向上抬视角可瞄准屋顶/空中目标，避免平射时子弹扎地。
-	var rel_pitch := clampf(arena.cam_user_pitch + 0.22, -0.35, 0.55)
+	var rel_pitch := clampf(arena.cam_user_pitch + 0.22, -0.35, 0.55) if is_finite(arena.cam_user_pitch) else 0.0
 	var dir := (flat_fwd * cos(rel_pitch) + Vector3.UP * sin(rel_pitch)).normalized()
 	return dir if dir.is_finite() and dir.length_squared() > 0.0001 else Vector3.FORWARD
 
@@ -132,8 +151,10 @@ static func sync_first_person_model(arena: ArenaMain, me: FighterController, hid
 		if arena._fp_hidden_fighter != null and arena._fp_hidden_fighter != me:
 			if is_instance_valid(arena._fp_hidden_fighter) and is_instance_valid(arena._fp_hidden_fighter.model_root):
 				arena._fp_hidden_fighter.model_root.visible = true
-		me.model_root.visible = false
-		arena._fp_hidden_fighter = me
+		if me.model_root.visible:
+			me.model_root.visible = false
+		if arena._fp_hidden_fighter != me:
+			arena._fp_hidden_fighter = me
 	elif arena._fp_hidden_fighter != null:
 		if is_instance_valid(arena._fp_hidden_fighter) and is_instance_valid(arena._fp_hidden_fighter.model_root):
 			arena._fp_hidden_fighter.model_root.visible = true
@@ -141,19 +162,23 @@ static func sync_first_person_model(arena: ArenaMain, me: FighterController, hid
 
 
 static func apply_look_delta(arena: ArenaMain, rel: Vector2, yaw_sens: float, pitch_sens: float) -> void:
-	if not rel.is_finite() or arena._touch_settings_or_keybind_open():
+	if not rel.is_finite() or not is_finite(yaw_sens) or not is_finite(pitch_sens) \
+			or not ArenaMain._live(arena) or arena._touch_settings_or_keybind_open():
+		return
+	var sens: float = GameState.camera_sensitivity
+	var yaw_input := rel.x * yaw_sens * sens
+	var pitch_input := rel.y * pitch_sens * sens * (-1.0 if GameState.camera_invert_y else 1.0)
+	if not is_finite(yaw_input) or not is_finite(pitch_input):
 		return
 	var me: FighterController = arena.get_local_fighter()
 	var locked_active: bool = ArenaMain._live(me) and me.is_soft_locked() and not arena._can_spectate_local(me)
 	arena._cam_mouse_idle_time = 0.0
-	var sens: float = GameState.camera_sensitivity
-	var pitch_input := rel.y * (-1.0 if GameState.camera_invert_y else 1.0)
 	if locked_active:
-		arena.cam_user_yaw = clampf(arena.cam_user_yaw - rel.x * yaw_sens * sens, -ArenaMain.LOCK_CAM_YAW_LIMIT, ArenaMain.LOCK_CAM_YAW_LIMIT)
-		arena.cam_user_pitch = clampf(arena.cam_user_pitch - pitch_input * pitch_sens * sens, -0.48, 0.30)
+		arena.cam_user_yaw = clampf(arena.cam_user_yaw - yaw_input, -ArenaMain.LOCK_CAM_YAW_LIMIT, ArenaMain.LOCK_CAM_YAW_LIMIT)
+		arena.cam_user_pitch = clampf(arena.cam_user_pitch - pitch_input, -0.48, 0.30)
 	else:
-		arena.cam_user_yaw = wrapf(arena.cam_user_yaw - rel.x * yaw_sens * sens, -PI, PI)
-		arena.cam_user_pitch = clampf(arena.cam_user_pitch - pitch_input * pitch_sens * sens, -0.55, 0.36)
+		arena.cam_user_yaw = wrapf(arena.cam_user_yaw - yaw_input, -PI, PI)
+		arena.cam_user_pitch = clampf(arena.cam_user_pitch - pitch_input, -0.55, 0.36)
 
 
 static func add_reticle_mesh(parent: Node3D, mesh: Mesh, gold: StandardMaterial3D) -> MeshInstance3D:
@@ -202,14 +227,21 @@ static func create_lock_reticle(arena: ArenaMain) -> void:
 
 
 static func has_vertical_enemy(arena: ArenaMain, me: FighterController) -> bool:
+	return _enemy_height_span(arena, me) > 1.8
+
+
+static func _enemy_height_span(arena: ArenaMain, me: FighterController) -> float:
+	var span := 0.0
+	var height := me.global_position.y
 	for foe in arena.fighters:
 		if not ArenaMain._live(foe) or foe == me or foe.is_dead:
 			continue
 		if GameState.are_allies(me.team_id, foe.team_id, GameState.match_format):
 			continue
-		if absf(foe.global_position.y - me.global_position.y) > 1.8:
-			return true
-	return false
+		var gap := absf(foe.global_position.y - height)
+		if is_finite(gap):
+			span = maxf(span, gap)
+	return span
 
 
 static func clear_path(arena: ArenaMain, pivot: Vector3, endpoint: Vector3) -> Vector3:
@@ -218,35 +250,63 @@ static func clear_path(arena: ArenaMain, pivot: Vector3, endpoint: Vector3) -> V
 	if not pivot.is_finite():
 		return arena.cam_current_pos if arena.cam_current_pos.is_finite() else Vector3.UP * 1.5
 	var arm := endpoint - pivot
-	if not arm.is_finite() or not is_finite(arm.length_squared()) or arm.length_squared() < 0.000001:
+	var length := arm.length()
+	if not is_finite(length) or length < 0.001:
 		return pivot
 	var world: World3D = arena.get_world_3d()
-	if world == null or world.direct_space_state == null or arena._camera_probe.shape == null:
+	var space: PhysicsDirectSpaceState3D = world.direct_space_state if world != null else null
+	var probe := arena._camera_probe
+	if space == null or probe == null or probe.shape == null:
 		return endpoint
 	# 球扫覆盖近裁剪面，斜擦墙角时不能只保护镜头中心。正撞保留原 0.45m 余量。
 	var extra := ArenaMain.CAMERA_MARGIN - ArenaMain.CAMERA_SKIN
-	arena._camera_probe.transform = Transform3D(Basis.IDENTITY, pivot)
-	arena._camera_probe.motion = arm + arm.normalized() * extra
-	var cast := world.direct_space_state.cast_motion(arena._camera_probe)
+	var travel := length + extra
+	# 复用 ArenaMain 初始化的球体、查询参数和排除列表。引擎返回的结果只在本次调用中使用。
+	probe.transform = Transform3D(Basis.IDENTITY, pivot)
+	probe.motion = arm * (travel / length)
+	var cast := space.cast_motion(probe)
 	if cast.size() != 2 or not is_finite(cast[0]):
 		return pivot
 	if cast[0] >= 1.0:
 		return endpoint
-	return pivot.move_toward(endpoint, maxf(0.0, arena._camera_probe.motion.length() * cast[0] - extra))
+	return pivot + arm * (maxf(0.0, travel * cast[0] - extra) / length)
 
 
-static func _clear_pivot(arena: ArenaMain, pivot: Vector3) -> Vector3:
-	# cast_motion 忽略起点已重叠的形状。翻越桥底或凸檐时先在角色胸口找空位。
+static func _pivot_free(space: PhysicsDirectSpaceState3D, probe: PhysicsShapeQueryParameters3D,
+		point: Vector3) -> bool:
+	probe.transform = Transform3D(Basis.IDENTITY, point)
+	return space.intersect_shape(probe, 1).is_empty()
+
+
+static func _clear_pivot(arena: ArenaMain, pivot: Vector3, delta: float = 0.0) -> Vector3:
+	# cast_motion 忽略起点已重叠的形状。檐下先降到胸口，离开时逐步升高，每个起点都验空。
+	var motion := _motion(arena.camera)
+	motion.pivot_blocked = false
 	var world := arena.get_world_3d()
-	if world == null or world.direct_space_state == null or arena._camera_probe.shape == null:
-		return pivot
+	var space: PhysicsDirectSpaceState3D = world.direct_space_state if world != null else null
 	var probe := arena._camera_probe
+	if space == null or probe == null or probe.shape == null:
+		return pivot
 	probe.motion = Vector3.ZERO
+	var next_drop := move_toward(motion.pivot_drop, 0.0, 2.5 * delta)
+	var raised := pivot - Vector3.UP * next_drop
+	if _pivot_free(space, probe, raised):
+		motion.pivot_drop = next_drop
+		return raised
+	if motion.pivot_drop > next_drop:
+		var previous := pivot - Vector3.UP * motion.pivot_drop
+		if _pivot_free(space, probe, previous):
+			return previous
 	for drop: float in PIVOT_DROPS:
+		if drop <= motion.pivot_drop:
+			continue
 		var candidate := pivot - Vector3.UP * drop
-		probe.transform = Transform3D(Basis.IDENTITY, candidate)
-		if world.direct_space_state.intersect_shape(probe, 1).is_empty():
+		if _pivot_free(space, probe, candidate):
+			motion.pivot_drop = drop
 			return candidate
+	# 全部重叠时保留上一帧机位，下一帧从头重试，避免从几何体内扫到墙后。
+	motion.pivot_drop = 0.0
+	motion.pivot_blocked = true
 	return pivot
 
 
@@ -256,25 +316,37 @@ static func resolve_obstruction(arena: ArenaMain, pivot: Vector3, desired: Vecto
 	if not ArenaMain._live(arena) or not ArenaMain._live(arena.camera):
 		return pivot if pivot.is_finite() else Vector3.UP * 1.5
 	var motion := _motion(arena.camera)
-	if initial or first_person:
+	if initial or first_person or not is_finite(motion.arm_limit) or not is_finite(arena._camera_recovery):
 		motion.arm_limit = -1.0
 		arena._camera_recovery = 0.0
 	var arm := desired - pivot
-	if not arm.is_finite() or not is_finite(arm.length_squared()):
+	var length := arm.length()
+	if not is_finite(length):
 		return clear_path(arena, pivot, pivot)
-	if first_person or arm.length_squared() < 0.000001:
+	if first_person or length < 0.001:
 		return desired
 	# 向前多探一段。接近墙面时用二次曲线衔接自由臂长与硬上限，始终落在安全侧。
-	var probe_end := desired + arm.normalized() * ARM_APPROACH
+	var probe_end := desired + arm * (ARM_APPROACH / length)
 	var safe := clear_path(arena, pivot, probe_end)
-	var blocked := not safe.is_equal_approx(probe_end)
+	var blocked := safe != probe_end
+	var under_cover := false
 	if not blocked:
+		if motion.arm_limit < 0.0:
+			return desired
 		safe = desired
 	else:
-		var gap := pivot.distance_to(safe) - arm.length()
+		var gap := pivot.distance_to(safe) - length
 		if gap > -ARM_APPROACH:
 			var inset := ARM_APPROACH - gap
-			safe = pivot.move_toward(desired, maxf(0.0, arm.length() - inset * inset / (4.0 * ARM_APPROACH)))
+			safe = pivot.move_toward(desired, maxf(0.0, length - inset * inset / (4.0 * ARM_APPROACH)))
+		# 斜向上撞到桥底时，在已通过的高度尝试平缓退后。仍要球扫，不能绕过立柱。
+		if arm.y > 0.1 and pivot.distance_squared_to(safe) < COVER_DISTANCE * COVER_DISTANCE:
+			var low := pivot + arm.limit_length(COVER_DISTANCE)
+			low.y = safe.y
+			var alternate := clear_path(arena, pivot, low)
+			if pivot.distance_to(alternate) > pivot.distance_to(safe) + 0.05:
+				safe = alternate
+				under_cover = true
 	var distance := pivot.distance_to(safe)
 	if blocked and (motion.arm_limit < 0.0 or distance <= motion.arm_limit + 0.01):
 		motion.arm_limit = distance if motion.arm_limit < 0.0 else minf(motion.arm_limit, distance)
@@ -291,8 +363,10 @@ static func resolve_obstruction(arena: ArenaMain, pivot: Vector3, desired: Vecto
 		safe = pivot.move_toward(safe, motion.arm_limit)
 		# 紧贴柱子时沿安全侧抬高镜头，二次球扫防止退入桥面。
 		var lift := 1.4 - pivot.distance_to(safe)
-		if lift > 0.0:
-			safe = clear_path(arena, pivot, safe + Vector3.UP * lift)
+		if lift > 0.0 and not under_cover:
+			var lifted := clear_path(arena, pivot, safe + Vector3.UP * lift)
+			if pivot.distance_squared_to(lifted) > pivot.distance_squared_to(safe):
+				safe = lifted
 	return safe
 
 
@@ -302,38 +376,64 @@ static func bounds(pos: Vector3, max_radius: float) -> Vector3:
 
 
 static func place_camera(arena: ArenaMain, pivot: Vector3, shake: Vector3, max_radius: float) -> void:
-	# 插值、震屏与胜利环绕都走最终硬限位，受阻后从实际机位逐步拉回。
-	var requested: Vector3 = arena._camera_bounds(arena.cam_current_pos + shake, max_radius)
-	var safe: Vector3 = arena._clear_camera_path(pivot, requested)
-	if not safe.is_equal_approx(requested):
-		arena.cam_current_pos = safe
+	_place_checked(arena, pivot, shake, max_radius, Vector3.INF)
+
+
+static func _place_checked(arena: ArenaMain, pivot: Vector3, shake: Vector3, max_radius: float,
+		checked: Vector3) -> void:
+	if not ArenaMain._live(arena) or not ArenaMain._live(arena.camera) or not pivot.is_finite():
+		return
+	# 只有本帧、同一起点且终点完全相同时才能省略复扫。插值后的弦可能穿过墙角。
+	var requested := arena._camera_bounds(arena.cam_current_pos, max_radius)
+	var safe := requested if requested == checked else arena._clear_camera_path(pivot, requested)
+	arena.cam_current_pos = safe
+	if safe != requested:
 		var motion := _motion(arena.camera)
 		var limit := pivot.distance_to(safe)
 		if motion.arm_limit < 0.0 or limit < motion.arm_limit:
 			motion.arm_limit = limit
 			arena._camera_recovery = ARM_HOLD
+	# 震屏只移动渲染机位。擦过柱边时舍弃会大幅拉近镜头的偏移，不能污染跟随臂长。
+	if shake.is_finite() and shake != Vector3.ZERO:
+		var shaken := arena._clear_camera_path(pivot, arena._camera_bounds(safe + shake, max_radius))
+		if shaken.distance_squared_to(safe) <= shake.length_squared() + SETTLE_SQ:
+			safe = shaken
 	_aim_camera(arena, safe, shake)
 
 
 static func _aim_camera(arena: ArenaMain, safe: Vector3, shake: Vector3) -> void:
-	arena.camera.global_position = safe
-	var target := arena.cam_current_look + shake * 0.35
-	var view := target - safe
-	if not view.is_finite() or view.length_squared() < 0.000001:
+	if not safe.is_finite():
 		return
-	# 俯视正下方时保持原来的水平朝向，避免 look_at 的前向与上轴共线。
-	if Vector2(view.x, view.z).length_squared() < 0.0001:
-		target = safe + Vector3.UP * view.y + Vector3.FORWARD.rotated(Vector3.UP, arena._camera_yaw) * 0.01
-	arena.camera.look_at(target, Vector3.UP)
+	var view := arena.cam_current_look - safe
+	if shake.is_finite():
+		view += shake * 0.35
+	var view_sq := view.length_squared()
+	# 直接用相对向量建基，远处也不会因给世界坐标补极小量而丢掉水平分量。
+	if not is_finite(view_sq) or view_sq < SETTLE_SQ or Vector2(view.x, view.z).length_squared() < view_sq * 0.0001:
+		var yaw := arena._camera_yaw if is_finite(arena._camera_yaw) else 0.0
+		var forward := Vector3(-sin(yaw), 0.0, -cos(yaw))
+		if not is_finite(view_sq) or view_sq < SETTLE_SQ:
+			view = forward
+		else:
+			view = Vector3.UP * view.y + forward * (absf(view.y) * 0.015)
+	var pose := Transform3D(Basis.looking_at(view, Vector3.UP), safe)
+	if arena.camera.global_transform != pose:
+		arena.camera.global_transform = pose
 
 
 static func _slew_yaw(motion: Motion, current: float, yaw: float, target_id: int,
 		multiplayer_match: bool, delta: float, initial: bool) -> float:
+	if not is_finite(current):
+		current = 0.0
+	if not is_finite(yaw):
+		yaw = current
+	delta = clampf(delta, 0.0, 0.1) if is_finite(delta) else 0.0
 	var turn := wrapf(yaw - current, -PI, PI)
 	var switching := multiplayer_match and target_id != 0 and motion.target_id != target_id
 	motion.target_id = target_id
 	if initial or target_id == 0:
 		motion.slew_time = 0.0
+		motion.slew_sign = 0.0
 	elif switching:
 		motion.slew_time = SWITCH_TIME
 		motion.slew_sign = signf(turn)
@@ -344,14 +444,56 @@ static func _slew_yaw(motion: Motion, current: float, yaw: float, target_id: int
 		# 只给换人加减速。正后方目标在 ±π 附近横移时保持已选择的转向。
 		if absf(turn) > PI - 0.12 and turn * motion.slew_sign < 0.0:
 			turn += motion.slew_sign * TAU
-		var speed := minf(8.5, 1.5 + (SWITCH_TIME - motion.slew_time + delta) * 55.0)
-		step = minf(speed * delta, absf(turn) * (1.0 - exp(-16.0 * delta)))
+		# 在帧内积分加速段和匀速段，低帧率换锁也不会用帧末速度走完整帧。
+		var speed := minf(SWITCH_SPEED, SWITCH_START + (SWITCH_TIME - motion.slew_time) * SWITCH_ACCEL)
+		var ramp := minf(delta, (SWITCH_SPEED - speed) / SWITCH_ACCEL)
+		var travel := (speed + 0.5 * SWITCH_ACCEL * ramp) * ramp + SWITCH_SPEED * (delta - ramp)
+		step = minf(travel, absf(turn) * (1.0 - exp(-16.0 * delta)))
 		motion.slew_time = maxf(0.0, motion.slew_time - delta) if absf(turn) > 0.01 else 0.0
 	return wrapf(current + clampf(turn, -step, step), -PI, PI)
 
 
+## 以相同的水平转角插值机臂和半径，快速转身时不沿弦切近角色。
+static func _orbit_arm(current: Vector3, goal: Vector3, weight: float) -> Vector3:
+	var start := Vector2(current.x, current.z)
+	var end := Vector2(goal.x, goal.z)
+	var radius := start.length()
+	var next_radius := end.length()
+	if radius < 0.5 or next_radius < 0.5 or start.distance_squared_to(end) < SETTLE_SQ:
+		return current.lerp(goal, weight)
+	var flat := start.rotated(start.angle_to(end) * weight) * (lerpf(radius, next_radius, weight) / radius)
+	return Vector3(flat.x, lerpf(current.y, goal.y, weight), flat.y)
+
+
+static func _follow(arena: ArenaMain, motion: Motion, origin: Vector3, clear_pos: Vector3,
+		desired_look: Vector3, tracking: bool, spectating: bool, delta: float) -> void:
+	# 分开跟随角色平移和机臂旋转。空闪与跳台只带动一个平滑、有限的滞后量，落地不预冲。
+	var previous := motion.follow_origin
+	var lag := (previous - origin) * exp(-15.0 * delta)
+	lag.y = clampf(lag.y, -0.85, 0.85)
+	lag = lag.limit_length(1.2)
+	if lag.length_squared() < SETTLE_SQ:
+		lag = Vector3.ZERO
+	motion.follow_origin = origin + lag
+	var arm := arena.cam_current_pos - previous
+	var goal := clear_pos - origin
+	var rate := 5.5 if spectating else (7.5 if tracking else 14.0)
+	var blocked := motion.arm_limit >= 0.0
+	if blocked and goal.length_squared() < arm.length_squared():
+		rate = 24.0
+	var weight := 1.0 - exp(-rate * delta)
+	var next := arm.lerp(goal, weight) if blocked or spectating else _orbit_arm(arm, goal, weight)
+	arena.cam_current_pos = motion.follow_origin + next
+	var look_weight := 1.0 - exp(-(9.5 if tracking else 14.0) * delta)
+	arena.cam_current_look = motion.follow_origin + (arena.cam_current_look - previous).lerp(desired_look - origin, look_weight)
+	if arena.cam_current_pos.distance_squared_to(clear_pos) < SETTLE_SQ:
+		arena.cam_current_pos = clear_pos
+	if arena.cam_current_look.distance_squared_to(desired_look) < SETTLE_SQ:
+		arena.cam_current_look = desired_look
+
+
 static func update(arena: ArenaMain, delta: float, initial: bool) -> void:
-	if not arena._arena_live() or not ArenaMain._live(arena.camera) or not ArenaMain._live(arena.lock_reticle) \
+	if not is_instance_valid(arena) or not arena._arena_live() or not ArenaMain._live(arena.camera) or not ArenaMain._live(arena.lock_reticle) \
 			or not is_finite(delta) or delta < 0.0:
 		return
 	var me: FighterController = arena.get_local_fighter()
@@ -359,7 +501,9 @@ static func update(arena: ArenaMain, delta: float, initial: bool) -> void:
 		arena._sync_first_person_model(null, false)
 		arena.lock_reticle.hide()
 		return
-	arena._update_spectator_state()
+	# ArenaMain._process 已在本帧更新观战信息。初始化和外部手动刷新仍需同步。
+	if initial or delta == 0.0 or (arena._can_spectate_local(me) and not arena._is_spectate_target_alive()):
+		arena._update_spectator_state()
 	var spectating: bool = arena._can_spectate_local(me) and arena._is_spectate_target_alive() and arena._spectate_target != me
 	var finishing: bool = arena.match_state == "ko" and ArenaMain._live(arena._winner) and ArenaMain._live(arena._ko_loser)
 	var anchor: FighterController = arena._spectate_target if spectating else me
@@ -379,16 +523,35 @@ static func update(arena: ArenaMain, delta: float, initial: bool) -> void:
 	delta = minf(delta, 0.1)
 	var locked: bool = not spectating and (me.is_soft_locked() or finishing)
 	var has_target: bool = ArenaMain._live(foe) and foe.global_position.is_finite() and (finishing or (not foe.is_dead and foe.hp > 0.0))
+	if not is_finite(arena.free_cam_yaw):
+		arena.free_cam_yaw = 0.0
+	if not is_finite(arena.cam_user_yaw):
+		arena.cam_user_yaw = 0.0
+	if not is_finite(arena.cam_user_pitch):
+		arena.cam_user_pitch = -0.22
+	if not is_finite(arena._cam_mouse_idle_time):
+		arena._cam_mouse_idle_time = 0.0
 	initial = initial or not arena.cam_current_pos.is_finite() or not arena.cam_current_look.is_finite() or not is_finite(arena._camera_yaw)
 	if initial:
 		arena.camera.set_meta(MOTION_KEY, Motion.new())
 	var motion := _motion(arena.camera)
+	var anchor_id := anchor.get_instance_id()
+	if motion.anchor_id != anchor_id:
+		motion.anchor_id = anchor_id
+		motion.follow_origin = origin
+		motion.pivot_drop = 0.0
+		motion.arm_limit = -1.0
+		arena._camera_recovery = 0.0
 	_sync_lock_transition(arena, initial, locked)
 
 	var arena_r: float = arena.get_arena_radius()
 	var max_cam_r := arena_r + 1.8
 	var tracking: bool = has_target and (locked or spectating)
 	var offset := foe.global_position - origin if tracking else Vector3.ZERO
+	if not is_finite(offset.length_squared()):
+		offset = Vector3.ZERO
+		tracking = false
+		has_target = false
 	var flat_dist := Vector2(offset.x, offset.z).length()
 	var dist := maxf(offset.length(), 1.0)
 	# 锁定时允许鼠标微调偏移，松手 1.6s 后平滑回中；自由视角则完全由鼠标/触控旋转控制。
@@ -401,13 +564,18 @@ static func update(arena: ArenaMain, delta: float, initial: bool) -> void:
 					arena.cam_user_yaw = 0.0
 	# 切到背后目标时让机位和视线沿同一个圆弧转动，重叠或垂直交错时保留上一个方位。
 	var yaw := wrapf(arena.free_cam_yaw + arena.cam_user_yaw, -PI, PI)
+	var target_id := foe.get_instance_id() if tracking else 0
 	if tracking:
 		yaw = arena._camera_yaw
-		if flat_dist > 0.25:
+		# 经过正上方时水平投影的微小抖动可能令方位翻转 180°，出入死区用不同阈值。
+		var dead_zone := clampf(absf(offset.y) * 0.10, 0.25, 0.65)
+		if motion.hold_bearing and target_id == motion.target_id:
+			dead_zone += 0.15
+		motion.hold_bearing = flat_dist <= dead_zone
+		if not motion.hold_bearing:
 			yaw = wrapf(atan2(-offset.x, -offset.z) + arena.cam_user_yaw, -PI, PI)
 	elif locked:
 		yaw = arena._camera_yaw
-	var target_id := foe.get_instance_id() if tracking else 0
 	arena._camera_yaw = _slew_yaw(motion, arena._camera_yaw, yaw, target_id, arena.fighters.size() > 2, delta, initial)
 	var back := Vector3(sin(arena._camera_yaw), 0.0, cos(arena._camera_yaw))
 	_update_giant_framing(arena, tracking, arena_r, dist, initial, delta)
@@ -423,9 +591,9 @@ static func update(arena: ArenaMain, delta: float, initial: bool) -> void:
 	var height_off: float = arena._camera_height_offset()
 	var dist_factor: float = arena._camera_distance_factor()
 
-	var desired_pos: Vector3
+	var desired_pos := origin
 	var desired_look := origin + Vector3.UP * 1.35
-	if tracking or spectating:
+	if not first_person and (tracking or spectating):
 		var cam_dist := clampf(6.8 + dist * 0.16, 6.8, 12.2)
 		var cam_h := clampf(3.3 + dist * 0.08, 3.3, 5.8)
 		var shoulder := 1.15
@@ -440,9 +608,10 @@ static func update(arena: ArenaMain, delta: float, initial: bool) -> void:
 			weight = 0.68 if anchor == arena._winner else 0.32
 		else:
 			cam_h = clampf(cam_h - (arena.cam_user_pitch + 0.22) * 2.8, 2.0, 7.6)
-			if arena.fighters.size() > 2 and arena._has_vertical_enemy(anchor):
-				cam_dist += 1.2
-				cam_h += 0.55
+			var span := _enemy_height_span(arena, anchor) if arena.fighters.size() > 2 else absf(offset.y)
+			var vertical := smoothstep(1.35, 3.6, span)
+			cam_dist += 1.2 * vertical
+			cam_h += 0.55 * vertical
 		if arena.is_domain_active():
 			cam_dist += 2.2 if spectating else 2.6
 			cam_h += 1.0 if spectating else 1.4
@@ -459,7 +628,7 @@ static func update(arena: ArenaMain, delta: float, initial: bool) -> void:
 		# 超远距离不把焦点推到半个场地外，近身仍然按双方实际距离取景。
 		desired_look -= back * minf(flat_dist * weight, cam_dist)
 		desired_look.y += clampf(offset.y * weight, -2.5, 3.5)
-	else:
+	elif not first_person:
 		# 自由第三人称球面轨道镜头：支持鼠标/触控 360° 水平旋转 + 上下俯仰，并沿镜头轴防穿墙。
 		var pitch_clamped := clampf(arena.cam_user_pitch, -0.55, 0.36)
 		var flat := Vector3(origin.x, 0.0, origin.z)
@@ -476,7 +645,7 @@ static func update(arena: ArenaMain, delta: float, initial: bool) -> void:
 		desired_pos = origin + back * horiz_dist + Vector3.UP.cross(back) * free_shoulder + Vector3.UP * cam_h
 		desired_look = origin + Vector3.UP * (1.42 + sin(pitch_clamped) * 2.6) - back * 4.5
 
-	if first_person:
+	else:
 		# 只在硬锁时跟敌。按水平转角而非两目标的世界坐标插值，避免换人穿过眼点。
 		desired_pos = origin + Vector3.UP * (1.56 + float(GameState.camera_height_level - 1) * 0.12) - back * 0.24
 		var pitch := clampf(arena.cam_user_pitch + 0.22, -0.35, 0.55)
@@ -491,24 +660,25 @@ static func update(arena: ArenaMain, delta: float, initial: bool) -> void:
 	arena._sync_first_person_model(me, first_person)
 
 	var pivot := origin + Vector3.UP * 1.5
-	if not first_person:
-		pivot = _clear_pivot(arena, pivot)
-		desired_pos = arena._camera_bounds(desired_pos, max_cam_r)
-	var clear_pos := resolve_obstruction(arena, pivot, desired_pos, delta, initial, first_person)
 	var shake_off := _shake_offset(arena, delta)
 	if first_person:
-		arena.cam_current_pos = clear_pos
+		motion.follow_origin = origin
+		motion.pivot_drop = 0.0
+		arena.cam_current_pos = resolve_obstruction(arena, pivot, desired_pos, delta, initial, true)
 		arena.cam_current_look = desired_look
-		_aim_camera(arena, clear_pos, shake_off.limit_length(0.12))
+		_aim_camera(arena, arena.cam_current_pos, shake_off.limit_length(0.12))
 	else:
 		motion.lock_pitch = 0.0
-		var rate := 5.5 if spectating else (14.0 if not tracking else 7.5)
-		if motion.arm_limit >= 0.0 and pivot.distance_squared_to(clear_pos) < pivot.distance_squared_to(arena.cam_current_pos):
-			rate = 24.0
-		arena.cam_current_pos = clear_pos if initial else arena.cam_current_pos.lerp(clear_pos, 1.0 - exp(-rate * delta))
-		var look_rate := 9.5 if locked and has_target else 14.0
-		arena.cam_current_look = desired_look if initial else arena.cam_current_look.lerp(desired_look, 1.0 - exp(-look_rate * delta))
-		arena._place_camera(pivot, shake_off, max_cam_r)
+		pivot = _clear_pivot(arena, pivot, delta)
+		if not motion.pivot_blocked:
+			desired_pos = arena._camera_bounds(desired_pos, max_cam_r)
+			var clear_pos := resolve_obstruction(arena, pivot, desired_pos, delta, initial)
+			if initial:
+				arena.cam_current_pos = clear_pos
+				arena.cam_current_look = desired_look
+			else:
+				_follow(arena, motion, origin, clear_pos, desired_look, tracking, spectating, delta)
+			_place_checked(arena, pivot, shake_off, max_cam_r, clear_pos)
 
 	# 自由镜头实时扫描视野内最佳敌方目标，供技能/攻击自动锁定；硬锁时关闭软锁。
 	var reticle_target: FighterController = null
@@ -542,6 +712,8 @@ static func update(arena: ArenaMain, delta: float, initial: bool) -> void:
 
 ## 3D 世界坐标 → 屏幕归一化 UV（钳制 [0.15, 0.85]）；相机无效或点在相机背后时回退屏幕中心。
 static func world_to_screen_uv(arena: ArenaMain, world_pos: Vector3) -> Vector2:
+	if not ArenaMain._live(arena):
+		return Vector2(0.5, 0.5)
 	var vp: Viewport = arena.get_viewport()
 	if not world_pos.is_finite() or not ArenaMain._live(arena.camera) or vp == null:
 		return Vector2(0.5, 0.5)
@@ -557,18 +729,28 @@ static func world_to_screen_uv(arena: ArenaMain, world_pos: Vector3) -> Vector2:
 
 
 static func orbit_winner(arena: ArenaMain, delta: float) -> void:
-	if not is_finite(delta) or delta <= 0.0 or not ArenaMain._live(arena._winner) or not arena._winner.global_position.is_finite():
+	if not is_finite(delta) or delta <= 0.0 or not ArenaMain._live(arena) or not ArenaMain._live(arena.camera) \
+			or not ArenaMain._live(arena._winner) or not arena._winner.global_position.is_finite():
 		return
-	_motion(arena.camera).first_person = false
+	var motion := _motion(arena.camera)
+	motion.first_person = false
+	arena._sync_first_person_model(null, false)
 	advance_fov(arena, delta)
+	delta = minf(delta, 0.1)
+	if not is_finite(arena._orbit_angle):
+		arena._orbit_angle = 0.0
 	arena._orbit_angle = wrapf(arena._orbit_angle + deg_to_rad(22.0) * delta, -PI, PI)
 	var focus := arena._winner.global_position + Vector3.UP * 1.3
+	var pivot := _clear_pivot(arena, focus, delta)
+	if motion.pivot_blocked:
+		return
 	var offset := Vector3(sin(arena._orbit_angle) * 3.8, 0.55, cos(arena._orbit_angle) * 3.8)
 	var blend := 1.0 - exp(-3.5 * delta)
-	arena.cam_current_look = arena.cam_current_look.lerp(focus, blend)
-	var pivot := _clear_pivot(arena, focus)
-	arena.cam_current_pos = arena.cam_current_pos.lerp(resolve_obstruction(arena, pivot, focus + offset, delta), blend)
-	arena._place_camera(pivot, Vector3.ZERO, arena.get_arena_radius() + 1.8)
+	var max_radius := arena.get_arena_radius() + 1.8
+	var clear_pos := resolve_obstruction(arena, pivot, arena._camera_bounds(focus + offset, max_radius), delta)
+	arena.cam_current_look = arena.cam_current_look.lerp(focus, blend) if arena.cam_current_look.is_finite() else focus
+	arena.cam_current_pos = arena.cam_current_pos.lerp(clear_pos, blend) if arena.cam_current_pos.is_finite() else clear_pos
+	_place_checked(arena, pivot, Vector3.ZERO, max_radius, clear_pos)
 
 
 static func _sync_lock_transition(arena: ArenaMain, initial: bool, locked: bool) -> void:
@@ -588,8 +770,12 @@ static func _sync_lock_transition(arena: ArenaMain, initial: bool, locked: bool)
 static func _update_giant_framing(arena: ArenaMain, tracking: bool, arena_r: float, dist: float, initial: bool, delta: float) -> void:
 	var far_t := 0.0
 	if tracking and GameState.is_giant_radius(arena_r):
-		far_t = clampf((dist - 16.0) / 18.0, 0.0, 1.0)
-	var pull_w := 1.0 if initial else 1.0 - exp(-3.5 * delta)
+		far_t = smoothstep(16.0, 34.0, dist)
+	if initial or not is_finite(arena._giant_cam_pull) or not is_finite(arena._giant_cam_lift):
+		arena._giant_cam_pull = 2.8 * far_t
+		arena._giant_cam_lift = 0.9 * far_t
+		return
+	var pull_w := 1.0 - exp(-3.5 * delta)
 	arena._giant_cam_pull = lerpf(arena._giant_cam_pull, 2.8 * far_t, pull_w)
 	arena._giant_cam_lift = lerpf(arena._giant_cam_lift, 0.9 * far_t, pull_w)
 
@@ -609,22 +795,29 @@ static func _shake_offset(arena: ArenaMain, delta: float) -> Vector3:
 
 	if AudioManager.camera_shake_enabled:
 		shake_off += arena._push * arena._punch_remaining()
-	return shake_off
+	return shake_off if shake_off.is_finite() else Vector3.ZERO
 
 
 static func _draw_reticle(arena: ArenaMain, reticle_target: FighterController, is_hard_reticle: bool, delta: float) -> void:
-	arena.lock_reticle.visible = ArenaMain._live(reticle_target)
-	if arena.lock_reticle.visible:
-		arena.lock_reticle.global_position = reticle_target.global_position + Vector3(0, 1.15, 0)
-		arena.lock_reticle.global_basis = arena.camera.global_basis
-		var distance: float = arena.camera.global_position.distance_to(arena.lock_reticle.global_position)
-		var base_scale := clampf(distance * 0.05, 0.6, 2.5)
-		arena.lock_reticle.scale = Vector3.ONE * (base_scale if is_hard_reticle else base_scale * 0.82)
-		if arena._reticle_mat != null:
-			arena._reticle_mat.albedo_color = ArenaMain.RETICLE_COLOR_HARD if is_hard_reticle else ArenaMain.RETICLE_COLOR_SOFT
-		if ArenaMain._live(arena._reticle_diamond):
+	var show := ArenaMain._live(reticle_target) and reticle_target.global_position.is_finite()
+	if arena.lock_reticle.visible != show:
+		arena.lock_reticle.visible = show
+	if not show:
+		return
+	var center := reticle_target.global_position + Vector3(0, 1.15, 0)
+	var distance := arena.camera.global_position.distance_to(center)
+	var base_scale := clampf(distance * 0.05, 0.6, 2.5)
+	var size := Vector3.ONE * (base_scale if is_hard_reticle else base_scale * 0.82)
+	var pose := Transform3D(arena.camera.global_basis.scaled(size), center)
+	if arena.lock_reticle.global_transform != pose:
+		arena.lock_reticle.global_transform = pose
+	var color := ArenaMain.RETICLE_COLOR_HARD if is_hard_reticle else ArenaMain.RETICLE_COLOR_SOFT
+	if arena._reticle_mat != null and arena._reticle_mat.albedo_color != color:
+		arena._reticle_mat.albedo_color = color
+	if ArenaMain._live(arena._reticle_diamond):
+		if arena._reticle_diamond.visible != is_hard_reticle:
 			arena._reticle_diamond.visible = is_hard_reticle
-			if is_hard_reticle:
-				arena._reticle_diamond.rotate_z(delta * 0.45)
-		if ArenaMain._live(arena._reticle_ring):
-			arena._reticle_ring.rotate_z(-delta * (0.75 if is_hard_reticle else 0.55))
+		if is_hard_reticle and delta > 0.0:
+			arena._reticle_diamond.rotate_z(delta * 0.45)
+	if delta > 0.0 and ArenaMain._live(arena._reticle_ring):
+		arena._reticle_ring.rotate_z(-delta * (0.75 if is_hard_reticle else 0.55))

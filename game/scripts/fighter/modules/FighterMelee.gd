@@ -3,6 +3,12 @@ extends RefCounted
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const _ACTIVE_AT := 0.24
+const _HIT_AT := 0.34
+const _LUNGE_END := 0.52
+const _CHAIN_WINDOW := 0.72
+const _DAMAGE := [42.0, 54.0, 68.0, 98.0]
+const _EMPTY_PROFILE := {}
 
 static func attack_duration(step: int) -> float:
 	match step:
@@ -26,104 +32,145 @@ static func attack_lunge(step: int) -> float:
 		_:
 			return 9.0
 
+## 只关本次挥击。主动取消保留控制器给的续段时间，硬直和 KO 断段。
+static func _close_swing(fighter: FighterController, interrupted: bool) -> void:
+	fighter.attack_active_started = false
+	fighter.attack_hit_done = false
+	fighter.attack_elapsed = 0.0
+	fighter.attack_duration = 0.0
+	if interrupted or fighter.attack_combo_window <= 0.0:
+		fighter.attack_step = 0
+		fighter.attack_combo_window = 0.0
+
 static func update_attack(fighter: FighterController, dt: float) -> void:
-	fighter.attack_elapsed += dt
-	fighter.state_timer = maxf(0.0, fighter.attack_duration - fighter.attack_elapsed)
-	var p: float = clampf(fighter.attack_elapsed / maxf(fighter.attack_duration, 0.01), 0.0, 1.0)
-	var fwd: Vector3 = -fighter.global_transform.basis.z
+	if (fighter.state_name != "attack" or fighter.is_dead or fighter.hitstun_timer > 0.0
+			or not is_finite(dt) or dt <= 0.0):
+		return
+	var elapsed := fighter.attack_elapsed + dt
+	var duration := fighter.attack_duration
+	fighter.attack_elapsed = elapsed
+	fighter.state_timer = maxf(0.0, duration - elapsed)
+	var p := clampf(elapsed / maxf(duration, 0.01), 0.0, 1.0)
+	var basis := fighter.global_basis
+	var fwd := -basis.z
 	var flat: Vector3 = Vector3(fighter.velocity.x, 0.0, fighter.velocity.z)
 
-	if p < 0.24:
+	# 按跨过的阈值触发，单步越过整个突进段也不漏起手反馈或第 4 段腾空。
+	if p >= _ACTIVE_AT and not fighter.attack_active_started:
+		begin_attack_active(fighter)
+	if p < _ACTIVE_AT:
 		flat = flat.move_toward(-fwd * 0.85, 20.0 * dt)
-	elif p < 0.52:
-		if not fighter.attack_active_started:
-			begin_attack_active(fighter)
-		var active_p: float = smoothstep(0.24, 0.52, p)
+	elif p < _LUNGE_END:
+		var active_p: float = smoothstep(_ACTIVE_AT, _LUNGE_END, p)
 		var lunge: float = attack_lunge(fighter.attack_step) * lerpf(1.0, 0.38, active_p)
 		flat = fwd * lunge
 		if fighter.attack_step == 3:
-			flat += fighter.global_transform.basis.x * sin(active_p * PI) * 2.2
+			flat += basis.x * sin(active_p * PI) * 2.2
 	else:
 		flat = flat.move_toward(fwd * 0.65, 20.0 * dt)
 
 	fighter.velocity.x = flat.x
 	fighter.velocity.z = flat.z
-	if not fighter.attack_hit_done and p >= 0.34:
+	if not fighter.attack_hit_done and p >= _HIT_AT:
 		fighter.attack_hit_done = true
 		if not fighter.remote_action_only:
 			resolve_melee_hit(fighter)
-			if fighter.state_name != "attack":
+			if fighter.state_name != "attack" or not fighter.attack_hit_done or fighter.is_queued_for_deletion():
 				return  # 散热核心反击或 KO 已接管动作，不能再播回攻击片段。
 
 	fighter._play_attack_anim(p)
 	if p >= 1.0:
 		fighter.state_name = "idle"
 		fighter.state_timer = 0.0
-		fighter.attack_combo_window = 0.72
+		# 跨过收招点的时间已经过去，不能因帧率低而多送一帧续段时间。
+		fighter.attack_combo_window = maxf(0.0, _CHAIN_WINDOW - (elapsed - duration))
+		_close_swing(fighter, false)
 		fighter.remote_action_only = false
 		fighter.spring_pitch_vel += 0.65
 
 static func begin_attack_active(fighter: FighterController) -> void:
+	if fighter.attack_active_started or fighter.is_dead or fighter.hitstun_timer > 0.0:
+		return
 	fighter.attack_active_started = true
 	fighter.spring_pitch_vel -= 2.0
 	fighter.spring_stretch_vel += 1.9
-	var fwd: Vector3 = -fighter.global_transform.basis.z
 	if fighter.attack_step == 4 and not fighter.remote_action_only:
 		fighter.velocity.y = maxf(fighter.velocity.y, 5.8)
 		fighter.spring_y_vel += 1.8
 	AudioManager.play("whoosh_heavy" if fighter.attack_step >= 3 else "whoosh_light", 0.0 if fighter.attack_step < 4 else 1.5)
-	if fighter.arena_ref != null and fighter.arena_ref.has_method("spawn_slash_arc"):
-		fighter.arena_ref.spawn_slash_arc(fighter.global_position + Vector3(0, 1.05, 0) + fwd * 1.15,
+	var arena := fighter.arena_ref
+	if is_instance_valid(arena) and arena.has_method("spawn_slash_arc"):
+		arena.spawn_slash_arc(fighter.global_position + Vector3(0, 1.05, 0) - fighter.global_basis.z * 1.15,
 				fighter.rotation.y, fighter._character_accent(), fighter.attack_step >= 3)
 
 static func resolve_melee_hit(fighter: FighterController) -> void:
+	var step := fighter.attack_step
+	if (step < 1 or step > 4 or fighter.is_dead or fighter.hp <= 0.0
+			or fighter.is_queued_for_deletion() or fighter.hitstun_timer > 0.0):
+		return
 	fighter._training_release_frame = Engine.get_physics_frames()
-	var reach: float = 3.45 if fighter.attack_step == 4 else 2.85
-	var fwd: Vector3 = -fighter.global_transform.basis.z
-	var dmg: float = 42.0 if fighter.attack_step == 1 else (
-			54.0 if fighter.attack_step == 2 else (68.0 if fighter.attack_step == 3 else 98.0))
+	var state := fighter.state_name
+	var arena := fighter.arena_ref
+	var origin := fighter.global_position
+	var fwd := -fighter.global_basis.z
+	var finisher := step == 4
+	var reach_sq := 3.45 * 3.45 if finisher else 2.85 * 2.85
+	var dmg: float = _DAMAGE[step - 1]
 	if fighter.deep_think_timer > 0.0:
 		dmg *= 1.3
 	if fighter.domain_buff_id == CombatIds.CHAR_WHALE:
 		dmg *= 1.20
-	var builder: Node = fighter.arena_ref.get("arena_builder") if is_instance_valid(fighter.arena_ref) else null
+	var builder: Node = arena.get("arena_builder") if is_instance_valid(arena) else null
 	if is_instance_valid(builder) and builder.has_method("query_hit_destructibles"):
-		builder.query_hit_destructibles(fighter.global_position + fwd * 1.55 + Vector3(0, 1.0, 0), 1.85, dmg)
-		if fighter.is_dead or fighter.is_queued_for_deletion() or fighter.hitstun_timer > 0.0:
+		builder.query_hit_destructibles(origin + fwd * 1.55 + Vector3.UP, 1.85, dmg)
+		if (fighter.is_dead or fighter.is_queued_for_deletion() or fighter.hitstun_timer > 0.0
+				or fighter.state_name != state or fighter.attack_step != step):
 			return
+	var kb := fwd * (4.5 if step < 3 else (7.5 if step == 3 else 13.5)) + Vector3.UP * (5.2 if finisher else 1.0)
+	var my_chest := origin + Vector3.UP * 1.05
 	var hit_any: bool = false
-	var p: Dictionary = Feel.get_melee_profile(fighter.attack_step)
-	# 第 4 段终结重击走 heavy_finisher，1~3 段平 A 走 light_slash，让受击反应按段差异化。
-	p["hit_kind"] = Feel.HIT_KIND_HEAVY if fighter.attack_step == 4 else Feel.HIT_KIND_LIGHT
-	var palette: Dictionary = Feel.get_accent_pair(fighter.char_id)
-	var my_chest: Vector3 = fighter.global_position + Vector3(0, 1.05, 0)
-	for cand in fighter._combat_targets():
+	var p: Dictionary = _EMPTY_PROFILE
+	var palette: Dictionary = _EMPTY_PROFILE
+	# _is_live_enemy 已过滤死亡、退树和友方，主场景无需再生成一份角色数组。
+	var targets: Array = arena.fighters if arena is ArenaMain else fighter._combat_targets()
+	for cand in targets:
 		var foe: FighterController = cand as FighterController
-		if not fighter._is_live_enemy(foe) or fighter.global_position.distance_squared_to(foe.global_position) > reach * reach:
+		if not fighter._is_live_enemy(foe) or origin.distance_squared_to(foe.global_position) > reach_sq:
 			continue
 		# 视线通过后再由 take_hit 统一判定闪避，隔墙挥空不给奖励。
 		if not fighter._has_melee_los(my_chest, foe.global_position + Vector3(0, 1.05, 0), foe):
 			continue
-		var kb: Vector3 = fwd * (4.5 if fighter.attack_step < 3 else (
-				7.5 if fighter.attack_step == 3 else 13.5)) + Vector3(0, 1.0 if fighter.attack_step < 4 else 5.2, 0)
-		if not foe.take_hit(dmg, kb, fighter.attack_step >= 3, fighter, 0.0, p):
+		if p.is_empty():
+			p = Feel.get_melee_profile(step)
+			p["hit_kind"] = Feel.HIT_KIND_HEAVY if finisher else Feel.HIT_KIND_LIGHT
+		if not foe.take_hit(dmg, kb, step >= 3, fighter, 0.0, p):
 			continue
-		if is_instance_valid(fighter.arena_ref) and is_instance_valid(foe):
+		if is_instance_valid(arena) and is_instance_valid(foe):
 			# 一次横扫只推一次镜头，每名被命中的对手都要顿帧。
-			fighter.arena_ref.trigger_local_hitstop(fighter, foe, p)
-			var hit_dir: Vector3 = Feel.safe_hit_dir(fighter.global_position, foe.global_position, fwd)
-			fighter.arena_ref.spawn_combat_burst(foe.global_position + Vector3.UP * 1.05, hit_dir,
-				palette.primary, palette.core, p.ring_scale, p.ring_count, p.spark_count, fighter.attack_step == 4)
+			if palette.is_empty():
+				palette = Feel.get_accent_pair(fighter.char_id)
+			arena.trigger_local_hitstop(fighter, foe, p)
+			var hit_dir: Vector3 = Feel.safe_hit_dir(origin, foe.global_position, fwd)
+			arena.spawn_combat_burst(foe.global_position + Vector3.UP * 1.05, hit_dir,
+				palette.primary, palette.core, p.ring_scale, p.ring_count, p.spark_count, finisher)
 			if not hit_any:
-				fighter.arena_ref.trigger_camera_punch(hit_dir, p.shake, p.fov_kick)
+				arena.trigger_camera_punch(hit_dir, p.shake, p.fov_kick)
 		hit_any = true
-	if hit_any:
-		fighter.ult = minf(fighter.max_ult, fighter.ult + (7.5 if fighter.attack_step < 4 else 14.0))
+		if fighter.is_dead or fighter.is_queued_for_deletion() or fighter.state_name != state or fighter.attack_step != step:
+			break
+	if hit_any and not fighter.is_dead and not fighter.is_queued_for_deletion():
+		var old_mp := fighter.mp
+		var old_ult := fighter.ult
+		fighter.ult = minf(fighter.max_ult, fighter.ult + (14.0 if finisher else 7.5))
 		fighter.mp = minf(fighter.max_mp, fighter.mp + 6.0)
 		fighter.combo_count += 1
 		fighter.max_combo_reached = maxi(fighter.max_combo_reached, fighter.combo_count)
 		fighter.combo_decay = 3.2
+		if fighter.mp != old_mp:
+			fighter.mp_changed.emit(fighter.mp, fighter.max_mp)
+		if fighter.ult != old_ult:
+			fighter.ult_changed.emit(fighter.ult, fighter.max_ult)
 		fighter.combo_changed.emit(fighter.combo_count)
-		fighter._play_sfx("hit_heavy" if fighter.attack_step >= 3 else "hit_light", p.sfx_pitch, p.sfx_db)
+		fighter._play_sfx("hit_heavy" if step >= 3 else "hit_light", p.sfx_pitch, p.sfx_db)
 		# 本地玩家差异化震动：轻击 10ms，重击/第4段终结 24ms
-		fighter._vibrate_mobile(24 if fighter.attack_step >= 3 else 10)
+		fighter._vibrate_mobile(24 if step >= 3 else 10)

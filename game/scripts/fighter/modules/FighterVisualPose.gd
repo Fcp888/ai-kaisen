@@ -219,6 +219,22 @@ static func update_procedural_body_lean(fighter: FighterController, dt: float) -
 			target_pitch += stance.x - breath * 0.008
 			target_yaw = stance.y + cos(fighter._breath_phase) * still * poise.y * 0.22
 			target_roll += stance.z + breath * poise.z * 0.24
+	elif fighter.state_name == "climb":
+		# 贴墙抓握滑降：身体微向前倾贴近墙面、屈膝压低重心、单肩略抬做撑墙蓄力姿态。
+		var slide_ratio: float = clampf(
+			(fighter.parkour.wall_slide_speed / ParkourController.WALL_SLIDE_MAX_SPEED) if fighter.parkour != null else 0.5,
+			0.0, 1.0
+		)
+		var grip_tension: float = sin(fighter._breath_phase * 2.2) * 0.008
+		target_pitch = -0.14 - 0.04 * slide_ratio
+		target_yaw = 0.085
+		target_roll = -0.055
+		target_y = -0.045 + grip_tension
+		target_stretch = -0.032 - 0.01 * slide_ratio
+	elif fighter.state_name == "mantle":
+		target_pitch = -0.18
+		target_y = 0.03
+		target_stretch = 0.018
 	elif fighter.state_name == "dodge":
 		var p: float = clampf(fighter.dodge_elapsed / maxf(fighter.dodge_duration, 0.01), 0.0, 1.0)
 		var dash: Vector3 = to_local_space * fighter.dodge_dir
@@ -314,7 +330,9 @@ static func apply_body_pose(fighter: FighterController, angles: Vector3, lift: f
 	if not is_instance_valid(fighter.model_root) or fighter.is_dead or fighter.state_name in ["ko", "victory"]:
 		return
 	var frequency: float = 24.0 if fighter.state_name in ["attack", "cast", "hit", "dodge"] else 18.0
-	if fighter.state_name == "jump" or fighter.takeoff_timer > 0.0 and fighter.state_name in ["idle", "run"]:
+	if fighter.state_name == "climb" or fighter.state_name == "mantle":
+		frequency = 22.0
+	elif fighter.state_name == "jump" or fighter.takeoff_timer > 0.0 and fighter.state_name in ["idle", "run"]:
 		frequency = 23.0
 	var result: Vector2 = spring_step(fighter.spring_pitch, fighter.spring_pitch_vel, angles.x, frequency, damping, dt)
 	fighter.spring_pitch = clampf(result.x, -0.45, 0.45)

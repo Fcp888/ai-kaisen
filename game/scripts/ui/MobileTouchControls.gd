@@ -18,6 +18,8 @@ const TOP_RESERVED := 116.0
 const AUX_HIT_PADDING := 8.0
 const LOOK_DEADZONE := 5.0
 const PRESS_DURATION := 0.21
+const TICK_DIRS := [Vector2.RIGHT, Vector2.DOWN, Vector2.LEFT, Vector2.UP]
+const UNAVAILABLE_INK := Color("#8497B5")
 
 var controls_active: bool = false
 var training_panel: Control
@@ -43,7 +45,12 @@ var _cam_down_ms := 0
 var _last_cam_tap_ms: int = 0
 var _last_cam_tap_pos: Vector2 = Vector2.ZERO
 var _button_fingers: Dictionary = {}   # finger_index -> action_id
+var _held_counts: Dictionary = {}      # 同一动作可由多指同时按住
 var _action_pulses: Dictionary = {}    # action_id -> remaining flash [0..1]
+var _expired_pulses: Array[String] = []
+var _returning_stick := false
+var _action_layer: Node2D
+var _disc_layer: Node2D
 var _jumps := 2
 var _dashes := 1
 var _can_jump := true
@@ -63,6 +70,7 @@ var _touch_area := Rect2()
 
 # 由 HUD 同步过来的右下角 5 个 SkillDisc 圆形热区（{action: {"center": Vector2, "radius": float}}）
 var _skill_hit_circles: Dictionary = {}
+var _last_disc_rects: Dictionary = {}
 # 副动作按钮布局（闪避 / 跳跃 / 锁敌 / 切目标）
 var _aux_buttons: Array[Dictionary] = []
 
@@ -74,23 +82,50 @@ func _enter_tree() -> void:
 		GameState.touch_prefs_changed.connect(_sync_touch_prefs)
 	_sync_touch_prefs()
 	_on_controls_resized()
+	_sync_processing()
 
 func _ready() -> void:
-	if resized.is_connected(_on_controls_resized):
-		return
-	name = "MobileTouchControls"
-	set_anchors_preset(Control.PRESET_FULL_RECT)
-	mouse_filter = Control.MOUSE_FILTER_IGNORE
-	visible = false
-	resized.connect(_on_controls_resized)
-	hidden.connect(reset_touches)
+	if not is_instance_valid(_action_layer):
+		name = "MobileTouchControls"
+		set_anchors_preset(Control.PRESET_FULL_RECT)
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		visible = controls_active
+		# 摇杆、跳闪等辅助键、技能盘反馈各自保留绘制指令。连击和呼吸环不再重画文字。
+		_action_layer = Node2D.new()
+		_action_layer.draw.connect(_draw_actions)
+		add_child(_action_layer)
+		_disc_layer = Node2D.new()
+		_disc_layer.draw.connect(_draw_disc_feedback)
+		add_child(_disc_layer)
+	if not resized.is_connected(_on_controls_resized):
+		resized.connect(_on_controls_resized)
+	if not visibility_changed.is_connected(_on_visibility_changed):
+		visibility_changed.connect(_on_visibility_changed)
 	if _touch_area != _get_touch_area():
 		_on_controls_resized()
+	_sync_processing()
 
 func _exit_tree() -> void:
 	reset_touches()
+	set_process(false)
+	set_process_input(false)
 	if GameState.touch_prefs_changed.is_connected(_sync_touch_prefs):
 		GameState.touch_prefs_changed.disconnect(_sync_touch_prefs)
+
+func _on_visibility_changed() -> void:
+	if not controls_active or not is_visible_in_tree():
+		reset_touches()
+	else:
+		_sync_processing()
+
+func _input_enabled() -> bool:
+	return controls_active and is_visible_in_tree() and not (_app_paused or _focus_lost or _window_unfocused) and can_process()
+
+func _sync_processing() -> void:
+	var enabled := _input_enabled()
+	set_process_input(enabled)
+	set_process(enabled and (_returning_stick or not _action_pulses.is_empty()
+			or (_ult_ready and _skill_hit_circles.has("skill_f"))))
 
 func _notification(what: int) -> void:
 	match what:
@@ -99,18 +134,26 @@ func _notification(what: int) -> void:
 			reset_touches()
 		NOTIFICATION_APPLICATION_RESUMED:
 			_app_paused = false
+			_sync_processing()
 		NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 			_window_unfocused = true
 			reset_touches()
 		NOTIFICATION_WM_WINDOW_FOCUS_IN:
 			_window_unfocused = false
+			_sync_processing()
 		NOTIFICATION_APPLICATION_FOCUS_OUT:
 			_focus_lost = true
 			reset_touches()
 		NOTIFICATION_APPLICATION_FOCUS_IN:
 			_focus_lost = false
+			_sync_processing()
 		NOTIFICATION_PAUSED:
 			reset_touches()
+		NOTIFICATION_UNPAUSED:
+			_sync_processing()
+		NOTIFICATION_THEME_CHANGED:
+			if is_instance_valid(_action_layer) and is_visible_in_tree():
+				_action_layer.queue_redraw()
 
 func _get_touch_area() -> Rect2:
 	var area := Rect2(Vector2.ZERO, size)
@@ -128,9 +171,16 @@ static func layout_scale_for(area_size: Vector2) -> float:
 
 func _on_controls_resized() -> void:
 	if not size.is_finite() or size.x <= 0.0 or size.y <= 0.0:
+		_last_disc_rects.clear()
+		_skill_hit_circles.clear()
+		_touch_area = Rect2()
 		reset_touches()
+		if is_instance_valid(_action_layer):
+			_action_layer.queue_redraw()
+			_disc_layer.queue_redraw()
 		return
 	var area := _get_touch_area()
+	_last_disc_rects.clear()
 	# HUD 下一次延迟同步之前，按右下锚点平移旧热区，避免一帧内点到旧位置。
 	var next_scale := layout_scale_for(area.size)
 	if not is_equal_approx(_layout_scale, next_scale):
@@ -142,32 +192,37 @@ func _on_controls_resized() -> void:
 	_touch_area = area
 	reset_touches()
 	_rebuild_aux_layout()
+	if is_instance_valid(_disc_layer):
+		_disc_layer.queue_redraw()
 
 func set_controls_active(active: bool) -> void:
 	if controls_active == active and visible == active:
 		return
 	controls_active = active
-	visible = active
-	if not active:
-		reset_touches()
+	if visible != active:
+		visible = active
+	else:
+		_on_visibility_changed()
 
 func set_lock_state(locked: bool) -> void:
 	if _locked_visual != locked:
 		_locked_visual = locked
-		if visible:
-			queue_redraw()
+		if controls_active and is_visible_in_tree():
+			_action_layer.queue_redraw()
 
 ## 只改变显示。落指仍立即透传给战斗输入缓冲，绝不依据上一帧的状态挡掉取消动作。
 func set_movement_state(jumps: int, dashes: int, jump_ok: bool, dodge_ok: bool, airborne: bool) -> void:
 	if _jumps == jumps and _dashes == dashes and _can_jump == jump_ok and _can_dodge == dodge_ok and _airborne == airborne:
 		return
+	# 地面不显示空闪余量，状态照常同步，等离地再更新圆点。
+	var changed := airborne or _airborne or _jumps != jumps or _can_jump != jump_ok or _can_dodge != dodge_ok
 	_jumps = jumps
 	_dashes = dashes
 	_can_jump = jump_ok
 	_can_dodge = dodge_ok
 	_airborne = airborne
-	if controls_active and is_visible_in_tree():
-		queue_redraw()
+	if changed and controls_active and is_visible_in_tree():
+		_action_layer.queue_redraw()
 
 ## 由 HUD 同步领域就绪/濒死反杀状态；controls_active=false 或稳态 ready=false 时不触发任何重绘
 func set_ult_ready_state(ready: bool, critical: bool = false) -> void:
@@ -178,8 +233,9 @@ func set_ult_ready_state(ready: bool, critical: bool = false) -> void:
 		_ult_pulse_time = 0.0
 	_ult_ready = ready
 	_ult_critical = next_critical
-	if controls_active and is_visible_in_tree():
-		queue_redraw()
+	_sync_processing()
+	if controls_active and is_visible_in_tree() and _skill_hit_circles.has("skill_f"):
+		_disc_layer.queue_redraw()
 
 func set_target_switch_visible(show_btn: bool) -> void:
 	if _show_cycle_target != show_btn:
@@ -189,12 +245,16 @@ func set_target_switch_visible(show_btn: bool) -> void:
 				if _button_fingers[finger] == "cycle_target":
 					_handle_pointer_up(finger, true)
 			_action_pulses.erase("cycle_target")
+			_sync_processing()
 		_rebuild_aux_layout()
 
 ## HUD 已将各技能盘的矩形转换到本节点的局部坐标。
 func set_skill_disc_rects(rects: Dictionary) -> void:
 	if _touch_area != _get_touch_area():
 		_on_controls_resized()
+	elif rects == _last_disc_rects and (not rects.is_empty() or _skill_hit_circles.is_empty()):
+		return
+	_last_disc_rects = rects.duplicate()
 	var circles := {}
 	for action_key in rects:
 		var r: Variant = rects[action_key]
@@ -209,27 +269,45 @@ func set_skill_disc_rects(rects: Dictionary) -> void:
 				circles[str(action_key)] = {"center": center, "radius": radius}
 	if circles == _skill_hit_circles:
 		return
+	var had_feedback := not _held_counts.is_empty() or not _action_pulses.is_empty()
+	# HUD 移除热区时只释放对应技能，另一只手的摇杆和视角不受影响。
+	for action in _skill_hit_circles:
+		if circles.has(action):
+			continue
+		if _held_counts.has(action):
+			for finger in _button_fingers.keys():
+				if _button_fingers[finger] == action:
+					_handle_pointer_up(finger, true)
+		_action_pulses.erase(action)
+	var ult_changed: bool = _skill_hit_circles.get("skill_f") != circles.get("skill_f")
 	_skill_hit_circles = circles
-	if visible:
-		queue_redraw()
+	_sync_processing()
+	if controls_active and is_visible_in_tree() and (had_feedback or (ult_changed and _ult_ready)):
+		_disc_layer.queue_redraw()
 
 func reset_touches() -> void:
 	var had_stick := _stick_vec != Vector2.ZERO or _stick_finger != -1
-	var dirty := had_stick or not _button_fingers.is_empty() or not _action_pulses.is_empty() \
-			or _dynamic_stick_center != get_stick_center()
+	var dirty_stick := had_stick or _returning_stick
+	var dirty_actions := not _button_fingers.is_empty() or not _action_pulses.is_empty()
 	_stick_finger = -1
 	_stick_vec = Vector2.ZERO
 	_stick_origin = Vector2.ZERO
+	_returning_stick = false
 	_dynamic_stick_center = get_stick_center()
 	_clear_look()
 	_last_cam_tap_ms = 0
 	_last_cam_tap_pos = Vector2.ZERO
 	_button_fingers.clear()
+	_held_counts.clear()
 	_action_pulses.clear()
+	_sync_processing()
 	if had_stick:
 		move_vector_changed.emit(Vector2.ZERO)
-	if dirty and is_visible_in_tree():
+	if dirty_stick and is_visible_in_tree():
 		queue_redraw()
+	if dirty_actions and is_visible_in_tree() and is_instance_valid(_action_layer):
+		_action_layer.queue_redraw()
+		_disc_layer.queue_redraw()
 
 func _stick_radius() -> float:
 	return STICK_RADIUS * _touch_scale * _layout_scale
@@ -244,7 +322,9 @@ func get_stick_center() -> Vector2:
 	return Vector2(_touch_area.position.x, _touch_area.end.y) + Vector2(128, -126) * _touch_scale * _layout_scale
 
 func _sync_touch_prefs() -> void:
-	modulate.a = GameState.get_touch_opacity_alpha()
+	var alpha := GameState.get_touch_opacity_alpha()
+	if not is_equal_approx(modulate.a, alpha):
+		modulate.a = alpha
 	var next_scale := GameState.get_touch_scale_factor()
 	if _touch_scale == next_scale and _floating_stick_enabled == GameState.touch_floating_stick:
 		return
@@ -307,91 +387,114 @@ func _rebuild_aux_layout() -> void:
 			btn.radius = maxf(1.0, (btn.radius + AUX_HIT_PADDING) * _layout_scale - AUX_HIT_PADDING)
 	if is_visible_in_tree():
 		queue_redraw()
+		if is_instance_valid(_action_layer):
+			_action_layer.queue_redraw()
 
 func _process(delta: float) -> void:
-	if not controls_active or not is_visible_in_tree() or _app_paused or _focus_lost or _window_unfocused or not can_process():
+	if delta <= 0.0 or not _input_enabled():
 		return
-	var dirty := _ult_ready or not _action_pulses.is_empty()
-	if _floating_stick_enabled and _stick_finger == -1 and _dynamic_stick_center != get_stick_center():
-		var home_center := get_stick_center()
-		var next_c := _dynamic_stick_center.lerp(home_center, clampf(delta * 14.0, 0.0, 1.0))
-		if next_c.distance_to(home_center) < 0.5:
-			next_c = home_center
-		_dynamic_stick_center = next_c
-		dirty = true
-	if not dirty:
-		return
-	if _ult_ready:
+	var finished := false
+	if _returning_stick:
+		var home := get_stick_center()
+		_dynamic_stick_center = _dynamic_stick_center.lerp(home, clampf(delta * 14.0, 0.0, 1.0))
+		if _dynamic_stick_center.distance_squared_to(home) < 0.25:
+			_dynamic_stick_center = home
+			_returning_stick = false
+			finished = true
+		queue_redraw()
+	var redraw_discs := _ult_ready and _skill_hit_circles.has("skill_f")
+	if redraw_discs:
 		_ult_pulse_time += delta
-	for k in _action_pulses.keys():
-		var next_v: float = float(_action_pulses[k]) - delta / PRESS_DURATION
-		if next_v <= 0.0:
-			_action_pulses.erase(k)
-		else:
-			_action_pulses[k] = next_v
-	queue_redraw()
+	if not _action_pulses.is_empty():
+		var redraw_aux := false
+		var decay := delta / PRESS_DURATION
+		for action in _action_pulses:
+			if _skill_hit_circles.has(action):
+				redraw_discs = true
+			else:
+				redraw_aux = true
+			var pulse := float(_action_pulses[action]) - decay
+			if pulse <= 0.0:
+				_expired_pulses.append(action)
+			else:
+				_action_pulses[action] = pulse
+		for action in _expired_pulses:
+			_action_pulses.erase(action)
+		_expired_pulses.clear()
+		if redraw_aux:
+			_action_layer.queue_redraw()
+		finished = finished or _action_pulses.is_empty()
+	if redraw_discs:
+		_disc_layer.queue_redraw()
+	if finished:
+		_sync_processing()
 
 func _input(event: InputEvent) -> void:
-	if not controls_active or not is_visible_in_tree() or _app_paused or _focus_lost or _window_unfocused or not can_process():
+	# 首指生成的模拟鼠标事件不能再占用一个指针。未捕获的移动不需要坐标变换。
+	if event.device == InputEvent.DEVICE_ID_EMULATION or not _input_enabled():
 		return
-	if not size.is_finite() or size.x <= 0.0 or size.y <= 0.0 or is_zero_approx(get_global_transform_with_canvas().determinant()):
-		reset_touches()
-		return
-	# Android 首指生成的模拟鼠标事件不能再占用一个指针。
-	if event.device == InputEvent.DEVICE_ID_EMULATION:
-		return
-	if event is InputEventScreenTouch:
-		var te := event as InputEventScreenTouch
-		if te.index < 0:
-			if te.canceled:
+	if event is InputEventMouseMotion:
+		if _stick_finger != MOUSE_FINGER_ID and not _button_fingers.has(MOUSE_FINGER_ID):
+			return
+		if not (event.button_mask & MOUSE_BUTTON_MASK_LEFT):
+			_handle_pointer_up(MOUSE_FINGER_ID, true)
+			return
+	elif event is InputEventMouseButton:
+		if event.canceled and event.button_index == MOUSE_BUTTON_NONE:
+			if _handle_pointer_up(MOUSE_FINGER_ID, true):
+				get_viewport().set_input_as_handled()
+			return
+		if event.button_index != MOUSE_BUTTON_LEFT:
+			return
+	elif event is InputEventScreenDrag:
+		if event.index < 0 or (event.index != _stick_finger and event.index != _cam_finger and not _button_fingers.has(event.index)):
+			return
+	elif event is InputEventScreenTouch:
+		if event.index < 0:
+			if event.canceled:
 				reset_touches()
 			return
+	else:
+		return
+
+	var canvas := get_global_transform_with_canvas()
+	if not _touch_area.has_area() or not canvas.is_finite() or is_zero_approx(canvas.determinant()):
+		reset_touches()
+		return
+	var handled := false
+	if event is InputEventScreenTouch:
+		var te := event as InputEventScreenTouch
 		if te.canceled or not te.pressed:
 			var canceled := te.canceled
 			if te.index == _cam_finger and not canceled:
 				# 系统可能合并中间拖动，只在抬手时给出最终坐标。
-				var release := _to_local_pos(te.position)
+				var release := _to_local_pos(te.position, canvas)
 				canceled = not release.is_finite() or not _touch_area.has_point(release)
 				if not canceled and release != _cam_last_pos:
 					_handle_pointer_drag(te.index, release, release - _cam_last_pos)
-			if _handle_pointer_up(te.index, canceled):
-				get_viewport().set_input_as_handled()
-		elif _handle_pointer_down(te.index, _to_local_pos(te.position)):
-			get_viewport().set_input_as_handled()
+			handled = _handle_pointer_up(te.index, canceled)
+		else:
+			handled = _handle_pointer_down(te.index, _to_local_pos(te.position, canvas))
 	elif event is InputEventScreenDrag:
 		var de := event as InputEventScreenDrag
-		if de.index < 0:
-			return
-		var local_pos := _to_local_pos(de.position)
-		var basis_inv := get_global_transform_with_canvas().affine_inverse()
-		if _handle_pointer_drag(de.index, local_pos, basis_inv.basis_xform(de.relative), basis_inv.basis_xform(de.velocity)):
-			get_viewport().set_input_as_handled()
-	elif event is InputEventMouseButton:
-		# PC 在「始终开启」模式下允许直接用鼠标拖动摇杆与点击触控按钮预览测试
-		var mb := event as InputEventMouseButton
-		if mb.canceled and mb.button_index in [MOUSE_BUTTON_NONE, MOUSE_BUTTON_LEFT]:
-			if _handle_pointer_up(MOUSE_FINGER_ID, true):
-				get_viewport().set_input_as_handled()
-			return
-		if mb.button_index != MOUSE_BUTTON_LEFT:
-			return
-		var local_pos := _to_local_pos(mb.position)
-		if mb.pressed and not mb.canceled:
-			if _handle_pointer_down(MOUSE_FINGER_ID, local_pos, true):
-				get_viewport().set_input_as_handled()
+		var inv := canvas.affine_inverse()
+		if de.index == _cam_finger:
+			handled = _handle_pointer_drag(de.index, inv * de.position, inv.basis_xform(de.relative), inv.basis_xform(de.velocity))
 		else:
-			if _handle_pointer_up(MOUSE_FINGER_ID):
-				get_viewport().set_input_as_handled()
-	elif event is InputEventMouseMotion and _stick_finger == MOUSE_FINGER_ID:
-		var mm := event as InputEventMouseMotion
-		if not (mm.button_mask & MOUSE_BUTTON_MASK_LEFT):
-			_handle_pointer_up(MOUSE_FINGER_ID, true)
-			return
-		if _handle_pointer_drag(MOUSE_FINGER_ID, _to_local_pos(mm.position), mm.relative):
-			get_viewport().set_input_as_handled()
+			handled = _handle_pointer_drag(de.index, inv * de.position, Vector2.ZERO)
+	elif event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.pressed and not mb.canceled:
+			handled = _handle_pointer_down(MOUSE_FINGER_ID, _to_local_pos(mb.position, canvas), true)
+		else:
+			handled = _handle_pointer_up(MOUSE_FINGER_ID, mb.canceled)
+	elif event is InputEventMouseMotion:
+		handled = _handle_pointer_drag(MOUSE_FINGER_ID, _to_local_pos(event.position, canvas), Vector2.ZERO)
+	if handled and is_inside_tree():
+		get_viewport().set_input_as_handled()
 
-func _to_local_pos(vp_pos: Vector2) -> Vector2:
-	return get_global_transform_with_canvas().affine_inverse() * vp_pos
+func _to_local_pos(vp_pos: Vector2, canvas: Transform2D = get_global_transform_with_canvas()) -> Vector2:
+	return canvas.affine_inverse() * vp_pos
 
 func _hit_test_action(pos: Vector2) -> String:
 	# 1) 优先命中 3+1 副按钮
@@ -414,6 +517,8 @@ func _hit_test_action(pos: Vector2) -> String:
 	return best_act
 
 func _handle_pointer_down(finger_id: int, pos: Vector2, is_mouse: bool = false) -> bool:
+	if finger_id < 0 and finger_id != MOUSE_FINGER_ID:
+		return false
 	# 系统漏发抬起后复用 ID，仅撤销该指，保留其他手指的输入。
 	_handle_pointer_up(finger_id, true)
 	# 仅限制落指，已捕获手指在屏幕外抬起也须释放。
@@ -421,17 +526,24 @@ func _handle_pointer_down(finger_id: int, pos: Vector2, is_mouse: bool = false) 
 		return false
 	# _input 先于 GUI 分发，训练按钮和统计面板上的落指须交给 Control。
 	if is_instance_valid(training_panel) and training_panel.is_visible_in_tree():
-		var panel_pos := training_panel.get_global_transform_with_canvas().affine_inverse() * (get_global_transform_with_canvas() * pos)
+		var panel_transform := training_panel.get_global_transform_with_canvas()
+		if not panel_transform.is_finite() or is_zero_approx(panel_transform.determinant()):
+			return false
+		var panel_pos := panel_transform.affine_inverse() * (get_global_transform_with_canvas() * pos)
 		if Rect2(Vector2.ZERO, training_panel.size).has_point(panel_pos):
 			return false
 	# 1) 左下虚拟摇杆热区
 	var stick_c := get_stick_center()
 	var mid := _touch_area.get_center()
 	var local := pos - _touch_area.position
+	var hit_radius := _stick_hit_radius()
 	var in_stick_zone := pos.y >= mid.y if _floating_stick_enabled else (
-			pos.distance_to(stick_c) <= _stick_hit_radius() or
+			pos.distance_squared_to(stick_c) <= hit_radius * hit_radius or
 			(local.x < _touch_area.size.x * 0.34 and local.y > _touch_area.size.y * 0.56))
 	if pos.x < mid.x and _stick_finger == -1 and in_stick_zone:
+		if _returning_stick:
+			_returning_stick = false
+			_sync_processing()
 		_stick_finger = finger_id
 		_stick_origin = pos if _floating_stick_enabled else stick_c
 		if _floating_stick_enabled:
@@ -445,10 +557,12 @@ func _handle_pointer_down(finger_id: int, pos: Vector2, is_mouse: bool = false) 
 		_last_cam_tap_ms = 0
 		_last_cam_tap_pos = Vector2.ZERO
 		_button_fingers[finger_id] = hit_action
+		_held_counts[hit_action] = int(_held_counts.get(hit_action, 0)) + 1
 		_action_pulses[hit_action] = 1.0
+		_sync_processing()
+		_redraw_action(hit_action)
 		_trigger_haptic(hit_action)
 		action_triggered.emit(hit_action)
-		queue_redraw()
 		return true
 	# 3) 左侧第二指不能串到视角。鼠标空白区留给 PC 战斗。
 	if not is_mouse and _cam_finger == -1 and pos.x >= mid.x:
@@ -475,6 +589,8 @@ static func look_gain(speed: float) -> float:
 	return lerpf(0.72, 1.08, smoothstep(80.0, 1150.0, speed))
 
 func _handle_pointer_drag(finger_id: int, pos: Vector2, relative: Vector2, velocity: Vector2 = Vector2.ZERO) -> bool:
+	if finger_id == -1:
+		return false
 	if not pos.is_finite():
 		return _handle_pointer_up(finger_id, true)
 	if finger_id == _stick_finger:
@@ -513,10 +629,16 @@ func _handle_pointer_drag(finger_id: int, pos: Vector2, relative: Vector2, veloc
 	return _button_fingers.has(finger_id)
 
 func _handle_pointer_up(finger_id: int, canceled: bool = false) -> bool:
+	if finger_id == -1:
+		return false
 	if finger_id == _stick_finger:
 		_stick_finger = -1
 		_stick_vec = Vector2.ZERO
 		_stick_origin = Vector2.ZERO
+		if canceled:
+			_dynamic_stick_center = get_stick_center()
+		_returning_stick = _floating_stick_enabled and _dynamic_stick_center != get_stick_center()
+		_sync_processing()
 		move_vector_changed.emit(Vector2.ZERO)
 		queue_redraw()
 		return true
@@ -542,11 +664,23 @@ func _handle_pointer_up(finger_id: int, canceled: bool = false) -> bool:
 	if _button_fingers.has(finger_id):
 		var action: String = _button_fingers[finger_id]
 		_button_fingers.erase(finger_id)
-		if canceled and not _button_fingers.values().has(action):
+		var count := int(_held_counts[action]) - 1
+		if count > 0:
+			_held_counts[action] = count
+			return true
+		_held_counts.erase(action)
+		if canceled:
 			_action_pulses.erase(action)
-		queue_redraw()
+			_sync_processing()
+		_redraw_action(action)
 		return true
 	return false
+
+func _redraw_action(action: String) -> void:
+	if _skill_hit_circles.has(action):
+		_disc_layer.queue_redraw()
+	else:
+		_action_layer.queue_redraw()
 
 func _update_stick_from_pos(pos: Vector2, just_pressed: bool = false) -> void:
 	var offset := pos - _stick_origin
@@ -573,20 +707,18 @@ func _trigger_haptic(action: String) -> void:
 		Input.vibrate_handheld(ms)
 
 ## 按下立刻压实内圈，松手后扩散圈在原热区内收尾。不会跨过跳闪之间的间隙。
-func _draw_press(center: Vector2, radius: float, pad: float, ink: Color, held: bool, pulse: float) -> void:
+func _draw_press(center: Vector2, radius: float, pad: float, ink: Color, held: bool, pulse: float, layer: Node2D = _action_layer) -> void:
 	if held:
-		draw_arc(center, radius + pad * 0.32, 0.0, TAU, 56, Color("#FFF1BD"), 2.6, true)
+		layer.draw_arc(center, radius + pad * 0.32, 0.0, TAU, 56, Color("#FFF1BD"), 2.6, true)
 	if pulse <= 0.0:
 		return
 	var wave_radius := radius + pad * (0.80 - 0.92 * pulse * pulse)
 	var light := ink.lerp(Color.WHITE, 0.58)
-	draw_arc(center, maxf(1.0, wave_radius), 0.0, TAU, 56, Color(light, pulse), 1.2 + 1.8 * pulse, true)
+	layer.draw_arc(center, maxf(1.0, wave_radius), 0.0, TAU, 56, Color(light, pulse), 1.2 + 1.8 * pulse, true)
 
 func _draw() -> void:
 	if not controls_active or not size.is_finite() or size.x <= 0.0 or size.y <= 0.0:
 		return
-	var font := get_theme_default_font()
-
 	# 1) 左下虚拟摇杆底盘 + 方向高亮弧 + 拇指球
 	var sc := _get_active_stick_center()
 	var stick_radius := _stick_radius()
@@ -598,12 +730,10 @@ func _draw() -> void:
 	draw_arc(sc, stick_radius, 0.0, TAU, 64, rim_col, 2.0, true)
 	draw_arc(sc, stick_radius * 0.48, 0.0, TAU, 48, Color(0.88, 0.74, 0.38, 0.24), 1.0, true)
 	# 四向细刻度
-	for i in range(4):
-		var a := float(i) * PI * 0.5
-		var dir := Vector2(cos(a), sin(a))
+	for dir: Vector2 in TICK_DIRS:
 		draw_line(sc + dir * (stick_radius - 10.0 * _touch_scale), sc + dir * (stick_radius - 2.0 * _touch_scale), Color(0.95, 0.86, 0.58, 0.42), 1.4, true)
 	# 推杆方向高亮弧
-	if _stick_vec.length() > 0.05:
+	if _stick_vec.length_squared() > 0.0025:
 		var ang := _stick_vec.angle()
 		draw_arc(sc, stick_radius + 1.5 * _touch_scale, ang - 0.55, ang + 0.55, 24, Color(0.32, 0.95, 1.0, 0.95), 3.4, true)
 	var knob_pos := sc + _stick_vec * (stick_radius - knob_radius * 0.55)
@@ -612,17 +742,22 @@ func _draw() -> void:
 	draw_arc(knob_pos, knob_radius, 0.0, TAU, 40, Color(0.96, 0.86, 0.52, 0.92), 2.0, true)
 	draw_circle(knob_pos, 6.0 * _touch_scale, Color(0.75, 0.98, 1.0, 0.90 if active_stick else 0.55), true, -1.0, true)
 
+func _draw_disc_feedback() -> void:
+	if not controls_active or not _touch_area.has_area():
+		return
 	# 2) 右下技能盘按压反馈涟漪（叠加在 HUD SkillDisc 外缘，不遮字）
-	var held_actions := _button_fingers.values()
-	for act_key in _skill_hit_circles:
-		var info: Dictionary = _skill_hit_circles[act_key]
-		var c: Vector2 = info["center"]
-		var pad := 10.0 * _layout_scale
-		var r := maxf(1.0, float(info["radius"]) - pad)
-		var held := held_actions.has(act_key)
-		var pulse := float(_action_pulses.get(act_key, 0.0))
-		var ink := Color("#FFD362") if act_key == "skill_f" else Color("#73E2FF")
-		_draw_press(c, r, pad, ink, held, pulse)
+	if not _held_counts.is_empty() or not _action_pulses.is_empty():
+		for act_key in _skill_hit_circles:
+			if not _held_counts.has(act_key) and not _action_pulses.has(act_key):
+				continue
+			var info: Dictionary = _skill_hit_circles[act_key]
+			var c: Vector2 = info["center"]
+			var pad := 10.0 * _layout_scale
+			var r := maxf(1.0, float(info["radius"]) - pad)
+			var held := _held_counts.has(act_key)
+			var pulse := float(_action_pulses.get(act_key, 0.0))
+			var ink := Color("#FFD362") if act_key == "skill_f" else Color("#73E2FF")
+			_draw_press(c, r, pad, ink, held, pulse, _disc_layer)
 
 	# 2.1) 领域就绪外圈：暗金细底线 + 炽金呼吸环；濒死反杀切换为快节奏金红双环（纯锐线、无外发光）
 	if _ult_ready and _skill_hit_circles.has("skill_f"):
@@ -635,22 +770,26 @@ func _draw() -> void:
 			var outer_wave := 0.5 + 0.5 * sin(fast_phase - 0.85)
 			var outer_col := Color(1.0, 0.24, 0.16).lerp(Color(1.0, 0.64, 0.24), outer_wave)
 			outer_col.a = 0.62 + 0.34 * outer_wave
-			draw_arc(uc, ur + 0.8 + fast_wave * 1.4, 0.0, TAU, 96, Color(1.0, 0.85, 0.38, 0.64 + 0.32 * fast_wave), 2.2, true)
-			draw_arc(uc, ur + 4.6 + outer_wave * 2.2, 0.0, TAU, 96, outer_col, 2.0, true)
+			_disc_layer.draw_arc(uc, ur + 0.8 + fast_wave * 1.4, 0.0, TAU, 96, Color(1.0, 0.85, 0.38, 0.64 + 0.32 * fast_wave), 2.2, true)
+			_disc_layer.draw_arc(uc, ur + 4.6 + outer_wave * 2.2, 0.0, TAU, 96, outer_col, 2.0, true)
 		else:
 			var wave := 0.5 - 0.5 * cos(_ult_pulse_time * TAU / 1.6)
 			var gold_col := Color(0.86, 0.64, 0.22).lerp(Color(1.0, 0.90, 0.54), wave)
 			gold_col.a = 0.58 + 0.38 * wave
-			draw_arc(uc, ur + 0.4, 0.0, TAU, 96, Color(0.56, 0.40, 0.14, 0.48), 1.2, true)
-			draw_arc(uc, ur + 1.6 + wave * 2.2, 0.0, TAU, 96, gold_col, 1.8 + 0.6 * wave, true)
+			_disc_layer.draw_arc(uc, ur + 0.4, 0.0, TAU, 96, Color(0.56, 0.40, 0.14, 0.48), 1.2, true)
+			_disc_layer.draw_arc(uc, ur + 1.6 + wave * 2.2, 0.0, TAU, 96, gold_col, 1.8 + 0.6 * wave, true)
 
+func _draw_actions() -> void:
+	if not controls_active or not _touch_area.has_area():
+		return
+	var font := get_theme_default_font()
 	# 3) 3+1 副动作圆形触控按钮（闪避 / 跳跃 / 锁敌 / 切目标）
 	for btn in _aux_buttons:
 		var act := str(btn["action"])
 		var c: Vector2 = btn["center"]
 		var r: float = float(btn["radius"])
 		var acc: Color = btn["accent"]
-		var held := held_actions.has(act)
+		var held := _held_counts.has(act)
 		var pulse := float(_action_pulses.get(act, 0.0))
 		var draw_r := r * (1.0 - 0.075 * maxf(pulse, 0.65 if held else 0.0))
 		var txt := str(btn["label"])
@@ -663,26 +802,26 @@ func _draw() -> void:
 			pips = FighterController.MAX_JUMPS
 			stock = _jumps
 			if not _can_jump:
-				acc = Color("#8497B5")
+				acc = UNAVAILABLE_INK
 		elif act == "dodge":
 			if _airborne:
 				txt = "空闪"
 				pips = FighterController.MAX_AIR_DASHES
 				stock = _dashes
 			if not _can_dodge:
-				acc = Color("#8497B5")
+				acc = UNAVAILABLE_INK
 
-		draw_circle(c, draw_r + 2.5, Color(0.01, 0.016, 0.032, 0.86), true, -1.0, true)
+		_action_layer.draw_circle(c, draw_r + 2.5, Color(0.01, 0.016, 0.032, 0.86), true, -1.0, true)
 		var bg := acc.darkened(0.66) if held else Color(0.05, 0.08, 0.15, 0.82)
 		bg.a = 0.90 if held else 0.82
-		draw_circle(c, draw_r, bg, true, -1.0, true)
-		draw_arc(c, draw_r, 0.0, TAU, 40, acc, 2.2 if held else 1.8, true)
+		_action_layer.draw_circle(c, draw_r, bg, true, -1.0, true)
+		_action_layer.draw_arc(c, draw_r, 0.0, TAU, 40, acc, 2.2 if held else 1.8, true)
 		_draw_press(c, r, AUX_HIT_PADDING, acc, held, pulse)
 		var fs := maxi(8, roundi(draw_r * (0.50 if txt.length() > 1 else 0.59)))
 		var base := Vector2(c.x - draw_r, c.y + fs * 0.36 - (draw_r * 0.12 if pips > 0 else 0.0))
-		draw_string_outline(font, base, txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, 3, Color(0.01, 0.02, 0.05, 0.95))
-		draw_string(font, base, txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, acc.lightened(0.45))
+		_action_layer.draw_string_outline(font, base, txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, 3, Color(0.01, 0.02, 0.05, 0.95))
+		_action_layer.draw_string(font, base, txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, acc.lightened(0.45))
 		for i in range(pips):
 			var center := c + Vector2((float(i) - (pips - 1) * 0.5) * 0.32, 0.48) * draw_r
 			var full := i < stock
-			draw_circle(center, maxf(1.0, draw_r * 0.087), acc, full, -1.0 if full else 1.2, true)
+			_action_layer.draw_circle(center, maxf(1.0, draw_r * 0.087), acc, full, -1.0 if full else 1.2, true)

@@ -4,64 +4,116 @@ extends RefCounted
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 
+static func _remaining(value: float, dt: float) -> float:
+	return value - dt if value > dt and is_finite(value) else 0.0
+
+static func _bounded(value: float, maximum: float) -> float:
+	# 显式写正零，避免 NaN 或 -0.0 进入 HUD 和权威包。
+	return minf(value, maximum) if value > 0.0 and is_finite(value) else 0.0
+
 static func tick_timers(fighter: FighterController, dt: float) -> void:
-	var cooldown_rate: float = 1.0
-	if fighter._is_domain_debuff_live(CombatIds.CHAR_CLAUDE):
-		cooldown_rate *= 0.58
-	if fighter.domain_buff_id == CombatIds.CHAR_GEMINI:
-		cooldown_rate *= 1.60
+	if fighter.is_dead or dt <= 0.0 or not is_finite(dt):
+		return
+	# 权威命中包可先把客机从 cast 切到 hit，不能再依赖 update_cast 收回预扣冷却。
+	if not fighter._pending_cast_refund.is_empty() and not fighter.cast_fired and fighter.state_name != "cast":
+		fighter._abort_cast(false)
+
 	var training: bool = fighter.is_local_player and GameState.mode == GameState.GameMode.TRAINING
 	var zero_cd: bool = training and GameState.training_zero_cd
-	var e_was_cooling: bool = float(fighter.cooldowns[CombatIds.SLOT_E]) > 0.0
-	for key in fighter.cooldowns:
-		fighter.cooldowns[key] = 0.0 if zero_cd else maxf(0.0, float(fighter.cooldowns[key]) - dt * cooldown_rate)
+	var cooldown_dt := dt
+	if not zero_cd:
+		if fighter.domain_debuff_id == CombatIds.CHAR_CLAUDE and fighter._is_domain_debuff_live(CombatIds.CHAR_CLAUDE):
+			cooldown_dt *= 0.58
+		if fighter.domain_buff_id == CombatIds.CHAR_GEMINI:
+			cooldown_dt *= 1.60
+	var e_ready := false
+	var cooldowns := fighter.cooldowns
+	for key in cooldowns:
+		var cd: float = cooldowns[key]
+		if cd == 0.0:
+			continue
+		var left := 0.0 if zero_cd else _remaining(cd, cooldown_dt)
+		cooldowns[key] = left
+		if key == CombatIds.SLOT_E and cd > 0.0 and left == 0.0:
+			e_ready = true
+	var old_mp := fighter.mp
+	var old_ult := fighter.ult
 	if training and GameState.training_infinite_mp:
 		fighter.mp = fighter.max_mp
 		fighter.ult = fighter.max_ult
 	else:
-		var mp_regen: float = 26.0 if fighter.domain_buff_id == CombatIds.CHAR_WHALE else 11.5
-		fighter.mp = minf(fighter.max_mp, fighter.mp + dt * mp_regen)
+		if old_mp != fighter.max_mp:
+			var regen := 26.0 if fighter.domain_buff_id == CombatIds.CHAR_WHALE else 11.5
+			fighter.mp = _bounded(old_mp + dt * regen, fighter.max_mp)
+		if not (old_ult >= 0.0 and old_ult <= fighter.max_ult):
+			fighter.ult = _bounded(old_ult, fighter.max_ult)
+	if not (fighter.hp > 0.0 and fighter.hp <= fighter.max_hp):
+		fighter.hp = _bounded(fighter.hp, fighter.max_hp)
 
-	fighter._domain_ready_guard = maxf(0.0, fighter._domain_ready_guard - dt)
-	var ult_full: bool = fighter.ult >= fighter.max_ult
-	if (fighter.is_local_player and not fighter.is_ai and not zero_cd
-			and not fighter.is_dead and fighter.hp > 0.0 and fighter.state_name not in ["ko", "victory"]):
-		if not (fighter.arena_ref is ArenaMain and fighter.arena_ref.match_state in ["ko", "over"]):
-			if e_was_cooling and float(fighter.cooldowns[CombatIds.SLOT_E]) <= 0.0:
+	if fighter._domain_ready_guard != 0.0:
+		fighter._domain_ready_guard = _remaining(fighter._domain_ready_guard, dt)
+	var ult_full := fighter.ult >= fighter.max_ult
+	var pending := not fighter._pending_cast_refund.is_empty()
+	var ult_ready := ult_full and not pending and not fighter._ult_was_full and fighter._domain_ready_guard <= 0.0
+	if (e_ready or ult_ready) and fighter.is_local_player and not fighter.is_ai and not zero_cd and fighter.hp > 0.0:
+		var arena := fighter.arena_ref
+		var ended: bool = arena is ArenaMain and (arena.match_state == "ko" or arena.match_state == "over")
+		if not ended and fighter.state_name != "ko" and fighter.state_name != "victory":
+			if e_ready:
 				AudioManager.play_skill_ready(false)
-			if (ult_full and fighter._pending_cast_refund.is_empty()
-					and not fighter._ult_was_full and fighter._domain_ready_guard <= 0.0):
+			if ult_ready:
 				fighter._domain_ready_guard = 2.0
 				AudioManager.play_skill_ready(true)
-	if fighter._pending_cast_refund.is_empty():
+	if not pending and fighter._ult_was_full != ult_full:
 		fighter._ult_was_full = ult_full
+	if fighter.mp != old_mp:
+		fighter.mp_changed.emit(fighter.mp, fighter.max_mp)
+	if fighter.ult != old_ult:
+		fighter.ult_changed.emit(fighter.ult, fighter.max_ult)
 
-	fighter.mp_changed.emit(fighter.mp, fighter.max_mp)
-	fighter.ult_changed.emit(fighter.ult, fighter.max_ult)
-
-	fighter.invuln_timer = maxf(0.0, fighter.invuln_timer - dt)
-	fighter._perfect_dodge_cd = maxf(0.0, fighter._perfect_dodge_cd - dt)
-	if fighter.invuln_timer <= 0.0:
+	if fighter.invuln_timer != 0.0:
+		fighter.invuln_timer = _remaining(fighter.invuln_timer, dt)
+	if fighter._perfect_dodge_cd != 0.0:
+		fighter._perfect_dodge_cd = _remaining(fighter._perfect_dodge_cd, dt)
+	if fighter.hitstun_timer != 0.0:
+		fighter.hitstun_timer = _remaining(fighter.hitstun_timer, dt)
+	if fighter.silence_timer != 0.0:
+		fighter.silence_timer = _remaining(fighter.silence_timer, dt)
+	if fighter.status_popup_cooldown != 0.0:
+		fighter.status_popup_cooldown = _remaining(fighter.status_popup_cooldown, dt)
+	if fighter.overload_timer != 0.0:
+		fighter.overload_timer = _remaining(fighter.overload_timer, dt)
+	if fighter.shield_timer != 0.0:
+		fighter.shield_timer = _remaining(fighter.shield_timer, dt)
+	if fighter._shield_feedback_cd != 0.0:
+		fighter._shield_feedback_cd = _remaining(fighter._shield_feedback_cd, dt)
+	if fighter.deep_think_timer != 0.0:
+		fighter.deep_think_timer = _remaining(fighter.deep_think_timer, dt)
+	if fighter.brake_timer != 0.0:
+		fighter.brake_timer = _remaining(fighter.brake_timer, dt)
+	if fighter.takeoff_timer != 0.0:
+		fighter.takeoff_timer = _remaining(fighter.takeoff_timer, dt)
+	if fighter.landing_timer != 0.0:
+		fighter.landing_timer = _remaining(fighter.landing_timer, dt)
+	if fighter.start_dust_cooldown != 0.0:
+		fighter.start_dust_cooldown = _remaining(fighter.start_dust_cooldown, dt)
+	if fighter.dodge_recovery_timer != 0.0:
+		fighter.dodge_recovery_timer = _remaining(fighter.dodge_recovery_timer, dt)
+	if fighter._dodge_invulnerable and fighter.invuln_timer <= 0.0:
 		fighter._dodge_invulnerable = false
-	fighter.hitstun_timer = maxf(0.0, fighter.hitstun_timer - dt)
-	fighter.silence_timer = maxf(0.0, fighter.silence_timer - dt)
-	fighter.status_popup_cooldown = maxf(0.0, fighter.status_popup_cooldown - dt)
-	fighter.overload_timer = maxf(0.0, fighter.overload_timer - dt)
-	fighter.shield_timer = maxf(0.0, fighter.shield_timer - dt)
-	fighter._shield_feedback_cd = maxf(0.0, fighter._shield_feedback_cd - dt)
-	fighter.deep_think_timer = maxf(0.0, fighter.deep_think_timer - dt)
-	fighter.brake_timer = maxf(0.0, fighter.brake_timer - dt)
-	fighter.takeoff_timer = maxf(0.0, fighter.takeoff_timer - dt)
-	fighter.landing_timer = maxf(0.0, fighter.landing_timer - dt)
-	fighter.start_dust_cooldown = maxf(0.0, fighter.start_dust_cooldown - dt)
-	fighter.dodge_recovery_timer = maxf(0.0, fighter.dodge_recovery_timer - dt)
 
-	if fighter.state_name != "attack" and fighter.attack_combo_window > 0.0:
-		fighter.attack_combo_window = maxf(0.0, fighter.attack_combo_window - dt)
-		if fighter.attack_combo_window <= 0.0:
-			fighter.attack_step = 0
+	if fighter.attack_step > 0:
+		if fighter.hitstun_timer > 0.0 or fighter.state_name == "hit":
+			FighterController.FighterMelee._close_swing(fighter, true)
+		elif fighter.state_name != "attack":
+			# 闪避、跳跃或远端事件可能直接切换状态，保留取消方已经开启的续段窗口。
+			if fighter.attack_duration > 0.0:
+				FighterController.FighterMelee._close_swing(fighter, false)
+			fighter.attack_combo_window = _remaining(fighter.attack_combo_window, dt)
+			if fighter.attack_combo_window <= 0.0:
+				fighter.attack_step = 0
 	if fighter.combo_decay > 0.0:
-		fighter.combo_decay = maxf(0.0, fighter.combo_decay - dt)
+		fighter.combo_decay = _remaining(fighter.combo_decay, dt)
 		if fighter.combo_decay <= 0.0:
 			fighter.combo_count = 0
 			fighter.combo_changed.emit(0)

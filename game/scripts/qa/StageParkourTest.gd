@@ -40,10 +40,18 @@ func _run_all() -> void:
 		var pads := builder.get_updraft_pads()
 		var dest := builder.get_destructibles()
 		var climb_cnt := get_tree().get_nodes_in_group("climbable").size()
-		print("[STAGE_TEST] %s spawns=%d pads=%d dest=%d climbable=%d r=%.1f" % [
-			sid, spawns.size(), pads.size(), dest.size(), climb_cnt, builder.arena_radius
+		var plats_ok: bool = builder.platform_bodies.size() >= 4
+		for pb: StaticBody3D in builder.platform_bodies:
+			if not is_instance_valid(pb) or not pb.is_in_group("climbable") or pb.is_in_group("destructible"):
+				plats_ok = false
+		var dest_clean: bool = true
+		for dp: Node3D in dest:
+			if is_instance_valid(dp) and dp.is_in_group("climbable"):
+				dest_clean = false
+		print("[STAGE_TEST] %s spawns=%d pads=%d dest=%d climbable=%d plats_ok=%s dest_clean=%s r=%.1f" % [
+			sid, spawns.size(), pads.size(), dest.size(), climb_cnt, plats_ok, dest_clean, builder.arena_radius
 		])
-		if spawns.size() < 4 or pads.size() < 2 or dest.size() < 4 or climb_cnt < 4 or builder.arena_radius < 20.0:
+		if spawns.size() < 4 or pads.size() < 2 or dest.size() < 4 or climb_cnt < 4 or not plats_ok or not dest_clean or builder.arena_radius < 20.0:
 			print("FAIL stage missing components: ", sid)
 			ok = false
 
@@ -229,6 +237,10 @@ func _run_all() -> void:
 	var corner_ok: bool = await _corner_edge_assist_test(jumper, parkour)
 	ok = ok and corner_ok
 
+	# 6) 墙面滑降 + 连续蹬墙攀爬 + 屋顶翻越 + 空气墙排除回归
+	var wall_climb_ok: bool = await _wall_climb_regression_test(jumper, parkour)
+	ok = ok and wall_climb_ok
+
 	for child in get_children():
 		child.queue_free()
 	AudioManager.stop_all_audio()
@@ -280,3 +292,114 @@ func _corner_edge_assist_test(jumper: FighterController, parkour: ParkourControl
 		hit_corner, assisted, mantling, climbed, jumper.global_position.y, corner_ok
 	])
 	return corner_ok
+
+## 墙面滑降 + 连续蹬墙攀爬 + 屋顶平滑翻越 + 外圈空气墙防误吸附回归
+func _wall_climb_regression_test(jumper: FighterController, parkour: ParkourController) -> bool:
+	var dt: float = 1.0 / 60.0
+	var tower := StaticBody3D.new()
+	tower.add_to_group("climbable")
+	var tcs := CollisionShape3D.new()
+	var tbox := BoxShape3D.new()
+	tbox.size = Vector3(4.0, 9.0, 4.0)
+	tcs.shape = tbox
+	tower.add_child(tcs)
+	add_child(tower)
+	# 建筑顶面 y=9.0，南立面 z=-6.0（法线 +Z），距原点约 13.4m 位于有效场内。
+	tower.global_position = Vector3(-12.0, 4.5, -8.0)
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+
+	# A) 空中前推贴近高墙触发 is_wall_sliding，并将下坠速度钳制在 WALL_SLIDE_MAX_SPEED 附近。
+	parkour.reset_for_new_round()
+	jumper.state_name = "jump"
+	jumper.global_position = Vector3(-12.0, 3.0, -5.45)
+	jumper.velocity = Vector3(0.0, -9.0, 0.0)
+	var slide_started: bool = parkour.step_traversal(Vector3.FORWARD, false, dt)
+	for _i in range(15):
+		parkour.step_traversal(Vector3.FORWARD, false, dt)
+		jumper.move_and_slide()
+	var slide_vy: float = jumper.velocity.y
+	var slide_speed: float = parkour.wall_slide_speed
+	var slide_ok: bool = (slide_started and parkour.is_wall_sliding and parkour.is_wall_gripping()
+		and parkour.wall_grip_time > 0.0
+		and absf(slide_vy - (-ParkourController.WALL_SLIDE_MAX_SPEED)) < 0.05
+		and absf(slide_speed - ParkourController.WALL_SLIDE_MAX_SPEED) < 0.05)
+
+	# B) 墙面滑降时按跳触发第 1 次蹬墙跳（vy > 10.0，wall_jump_count 递增为 1）。
+	var y_before_wj1: float = jumper.global_position.y
+	var wj1_taken: bool = parkour.step_traversal(Vector3.FORWARD, true, dt)
+	var wj1_vy: float = jumper.velocity.y
+	var wj1_ok: bool = (wj1_taken and not parkour.is_wall_sliding and wj1_vy > 10.0
+		and parkour.wall_jump_count == 1 and parkour.grab_cooldown > 0.0
+		and parkour.wall_jump_steer_timer > 0.0)
+
+	# C) 重抓冷却内不误吸附，冷却结束后重新贴墙允许第 2 次连续蹬墙跳向上攀爬。
+	var regrab_blocked_early: bool = not parkour.step_traversal(Vector3.FORWARD, false, dt)
+	var regrabbed: bool = false
+	for _i in range(50):
+		jumper.velocity.y -= 24.0 * dt
+		if parkour.wall_jump_steer_timer <= 0.0:
+			jumper.velocity.z = move_toward(jumper.velocity.z, -7.0, 50.0 * dt)
+		jumper.move_and_slide()
+		if parkour.step_traversal(Vector3.FORWARD, false, dt) and parkour.is_wall_sliding:
+			regrabbed = true
+			break
+	var y_before_wj2: float = jumper.global_position.y
+	var wj2_taken: bool = parkour.step_traversal(Vector3.FORWARD, true, dt) if regrabbed else false
+	var wj2_vy: float = jumper.velocity.y
+	var wj2_ok: bool = (regrab_blocked_early and regrabbed and wj2_taken and wj2_vy > 10.0
+		and parkour.wall_jump_count == 2 and y_before_wj2 > y_before_wj1 + 1.0)
+
+	# D) 越过建筑顶部边缘后触发平滑屋顶翻越并稳落台顶（y >= 9.0，wall_jump_count 归零）。
+	var mantle_triggered: bool = false
+	for _i in range(60):
+		jumper.velocity.y -= 24.0 * dt
+		if parkour.wall_jump_steer_timer <= 0.0:
+			jumper.velocity.z = move_toward(jumper.velocity.z, -7.0, 50.0 * dt)
+		jumper.move_and_slide()
+		if parkour.step_traversal(Vector3.FORWARD, false, dt) and parkour.is_mantling:
+			mantle_triggered = true
+			break
+	var mantle_target_pos: Vector3 = parkour.mantle_target
+	if mantle_triggered:
+		for _i in range(36):
+			if not parkour.is_mantling:
+				break
+			parkour.step_traversal(Vector3.FORWARD, false, dt)
+	var rooftop_y: float = jumper.global_position.y
+	var rooftop_ok: bool = (mantle_triggered and not parkour.is_busy()
+		and rooftop_y >= 9.0
+		and jumper.global_position.distance_to(mantle_target_pos) < 0.05
+		and parkour.wall_jump_count == 0)
+
+	# E) 竞技场最外圈空气墙（无论是否误加 climbable 组）均不得触发墙面滑降。
+	var active_r: float = jumper._effective_arena_radius()
+	var outer_wall := StaticBody3D.new()
+	var ocs := CollisionShape3D.new()
+	var obox := BoxShape3D.new()
+	obox.size = Vector3(0.8, 6.0, 6.0)
+	ocs.shape = obox
+	outer_wall.add_child(ocs)
+	add_child(outer_wall)
+	outer_wall.global_position = Vector3(active_r + 0.6, 3.0, 0.0)
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+
+	parkour.reset_for_new_round()
+	jumper.state_name = "jump"
+	jumper.global_position = Vector3(active_r - 0.25, 2.0, 0.0)
+	jumper.velocity = Vector3(0.0, -5.0, 0.0)
+	var boundary_plain: bool = parkour.step_traversal(Vector3.RIGHT, false, dt)
+	var boundary_plain_ok: bool = (not boundary_plain) and (not parkour.is_wall_sliding)
+	outer_wall.add_to_group("climbable")
+	var boundary_tagged: bool = parkour.step_traversal(Vector3.RIGHT, false, dt)
+	var boundary_ok: bool = boundary_plain_ok and (not boundary_tagged) and (not parkour.is_wall_sliding)
+
+	tower.queue_free()
+	outer_wall.queue_free()
+
+	var all_ok: bool = slide_ok and wj1_ok and wj2_ok and rooftop_ok and boundary_ok
+	print("[WALL_CLIMB_TEST] slide=%s(vy=%.2f) wj1=%s(vy=%.1f) wj2=%s(vy=%.1f) rooftop=%s(y=%.2f) boundary=%s PASS=%s" % [
+		slide_ok, slide_vy, wj1_ok, wj1_vy, wj2_ok, wj2_vy, rooftop_ok, rooftop_y, boundary_ok, all_ok
+	])
+	return all_ok

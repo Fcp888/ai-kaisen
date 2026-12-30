@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -226,7 +227,7 @@ def split_smoothstep_args(code: str, open_paren_idx: int) -> Tuple[List[str], in
 
 def check_resource_references() -> int:
     print("=" * 76)
-    print("[1/6] 资源引用完整性 (res:// references)")
+    print("[1/7] 资源引用完整性 (res:// references)")
     print("=" * 76)
     if not GAME_DIR.is_dir():
         print(f"  [ERROR] 缺少 game 目录: {GAME_DIR}")
@@ -297,7 +298,7 @@ def check_resource_references() -> int:
 
 def check_shader_smoothstep() -> int:
     print("=" * 76)
-    print("[2/6] RTX 5060 Vulkan 着色器红线 (smoothstep edge0 > edge1)")
+    print("[2/7] RTX 5060 Vulkan 着色器红线 (smoothstep edge0 > edge1)")
     print("=" * 76)
     gd_files = iter_project_files(GAME_DIR, (".gd",))
     shader_files = (
@@ -358,7 +359,7 @@ def check_shader_smoothstep() -> int:
 
 def check_license_files() -> int:
     print("=" * 76)
-    print("[3/6] 关键开源署名文件完好 (LICENSE / ATTRIBUTION)")
+    print("[3/7] 关键开源署名文件完好 (LICENSE / ATTRIBUTION)")
     print("=" * 76)
     errors: List[str] = []
     for rel in REQUIRED_LICENSE_FILES:
@@ -383,7 +384,7 @@ def check_license_files() -> int:
 
 def check_asset_manifest() -> int:
     print("=" * 76)
-    print("[4/6] 资产与插件清单 (Asset Manifest — 信息统计，不计 ERROR)")
+    print("[4/7] 资产与插件清单 (Asset Manifest — 信息统计，不计 ERROR)")
     print("=" * 76)
     for label, rel_dir, pattern in ASSET_MANIFEST_SPECS:
         directory = PROJECT_ROOT / rel_dir
@@ -410,7 +411,7 @@ def check_asset_manifest() -> int:
 
 def check_code_hygiene() -> int:
     print("=" * 76)
-    print("[5/6] 代码 Hygiene (冲突标记 & 空 .gd 文件)")
+    print("[5/7] 代码 Hygiene (冲突标记 & 空 .gd 文件)")
     print("=" * 76)
     gd_files = iter_project_files(GAME_DIR, (".gd",))
     tscn_files = iter_project_files(GAME_DIR, (".tscn",))
@@ -446,7 +447,7 @@ def check_code_hygiene() -> int:
 
 def check_stage_and_ai() -> int:
     print("=" * 76)
-    print("[6/6] v0.15.x 关键模块与工具、舞台、BGM、镜影 AI、历史战绩与 UI 回归场景")
+    print("[6/7] v0.15.x 关键模块与工具、舞台、BGM、镜影 AI、历史战绩与 UI 回归场景")
     print("=" * 76)
     errors = 0
     scripts = GAME_DIR / "scripts"
@@ -488,6 +489,9 @@ def check_stage_and_ai() -> int:
         "arena/ArenaBuilder.gd": (
             (r'"frost_citadel"\s*:\s*return\s+3\b', "舞台模式 3"),
             (r'"bamboo_valley"\s*:\s*return\s+4\b', "青竹林谷舞台模式 4"),
+            (r'\bSTAGE_FLOOR_SHADER\b', "外置地板着色器 STAGE_FLOOR_SHADER"),
+        ),
+        "../shaders/stage_floor.gdshader": (
             (r'\bu_stage_mode\s*==\s*3\b', "着色器 u_stage_mode == 3"),
             (r'\bu_stage_mode\s*==\s*4\b', "着色器 u_stage_mode == 4"),
         ),
@@ -566,7 +570,86 @@ def check_stage_and_ai() -> int:
                 errors += 1
             else:
                 print(f"         OK  README.md 版本号与 GameState.APP_VERSION ({ver}) 同步")
+    print()
     return errors
+
+
+def check_gd_line_limits() -> int:
+    print("=" * 76)
+    print("[7/7] GDScript 行数棘轮门禁 (Anti-Monolith Ratchet Gate)")
+    print("=" * 76)
+    config_path = PROJECT_ROOT / "tools" / "gd_line_limits.json"
+    if not config_path.is_file():
+        print(f"  [ERROR] 缺少棘轮配置文件: {rel_posix(config_path)}")
+        print()
+        return 1
+
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"  [ERROR] 无法解析 {rel_posix(config_path)}: {exc}")
+        print()
+        return 1
+
+    default_prod_limit = int(config.get("default_prod_limit", 450))
+    default_qa_limit = int(config.get("default_qa_limit", 600))
+    shrink_hint_threshold = int(config.get("shrink_hint_threshold", 50))
+    raw_caps = config.get("ratchet_caps", {})
+    if not isinstance(raw_caps, dict):
+        print(f"  [ERROR] {rel_posix(config_path)} 中 ratchet_caps 必须为 JSON 对象")
+        print()
+        return 1
+
+    ratchet_caps = {str(k).replace("\\", "/"): int(v) for k, v in raw_caps.items()}
+    gd_files = iter_project_files(GAME_DIR / "scripts", (".gd",))
+
+    errors: List[str] = []
+    infos: List[str] = []
+    seen_paths = set()
+    hint = "请按模块化规矩拆分子模块，禁止继续往大文件堆砌"
+
+    for path in gd_files:
+        rel = rel_posix(path)
+        seen_paths.add(rel)
+        line_count = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
+        is_qa = rel.startswith("game/scripts/qa/")
+        default_limit = default_qa_limit if is_qa else default_prod_limit
+
+        if rel in ratchet_caps:
+            cap = ratchet_caps[rel]
+            if line_count > cap:
+                errors.append(
+                    f"  [ERROR] {rel} 当前 {line_count} 行 > 棘轮上限 {cap} 行（+{line_count - cap}）—— {hint}"
+                )
+            elif cap - line_count >= shrink_hint_threshold:
+                infos.append(
+                    f"  [INFO] {rel} 当前 {line_count} 行（较上限 {cap} 减少 {cap - line_count} 行）—— 可下调上限以锁住瘦身成果"
+                )
+        elif line_count > default_limit:
+            kind_label = "QA " if is_qa else "生产"
+            errors.append(
+                f"  [ERROR] {rel} 当前 {line_count} 行 > 默认{kind_label}上限 {default_limit} 行（+{line_count - default_limit}）—— {hint}"
+            )
+
+    for rel in sorted(ratchet_caps):
+        if rel not in seen_paths:
+            infos.append(f"  [INFO] {rel} 已不存在，可从 tools/gd_line_limits.json 移除过期棘轮条目")
+
+    if not errors:
+        print(
+            f"  [OK] GDScript 行数棘轮门禁（扫描 {len(gd_files)} 个 .gd，{len(ratchet_caps)} 个文件受控，0 越线；"
+            f"默认上限：生产 {default_prod_limit} / QA {default_qa_limit} 行）"
+        )
+    else:
+        print(
+            f"  [ERROR] GDScript 行数棘轮门禁（扫描 {len(gd_files)} 个 .gd，{len(ratchet_caps)} 个文件受控，{len(errors)} 越线）"
+        )
+    for line in errors:
+        print(line)
+    for line in infos:
+        print(line)
+    print()
+    return len(errors)
 
 
 def main() -> int:
@@ -582,6 +665,7 @@ def main() -> int:
     total_errors += check_asset_manifest()
     total_errors += check_code_hygiene()
     total_errors += check_stage_and_ai()
+    total_errors += check_gd_line_limits()
 
     print("=" * 76)
     if total_errors > 0:

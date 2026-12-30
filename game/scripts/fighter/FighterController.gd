@@ -32,6 +32,8 @@ var domain_barrier_mode: int = GameState.DomainBarrierMode.CLOSED
 var team_id: int = 0
 var parkour: ParkourController = null
 var _parkour_jump_edge: bool = false
+var is_wall_sliding: bool = false
+var wall_slide_normal: Vector3 = Vector3.ZERO
 
 var max_hp: float = 1100.0
 var hp: float = 1100.0
@@ -378,6 +380,8 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	_coyote_timer = 0.0
 	_parkour_jump_edge = false
 	_virtual_jump_pending = false
+	is_wall_sliding = false
+	wall_slide_normal = Vector3.ZERO
 	if parkour != null:
 		parkour.reset_for_new_round()
 	global_position = spawn_pos
@@ -478,10 +482,16 @@ func _physics_process(delta: float) -> void:
 		if parkour_active:
 			var p_anim := parkour.get_recommended_anim()
 			if p_anim != "":
-				_play_anim(p_anim, 0.06, 1.15)
+				_play_anim(p_anim, 0.06, 0.55 if parkour.is_wall_sliding else 1.15)
 			state_name = "climb" if parkour.is_climbing else ("mantle" if parkour.is_mantling else "jump")
 			if not action_started_pre:
 				_consume_input_buffer()
+	if parkour != null:
+		is_wall_sliding = parkour.is_wall_sliding
+		wall_slide_normal = parkour.wall_normal if parkour.is_wall_sliding else Vector3.ZERO
+	else:
+		is_wall_sliding = false
+		wall_slide_normal = Vector3.ZERO
 
 	if not parkour_active:
 		if hitstun_timer > 0.0:
@@ -999,10 +1009,12 @@ func stop_round_actions() -> void:
 	_dodge_invulnerable = false
 	_virtual_jump_pending = false
 	_parkour_jump_edge = false
+	is_wall_sliding = false
+	wall_slide_normal = Vector3.ZERO
 	wish_dir = Vector3.ZERO
 	virtual_move_vec = Vector2.ZERO
 	input_buffer.clear()
-	if is_instance_valid(parkour) and (parkour.is_climbing or parkour.is_mantling or parkour.is_edge_assist):
+	if is_instance_valid(parkour) and (parkour.is_climbing or parkour.is_wall_sliding or parkour.is_mantling or parkour.is_edge_assist):
 		parkour.cancel_traversal()
 
 func _finish_ko(emit_signal: bool = true) -> void:

@@ -18,6 +18,13 @@ const ENEMY_COLOR := Color(1.0, 0.45, 0.42)
 const LOCK_INK := Color("#FFDA78")
 const DOT_EDGE := Color("#06101EF2")
 const HEIGHT_STEP := 1.6
+const _CARDINAL_DIRS := [Vector2(0.0, -1.0), Vector2(1.0, 0.0), Vector2(0.0, 1.0), Vector2(-1.0, 0.0)]
+const _DIAG_DIRS := [
+	Vector2(0.70710678, -0.70710678),
+	Vector2(0.70710678, 0.70710678),
+	Vector2(-0.70710678, 0.70710678),
+	Vector2(-0.70710678, -0.70710678),
+]
 
 var arena_r: float = GameState.ARENA_RADIUS
 var domain_active: bool = false
@@ -29,12 +36,17 @@ var fighter_dots: Array[Dictionary] = []
 var pickup_dots: Array[Dictionary] = []
 var anim_time: float = 0.0
 
+var _tri_pts := PackedVector2Array()
+var _diamond_pts := PackedVector2Array()
+
 func _init() -> void:
 	name = "TacticalMinimap"
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	custom_minimum_size = Vector2(DIAMETER, DIAMETER)
 	size = Vector2(DIAMETER, DIAMETER)
 	visible = false
+	_tri_pts.resize(3)
+	_diamond_pts.resize(4)
 
 func layout_for_touch(enabled: bool) -> void:
 	if enabled:
@@ -191,29 +203,43 @@ static func _domain_snapshot(domain_info: Dictionary) -> Dictionary:
 	return dom
 
 func set_snapshot(p_arena_r: float, p_domain: Dictionary, p_fighters: Array[Dictionary], p_pickups: Array[Dictionary]) -> void:
-	arena_r = maxf(p_arena_r, 1.0) if is_finite(p_arena_r) else 1.0
+	var next_r := maxf(p_arena_r, 1.0) if is_finite(p_arena_r) else 1.0
 	var dom := _domain_snapshot(p_domain)
+	var col_v: Variant = dom.color
+	var next_col := Color(1.0, 0.86, 0.48)
+	if col_v is Color and (col_v as Color).a > 0.01 and ((col_v as Color).r + (col_v as Color).g + (col_v as Color).b) > 0.12:
+		next_col = col_v
+	var changed: bool = not is_equal_approx(arena_r, next_r) \
+		or domain_active != dom.active \
+		or domain_closed != dom.closed \
+		or not is_equal_approx(domain_radius, float(dom.radius)) \
+		or domain_center != dom.center \
+		or domain_color != next_col \
+		or fighter_dots != p_fighters \
+		or pickup_dots != p_pickups
+	arena_r = next_r
 	domain_active = dom.active
 	domain_center = dom.center
 	domain_radius = dom.radius
 	domain_closed = dom.closed
-	var col_v: Variant = dom.color
-	if col_v is Color and (col_v as Color).a > 0.01 and ((col_v as Color).r + (col_v as Color).g + (col_v as Color).b) > 0.12:
-		domain_color = col_v
-	else:
-		domain_color = Color(1.0, 0.86, 0.48)
+	domain_color = next_col
 	fighter_dots = p_fighters
 	pickup_dots = p_pickups
-	queue_redraw()
+	if changed and visible:
+		queue_redraw()
 
 func clear_snapshot() -> void:
+	if not domain_active and domain_closed and domain_radius == 0.0 and domain_center == Vector3.ZERO \
+			and fighter_dots.is_empty() and pickup_dots.is_empty():
+		return
 	domain_active = false
 	domain_closed = true
 	domain_radius = 0.0
 	domain_center = Vector3.ZERO
 	fighter_dots = []
 	pickup_dots = []
-	queue_redraw()
+	if visible:
+		queue_redraw()
 
 func _map_world(x: float, z: float, limit: float = MAP_R) -> Vector2:
 	var off := Vector2(x, z) * (MAP_R / maxf(arena_r, 1.0))
@@ -261,22 +287,30 @@ func _draw_domain(dc: Vector2, dr: float) -> void:
 			lens.append(CENTER + Vector2.from_angle(axis + PI - map_half + 2.0 * map_half * i / map_steps) * MAP_R)
 		if half_arc > 0.001 and map_half > 0.001:
 			draw_colored_polygon(lens, fill)
-	var bright := domain_color.lerp(Color.WHITE, 0.30)
+	var bright := domain_color.lerp(Color.WHITE, 0.32)
 	if domain_closed:
-		draw_arc(dc, dr, start, start + span, 76, DOT_EDGE, 4.0, true)
-		draw_arc(dc, dr, start, start + span, 76, Color(bright, 0.98), 2.3, true)
+		# 封闭结界：双层实壁（深托底 + 高亮实线 + 内侧细反光），一眼区别于开放虚环。
+		draw_arc(dc, dr, start, start + span, 76, DOT_EDGE, 4.2, true)
+		draw_arc(dc, dr, start, start + span, 76, Color(bright, 0.99), 2.4, true)
+		if dr > 5.0:
+			var inner_half := ring_half_angle(dist, dr - 2.8)
+			if inner_half > 0.001:
+				draw_arc(dc, dr - 2.8, axis - inner_half, axis + inner_half, 64, Color(1.0, 1.0, 1.0, 0.32), 1.0, true)
 	else:
 		# 标准场居中开放时两圆恰好重合，波纹改向内收，避免盖住外圈刻度。
 		var wave := 0.5 - 0.5 * cos(anim_time * TAU / 1.8)
-		var wave_r := dr + (1.0 + 2.3 * wave) * (-1.0 if dr >= MAP_R and dist < 3.4 else 1.0)
+		var wave_r := dr + (1.0 + 2.5 * wave) * (-1.0 if dr >= MAP_R and dist < 3.4 else 1.0)
 		var wave_half := ring_half_angle(dist, wave_r)
 		if wave_half > 0.001:
-			draw_arc(dc, wave_r, axis - wave_half, axis + wave_half, 76, Color(bright, 0.46 - 0.34 * wave), 1.25, true)
-		var count := maxi(1, roundi(span * dr / 7.0))
+			draw_arc(dc, wave_r, axis - wave_half, axis + wave_half, 76, Color(bright, 0.52 - 0.36 * wave), 1.4, true)
+		var count := maxi(1, roundi(span * dr / 7.5))
 		var step := span / count
+		var dash_col := Color(bright, 0.74 + 0.26 * pulse)
 		for i in range(count):
 			var a := start + step * i
-			draw_arc(dc, dr, a, a + step * 0.62, 6, Color(bright, 0.68 + 0.30 * pulse), 1.9, true)
+			var b := a + step * 0.54
+			draw_arc(dc, dr, a, b, 5, DOT_EDGE, 3.4, true)
+			draw_arc(dc, dr, a, b, 5, dash_col, 2.0, true)
 
 static func elevation_position(p: Vector2, direction: int, locked: bool) -> Vector2:
 	var spacing := 11.5 if locked else 8.0
@@ -289,12 +323,13 @@ static func elevation_position(p: Vector2, direction: int, locked: bool) -> Vect
 func _draw_elevation(p: Vector2, direction: int, locked: bool, col: Color) -> void:
 	var marker := elevation_position(p, direction, locked)
 	var tip := Vector2.UP * direction
+	var fill_col := col.lightened(0.54)
 	for layer in range(2):
 		var r := 4.6 if layer == 0 else 3.0
-		draw_colored_polygon(PackedVector2Array([
-			marker + tip * r, marker + Vector2.RIGHT * r - tip * r * 0.65,
-			marker - Vector2.RIGHT * r - tip * r * 0.65,
-		]), DOT_EDGE if layer == 0 else col.lightened(0.54))
+		_tri_pts[0] = marker + tip * r
+		_tri_pts[1] = marker + Vector2.RIGHT * r - tip * r * 0.65
+		_tri_pts[2] = marker - Vector2.RIGHT * r - tip * r * 0.65
+		draw_colored_polygon(_tri_pts, DOT_EDGE if layer == 0 else fill_col)
 
 func _draw_contact(dot: Dictionary, locked: bool) -> void:
 	var p := _map_world(float(dot.get("x", 0.0)), float(dot.get("z", 0.0)), MAP_R - 1.4)
@@ -307,9 +342,11 @@ func _draw_contact(dot: Dictionary, locked: bool) -> void:
 	else:
 		for layer in range(2):
 			var r := 5.3 if layer == 0 else 3.7
-			draw_colored_polygon(PackedVector2Array([
-				p + Vector2.UP * r, p + Vector2.RIGHT * r, p + Vector2.DOWN * r, p + Vector2.LEFT * r,
-			]), DOT_EDGE if layer == 0 else col)
+			_diamond_pts[0] = p + Vector2.UP * r
+			_diamond_pts[1] = p + Vector2.RIGHT * r
+			_diamond_pts[2] = p + Vector2.DOWN * r
+			_diamond_pts[3] = p + Vector2.LEFT * r
+			draw_colored_polygon(_diamond_pts, DOT_EDGE if layer == 0 else col)
 	if locked:
 		var radius := 7.1 + 0.45 * sin(anim_time * 5.0)
 		for i in range(4):
@@ -337,15 +374,11 @@ func _draw() -> void:
 	draw_line(c + Vector2(-MAP_R, 0.0), c + Vector2(MAP_R, 0.0), cross_col, 1.0, true)
 	draw_line(c + Vector2(0.0, -MAP_R), c + Vector2(0.0, MAP_R), cross_col, 1.0, true)
 	draw_arc(c, MAP_R, 0.0, TAU_F, 72, Color(0.56, 0.78, 1.0, 0.62), 1.3, true)
-	for i in range(4):
-		var a := float(i) * PI * 0.5 - PI * 0.5
-		var dir := Vector2(cos(a), sin(a))
-		var tangent := dir.orthogonal()
+	for dir in _CARDINAL_DIRS:
+		var tangent: Vector2 = dir.orthogonal()
 		draw_line(c + dir * (MAP_R - 3.4), c + dir * (MAP_R + 2.6), Color(0.98, 0.88, 0.58, 0.92), 1.7, true)
 		draw_line(c + dir * (MAP_R + 4.1) - tangent * 1.9, c + dir * (MAP_R + 4.1) + tangent * 1.9, Color(0.98, 0.88, 0.58, 0.72), 1.3, true)
-	for i in range(4):
-		var a2 := float(i) * PI * 0.5 - PI * 0.25
-		var d2 := Vector2(cos(a2), sin(a2))
+	for d2 in _DIAG_DIRS:
 		draw_line(c + d2 * (MAP_R - 1.8), c + d2 * (MAP_R + 1.8), Color(0.72, 0.86, 1.0, 0.34), 1.0, true)
 	draw_circle(c, 1.1, Color(0.70, 0.86, 1.0, 0.34), true, -1.0, true)
 
@@ -392,14 +425,14 @@ func _draw() -> void:
 		var side := Vector2(-fwd.y, fwd.x)
 		var pulse := 0.5 + 0.5 * sin(anim_time * 3.6)
 		draw_arc(lp, 5.2 + 1.4 * pulse, 0.0, TAU_F, 24, Color(LOCAL_COLOR.r, LOCAL_COLOR.g, LOCAL_COLOR.b, 0.42 - 0.28 * pulse), 1.3, true)
-		var tip := lp + fwd * 9.4
-		var b1 := lp + fwd * 3.2 + side * 3.3
-		var b2 := lp + fwd * 3.2 - side * 3.3
-		var o_tip := lp + fwd * 10.9
-		var o_b1 := lp + fwd * 2.4 + side * 4.6
-		var o_b2 := lp + fwd * 2.4 - side * 4.6
-		draw_colored_polygon(PackedVector2Array([o_tip, o_b1, o_b2]), Color(0.01, 0.016, 0.03, 0.92))
-		draw_colored_polygon(PackedVector2Array([tip, b1, b2]), LOCAL_COLOR)
+		_tri_pts[0] = lp + fwd * 10.9
+		_tri_pts[1] = lp + fwd * 2.4 + side * 4.6
+		_tri_pts[2] = lp + fwd * 2.4 - side * 4.6
+		draw_colored_polygon(_tri_pts, Color(0.01, 0.016, 0.03, 0.92))
+		_tri_pts[0] = lp + fwd * 9.4
+		_tri_pts[1] = lp + fwd * 3.2 + side * 3.3
+		_tri_pts[2] = lp + fwd * 3.2 - side * 3.3
+		draw_colored_polygon(_tri_pts, LOCAL_COLOR)
 		draw_circle(lp, 4.2, Color(0.01, 0.016, 0.03, 0.92), true, -1.0, true)
 		draw_circle(lp, 2.9, LOCAL_COLOR, true, -1.0, true)
 		draw_circle(lp, 1.2, Color(1.0, 1.0, 1.0, 0.92), true, -1.0, true)

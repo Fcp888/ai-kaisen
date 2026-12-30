@@ -5,8 +5,11 @@ const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const ObstacleSight = preload("res://scripts/combat/ObstacleSight.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
+const _SURGE_QUERY := &"_fighter_surge_query"
 
 static func begin_cast(fighter: FighterController, slot: String, aim: Vector3) -> void:
+	if fighter.attack_duration > 0.0:
+		FighterController.FighterMelee._close_swing(fighter, false)
 	fighter._surge_pending = false
 	fighter.cast_slot = slot
 	fighter.cast_aim = fighter._unit_or(aim, -fighter.global_transform.basis.z)
@@ -40,57 +43,92 @@ static func begin_cast(fighter: FighterController, slot: String, aim: Vector3) -
 	fighter._play_cast_anim()
 	if slot in CombatIds.BASIC_SLOTS:
 		FighterController.FighterVisuals.begin_cast_glow(fighter)
+	# 资源由控制器在起手前预扣，远端纯表现镜像没有退款快照。
+	var pending := fighter._pending_cast_refund
+	if not pending.is_empty():
+		if float(pending.get("mp_cost", 0.0)) > 0.0:
+			fighter.mp_changed.emit(fighter.mp, fighter.max_mp)
+		if fighter.ult != float(pending.get("ult_before", fighter.ult)):
+			fighter.ult_changed.emit(fighter.ult, fighter.max_ult)
+
+# 深海漩涡只有一个目标，失锁或隔墙时 SkillKits 只画水圈。其他范围技和弹体允许打空。
+static func _can_release_vortex(fighter: FighterController) -> bool:
+	if not fighter._has_cast_context():
+		return false
+	var target := fighter._resolve_aim_target()
+	if target == null:
+		return false
+	var chest := Vector3.UP * 1.05
+	return fighter._has_melee_los(fighter.global_position + chest, target.global_position + chest, target)
 
 # 本地和联机镜像共用释放判定。结算可能同步触发 KO，先锁住释放帧，失败再回滚。
 static func fire_cast(fighter: FighterController) -> bool:
-	FighterController.FighterVisuals.clear_cast_glow(fighter)
-	fighter.cast_fired = true
-	if not fighter._execute_skill(fighter.cast_slot, fighter.cast_aim):
+	if fighter.cast_fired or fighter.state_name != "cast":
+		return false
+	if fighter.hitstun_timer > 0.0 or fighter.silence_timer > 0.0:
+		abort_cast(fighter)
+		return false
+	var slot := fighter.cast_slot
+	if (slot not in CombatIds.ALL_SLOTS or (slot == CombatIds.SLOT_R
+			and fighter.char_id == CombatIds.CHAR_WHALE and not _can_release_vortex(fighter))):
 		abort_cast(fighter, false)
 		return false
-	fighter._pending_cast_refund.clear()
+	var pending := fighter._pending_cast_refund
+	fighter.cast_fired = true
+	if not fighter._execute_skill(slot, fighter.cast_aim):
+		if is_same(pending, fighter._pending_cast_refund):
+			fighter.cast_fired = false
+			abort_cast(fighter, false)
+		return false
+	pending.clear()
+	if is_same(pending, fighter._pending_cast_refund):
+		FighterController.FighterVisuals.clear_cast_glow(fighter)
 	fighter._training_release_frame = Engine.get_physics_frames()
 	fighter.deep_think_timer = 0.0
 	return true
 
 static func abort_cast(fighter: FighterController, show_tip: bool = true) -> void:
+	if fighter.cast_fired:
+		return
 	FighterController.FighterVisuals.clear_cast_glow(fighter)
-	if fighter.cast_slot == CombatIds.SLOT_F:
+	if fighter.cast_slot == CombatIds.SLOT_F and fighter.state_name != "dodge":
 		# 对顶或友方抢先展开时，只退掉本次 F 临时赋予的无敌。
 		fighter.invuln_timer = maxf(0.0, fighter._pre_domain_invuln - fighter.cast_elapsed)
 		fighter._dodge_invulnerable = fighter._pre_domain_dodge and fighter.invuln_timer > 0.0
 	if fighter.state_name == "cast":
 		fighter.state_name = "jump" if not fighter.is_on_floor() else "idle"
 		fighter.state_timer = 0.0
+		fighter.remote_action_only = false
 	fighter.cast_slot = ""
-	fighter.cast_fired = false
-	fighter.remote_action_only = false
+	fighter.cast_elapsed = 0.0
+	fighter.cast_duration = 0.0
+	fighter.cast_release_at = 0.0
 	refund_unfired_cast(fighter, show_tip)
 
 static func update_cast(fighter: FighterController, dt: float) -> void:
-	if fighter.state_name != "cast":
+	if fighter.state_name != "cast" or not is_finite(dt) or dt <= 0.0:
 		return
 	if not fighter.cast_fired and (fighter.hitstun_timer > 0.0 or fighter.silence_timer > 0.0):
 		abort_cast(fighter)
 		return
 	fighter.cast_elapsed += dt
 	fighter.state_timer = maxf(0.0, fighter.cast_duration - fighter.cast_elapsed)
-	var flat_aim: Vector3 = fighter._unit_or(Vector3(fighter.cast_aim.x, 0.0, fighter.cast_aim.z), Vector3.ZERO)
 	if not fighter.cast_fired:
 		fighter.velocity.x = move_toward(fighter.velocity.x, 0.0, 20.0 * dt)
 		fighter.velocity.z = move_toward(fighter.velocity.z, 0.0, 20.0 * dt)
 		if fighter.cast_elapsed >= fighter.cast_release_at:
 			if not fire_cast(fighter):
 				return
-			fighter.spring_pitch_vel -= 1.50 if fighter.cast_slot == CombatIds.SLOT_F else 1.0
-			fighter.spring_stretch_vel += 1.20
 			if fighter.state_name != "cast":
 				return
+			fighter.spring_pitch_vel -= 1.50 if fighter.cast_slot == CombatIds.SLOT_F else 1.0
+			fighter.spring_stretch_vel += 1.20
 	else:
+		var flat_aim: Vector3 = fighter._unit_or(Vector3(fighter.cast_aim.x, 0.0, fighter.cast_aim.z), Vector3.ZERO)
 		var release_age: float = fighter.cast_elapsed - fighter.cast_release_at
-		var push: Vector3 = flat_aim * (2.4 if release_age < 0.09 else 0.0)
-		var recoil: Vector3 = -flat_aim * (3.0 if fighter.cast_slot == CombatIds.SLOT_F else 1.35)
-		var target: Vector3 = push + recoil * clampf(release_age / 0.20, 0.0, 1.0)
+		var push := 2.4 if release_age < 0.09 else 0.0
+		var recoil := 3.0 if fighter.cast_slot == CombatIds.SLOT_F else 1.35
+		var target := flat_aim * (push - recoil * clampf(release_age / 0.20, 0.0, 1.0))
 		fighter.velocity.x = move_toward(fighter.velocity.x, target.x, 22.0 * dt)
 		fighter.velocity.z = move_toward(fighter.velocity.z, target.z, 22.0 * dt)
 
@@ -103,27 +141,33 @@ static func update_cast(fighter: FighterController, dt: float) -> void:
 		fighter.spring_pitch_vel += 0.8
 
 static func refund_unfired_cast(fighter: FighterController, show_tip: bool = true) -> void:
-	if fighter._pending_cast_refund.is_empty():
+	var pending := fighter._pending_cast_refund
+	if pending.is_empty() or fighter.cast_fired:
 		return
-	var r_slot: String = str(fighter._pending_cast_refund.get("slot", ""))
-	var mp_cost: float = float(fighter._pending_cast_refund.get("mp_cost", 0.0))
-	var ult_before: float = float(fighter._pending_cast_refund.get("ult_before", fighter.ult))
-	var prev_last: String = str(fighter._pending_cast_refund.get("prev_last_cast", ""))
-	fighter._pending_cast_refund.clear()
+	var r_slot: String = pending.get("slot", "")
+	var mp_cost := float(pending.get("mp_cost", 0.0))
+	var ult_before := float(pending.get("ult_before", fighter.ult))
+	fighter.last_cast_slot = pending.get("prev_last_cast", "")
+	pending.clear()
 	if not r_slot.is_empty() and fighter.cooldowns.has(r_slot):
 		fighter.cooldowns[r_slot] = 0.0
-	if mp_cost > 0.0:
-		fighter.mp = minf(fighter.max_mp, fighter.mp + mp_cost)
-		fighter.mp_changed.emit(fighter.mp, fighter.max_mp)
-	fighter.ult = clampf(ult_before, 0.0, fighter.max_ult)
+	# 客机收到硬直、封禁或死亡包时，房主已经把退款计入包内资源，只需撤销本机预扣 CD。
+	var authoritative := ((fighter.state_name == "hit" or fighter.is_dead or fighter.silence_timer > 0.0
+			or fighter.hitstun_timer > 0.0) and NetworkManager.is_lan_active() and not NetworkManager.is_hosting)
+	if not authoritative:
+		if mp_cost > 0.0:
+			fighter.mp = clampf(fighter.mp + mp_cost, 0.0, fighter.max_mp)
+		fighter.ult = clampf(ult_before, 0.0, fighter.max_ult)
 	fighter._ult_was_full = fighter.ult >= fighter.max_ult
+	# 所有字段先提交，信号回调再次施法时不会读到半笔退款。
+	if mp_cost > 0.0:
+		fighter.mp_changed.emit(fighter.mp, fighter.max_mp)
 	fighter.ult_changed.emit(fighter.ult, fighter.max_ult)
-	fighter.last_cast_slot = prev_last
 	if show_tip and fighter.is_local_player and not fighter.is_ai:
 		fighter.show_combat_status("打断返还CD", Color("#7BE8FF"), false)
 
 static func activate_domain(fighter: FighterController) -> bool:
-	if (not fighter.arena_ref.has_method("activate_domain")
+	if (not is_instance_valid(fighter.arena_ref) or not fighter.arena_ref.has_method("activate_domain")
 			or not fighter.arena_ref.activate_domain(fighter, fighter.global_position)):
 		return false
 	fighter.domains_cast_count += 1
@@ -139,39 +183,60 @@ static func activate_domain(fighter: FighterController) -> bool:
 static func spawn_proj(fighter: FighterController, type: String, pos: Vector3, dir: Vector3,
 		spd: float, dmg: float, rad: float, life: float, kb: float, ku: float,
 		sil: float, pierce: bool, col: Color, homing: float = 0.0, hit_kind: String = "") -> bool:
-	if not is_instance_valid(fighter.arena_ref) or not fighter.arena_ref.has_method("spawn_projectile"):
+	var arena := fighter.arena_ref
+	if (not is_instance_valid(arena) or arena.is_queued_for_deletion() or not arena.has_method("spawn_projectile")
+			or not fighter.is_inside_tree() or fighter.is_dead or fighter.is_queued_for_deletion()
+			or not pos.is_finite() or not dir.is_finite() or dir.is_zero_approx()
+			or life <= 0.0 or rad <= 0.0 or not is_finite(kb) or not is_finite(ku) or not is_finite(sil)):
+		return false
+	var world := fighter.get_world_3d()
+	if world == null:
 		return false
 	var caster_chest: Vector3 = fighter.global_position + Vector3.UP * 1.25
 	var foe_live: FighterController = fighter._resolve_aim_target()
 	var target_chest: Vector3 = foe_live.global_position + Vector3.UP if foe_live != null else caster_chest + dir * 22.0
 	var excludes: Array[RID] = [fighter.get_rid()]
-	var world: World3D = fighter.get_world_3d()
 	# 散射和自由瞄准时目标视线与真实出生点不共线，必须独立检查枪口段。
 	var spawn_at: Vector3 = ObstacleSight.clamp_spawn(world, caster_chest, pos, excludes)
 	var sight: Dictionary = ObstacleSight.evaluate_shot(world, caster_chest, target_chest, excludes)
 	var params: Dictionary = {
-		"type": type, "owner": fighter, "arena": fighter.arena_ref, "pos": spawn_at, "dir": dir,
+		"type": type, "owner": fighter, "arena": arena, "pos": spawn_at, "dir": dir,
 		"speed": spd, "damage": dmg, "radius": rad, "life": life, "knockback": kb,
 		"knockup": ku, "silence": sil, "pierce": pierce, "color": col,
 		"homing_target": foe_live if homing > 0.0 else null, "homing_strength": homing,
 		"grace_rids": sight.grace_rids, "hit_kind": hit_kind,
 	}
-	var projectile: Projectile = fighter.arena_ref.spawn_projectile(params)
-	return is_instance_valid(projectile) and not projectile.is_queued_for_deletion()
+	var projectile: Projectile = arena.spawn_projectile(params)
+	if not is_instance_valid(projectile) or projectile.is_queued_for_deletion():
+		return false
+	if not projectile.is_inside_tree():
+		if projectile.get_parent() == null:
+			projectile.free()
+		return false
+	return true
 
 # 龙翼仅检测原胶囊与敌方的重叠，不触发伤害或完美闪避判定。
 static func check_surge_contact(fighter: FighterController) -> void:
-	if (not fighter.is_inside_tree() or not is_instance_valid(fighter.arena_ref)
-			or not is_instance_valid(fighter._body_collider) or fighter._body_collider.shape == null):
+	var body := fighter._body_collider
+	if (not fighter._surge_pending or fighter.is_dead
+			or not fighter.is_inside_tree() or not is_instance_valid(fighter.arena_ref)
+			or not is_instance_valid(body) or body.shape == null):
 		return
 	var world: World3D = fighter.get_world_3d()
 	if world == null or world.direct_space_state == null:
 		return
-	var query: PhysicsShapeQueryParameters3D = PhysicsShapeQueryParameters3D.new()
-	query.shape = fighter._body_collider.shape
-	query.transform = fighter._body_collider.global_transform
-	query.collision_mask = CombatIds.LAYER_FIGHTER
-	query.exclude = [fighter.get_rid()]
+	# 查询随胶囊释放，只保存形状资源和自身 RID，不在静态变量中持有角色。
+	var query: PhysicsShapeQueryParameters3D
+	if body.has_meta(_SURGE_QUERY):
+		query = body.get_meta(_SURGE_QUERY)
+	else:
+		query = PhysicsShapeQueryParameters3D.new()
+		query.collision_mask = CombatIds.LAYER_FIGHTER
+		query.exclude = [fighter.get_rid()]
+		body.set_meta(_SURGE_QUERY, query)
+	if query.shape != body.shape:
+		query.shape = body.shape
+	query.transform = body.global_transform
 	for contact in world.direct_space_state.intersect_shape(query):
 		var foe: FighterController = contact.collider as FighterController
 		if not fighter._is_live_enemy(foe) or foe.invuln_timer > 0.0:
@@ -186,31 +251,43 @@ static func check_surge_contact(fighter: FighterController) -> void:
 		return
 
 static func clear_orbit_orbs(fighter: FighterController) -> void:
+	fighter.orbit_timer = 0.0
+	fighter.orbit_fire_timer = 0.0
 	for orb in fighter.orbit_orbs:
-		if is_instance_valid(orb):
+		if not is_instance_valid(orb) or orb.is_queued_for_deletion():
+			continue
+		if orb.get_parent() == null:
+			orb.free()
+		else:
 			orb.queue_free()
 	fighter.orbit_orbs.clear()
 
 static func spawn_orbit_orbs(fighter: FighterController) -> void:
 	clear_orbit_orbs(fighter)
+	if fighter.is_dead or fighter.is_queued_for_deletion():
+		return
 	fighter.orbit_timer = 5.0
 	fighter.orbit_fire_timer = 0.4
 	var low: bool = fighter.arena_ref is ArenaMain and (fighter.arena_ref as ArenaMain)._is_low_perf()
-	var colors: Dictionary = VfxLib.combat_colors(CombatIds.CHAR_CHATGPT)
+	var colors: Dictionary = VfxLib.combat_colors(CombatIds.CHAR_CHATGPT) if not low else {}
+	# 四颗球只有变换和装饰各自独立，同一次召唤共享网格和材质。
+	var sphere := SphereMesh.new()
+	sphere.radius = 0.30
+	sphere.height = 0.60
+	sphere.radial_segments = 16
+	sphere.rings = 8
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.albedo_color = Color(0.86, 0.96, 1.0)
 	for i in range(4):
 		var orb: MeshInstance3D = MeshInstance3D.new()
-		var sphere: SphereMesh = SphereMesh.new()
-		sphere.radius = 0.30
-		sphere.height = 0.60
-		sphere.radial_segments = 16
-		sphere.rings = 8
-		var mat: StandardMaterial3D = StandardMaterial3D.new()
-		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		mat.albedo_color = Color(0.86, 0.96, 1.0)
 		orb.mesh = sphere
 		orb.material_override = mat
 		orb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		fighter.add_child(orb)
+		if orb.get_parent() == null:
+			orb.free()
+			continue
 		if not low:
 			var wing: MeshInstance3D = VfxLib.attach_motif(orb, CombatIds.CHAR_CHATGPT, colors.primary, colors.core)
 			if wing != null:
@@ -219,13 +296,18 @@ static func spawn_orbit_orbs(fighter: FighterController) -> void:
 		fighter.orbit_orbs.append(orb)
 
 static func update_orbit_orbs(fighter: FighterController, dt: float) -> void:
+	if fighter.orbit_timer <= 0.0 or not is_finite(dt) or dt <= 0.0:
+		return
 	fighter.orbit_timer -= dt
 	fighter.orbit_fire_timer -= dt
-	for i in range(fighter.orbit_orbs.size()):
+	var count := fighter.orbit_orbs.size()
+	var phase := Time.get_ticks_msec() * 0.004
+	var spacing := TAU / float(maxi(count, 1))
+	for i in range(count):
 		var orb: MeshInstance3D = fighter.orbit_orbs[i]
 		if not is_instance_valid(orb):
 			continue
-		var ang: float = Time.get_ticks_msec() * 0.004 + float(i) * TAU / float(maxi(fighter.orbit_orbs.size(), 1))
+		var ang := phase + float(i) * spacing
 		orb.position = Vector3(cos(ang) * 1.65, 1.25 + sin(ang * 2.0) * 0.25, sin(ang) * 1.65)
 		orb.rotation.y = -ang
 		orb.scale = Vector3.ONE * (1.0 + 0.09 * sin(ang * 4.0))

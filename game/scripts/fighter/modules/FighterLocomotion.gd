@@ -60,7 +60,10 @@ static func update_locomotion(fighter: FighterController, dt: float) -> void:
 				fighter.spring_stretch_vel -= 0.25
 				fighter._spawn_dust(fighter.global_position + Vector3(0, 0.06, 0), fighter._character_accent(), 0.65)
 			var target_vel: Vector3 = fighter.wish_dir * fighter.move_speed * spd_mul
-			flat = flat.move_toward(target_vel, 38.0 * spd_mul * dt)
+			var accel_rate: float = 38.0
+			if not fighter.is_on_floor() and fighter.parkour != null and fighter.parkour.wall_jump_steer_timer > 0.0:
+				accel_rate = 22.0
+			flat = flat.move_toward(target_vel, accel_rate * spd_mul * dt)
 		else:
 			flat = flat.move_toward(Vector3.ZERO, 24.0 * dt)
 		# 自由镜头下按移动方向转身，软锁只在出招时修正朝向。

@@ -313,14 +313,16 @@ func _spawn_fighters() -> void:
 	# 兼容单人直接切入训练场/VS_AI，确保 slot 0 为本地玩家、slot 1..N 为对手/队友
 	if roster.is_empty():
 		roster = [
-			{"slot": 0, "char_id": GameState.local_char_id, "team": 0, "peer_id": 1, "is_ai": false},
-			{"slot": 1, "char_id": GameState.remote_char_id, "team": 1, "peer_id": 0, "is_ai": true},
+			{"slot": 0, "char_id": GameState.get_slot_char(0), "team": 0, "peer_id": 1, "is_ai": false,
+				"barrier_mode": GameState.get_slot_domain_barrier(0), "ai_difficulty": GameState.get_slot_ai_difficulty(0)},
+			{"slot": 1, "char_id": GameState.get_slot_char(1), "team": 1, "peer_id": 0, "is_ai": true,
+				"barrier_mode": GameState.get_slot_domain_barrier(1), "ai_difficulty": GameState.get_slot_ai_difficulty(1)},
 		]
 	var local_peer_id := multiplayer.get_unique_id() if is_lan else 1
 	for i in range(roster.size()):
 		var entry: Dictionary = roster[i]
 		var slot: int = int(entry.get("slot", i))
-		var cid: String = str(entry.get("char_id", CombatIds.ALL_CHARS[slot % CombatIds.ALL_CHARS.size()]))
+		var cid: String = str(entry.get("char_id", GameState.get_slot_char(slot)))
 		var team: int = int(entry.get("team", slot))
 		var peer_id: int = int(entry.get("peer_id", 0))
 		var is_local: bool = (peer_id == local_peer_id) if is_lan else (slot == 0)
@@ -1175,7 +1177,7 @@ func _queue_match_history(me: FighterController, result: String) -> void:
 	var stage_id := arena_builder.current_stage_id
 	var diff := "局域网"
 	if GameState.mode == GameState.GameMode.VS_AI:
-		diff = MainMenu.ROSTER_DIFF_NAMES[clampi(GameState.ai_difficulty, 0, MainMenu.ROSTER_DIFF_NAMES.size() - 1)]
+		diff = _history_diff_label()
 	var entry := {
 		"result": result, "player_char": GameState.get_char(me.char_id)["name"],
 		"enemy_char": "、".join(enemies), "stage_name": GameState.STAGE_META.get(stage_id, {}).get("name", stage_id),
@@ -1194,8 +1196,38 @@ func _compute_history_rank(me: FighterController, result: String) -> String:
 	var hp_ratio := clampf(me.hp / me.max_hp, 0.0, 1.0) if has_hp else 0.0
 	return HistoryStore.compute_result_rank(result, has_hp, hp_ratio, me.max_combo_reached, float(roundi(me.total_damage_dealt)), me.domains_cast_count)
 
+func _history_diff_label() -> String:
+	var min_d := GameState.AI_DIFFICULTY_MAX
+	var max_d := 0
+	var found := false
+	for f in fighters:
+		if _live(f) and f.is_ai:
+			var d := GameState.get_slot_ai_difficulty(f.fighter_slot)
+			min_d = mini(min_d, d)
+			max_d = maxi(max_d, d)
+			found = true
+	if not found:
+		return GameState.get_ai_difficulty_name(GameState.ai_difficulty)
+	if min_d == max_d:
+		return GameState.get_ai_difficulty_name(min_d)
+	return "%s~%s" % [GameState.get_ai_difficulty_name(min_d), GameState.get_ai_difficulty_name(max_d)]
+
 func _history_rule_tag() -> String:
-	var domain_tag := "封闭" if GameState.domain_barrier_mode == GameState.DomainBarrierMode.CLOSED else "开放"
+	var has_closed := false
+	var has_open := false
+	for f in fighters:
+		if _live(f):
+			if GameState.get_slot_domain_barrier(f.fighter_slot) == GameState.DomainBarrierMode.OPEN:
+				has_open = true
+			else:
+				has_closed = true
+	var domain_tag := "封闭"
+	if has_closed and has_open:
+		domain_tag = "混合"
+	elif has_open:
+		domain_tag = "开放"
+	elif not has_closed:
+		domain_tag = "封闭" if GameState.domain_barrier_mode == GameState.DomainBarrierMode.CLOSED else "开放"
 	var scale_tag := "1×" if GameState.arena_scale_mode == GameState.ArenaScaleMode.STANDARD else "4.5×"
 	return domain_tag + "·" + scale_tag
 

@@ -474,6 +474,10 @@ func _exit_tree() -> void:
 	_lobby_refresh_pending = false
 	_page_shown = false
 	_displayed_character = ""
+	_styled_stage = ""
+	_styled_format = Vector2i(-1, -1)
+	_touch_layout = -1
+	_room_snapshot.clear()
 	_finish_panel_transition()
 	_cancel_stage_drag()
 	_clear_preview()
@@ -835,10 +839,26 @@ func _apply_safe_area() -> void:
 				inset_top = maxf(0.0, float(visible_safe.position.y - win_rect.position.y)) * sy
 				inset_right = maxf(0.0, float(win_rect.end.x - visible_safe.end.x)) * sx
 				inset_bottom = maxf(0.0, float(win_rect.end.y - visible_safe.end.y)) * sy
-	ui_root.offset_left = inset_left
-	ui_root.offset_top = inset_top
-	ui_root.offset_right = -inset_right
-	ui_root.offset_bottom = -inset_bottom
+	if not is_equal_approx(ui_root.offset_left, inset_left):
+		ui_root.offset_left = inset_left
+	if not is_equal_approx(ui_root.offset_top, inset_top):
+		ui_root.offset_top = inset_top
+	if not is_equal_approx(ui_root.offset_right, -inset_right):
+		ui_root.offset_right = -inset_right
+	if not is_equal_approx(ui_root.offset_bottom, -inset_bottom):
+		ui_root.offset_bottom = -inset_bottom
+	if is_instance_valid(top_bar):
+		var safe_w := ui_root.size.x
+		var narrow := safe_w > 1.0 and safe_w < 960.0
+		var left_x := 20.0 if narrow else 44.0
+		var right_x := minf(640.0, safe_w - 16.0) if safe_w > 1.0 else 640.0
+		if not is_equal_approx(top_bar.offset_left, left_x):
+			top_bar.offset_left = left_x
+		if not is_equal_approx(top_bar.offset_right, right_x):
+			top_bar.offset_right = right_x
+		var sep := 8 if narrow else 12
+		if top_bar.get_theme_constant("separation") != sep:
+			top_bar.add_theme_constant_override("separation", sep)
 	for overlay: ColorRect in [guide_overlay, history_overlay]:
 		if is_instance_valid(overlay) and overlay.get_child_count() > 0:
 			_fit_modal(overlay.get_child(0) as Control)
@@ -904,11 +924,15 @@ func _on_touch_mode_changed(_active: bool = false) -> void:
 
 func _refresh_input_mode_capsules() -> void:
 	var touch_active := _is_touch_input_active()
+	var caption := "输入：手机触控模式" if touch_active else "输入：键鼠模式（设置可开触控）"
+	var ink := Color("#93f0c2") if touch_active else Color("#a9e4ff")
 	for btn in input_mode_buttons:
 		if not is_instance_valid(btn):
 			continue
-		btn.text = "输入：手机触控模式" if touch_active else "输入：键鼠模式（设置可开触控）"
-		btn.add_theme_color_override("font_color", Color("#93f0c2") if touch_active else Color("#a9e4ff"))
+		if btn.text != caption:
+			btn.text = caption
+		if btn.get_theme_color("font_color") != ink:
+			btn.add_theme_color_override("font_color", ink)
 
 func _build_top_bar(root: Control) -> void:
 	top_bar = HBoxContainer.new()
@@ -920,9 +944,12 @@ func _build_top_bar(root: Control) -> void:
 	back_btn = Button.new()
 	back_btn.text = "← 返回主页"
 	back_btn.custom_minimum_size = Vector2(118, 40)
+	back_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	back_btn.add_theme_font_size_override("font_size", 14)
-	back_btn.add_theme_color_override("font_color", Color(0.94, 0.90, 0.80))
-	_style_button(back_btn, Color(0.05, 0.07, 0.14, 0.82), Color(0.14, 0.12, 0.08, 0.92), Color(0.88, 0.72, 0.34, 0.55), Color(1.0, 0.84, 0.38, 0.95), 6)
+	back_btn.add_theme_color_override("font_color", Color(0.96, 0.92, 0.82))
+	back_btn.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.82))
+	back_btn.add_theme_constant_override("outline_size", 2)
+	_style_button(back_btn, Color(0.04, 0.06, 0.13, 0.88), Color(0.16, 0.13, 0.08, 0.94), Color(0.90, 0.74, 0.36, 0.62), Color(1.0, 0.86, 0.42, 0.98), 6)
 	back_btn.pressed.connect(func():
 		AudioManager.play("ui_click", -1.5)
 		_switch_page(Page.HOME)
@@ -930,14 +957,16 @@ func _build_top_bar(root: Control) -> void:
 	top_bar.add_child(back_btn)
 
 	page_badge_panel = PanelContainer.new()
-	page_badge_panel.add_theme_stylebox_override("panel", _style_box(Color(0.05, 0.07, 0.14, 0.76), Color(0.92, 0.76, 0.34, 0.65), 1, 6, 3))
+	page_badge_panel.add_theme_stylebox_override("panel", _style_box(Color(0.04, 0.06, 0.13, 0.84), Color(0.94, 0.78, 0.36, 0.74), 1, 6, 3))
 	var mg := MarginContainer.new()
 	mg.add_theme_constant_override("margin_left", 14); mg.add_theme_constant_override("margin_right", 14)
 	mg.add_theme_constant_override("margin_top", 6); mg.add_theme_constant_override("margin_bottom", 6)
 	page_badge_panel.add_child(mg)
 	page_badge_label = Label.new()
 	page_badge_label.add_theme_font_size_override("font_size", 14)
-	page_badge_label.add_theme_color_override("font_color", Color(1.0, 0.88, 0.50))
+	page_badge_label.add_theme_color_override("font_color", Color(1.0, 0.90, 0.54))
+	page_badge_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.85))
+	page_badge_label.add_theme_constant_override("outline_size", 2)
 	mg.add_child(page_badge_label)
 	top_bar.add_child(page_badge_panel)
 
@@ -945,8 +974,11 @@ func _build_top_bar(root: Control) -> void:
 	bgm_btn.name = "BgmToggleButton"
 	bgm_btn.text = "♪ BGM 开"
 	bgm_btn.custom_minimum_size = Vector2(108, 40)
+	bgm_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	bgm_btn.add_theme_font_size_override("font_size", 13)
-	_style_button(bgm_btn, Color(0.05, 0.07, 0.14, 0.82), Color(0.14, 0.12, 0.08, 0.92), Color(0.88, 0.72, 0.34, 0.55), Color(1.0, 0.84, 0.38, 0.95), 6)
+	bgm_btn.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.82))
+	bgm_btn.add_theme_constant_override("outline_size", 2)
+	_style_button(bgm_btn, Color(0.04, 0.06, 0.13, 0.88), Color(0.16, 0.13, 0.08, 0.94), Color(0.90, 0.74, 0.36, 0.62), Color(1.0, 0.86, 0.42, 0.98), 6)
 	bgm_btn.pressed.connect(func():
 		AudioManager.play("ui_click", -1.5)
 		AudioManager.toggle_bgm_mute()
@@ -960,9 +992,12 @@ func _build_top_bar(root: Control) -> void:
 	settings_btn.name = "SettingsButton"
 	settings_btn.text = "设置"
 	settings_btn.custom_minimum_size = Vector2(66, 40)
+	settings_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	settings_btn.add_theme_font_size_override("font_size", 13)
-	settings_btn.add_theme_color_override("font_color", Color(1.0, 0.90, 0.56))
-	_style_button(settings_btn, Color(0.05, 0.07, 0.14, 0.82), Color(0.14, 0.12, 0.08, 0.92), Color(0.88, 0.72, 0.34, 0.55), Color(1.0, 0.84, 0.38, 0.95), 6)
+	settings_btn.add_theme_color_override("font_color", Color(1.0, 0.91, 0.58))
+	settings_btn.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.82))
+	settings_btn.add_theme_constant_override("outline_size", 2)
+	_style_button(settings_btn, Color(0.04, 0.06, 0.13, 0.88), Color(0.16, 0.13, 0.08, 0.94), Color(0.90, 0.74, 0.36, 0.62), Color(1.0, 0.86, 0.42, 0.98), 6)
 	settings_btn.pressed.connect(func():
 		AudioManager.play("ui_click", -1.5)
 		if settings_panel != null:
@@ -973,13 +1008,17 @@ func _build_top_bar(root: Control) -> void:
 	guide_btn.name = "GuideButton"
 	guide_btn.text = "操作说明"
 	guide_btn.custom_minimum_size = Vector2(88, 40)
+	guide_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	guide_btn.add_theme_font_size_override("font_size", 14)
-	guide_btn.add_theme_color_override("font_color", Color("#aeeaff"))
-	_style_button(guide_btn, Color("#102039"), Color("#173a56"), Color("#417491"), Color("#86dcff"), 6)
+	guide_btn.add_theme_color_override("font_color", Color("#b8eeff"))
+	guide_btn.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.82))
+	guide_btn.add_theme_constant_override("outline_size", 2)
+	_style_button(guide_btn, Color("#0d1d34ee"), Color("#163956f5"), Color("#4882a6"), Color("#8ae0ff"), 6)
 	guide_btn.pressed.connect(_toggle_guide)
 	top_bar.add_child(guide_btn)
 	history_btn = _history_button(top_bar, "战绩", 66, _open_history)
 	history_btn.name = "HistoryButton"
+	history_btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	history_btn.custom_minimum_size.y = 40
 
 func _refresh_bgm_button() -> void:
@@ -1111,6 +1150,9 @@ func _update_domain_scale_hint() -> void:
 # 局域网。NetworkManager 始终连接到主菜单上的同一组 Callable。
 func _on_rooms_updated(rooms: Array) -> void:
 	if current_page != Page.LAN or not is_instance_valid(lan_rooms_box):
+		return
+	if rooms.is_empty() and _room_snapshot.is_empty() and lan_rooms_box.get_child_count() > 0:
+		_update_lan_scan_dots()
 		return
 	# 探活时间不影响房间按钮。保留顺序与端口等信息，刷新同一列表不打断按压和焦点。
 	var snapshot: Array = []

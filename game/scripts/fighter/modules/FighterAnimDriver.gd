@@ -24,7 +24,7 @@ static func configure_loop_anims(anim_player: AnimationPlayer) -> void:
 		return
 	for an in anim_player.get_animation_list():
 		var key: String = str(an)
-		if key in ["Idle", "Run", "Jump_Air", "Victory"]:
+		if key in ["Idle", "Run", "Jump_Air", "Victory", "Wall_Climb"]:
 			var animation: Animation = anim_player.get_animation(key)
 			if animation != null:
 				animation.loop_mode = Animation.LOOP_LINEAR
@@ -34,12 +34,17 @@ static func anim_blend(anim_cur: String, target: String, requested: float) -> fl
 		return 0.0
 	# 取消动作只混合两三帧，收势留长一点。命中、无敌与跳数仍按物理帧计算。
 	var from_dash := anim_cur.begins_with("Dodge") or anim_cur == DODGE_FALLBACK
+	var from_wall := anim_cur == "Wall_Climb" or anim_cur == "Ledge_Mantle" or anim_cur == "Wall_Jump"
 	var from_air := anim_cur in ["Jump_Rise", RISE_FALLBACK, "Jump_Air", "Wall_Jump"]
 	var from_land := anim_cur in ["Jump_Land", LAND_FALLBACK]
+	if target == "Wall_Climb" or target == "Ledge_Mantle":
+		return minf(requested, 0.055)
+	if target == "Wall_Jump":
+		return minf(requested, 0.045)
 	if target in ["Jump_Rise", RISE_FALLBACK]:
-		return minf(requested, 0.045 if from_dash or from_air or from_land else 0.065)
+		return minf(requested, 0.045 if from_dash or from_air or from_land or from_wall else 0.065)
 	if target.begins_with("Dodge") or target == DODGE_FALLBACK:
-		return minf(requested, 0.042 if from_air or from_land else 0.055)
+		return minf(requested, 0.042 if from_air or from_land or from_wall else 0.055)
 	if target in ["Jump_Land", LAND_FALLBACK]:
 		return minf(requested, 0.050)
 	if target == "Victory":
@@ -49,14 +54,14 @@ static func anim_blend(anim_cur: String, target: String, requested: float) -> fl
 	if target == "Idle" and anim_cur == "Run":
 		return 0.20
 	if target in ["Idle", "Run"]:
-		if from_dash or from_air or from_land:
+		if from_dash or from_air or from_land or from_wall:
 			return 0.125 if target == "Idle" else 0.095
 		if anim_cur.begins_with("Hit_"):
 			return 0.14
 		return 0.16 if target == "Idle" else 0.15
 	if target == "Jump_Air":
-		if from_dash:
-			return 0.075
+		if from_dash or from_wall:
+			return 0.085
 		return 0.12 if anim_cur.begins_with("Hit_") else 0.11
 	if target.begins_with("Hit_"):
 		return 0.035
@@ -148,6 +153,13 @@ static func play_anim(fighter: FighterController, aname: String, blend: float = 
 	var target: String = aname
 	if not fighter.anim_player.has_animation(aname):
 		if aname == "Jump_Rise" and fighter.anim_player.has_animation(RISE_FALLBACK):
+			target = RISE_FALLBACK
+		elif aname == "Wall_Climb" and fighter.anim_player.has_animation("Jump_Air"):
+			target = "Jump_Air"
+			speed_s = 0.35
+		elif (aname == "Wall_Jump" or aname == "Ledge_Mantle") and fighter.anim_player.has_animation("Jump_Rise"):
+			target = "Jump_Rise"
+		elif (aname == "Wall_Jump" or aname == "Ledge_Mantle") and fighter.anim_player.has_animation(RISE_FALLBACK):
 			target = RISE_FALLBACK
 		elif aname == "Jump_Land" and fighter.anim_player.has_animation(LAND_FALLBACK):
 			target = LAND_FALLBACK

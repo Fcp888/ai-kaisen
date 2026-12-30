@@ -5,25 +5,28 @@ const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 
 
+const CLAUDE_PORTAL_TINT := {
+	"void_core": Color(0.94, 0.36, 0.16, 1.0),
+	"void_mid": Color(0.45, 0.11, 0.05, 1.0),
+	"void_edge": Color(0.06, 0.01, 0.01, 1.0),
+	"swirl_core": Color(1.0, 0.88, 0.64, 1.0),
+	"swirl_mid": Color(0.96, 0.44, 0.20, 1.0),
+	"swirl_edge": Color(0.80, 0.16, 0.10, 1.0),
+	"rim_core": Color(1.0, 0.90, 0.68, 1.0),
+	"rim_mid": Color(0.95, 0.48, 0.24, 1.0),
+	"rim_edge": Color(0.82, 0.18, 0.12, 1.0),
+	"mote_color": Color(1.0, 0.56, 0.26, 1.0),
+	"light_color": Color(0.96, 0.44, 0.22, 1.0),
+}
+const EMPTY_TINT := {}
+const _OUT_BADGE_COL := Color(0.62, 0.68, 0.76)
+
+
 static func spawn_portal(arena: ArenaMain, caster: FighterController) -> void:
 	var yaw := caster.global_rotation.y
 	var caster_pos := caster.global_position + Vector3.BACK.rotated(Vector3.UP, yaw) * 1.2
 	# 克劳德专属暖橙红漩涡（匹配建模 #E8824A / Color(0.94,0.32,0.28)）；其余角色保持默认紫。
-	var tint: Dictionary = {}
-	if caster.char_id == CombatIds.CHAR_CLAUDE:
-		tint = {
-			"void_core": Color(0.94, 0.36, 0.16, 1.0),
-			"void_mid": Color(0.45, 0.11, 0.05, 1.0),
-			"void_edge": Color(0.06, 0.01, 0.01, 1.0),
-			"swirl_core": Color(1.0, 0.88, 0.64, 1.0),
-			"swirl_mid": Color(0.96, 0.44, 0.20, 1.0),
-			"swirl_edge": Color(0.80, 0.16, 0.10, 1.0),
-			"rim_core": Color(1.0, 0.90, 0.68, 1.0),
-			"rim_mid": Color(0.95, 0.48, 0.24, 1.0),
-			"rim_edge": Color(0.82, 0.18, 0.12, 1.0),
-			"mote_color": Color(1.0, 0.56, 0.26, 1.0),
-			"light_color": Color(0.96, 0.44, 0.22, 1.0),
-		}
+	var tint: Dictionary = CLAUDE_PORTAL_TINT if caster.char_id == CombatIds.CHAR_CLAUDE else EMPTY_TINT
 	VfxLib.spawn_arcane_portal(arena, caster_pos, yaw, 1.35, 1.8, arena._is_low_perf(), tint)
 
 
@@ -103,19 +106,20 @@ static func report_clash_damage(arena: ArenaMain, attacker: Node, dmg: float) ->
 static func update(arena: ArenaMain, delta: float) -> void:
 	if not arena._arena_live() or not ArenaMain._live(arena.hud):
 		return
+	var fighters := arena.get_fighters()
 	# 重置双方领域 buff/debuff 标签
-	for f in arena.get_fighters():
+	for f in fighters:
 		if f != null and is_instance_valid(f):
 			f.domain_buff_id = ""
 			f.domain_debuff_id = ""
 
 	if not arena.is_domain_active():
-		arena._clear_domain_trap_state()
+		if not arena._domain_trapped_ids.is_empty() or not arena._domain_wall_last_fx_frame.is_empty() or not arena._domain_overload_ids.is_empty():
+			arena._clear_domain_trap_state()
 		arena._duck_bgm(false)
-		if arena.hud and arena.hud.has_method("update_domain_clash"):
+		if arena.hud.has_method("update_domain_clash"):
 			arena.hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
-		if arena.hud:
-			arena.hud.clear_domain_badges()
+		arena.hud.clear_domain_badges()
 		return
 	arena._duck_bgm(true)
 
@@ -128,27 +132,39 @@ static func update(arena: ArenaMain, delta: float) -> void:
 
 	# 单人领域：施法者本人及友方获得己方 buff（不受结界壁限制）；敌方 debuff 仅对当前水平距离 <= d_r 的圈内敌人生效。
 	# 开放领域下 ChatGPT 过载若来源于本领域且目标已跑出圈外，立即解除剩余过载减速。
-	for tracked_id in arena._domain_overload_ids.keys():
-		var obj := instance_from_id(int(tracked_id))
-		if obj is FighterController and is_instance_valid(obj) and not obj.is_dead:
+	if not arena._domain_overload_ids.is_empty():
+		for tracked_id in arena._domain_overload_ids.keys():
+			var iid := int(tracked_id)
+			if not is_instance_id_valid(iid):
+				arena._domain_overload_ids.erase(tracked_id)
+				continue
+			var obj := instance_from_id(iid)
+			if not (obj is FighterController) or not is_instance_valid(obj) or (obj as FighterController).is_dead:
+				arena._domain_overload_ids.erase(tracked_id)
+				continue
 			var f_ov := obj as FighterController
 			if not arena.is_enemy_affected_by_domain(owner_f, f_ov):
 				f_ov.overload_timer = 0.0
 				arena._domain_overload_ids.erase(tracked_id)
-	if arena.hud and arena.hud.has_method("update_domain_clash"):
+	if arena.hud.has_method("update_domain_clash"):
 		arena.hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
 	if ArenaMain._live(owner_f):
 		var cid: String = arena.domain_overlay.active_char_id if arena.domain_overlay.active_char_id != "" else owner_f.char_id
 		var dinfo: Dictionary = GameState.get_domain(cid)
 		owner_f.domain_buff_id = cid
-		var mode_tag: String = arena._domain_barrier_label(arena.is_domain_closed_barrier())
-		var barrier_tag := "封闭" if arena.domain_overlay.is_closed_barrier else "开放"
+		var closed_now: bool = arena.is_domain_closed_barrier()
+		var mode_tag: String = arena._domain_barrier_label(closed_now)
+		var barrier_tag := "封闭" if closed_now else "开放"
 		var time_left := arena.domain_overlay.duration_left
 		var p_col: Color = dinfo.get("primary", Color.CYAN)
+		var has_badge := arena.hud.has_method("set_domain_badge")
+		var eff_tag := str(dinfo.get("effect_tag", ""))
+		var out_badge_txt := "已脱离%s范围" % mode_tag
+		var sec_col: Color = dinfo.get("secondary", Color.WHITE)
 
 		# 遍历所有非友方存活角色（兼容 1v1 与 4P/2v2 多敌），只有站在领域半径 d_r 内才挂 debuff。
 		var in_domain_enemies: Array[FighterController] = []
-		for cand in arena.get_fighters():
+		for cand in fighters:
 			var foe: FighterController = cand as FighterController
 			if foe == null or not is_instance_valid(foe) or foe.is_dead or not arena._is_enemy_of(owner_f, foe):
 				continue
@@ -156,11 +172,9 @@ static func update(arena: ArenaMain, delta: float) -> void:
 			if in_domain:
 				foe.domain_debuff_id = cid
 				in_domain_enemies.append(foe)
-			if arena.hud and arena.hud.has_method("set_domain_badge"):
-				var badge_txt: String = str(dinfo.get("effect_tag", "")) if in_domain else "已脱离%s范围" % mode_tag
-				var badge_col: Color = dinfo.get("secondary", Color.WHITE) if in_domain else Color(0.62, 0.68, 0.76)
-				arena.hud.set_domain_badge(foe.fighter_slot, badge_txt, badge_col, time_left, barrier_tag)
-		if arena.hud and arena.hud.has_method("set_domain_badge"):
+			if has_badge:
+				arena.hud.set_domain_badge(foe.fighter_slot, eff_tag if in_domain else out_badge_txt, sec_col if in_domain else _OUT_BADGE_COL, time_left, barrier_tag)
+		if has_badge:
 			arena.hud.set_domain_badge(owner_f.fighter_slot, "【%s·%s】阵主" % [str(dinfo.get("name", "")), mode_tag], p_col, time_left, barrier_tag)
 
 		_tick_domain_attacks(arena, owner_f, cid, in_domain_enemies, delta)
@@ -239,13 +253,17 @@ static func apply_domain_clash_result(arena: ArenaMain, defender: Node, challeng
 	if balance >= 0.15 and ArenaMain._live(defender) and ArenaMain._live(challenger):
 		var d_win: Dictionary = GameState.get_domain(str(defender.get("char_id")))
 		arena.hud.show_banner("阵法压制 · %s胜！" % str(d_win.get("name", "")), d_win.get("primary", Color.CYAN), 1.3)
-		var push: Vector3 = (challenger.global_position - defender.global_position).normalized() * 16.0 + Vector3(0, 8.0, 0)
+		var diff: Vector3 = challenger.global_position - defender.global_position
+		diff.y = 0.0
+		var push: Vector3 = (diff.normalized() if diff.length_squared() > 0.0001 else Vector3.RIGHT) * 16.0 + Vector3(0, 8.0, 0)
 		challenger.take_hit(145.0, push, true, defender, 0.8 if str(defender.get("char_id")) == CombatIds.CHAR_CLAUDE else 0.0)
 		arena.spawn_shockwave(challenger.global_position + Vector3(0, 0.3, 0), d_win.get("primary", Color.CYAN), 22.0)
 	elif balance <= -0.15 and ArenaMain._live(defender) and ArenaMain._live(challenger):
 		var c_win: Dictionary = GameState.get_domain(str(challenger.get("char_id")))
 		arena.hud.show_banner("阵法反压 · %s胜！" % str(c_win.get("name", "")), c_win.get("primary", Color.RED), 1.3)
-		var push: Vector3 = (defender.global_position - challenger.global_position).normalized() * 16.0 + Vector3(0, 8.0, 0)
+		var diff: Vector3 = defender.global_position - challenger.global_position
+		diff.y = 0.0
+		var push: Vector3 = (diff.normalized() if diff.length_squared() > 0.0001 else Vector3.LEFT) * 16.0 + Vector3(0, 8.0, 0)
 		defender.take_hit(145.0, push, true, challenger, 0.8 if str(challenger.get("char_id")) == CombatIds.CHAR_CLAUDE else 0.0)
 		arena.spawn_shockwave(defender.global_position + Vector3(0, 0.3, 0), c_win.get("primary", Color.RED), 22.0)
 	else:
@@ -282,7 +300,7 @@ static func _start_clash(arena: ArenaMain, caster: FighterController, cid: Strin
 	# 阵法对顶：以双方中点屏幕 UV 为圆心的更强一档双冲击感（冲击波+径向模糊+色散+短促故障）。
 	if is_instance_valid(arena.screen_fx):
 		var owner_f := arena.domain_overlay.owner_fighter as Node3D
-		var mid: Vector3 = (owner_f.global_position + caster.global_position) * 0.5 + Vector3.UP * 1.2
+		var mid: Vector3 = ((owner_f.global_position + caster.global_position) * 0.5 if ArenaMain._live(owner_f) else caster.global_position) + Vector3.UP * 1.2
 		var clash_uv: Vector2 = arena._world_to_screen_uv(mid)
 		arena.screen_fx.trigger_shockwave(clash_uv, 0.72, 0.072, 0.042)
 		arena.screen_fx.trigger_radial_blur(clash_uv, 0.072, 0.58)
@@ -351,11 +369,15 @@ static func _tick_domain_attacks(arena: ArenaMain, owner_f: FighterController, c
 static func update_status_fx(arena: ArenaMain) -> void:
 	# 全屏氛围状态暗角反馈（克制不糊眼，保证阵法线条锐利可读）
 	# 清理已离场/失效或过载计时结束的追踪项，避免字典残留。
-	for tracked_id in arena._domain_overload_ids.keys():
-		var tracked_obj := instance_from_id(int(tracked_id))
-		if not is_instance_id_valid(int(tracked_id)) or not (tracked_obj is FighterController) \
-				or (tracked_obj as FighterController).overload_timer <= 0.0:
-			arena._domain_overload_ids.erase(tracked_id)
+	if not arena._domain_overload_ids.is_empty():
+		for tracked_id in arena._domain_overload_ids.keys():
+			var iid := int(tracked_id)
+			if not is_instance_id_valid(iid):
+				arena._domain_overload_ids.erase(tracked_id)
+				continue
+			var tracked_obj := instance_from_id(iid)
+			if not (tracked_obj is FighterController) or (tracked_obj as FighterController).overload_timer <= 0.0:
+				arena._domain_overload_ids.erase(tracked_id)
 	if arena.hud and arena.hud.has_method("set_screen_fx"):
 		var me: FighterController = arena.get_local_fighter()
 		if me != null and is_instance_valid(me):

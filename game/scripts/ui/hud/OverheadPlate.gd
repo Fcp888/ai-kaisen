@@ -18,8 +18,16 @@ var ghost_px := -1
 var ghost_value: float = -1.0
 var status_badge: String = ""
 
+const LOW_HP_RATIO := 0.28
+
 var _last_hp: float = -1.0
 var _ghost_delay: float = 0.0
+var _cur_ratio: float = 0.0
+var _ghost_ratio: float = 0.0
+var _drawn_health_px: int = -1
+var _drawn_ghost_px: int = -1
+var _drawn_badge: String = ""
+var _drawn_low_hp: bool = false
 
 func _init(f: FighterController, title: String, color: Color) -> void:
 	fighter = f
@@ -32,8 +40,7 @@ func _init(f: FighterController, title: String, color: Color) -> void:
 	hide()
 
 func _process(delta: float) -> void:
-	_sync_state(delta)
-	if visible:
+	if _sync_state(delta) and visible:
 		queue_redraw()
 
 func _badge_char() -> String:
@@ -45,9 +52,19 @@ func _badge_char() -> String:
 		return "载"
 	return ""
 
-func _sync_state(delta: float) -> void:
-	if fighter == null or not is_instance_valid(fighter):
-		return
+func _sync_state(delta: float) -> bool:
+	if fighter == null or not is_instance_valid(fighter) or not fighter.is_inside_tree() or fighter.is_dead or fighter.hp <= 0.0:
+		_last_hp = 0.0
+		ghost_value = 0.0
+		_ghost_delay = 0.0
+		_cur_ratio = 0.0
+		_ghost_ratio = 0.0
+		health_px = 0
+		ghost_px = 0
+		status_badge = ""
+		if visible:
+			hide()
+		return false
 	var mx := HudMeters.meter_max(fighter.max_hp)
 	var hp := HudMeters.meter_value(fighter.hp, fighter.max_hp)
 	if _last_hp < 0.0 or ghost_value < 0.0:
@@ -68,15 +85,22 @@ func _sync_state(delta: float) -> void:
 		_ghost_delay = maxf(0.0, _ghost_delay - delta)
 	if _ghost_delay <= 0.0 and ghost_value > hp + 0.01:
 		ghost_value = move_toward(ghost_value, hp, maxf(mx * 1.6, 40.0) * delta)
+		if ghost_value - hp <= 0.01:
+			ghost_value = hp
 	ghost_value = clampf(maxf(ghost_value, hp), 0.0, mx)
 
-	health_px = roundi(BAR_W * clampf(hp / mx, 0.0, 1.0))
-	ghost_px = roundi(BAR_W * clampf(ghost_value / mx, 0.0, 1.0))
+	_cur_ratio = clampf(hp / mx, 0.0, 1.0)
+	_ghost_ratio = clampf(ghost_value / mx, 0.0, 1.0)
+	health_px = roundi(BAR_W * _cur_ratio)
+	ghost_px = roundi(BAR_W * _ghost_ratio)
 	status_badge = _badge_char()
+	var low_hp := _cur_ratio > 0.0008 and _cur_ratio < LOW_HP_RATIO
+	return health_px != _drawn_health_px or ghost_px != _drawn_ghost_px \
+		or status_badge != _drawn_badge or low_hp != _drawn_low_hp
 
 func update_health() -> void:
-	_sync_state(0.0)
-	queue_redraw()
+	if _sync_state(0.0):
+		queue_redraw()
 
 func _draw() -> void:
 	var w := size.x
@@ -84,7 +108,11 @@ func _draw() -> void:
 	if w < 8.0 or h < 8.0:
 		return
 	var font := get_theme_default_font()
-	status_badge = _badge_char()
+	var low_hp := _cur_ratio > 0.0008 and _cur_ratio < LOW_HP_RATIO
+	_drawn_health_px = health_px
+	_drawn_ghost_px = ghost_px
+	_drawn_badge = status_badge
+	_drawn_low_hp = low_hp
 
 	# 1) 深墨底槽 + 暗金 1px 细描边（对齐 CombatHealthBar 视觉语言，无外发光）
 	draw_rect(Rect2(Vector2.ZERO, Vector2(w, h)), Color(0.012, 0.016, 0.028, 0.92))
@@ -116,17 +144,13 @@ func _draw() -> void:
 	draw_string_outline(font, Vector2(4.0, 10.6), caption, HORIZONTAL_ALIGNMENT_CENTER, cap_w, 10, 3, Color(0.01, 0.015, 0.03, 0.95))
 	draw_string(font, Vector2(4.0, 10.6), caption, HORIZONTAL_ALIGNMENT_CENTER, cap_w, 10, accent.lightened(0.55))
 
-	# 4) 底部血条：深墨槽 + 延迟白色掉血残影 + 双层高光主血条
-	var mx := 1.0
-	var cur_ratio := 0.0
-	if fighter != null and is_instance_valid(fighter):
-		mx = HudMeters.meter_max(fighter.max_hp)
-		cur_ratio = HudMeters.meter_value(fighter.hp, fighter.max_hp) / mx
-	var cur_w := BAR_W * cur_ratio
-	var ghost_w := maxf(cur_w, BAR_W * clampf(maxf(ghost_value, 0.0) / mx, 0.0, 1.0))
+	# 4) 底部血条：深墨槽 + 延迟白色掉血残影 + 双层高光主血条（低血转猩红便于 4P 混战集火）
+	var cur_w := BAR_W * _cur_ratio
+	var ghost_w := maxf(cur_w, BAR_W * _ghost_ratio)
 	draw_rect(Rect2(BAR_X, BAR_Y, BAR_W, BAR_H), Color(0.035, 0.045, 0.072, 0.98))
 	if ghost_w > cur_w + 0.05:
 		draw_rect(Rect2(BAR_X, BAR_Y, ghost_w, BAR_H), Color(1.0, 1.0, 1.0, 0.96))
 	if cur_w > 0.05:
-		draw_rect(Rect2(BAR_X, BAR_Y, cur_w, BAR_H), accent.darkened(0.14))
-		draw_rect(Rect2(BAR_X, BAR_Y, cur_w, 1.6), accent.lightened(0.42))
+		var bar_col := accent.lerp(Color(1.0, 0.18, 0.22), 0.72) if low_hp else accent
+		draw_rect(Rect2(BAR_X, BAR_Y, cur_w, BAR_H), bar_col.darkened(0.14))
+		draw_rect(Rect2(BAR_X, BAR_Y, cur_w, 1.6), bar_col.lightened(0.42))

@@ -214,11 +214,16 @@ static func reset_field(arena: ArenaMain) -> void:
 		f.global_position = spawns[f.fighter_slot % spawns.size()]
 		f.is_dead = false
 		f.hp = f.max_hp
+		f.domain_barrier_mode = GameState.get_slot_domain_barrier(f.fighter_slot)
 	for f in present:
 		f.opponent = arena._pick_initial_enemy(f)
 		f.reset_for_new_round(f.global_position, f.opponent.global_position if f.opponent != null else Vector3.ZERO)
 	for ai in arena.ai_controllers:
 		if ArenaMain._live(ai):
+			if GameState.mode != GameState.GameMode.TRAINING and ArenaMain._live(ai.fighter):
+				var target_diff := GameState.get_slot_ai_difficulty(ai.fighter.fighter_slot)
+				if ai.difficulty != target_diff:
+					ai.difficulty = target_diff
 			ai.reset_timers()
 	arena._winner = null
 	arena._ko_loser = null

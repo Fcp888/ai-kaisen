@@ -187,6 +187,8 @@ var p1_name: Label
 var p2_name: Label
 var _p1_base_title: String = ""
 var _p2_base_title: String = ""
+var _top_bar_box: HBoxContainer = null
+var _top_mid_panel: PanelContainer = null
 var timer_label: Label
 var _spectator_hint: Label = null
 var ping_label: Label
@@ -195,6 +197,7 @@ var combo_label: Label
 var _combo_dmg_label: Label = null
 var banner_label: Label
 var banner_timer: float = 0.0
+var _banner_color: Color = Color(-1.0, -1.0, -1.0, -1.0)
 var _banner_tween: Tween
 var _result_tween: Tween
 var skill_cards: Dictionary = {}
@@ -328,6 +331,8 @@ func _exit_tree() -> void:
 	if is_instance_valid(vp) and vp.size_changed.is_connected(_on_viewport_size_changed):
 		vp.size_changed.disconnect(_on_viewport_size_changed)
 	_hit_directions.clear()
+	_pending_skills.clear()
+	_banner_color = Color(-1.0, -1.0, -1.0, -1.0)
 	# 复位三套遮罩状态位：HUD 被 remove_child 后若再次 add_child，不得带着旧暗场 / 特写 / 模态封锁重入。
 	_cutin_dimmed = false
 	_cinematic = false
@@ -344,9 +349,37 @@ func _apply_safe_area() -> void:
 		target.offset_top = insets.y
 		target.offset_right = -insets.z
 		target.offset_bottom = -insets.w
+	_fit_responsive_hud()
 	_fit_hud_modals()
 	_layout_fan()
 	_queue_touch_skill_sync()
+
+## 窄屏/小屏安全适配：仅在逻辑宽度 < 1040px 时收紧顶栏边距与对顶条/横幅半宽，保持 1280/1600 桌面与 20:9 手机契约不变。
+func _fit_responsive_hud() -> void:
+	if _safe_root == null:
+		return
+	var safe_w := _safe_root.size.x
+	if safe_w <= 1.0:
+		return
+	var narrow := safe_w < 1040.0
+	if is_instance_valid(_top_bar_box):
+		var pad := 16.0 if narrow else 36.0
+		if not is_equal_approx(_top_bar_box.offset_left, pad):
+			_top_bar_box.offset_left = pad
+			_top_bar_box.offset_right = -pad
+		var sep := 12 if narrow else 24
+		if _top_bar_box.get_theme_constant("separation") != sep:
+			_top_bar_box.add_theme_constant_override("separation", sep)
+	if is_instance_valid(domain_clash_bar):
+		var half_clash := minf(320.0, safe_w * 0.42)
+		if not is_equal_approx(domain_clash_bar.offset_right, half_clash):
+			domain_clash_bar.offset_left = -half_clash
+			domain_clash_bar.offset_right = half_clash
+	if is_instance_valid(banner_label):
+		var half_banner := minf(450.0, safe_w * 0.46)
+		if not is_equal_approx(banner_label.offset_right, half_banner):
+			banner_label.offset_left = -half_banner
+			banner_label.offset_right = half_banner
 
 func _fit_hud_modals() -> void:
 	HudLayout.fit_modals(_modal_root, _help_card, result_panel)
@@ -538,6 +571,8 @@ func _build_ui() -> void:
 func _build_top_bar(root: Control) -> void:
 	var top := HudTopBar.new()
 	top.build(root, SETTINGS_TEXT_PC, HELP_TEXT_PC, PING_COLOR)
+	_top_bar_box = top.top_container
+	_top_mid_panel = top.mid_panel
 	p1_domain_badge = top.left_header.domain
 	p1_status_badge = top.left_header.status
 	p1_name = top.left_header.title
@@ -721,6 +756,8 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 			child.queue_free()
 	_plate_layer.visible = all_fighters.size() > 2
 	extra_cards_box.visible = all_fighters.size() > 2
+	if _combo_view != null:
+		_combo_view.set_compact_mode(all_fighters.size() > 2)
 	if all_fighters.size() < 2:
 		p1 = null
 		p2 = null
@@ -781,6 +818,7 @@ func _reset_match_ui() -> void:
 	banner_timer = 0.0
 	banner_label.text = ""
 	banner_label.scale = Vector2.ONE
+	_banner_color = Color(-1.0, -1.0, -1.0, -1.0)
 	_melee_flash = 0.0
 	_melee_prev_state = ""
 	_melee_prev_step = 0
@@ -788,6 +826,7 @@ func _reset_match_ui() -> void:
 	_bound_char_id = ""
 	clear_domain_badges()
 	domain_clash_bar.hide()
+	domain_clash_bar.reset_state()
 	clear_training_frames()
 	update_training_stats(0.0, 0.0, 0.0)
 	clear_training_hit_telemetry()
@@ -1513,6 +1552,8 @@ func _update_hover() -> void:
 				if not _tip_card.visible:
 					_tip_card.show()
 				var pos := _edges.size - Vector2(278, 236) - _tip_card.size
+				pos.x = clampf(pos.x, 8.0, maxf(8.0, _edges.size.x - _tip_card.size.x - 8.0))
+				pos.y = clampf(pos.y, 8.0, maxf(8.0, _edges.size.y - _tip_card.size.y - 8.0))
 				if _tip_card.position != pos:
 					_tip_card.position = pos
 				return
@@ -1610,7 +1651,10 @@ func show_banner(txt: String, col: Color, dur: float) -> void:
 	banner_label.text = txt
 	# 领域特写暗场中压制普通领域播报（防与大招切入标题叠字透字），仅放行 KO/回合/胜负紧急横幅；暗场解除时统一恢复。
 	banner_label.visible = (not _cutin_dimmed) or is_urgent
-	banner_label.add_theme_color_override("font_color", Color("#ffda78") if is_round else col)
+	var next_banner_col := Color("#ffda78") if is_round else col
+	if _banner_color != next_banner_col:
+		_banner_color = next_banner_col
+		banner_label.add_theme_color_override("font_color", next_banner_col)
 	_banner_tween = _pop_banner(banner_label, _banner_tween)
 	banner_timer = dur
 
@@ -1640,6 +1684,8 @@ func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	result_title.text = title
 	result_sub.text = sub
+	if result_panel is HudResultPanel:
+		(result_panel as HudResultPanel).apply_outcome_theme(title, sub)
 	var quotes: Array = VICTORY_QUOTES.get(HudResultPanel.winner_id(title, stats, all_fighters), [])
 	_result_quote.text = "" if quotes.is_empty() else "“%s”" % quotes.pick_random()
 	_result_quote.visible = not quotes.is_empty()
@@ -1655,6 +1701,7 @@ func show_result(title: String, sub: String, stats: Dictionary = {}) -> void:
 	result_panel.offset_top = -half_height
 	result_panel.offset_bottom = half_height
 	result_panel.visible = true
+	call_deferred("_fit_hud_modals")
 	_refresh_air_badge_visibility()
 	_refresh_minimap_visibility()
 	_refresh_touch_active()

@@ -26,6 +26,17 @@ const FEEDBACK := {
 	Feel.HIT_KIND_KO: {"local_hitstop": 0.105, "local_time_scale": 0.06, "shake": 0.65,
 			"fov_kick": 3.2, "sfx": "hit_heavy", "sfx_pitch": 0.68, "sfx_db": -3.0},
 }
+const _OVERRIDABLE_KINDS := {
+	Feel.HIT_KIND_LIGHT: true,
+	Feel.HIT_KIND_HEAVY: true,
+	Feel.HIT_KIND_PROJECTILE: true,
+	Feel.HIT_KIND_SHOCKWAVE: true,
+}
+const _HEAVY_PROJ_KINDS := {
+	Feel.HIT_KIND_HEAVY: true,
+	Feel.HIT_KIND_SHOCKWAVE: true,
+	Feel.HIT_KIND_LAUNCH: true,
+}
 
 
 static func get_feedback_profile(kind: String, source: Dictionary = {}) -> Dictionary:
@@ -36,7 +47,7 @@ static func get_feedback_profile(kind: String, source: Dictionary = {}) -> Dicti
 	p["hit_kind"] = kind
 	p["flash_strength"] = reaction.flash_strength
 	p["black_flash_crit"] = kind == Feel.HIT_KIND_HEAVY
-	if kind in [Feel.HIT_KIND_LIGHT, Feel.HIT_KIND_HEAVY, Feel.HIT_KIND_PROJECTILE, Feel.HIT_KIND_SHOCKWAVE]:
+	if _OVERRIDABLE_KINDS.has(kind):
 		if source.has("local_hitstop") or source.has("hitstop") or source.has("hit_hitstop"):
 			var local: Dictionary = Feel.get_local_hitstop_profile(source)
 			p.local_hitstop = local.local_hitstop
@@ -67,7 +78,8 @@ static func clear_pending(victim: FighterController) -> void:
 
 
 static func flush_pending_hits(arena: ArenaMain) -> void:
-	arena.remove_meta(MELEE_HANDOFF)
+	if arena.has_meta(MELEE_HANDOFF):
+		arena.remove_meta(MELEE_HANDOFF)
 	for victim: FighterController in arena.fighters:
 		if not ArenaMain._live(victim) or not victim.has_meta(PENDING_HIT):
 			continue
@@ -127,8 +139,20 @@ static func resolve_hit_direction_source(arena: ArenaMain, victim: FighterContro
 	# 1. 优先匹配刚命中本地玩家的敌方弹道（queue_free 为帧末延迟销毁，hp_changed 触发时仍在树内）。
 	var best_proj: Projectile = null
 	var best_proj_d2 := INF
-	for child in arena.get_children():
+	var tree := arena.get_tree()
+	var use_group := tree != null and tree.has_group(&"_arena_proj")
+	var proj_count := 0
+	var grouped_projs: Array[Node] = []
+	if use_group:
+		grouped_projs = tree.get_nodes_in_group(&"_arena_proj")
+		proj_count = grouped_projs.size()
+	else:
+		proj_count = arena.get_child_count()
+	for i in range(proj_count):
+		var child: Node = grouped_projs[i] if use_group else arena.get_child(i)
 		if not (child is Projectile) or child.is_queued_for_deletion():
+			continue
+		if use_group and child.get_parent() != arena:
 			continue
 		var p := child as Projectile
 		if p.owner_fighter == victim:
@@ -149,7 +173,7 @@ static func resolve_hit_direction_source(arena: ArenaMain, victim: FighterContro
 		else:
 			var back_dir := Vector3(best_proj.direction.x, 0.0, best_proj.direction.z)
 			src_pos = best_proj.global_position if back_dir.length_squared() < 0.01 else vpos - back_dir.normalized() * 10.0
-		var proj_heavy: bool = best_proj.hit_kind in [Feel.HIT_KIND_HEAVY, Feel.HIT_KIND_SHOCKWAVE, Feel.HIT_KIND_LAUNCH]
+		var proj_heavy: bool = _HEAVY_PROJ_KINDS.has(best_proj.hit_kind)
 		return {"found": true, "pos": src_pos, "heavy": proj_heavy, "hit_kind": best_proj.hit_kind,
 				"owner": best_proj.owner_fighter if ArenaMain._live(best_proj.owner_fighter) else null}
 
@@ -161,10 +185,10 @@ static func resolve_hit_direction_source(arena: ArenaMain, victim: FighterContro
 			continue
 		if GameState.are_allies(victim.team_id, f.team_id, GameState.match_format):
 			continue
-		var dist := f.global_position.distance_to(vpos)
-		if dist > 8.5:
+		var dist_sq := f.global_position.distance_squared_to(vpos)
+		if dist_sq > 72.25:
 			continue
-		var score := dist - (2.5 if f.state_name in ["attack", "cast"] else 0.0)
+		var score := sqrt(dist_sq) - (2.5 if (f.state_name == "attack" or f.state_name == "cast") else 0.0)
 		if score < best_score:
 			best_score = score
 			best_foe = f
@@ -193,7 +217,7 @@ static func trigger_camera_punch(arena: ArenaMain, dir: Vector3, strength: float
 			strength = handoff.resolved.shake
 			fov_kick = handoff.resolved.fov_kick
 			dir = _camera_dir(handoff.resolved.hit_kind, dir)
-	if not ArenaMain._live(arena.camera) or not AudioManager.camera_shake_enabled or arena.match_state in ["ko", "over"]:
+	if not ArenaMain._live(arena.camera) or not AudioManager.camera_shake_enabled or arena.match_state == "ko" or arena.match_state == "over":
 		return
 	if not is_finite(strength) or not is_finite(fov_kick):
 		return
@@ -261,7 +285,7 @@ static func trigger_local_hitstop(arena: ArenaMain, attacker: FighterController,
 		if not melee and float(p.shake) > 0.0:
 			arena.trigger_camera_punch(_camera_dir(kind, dir), p.shake, p.fov_kick)
 		# 近战挥击、盾牌冷却和终局已有自己的主音，避免同一击重复占用声道。
-		var owns_sound: bool = (melee and kind in [Feel.HIT_KIND_LIGHT, Feel.HIT_KIND_HEAVY]) \
+		var owns_sound: bool = (melee and (kind == Feel.HIT_KIND_LIGHT or kind == Feel.HIT_KIND_HEAVY)) \
 				or (kind == Feel.HIT_KIND_GUARD and victim._shield_feedback_cd > 0.0) \
 				or (kind == Feel.HIT_KIND_KO and arena.match_state == "ko")
 		if not owns_sound:
@@ -350,7 +374,19 @@ static func update_fov(arena: ArenaMain) -> void:
 	if not AudioManager.camera_shake_enabled:
 		arena._on_shake_changed(false)
 		return
+	if arena._fov_peak == 0.0:
+		if arena._fov_punch != 0.0:
+			arena._fov_punch = 0.0
+		if not is_equal_approx(arena.camera.fov, arena.base_fov):
+			arena.camera.fov = arena.base_fov
+		return
 	# 用真实时间消除顿帧影响，KO 慢放结束后再回弹。
 	var elapsed := Time.get_ticks_msec() - arena._fov_release_at
+	if elapsed >= ArenaMain.FOV_RELEASE_MS:
+		arena._fov_peak = 0.0
+		arena._fov_punch = 0.0
+		if not is_equal_approx(arena.camera.fov, arena.base_fov):
+			arena.camera.fov = arena.base_fov
+		return
 	arena._fov_punch = arena._fov_peak * (1.0 - smoothstep(0.0, float(ArenaMain.FOV_RELEASE_MS), float(elapsed)))
 	arena.camera.fov = clampf(arena.base_fov + arena._fov_punch, arena.base_fov - 6.0, arena.base_fov + 2.0)

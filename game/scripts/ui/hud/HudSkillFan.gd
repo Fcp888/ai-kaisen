@@ -5,6 +5,9 @@ const SkillDisc = preload("res://scripts/ui/hud/SkillDisc.gd")
 const HudMeters = preload("res://scripts/ui/hud/HudMeters.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const SLOT_ACTIONS := {"Q": "skill_q", "E": "skill_e", "R": "skill_r", "F": "skill_f"}
+const _SLOTS := ["Q", "E", "R", "F"]
+const _FALLBACK_NAMES := {"Q": "技能一", "E": "技能二", "R": "技能三", "F": "领域"}
+const _FAN_SYNCED_META := &"_fan_synced"
 
 ## 键鼠把剩余次数放在 Q 盘下方；手机把同一份判定送到跳、闪键上。
 ## 攀墙消耗体力，跳/空闪只看动作取消条件及各自配额。
@@ -16,6 +19,8 @@ class MovementReadout extends Control:
 	var can_dodge := false
 	var airborne := false
 	var stamina := 100
+	var _last_mobile := false
+	var _cleared_dead := false
 
 	func _init() -> void:
 		name = "MovementReadout"
@@ -29,9 +34,18 @@ class MovementReadout extends Control:
 
 	func sync(me: FighterController, mobile: bool) -> void:
 		if not is_instance_valid(me) or me.is_dead or me.hp <= 0.0:
-			hide()
-			if is_instance_valid(touch):
-				touch.set_movement_state(0, 0, false, false, false)
+			if visible:
+				hide()
+			if not _cleared_dead or jumps != 0 or dashes != 0 or can_jump or can_dodge or airborne:
+				jumps = 0
+				dashes = 0
+				can_jump = false
+				can_dodge = false
+				airborne = false
+				stamina = 100
+				_cleared_dead = true
+				if is_instance_valid(touch):
+					touch.set_movement_state(0, 0, false, false, false)
 			return
 		var air := not me.is_on_floor() or (me.takeoff_timer > 0.0 and me.velocity.y > 0.0)
 		var jump_ok := me._can_jump()
@@ -39,26 +53,34 @@ class MovementReadout extends Control:
 		var climb := 100
 		if is_instance_valid(me.parkour):
 			climb = clampi(roundi(me.parkour.stamina * 100.0 / ParkourController.MAX_STAMINA), 0, 100)
-		visible = not mobile
-		if mobile and is_instance_valid(touch):
-			touch.set_movement_state(me.jumps_left, me.air_dashes_left, jump_ok, dodge_ok, air)
-		if jumps == me.jumps_left and dashes == me.air_dashes_left and airborne == air \
-				and can_jump == jump_ok and can_dodge == dodge_ok and stamina == climb:
+		var show_ctrl := not mobile
+		if visible != show_ctrl:
+			visible = show_ctrl
+		var changed := _cleared_dead or _last_mobile != mobile or jumps != me.jumps_left \
+			or dashes != me.air_dashes_left or airborne != air \
+			or can_jump != jump_ok or can_dodge != dodge_ok or stamina != climb
+		if not changed:
 			return
+		_cleared_dead = false
+		_last_mobile = mobile
 		jumps = me.jumps_left
 		dashes = me.air_dashes_left
 		airborne = air
 		can_jump = jump_ok
 		can_dodge = dodge_ok
 		stamina = climb
-		queue_redraw()
+		if mobile and is_instance_valid(touch):
+			touch.set_movement_state(jumps, dashes, can_jump, can_dodge, airborne)
+		if visible:
+			queue_redraw()
 
 	func _draw() -> void:
 		var font := get_theme_default_font()
 		var muted := Color("#8998B2")
 		var jump_ink := Color("#A2DFFF") if can_jump else muted
 		var dash_ink := Color("#74F4D0") if can_dodge else muted
-		draw_rect(Rect2(0, 0, size.x, 24), Color("#0C1728DB"))
+		draw_rect(Rect2(0, 0, size.x, 24), Color("#0C1728E6"))
+		draw_rect(Rect2(0.5, 0.5, size.x - 1.0, 23.0), Color(0.62, 0.49, 0.22, 0.58), false, 1.0)
 		draw_string(font, Vector2(8, 17), "连跳", HORIZONTAL_ALIGNMENT_LEFT, -1, 12, jump_ink)
 		for i in range(FighterController.MAX_JUMPS):
 			draw_circle(Vector2(42 + i * 10, 12), 3.2, jump_ink, jumps > i, -1.0 if jumps > i else 1.0, true)
@@ -67,7 +89,7 @@ class MovementReadout extends Control:
 		draw_circle(Vector2(109, 12), 3.4, dash_ink, dash_full, -1.0 if dash_full else 1.0, true)
 		if stamina < 100:
 			var ink := HudMeters.STAMINA_MINT if stamina >= 45 else HudMeters.STAMINA_AMBER
-			draw_rect(Rect2(0, 26, size.x, 3), Color("#0C1728DB"))
+			draw_rect(Rect2(0, 26, size.x, 3), Color("#0C1728E6"))
 			draw_rect(Rect2(0, 26, size.x * stamina / 100.0, 3), HudMeters.STAMINA_CORAL if stamina < 25 else ink)
 
 static func build(layer: Control, skill_cards: Dictionary) -> SkillDisc:
@@ -81,7 +103,8 @@ static func build(layer: Control, skill_cards: Dictionary) -> SkillDisc:
 
 	# 大招 · 领域圆盘（直径 78px，金环双层边框；位于 E 正上方偏外）
 	var f_center := fan_base + Vector2(cos(deg_to_rad(-112.0)), sin(deg_to_rad(-112.0))) * 228.0
-	_make_fan_disc(skill_cards, layer, "F", 78.0, f_center, Color(0.94, 0.76, 0.32), Color(1.0, 0.92, 0.66), Color(0.13, 0.10, 0.06, 0.93))
+	var f_disc := _make_fan_disc(skill_cards, layer, "F", 78.0, f_center, Color(0.96, 0.78, 0.34), Color(1.0, 0.94, 0.70), Color(0.13, 0.10, 0.06, 0.94))
+	f_disc.style.set_border_width_all(3)
 
 	# Q / E / R 三枚中号技能圆盘（直径 68px）
 	var slot_specs := [
@@ -164,15 +187,14 @@ static func _format_skill_name(raw: String) -> String:
 	return s.substr(0, 2) + "\n" + s.substr(2, 3)
 
 static func refresh_labels(skill_cards: Dictionary, char_info: Dictionary, bound_char_id: String, touch_enabled: bool) -> void:
-	var fallback_names := {"Q": "技能一", "E": "技能二", "R": "技能三", "F": "领域"}
-	for slot: String in ["Q", "E", "R", "F"]:
+	for slot: String in _SLOTS:
 		if not skill_cards.has(slot):
 			continue
 		var card: Dictionary = skill_cards[slot]
 		var action: String = str(SLOT_ACTIONS.get(slot, ""))
 		var disc: SkillDisc = card.get("disc") as SkillDisc
 
-		var full_name := str(fallback_names.get(slot, slot))
+		var full_name := str(_FALLBACK_NAMES.get(slot, slot))
 		var cd_max := 8.0
 		var sd: Dictionary = {}
 		if not char_info.is_empty():
@@ -225,13 +247,24 @@ static func update_skills(skill_cards: Dictionary, me: FighterController, delta:
 	if is_instance_valid(movement):
 		movement.sync(me, touch_enabled)
 	var live := can_show_ready and not me.is_dead and me.hp > 0.0
-	for slot: String in ["Q", "E", "R", "F"]:
+	for slot: String in _SLOTS:
 		if not skill_cards.has(slot):
 			continue
 		var card: Dictionary = skill_cards[slot]
 		var disc: SkillDisc = card.get("disc") as SkillDisc
 		if disc == null:
 			continue
+		var prev_silenced := disc.silenced
+		var prev_mp := disc.mp_enough
+		var prev_ready_en := disc.ready_enabled
+		var prev_cd := disc.cd_value
+		var prev_cd_total := disc.cd_total
+		var prev_ready_left := disc.ready_left
+		var prev_ult_ratio := disc.ult_ratio
+		var prev_ult_full := disc.ult_full
+		var prev_crit := disc.critical_ult
+		var prev_key := disc.key_text
+
 		var cd: float = float(me.cooldowns.get(slot, 0.0))
 		var sd: Dictionary = skills_now.get(slot, {})
 		var cost: float = float(sd.get("cost", 0.0))
@@ -258,8 +291,17 @@ static func update_skills(skill_cards: Dictionary, me: FighterController, delta:
 			var touch_txt := touch_disc_text(slot, cost, disc)
 			if disc.key_text != touch_txt:
 				disc.key_text = touch_txt
-		disc.anim_time = ui_time
-		disc.tick_visuals()
+		var animating := disc.ready_left > 0.0 or (disc.is_ult and ult_ready)
+		var dirty := not disc.has_meta(_FAN_SYNCED_META) or animating \
+			or disc.silenced != prev_silenced or disc.mp_enough != prev_mp \
+			or disc.ready_enabled != prev_ready_en or not is_equal_approx(disc.cd_value, prev_cd) \
+			or not is_equal_approx(disc.cd_total, prev_cd_total) or prev_ready_left > 0.0 \
+			or not is_equal_approx(disc.ult_ratio, prev_ult_ratio) or disc.ult_full != prev_ult_full \
+			or disc.critical_ult != prev_crit or disc.key_text != prev_key
+		if dirty:
+			disc.set_meta(_FAN_SYNCED_META, true)
+			disc.anim_time = ui_time
+			disc.tick_visuals()
 	return ult_ready
 
 ## 换局只清空冷却与大招缓存，不提前刷新蓝耗和绘制状态。
@@ -277,7 +319,7 @@ static func clear_visuals(skill_cards: Dictionary, delta: float, ui_time: float)
 	var movement := skill_cards.get("Q", {}).get("movement") as MovementReadout
 	if is_instance_valid(movement):
 		movement.sync(null, false)
-	for slot: String in ["Q", "E", "R", "F"]:
+	for slot: String in _SLOTS:
 		if not skill_cards.has(slot):
 			continue
 		var disc: SkillDisc = skill_cards[slot].get("disc") as SkillDisc
@@ -294,6 +336,7 @@ static func _reset_disc(disc: SkillDisc, delta: float) -> void:
 	disc.ult_full = false
 	disc.critical_ult = false
 	disc.silenced = false
+	disc.remove_meta(_FAN_SYNCED_META)
 
 static func sync_touch_rects(touch_controls: MobileTouchControls, fan_layer: Control, melee_disc: SkillDisc, skill_cards: Dictionary) -> void:
 	var movement := skill_cards.get("Q", {}).get("movement") as MovementReadout
@@ -302,7 +345,7 @@ static func sync_touch_rects(touch_controls: MobileTouchControls, fan_layer: Con
 	var discs: Dictionary = {}
 	if melee_disc != null and is_instance_valid(melee_disc):
 		discs["attack"] = melee_disc
-	for slot in ["Q", "E", "R", "F"]:
+	for slot: String in _SLOTS:
 		if not skill_cards.has(slot):
 			continue
 		var d: SkillDisc = skill_cards[slot].get("disc") as SkillDisc

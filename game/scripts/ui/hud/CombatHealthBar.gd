@@ -37,9 +37,14 @@ var _hang_left: float = 0.0
 var _shake_left: float = 0.0
 var _last_value: float = -1.0
 var _last_max: float = -1.0
+var _last_shield: bool = false
+var _last_critical: bool = false
+var _last_fill_col: Color = Color(-1.0, -1.0, -1.0, -1.0)
+var _needs_redraw: bool = true
 
 func _init_styles(fill_col: Color) -> void:
 	HudMeters.init_custom_styles(self, fill_col)
+	_needs_redraw = true
 
 func _ready() -> void:
 	set_process(true)
@@ -58,21 +63,27 @@ func reset_state() -> void:
 	_last_max = -1.0
 	shield_active = false
 	critical_ult_ready = false
+	_last_shield = false
+	_last_critical = false
+	_needs_redraw = true
 	queue_redraw()
 
 func _process(delta: float) -> void:
-	anim_time += delta
 	var cur := value
 	var mx := maxf(max_value, 0.001)
+	var dirty := _needs_redraw
 	if _last_max < 0.0:
 		_last_max = max_value
+		dirty = true
 	if max_value != _last_max:
 		_last_max = max_value
 		if ghost_value > mx:
 			ghost_value = mx
+		dirty = true
 	if _last_value < 0.0:
 		_last_value = cur
 		ghost_value = cur
+		dirty = true
 	if cur < _last_value - 0.001:
 		# 受击：0.10s 亮白冲击闪 + 0.28s 悬停保持，之后才平滑追赶
 		ghost_value = maxf(ghost_value, _last_value)
@@ -82,6 +93,7 @@ func _process(delta: float) -> void:
 		_hang_left = HIT_FLASH_TIME + HANG_TIME
 		if AudioManager.camera_shake_enabled:
 			_shake_left = SHAKE_TIME
+		dirty = true
 	elif cur > _last_value + 0.001:
 		# 连续回血保留起点，从零复活时不闪绿。
 		if _last_value > 0.0:
@@ -93,39 +105,71 @@ func _process(delta: float) -> void:
 		_hang_left = 0.0
 		burst_damage = 0.0
 		burst_display_left = 0.0
+		dirty = true
 	_last_value = cur
 
-	heal_flash = maxf(0.0, heal_flash - delta)
+	if heal_flash > 0.0:
+		heal_flash = maxf(0.0, heal_flash - delta)
+		dirty = true
 	if hit_flash > 0.0:
 		hit_flash = maxf(0.0, hit_flash - delta)
+		dirty = true
 	if _hang_left > 0.0:
 		_hang_left = maxf(0.0, _hang_left - delta)
+		dirty = true
 	elif ghost_value > cur + 0.01:
 		ghost_value = move_toward(ghost_value, cur, maxf(mx * 1.25, 30.0) * delta)
+		if ghost_value - cur <= 0.01:
+			ghost_value = cur
+		dirty = true
 	if ghost_value < cur:
 		ghost_value = cur
+		dirty = true
 	if ghost_value > cur + 1.0:
 		burst_display_left = maxf(burst_display_left, 0.25)
-	else:
+	elif burst_display_left > 0.0:
 		burst_display_left = maxf(0.0, burst_display_left - delta)
 		if burst_display_left <= 0.0:
 			burst_damage = 0.0
+		dirty = true
 
 	if _shake_left > 0.0:
 		_shake_left = maxf(0.0, _shake_left - delta)
 		var decay := _shake_left / SHAKE_TIME
 		shake_offset = Vector2(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0)) * SHAKE_AMP * decay
+		dirty = true
 	elif shake_offset != Vector2.ZERO:
 		shake_offset = Vector2.ZERO
+		dirty = true
 
 	if max_value > 0.01:
 		var txt := "%d / %d" % [roundi(maxf(cur, 0.0)), roundi(max_value)]
 		if txt != display_text:
 			display_text = txt
+			dirty = true
 	elif not display_text.is_empty():
 		display_text = ""
+		dirty = true
 
-	if visible:
+	if shield_active != _last_shield or critical_ult_ready != _last_critical:
+		_last_shield = shield_active
+		_last_critical = critical_ult_ready
+		dirty = true
+	var fill_sb := get_theme_stylebox("fill") as StyleBoxFlat
+	var fill_col := fill_sb.bg_color if fill_sb != null else Color(0.22, 0.82, 1.0)
+	if fill_col != _last_fill_col:
+		_last_fill_col = fill_col
+		dirty = true
+
+	var ratio := clampf(cur / mx, 0.0, 1.0)
+	var near_death := ratio > 0.0008 and ratio < NEAR_DEATH_RATIO
+	var pulsing := near_death or shield_active
+	if pulsing:
+		anim_time += delta
+		dirty = true
+
+	if dirty and visible:
+		_needs_redraw = false
 		queue_redraw()
 
 ## 斜切平行四边形几何：ratio 沿扣血方向（0=血条锚定端，1=内侧端），t 为纵向比例（0=顶，1=底）。
@@ -231,8 +275,8 @@ func _draw() -> void:
 	if ratio < LOW_RATIO:
 		var warm_t := clampf((LOW_RATIO - ratio) / LOW_RATIO, 0.0, 1.0)
 		base = base.lerp(Color(1.0, 0.78, 0.28, base.a), warm_t * 0.45)
-	var near_death := ratio < NEAR_DEATH_RATIO
-	var pulse := 0.5 + 0.5 * sin(anim_time * 9.0)
+	var near_death := ratio > 0.0008 and ratio < NEAR_DEATH_RATIO
+	var pulse := 0.5 + 0.5 * sin(anim_time * 9.0) if near_death else 0.0
 	if near_death:
 		base = base.lerp(Color(1.0, 0.14, 0.18, 1.0), 0.35 + 0.45 * pulse)
 	if ratio > 0.0008:
@@ -285,16 +329,16 @@ func _draw() -> void:
 			var inward := 1.0 if (end_index == 0) != mirror else -1.0
 			draw_line(corner, corner + Vector2(5.0 * inward, 0.0), tick, 1.0)
 
+	var font := get_theme_default_font()
 	# 6) 血槽内侧实时血量数字（黑描边清晰可读，靠内侧端）
 	if not display_text.is_empty():
-		var font := get_theme_default_font()
 		var fs := 13
 		var baseline := h * 0.5 + fs * 0.36
 		var text_w := maxf(w - skew - 32.0, 20.0)
-		var outline := Color(0.015, 0.02, 0.035, 0.95)
-		var tcol := Color(0.97, 0.99, 1.0, 0.96)
+		var outline := Color(0.01, 0.015, 0.03, 0.98)
+		var tcol := Color(0.98, 0.99, 1.0, 1.0)
 		if near_death:
-			tcol = tcol.lerp(Color(1.0, 0.82, 0.78, 1.0), 0.5 + 0.5 * pulse)
+			tcol = tcol.lerp(Color(1.0, 0.84, 0.80, 1.0), 0.5 + 0.5 * pulse)
 		if not mirror:
 			draw_string_outline(font, Vector2(w - 16.0 - text_w, baseline), display_text, HORIZONTAL_ALIGNMENT_RIGHT, text_w, fs, 4, outline)
 			draw_string(font, Vector2(w - 16.0 - text_w, baseline), display_text, HORIZONTAL_ALIGNMENT_RIGHT, text_w, fs, tcol)
@@ -312,22 +356,20 @@ func _draw() -> void:
 		var badge_poly := _quad(bx, by, bw, bh, 4.0, mirror, 0.0, 1.0)
 		draw_colored_polygon(badge_poly, Color(0.30, 0.035, 0.05, 0.94))
 		draw_polyline(_closed_poly(badge_poly), Color(1.0, 0.82, 0.34, blink), 1.4, true)
-		var font2 := get_theme_default_font()
 		var fs2 := 11
 		var base_y := by + bh * 0.5 + fs2 * 0.36
-		draw_string_outline(font2, Vector2(bx, base_y), "反杀领域!", HORIZONTAL_ALIGNMENT_CENTER, bw, fs2, 3, Color(0.02, 0.01, 0.02, 0.95))
-		draw_string(font2, Vector2(bx, base_y), "反杀领域!", HORIZONTAL_ALIGNMENT_CENTER, bw, fs2, Color(1.0, 0.94, 0.72, blink))
+		draw_string_outline(font, Vector2(bx, base_y), "反杀领域!", HORIZONTAL_ALIGNMENT_CENTER, bw, fs2, 3, Color(0.02, 0.01, 0.02, 0.95))
+		draw_string(font, Vector2(bx, base_y), "反杀领域!", HORIZONTAL_ALIGNMENT_CENTER, bw, fs2, Color(1.0, 0.94, 0.72, blink))
 	elif burst_damage >= 5.0 and burst_display_left > 0.0:
-		var tag_font := get_theme_default_font()
 		var tag := "-%d" % roundi(burst_damage)
-		var tag_size := tag_font.get_string_size(tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 12)
-		var hp_width := tag_font.get_string_size(display_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
+		var tag_size := font.get_string_size(tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 12)
+		var hp_width := font.get_string_size(display_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
 		# 两端边距 12 + 16，数字之间预留 12px 给描边和间隔。
 		if tag_size.x + hp_width + 40.0 <= w and tag_size.y + 6.0 <= h:
 			var alpha := smoothstep(0.0, 0.20, burst_display_left)
 			var tag_x := w - 12.0 - tag_size.x if mirror else 12.0
-			var pos := Vector2(tag_x, floorf((h - tag_size.y) * 0.5) + tag_font.get_ascent(12))
-			draw_string_outline(tag_font, pos, tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, 3, Color(0.0, 0.0, 0.0, alpha))
-			draw_string(tag_font, pos, tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(1.0, 0.78, 0.29, alpha))
+			var pos := Vector2(tag_x, floorf((h - tag_size.y) * 0.5) + font.get_ascent(12))
+			draw_string_outline(font, pos, tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, 3, Color(0.0, 0.0, 0.0, alpha))
+			draw_string(font, pos, tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(1.0, 0.78, 0.29, alpha))
 
 	draw_set_transform(Vector2.ZERO)

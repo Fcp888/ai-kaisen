@@ -9,12 +9,13 @@ const ArenaTargeting = preload("res://scripts/arena/main/ArenaTargeting.gd")
 const ArenaPopups = preload("res://scripts/arena/main/ArenaPopups.gd")
 const ArenaMatchFlow = preload("res://scripts/arena/main/ArenaMatchFlow.gd")
 const FighterVisualPose = preload("res://scripts/fighter/modules/FighterVisualPose.gd")
+const CombatQaDomainChecks = preload("res://scripts/qa/CombatQaDomainChecks.gd")
+const CombatQaMovementChecks = preload("res://scripts/qa/CombatQaMovementChecks.gd")
 const CC0_CLIPS := [
 	&"cc0_spell_enter", &"cc0_spell_shoot", &"cc0_sword", &"cc0_jump_start",
 	&"cc0_jump_land", &"cc0_dodge_fwd", &"cc0_domain_raise", &"cc0_ninja_jump",
 ]
 const STEP := 1.0 / 60.0
-const OBSTACLE_SIGHT_PATH := "res://scripts/combat/ObstacleSight.gd"
 var checks := 0
 var failures := 0
 var arena: ArenaMain
@@ -75,13 +76,9 @@ func _run() -> void:
 	_check(player != null and dummy != null, "spawn both fighters")
 	if player != null and dummy != null:
 		await _local_hitstop_runtime()
-		arena.hitstop_timer = 0.0
-		_perfect_dodge(20.0, 15.0)
-		_check(player.is_local_player and arena.hitstop_timer >= 0.05 and player.mp == 38.0 and player.ult == 25.0,
-			"offline perfect dodge callback and exact rewards")
-		_perfect_dodge(player.max_mp - 3.0, player.max_ult - 2.0)
+		CombatQaMovementChecks.run_perfect_dodge_suite(self)
 		_shield_deflect()
-		_counter_domain_under_tick()
+		CombatQaDomainChecks.run_counter_domain_under_tick(self)
 		_round_reset()
 		await _training()
 		_dummy_modes(arena.p2_ai)
@@ -92,18 +89,18 @@ func _run() -> void:
 		_cc0_animations()
 		_cc0_root_fixed()
 		_vfx_custom_char_safety()
-		_domain_cutin_custom_char()
+		CombatQaDomainChecks.run_domain_cutin_custom_char(self)
 		_skill_interrupt_refund()
-		await _air_cancel_and_charges()
-		await _dodge_jump_bidirectional()
+		await CombatQaMovementChecks.run_air_and_dodge_jump(self)
 		_cast_and_round_edges()
-		await _obstacle_occlusion_rules()
-		_screen_fx_and_domain_ripple()
+		await CombatQaMovementChecks.run_obstacle_occlusion_rules(self)
+		CombatQaDomainChecks.run_screen_fx_and_domain_ripple(self)
 		await _ffa_targeting_and_mouse_camera()
 		await _camera_prefs_and_panel()
-		await _claude_portal_tint()
-		await _wave4_core_regressions()
-	_cutin_touch_and_teardown()
+		await CombatQaDomainChecks.run_claude_portal_tint(self)
+		CombatQaMovementChecks.run_wave4_dodge_jump_buffer(self)
+		await CombatQaDomainChecks.run_wave4_domain_and_ko(self)
+	CombatQaDomainChecks.run_cutin_touch_and_teardown(self)
 	_ai_tactics()
 	arena.queue_free()
 	await get_tree().process_frame
@@ -245,81 +242,12 @@ func _scores() -> void:
 	_check(GameState.round_wins_p1 == 0 and GameState.round_wins_p2 == 0, "clear wins")
 	_check(GameState.current_round_num == 1, "restart at round one")
 
-func _perfect_dodge(mp: float, ult: float) -> void:
-	player.reset_for_new_round(player.global_position, dummy.global_position)
-	_check(player.try_dodge(Vector3.RIGHT) and player.invuln_timer > 0.0, "enter dodge")
-	player.mp = mp
-	player.ult = ult
-	var hp := player.hp
-	player.take_hit(30.0, Vector3.LEFT, false, dummy)
-	_check(player.hp == hp, "dodge damage")
-	_check(player.mp == minf(mp + 18.0, player.max_mp), "dodge MP from %s" % mp)
-	_check(player.ult == minf(ult + 10.0, player.max_ult), "dodge ult from %s" % ult)
-	var reward := Vector2(player.mp, player.ult)
-	player.take_hit(30.0, Vector3.LEFT, false, dummy)
-	_check(player.hp == hp and Vector2(player.mp, player.ult) == reward, "no double reward")
-
 func _shield_deflect() -> void:
 	player.reset_for_new_round(player.global_position, dummy.global_position)
 	player.shield_timer = 1.0
 	var hp := player.hp
 	player.take_hit(40.0, Vector3.LEFT, false, dummy)
 	_check(player.hp == hp - 10.0 and player._shield_feedback_cd > 0.0, "shield quarter damage and feedback")
-
-func _counter_domain_under_tick() -> void:
-	player.reset_for_new_round(Vector3.LEFT * 4.0, Vector3.RIGHT * 4.0)
-	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)
-	arena.domain_overlay.cancel_all()
-	arena.domain_cutin.stop_cutin()
-	arena.activate_domain(dummy, Vector3.ZERO)
-	arena.domain_cutin.stop_cutin()
-	player.ult = player.max_ult
-	player.mp = player.max_mp
-	player.cooldowns["F"] = 0.0
-	var cast_ok := player.try_skill("F")
-	var hp_before := player.hp
-	var mp_before := player.mp
-	# 模拟敌方领域 0.45s 周期跳伤 + Claude 沉默脉冲 + 按量计费扣费在 0.24s 抬手期命中
-	arena.apply_domain_tick(dummy, "chatgpt")
-	player.take_hit(23.0, Vector3.UP, false, dummy, 0.45)
-	player.take_domain_drain(11.0, 4.0)
-	_check(cast_ok and player.state_name == "cast" and player.cast_slot == "F" and not player.cast_fired,
-		"domain startup resists enemy domain tick without aborting cast")
-	_check(player.hp == hp_before and player.mp == mp_before and player.silence_timer == 0.0 and player._perfect_dodge_cd == 0.0,
-		"domain startup i-frames block damage/silence/drain without perfect-dodge bonus")
-	for _i in range(20):
-		player._physics_process(STEP)
-	_check(arena.domain_overlay.clash_active and arena.domain_overlay.challenger_fighter == player,
-		"counter-domain reliably enters clash after windup")
-	_check(arena.domain_cutin.is_playing_cutin() and arena.domain_cutin._banner_mode_tag.text == "【阵法对顶 · 争夺主权】",
-		"counter-domain triggers clash cutin animation and badge")
-	player.state_name = "idle"
-	player.ult = player.max_ult
-	player.mp = player.max_mp
-	player.cooldowns["F"] = 0.0
-	var blocked := not player.try_skill("F")
-	_check(blocked and player.ult == player.max_ult and player.cooldowns["F"] == 0.0,
-		"cannot waste ult/CD casting domain while clash is already active")
-	arena.domain_overlay.cancel_all()
-	arena.domain_cutin.stop_cutin()
-	# 开局 intro 期间屏蔽虚拟动作与移动输入，避免第 1 局偷跑
-	arena.match_state = "intro"
-	player.input_buffer.clear()
-	player.trigger_virtual_action("attack")
-	_check(player.input_buffer.is_empty(), "intro state blocks virtual action buffering")
-	arena.match_state = "fighting"
-	# 目标阵亡时 _resolve_living_enemy 返回 null 不鞭尸
-	dummy.is_dead = true
-	_check(player._resolve_living_enemy() == null, "dead opponent is skipped by skill target resolver")
-	dummy.is_dead = false
-	# 攀爬/翻越期间受击立即中断攀岩状态，避免受击定格半空或硬直后瞬移回台沿
-	if player.parkour != null:
-		player.parkour.is_mantling = true
-		player.parkour.is_climbing = true
-		player.invuln_timer = 0.0
-		player.shield_timer = 0.0
-		player.take_hit(15.0, Vector3.LEFT * 4.0, false, dummy)
-		_check(not player.parkour.is_mantling and not player.parkour.is_climbing, "hit cancels active parkour climb/mantle")
 
 func _round_reset() -> void:
 	var spawn := player.global_position
@@ -422,27 +350,6 @@ func _dummy_modes(ai: FighterAI) -> void:
 	GameState.match_format = GameState.MatchFormat.DUEL_1V1
 	ai.reset_timers()
 	_check(not ai._round_running and ai.scan_timer == 0.0, "reset AI timers")
-
-func _cutin_touch_and_teardown() -> void:
-	var dc := DomainCutin.new()
-	add_child(dc)
-	dc.visible = true
-	dc._active = true
-	dc._active_char = "whale"
-	dc._elapsed = 0.25
-	var touch := InputEventScreenTouch.new()
-	touch.pressed = true
-	dc._input(touch)
-	var skipped := not dc.is_playing_cutin() and not dc.visible and dc._active_char.is_empty()
-	dc._play_banner_cutin("whale")
-	var tween := dc._banner_tween
-	var started := tween != null and tween.is_running()
-	remove_child(dc)
-	_check(skipped and started and not tween.is_running() and dc._banner_tween == null
-		and not get_viewport().size_changed.is_connected(dc._on_viewport_size_changed),
-		"touch skips cutin and tree exit releases banner tween and resize listener")
-	tween = null
-	dc.free()
 
 func _heavy_clash_feedback() -> void:
 	var previous_popup := Projectile._last_clash_popup_ms
@@ -825,19 +732,6 @@ func _vfx_custom_char_safety() -> void:
 	CombatFeelConfig.unregister_character_profile("kimi_custom")
 	_check(data_driven, "spark style is data-driven from GameState/CombatFeelConfig (anti-hardcode)")
 
-func _domain_cutin_custom_char() -> void:
-	# 模拟第 5 个未知角色：验证 DomainCutin 篆印/配色/文案走优雅兜底，不崩溃不空白。
-	var dc := DomainCutin.new()
-	add_child(dc)
-	dc._play_banner_cutin("kimi_custom")
-	var ok: bool = dc._banner_active and not dc._banner_title.text.is_empty() \
-		and not dc._banner_sub.text.is_empty() and not dc._banner_rule.text.is_empty() \
-		and dc._seal != null and dc._banner_bar != null and is_finite(dc._banner_bar.pri.r)
-	dc.stop_cutin()
-	remove_child(dc)
-	dc.free()
-	_check(ok, "DomainCutin renders unknown custom char with safe fallback theme")
-
 # ---- Round 6：/goal 新功能回归（技能打断返还 / 空中取消配额 / 障碍遮挡 / 屏效与结界涟漪）----
 
 ## 前摇未打出即被打断：CD/蓝量/大招/last_cast_slot 全额返还；正常释放后受击绝不退 CD。
@@ -876,266 +770,6 @@ func _skill_interrupt_refund() -> void:
 	_check(cd_fired > 0.0 and is_equal_approx(float(player.cooldowns["Q"]), cd_fired),
 		"released cast keeps CD on hit (no infinite refresh)")
 	player.reset_for_new_round(player.global_position, dummy.global_position)
-
-## 连跳/空闪配额、air_charges_changed 信号、闪避/施法后摇取消窗口、攀岩攻技一致性。
-func _air_cancel_and_charges() -> void:
-	_check(FighterController.MAX_JUMPS == 2 and FighterController.MAX_AIR_DASHES == 1,
-		"air quota constants are 2 jumps / 1 air dash")
-	GameState.training_dummy_mode = 0
-	var sig: Dictionary = {"count": 0, "last": []}
-	var cb := func(j: int, mj: int, d: int, md: int) -> void:
-		sig["count"] = int(sig["count"]) + 1
-		sig["last"] = [j, mj, d, md]
-	player.air_charges_changed.connect(cb)
-	var spawn := Vector3(-4.0, 0.05, 0.0)
-	var face := Vector3(4.0, 0.05, 0.0)
-	player.reset_for_new_round(spawn, face)
-	dummy.reset_for_new_round(face, spawn)
-	for _i in range(3):
-		await get_tree().physics_frame
-	_check(player.is_on_floor() and player.jumps_left == 2 and player.air_dashes_left == 1,
-		"grounded start with full air charges")
-	# 地面跳 -> 空中二段跳 -> 空中 Shift：配额逐级扣减并广播信号。
-	player._perform_jump()
-	_check(player.jumps_left == 1, "ground jump consumes one charge")
-	player._physics_process(STEP)
-	_check(not player.is_on_floor(), "airborne after jump step")
-	player._coyote_timer = 0.0
-	player._perform_jump()
-	_check(player.jumps_left == 0, "double jump consumes last charge")
-	_check(player.try_dodge(Vector3.RIGHT), "air dash allowed with quota")
-	_check(player.air_dashes_left == 0, "air dash consumes quota")
-	player.state_name = "jump"
-	_check(not player.try_dodge(Vector3.RIGHT), "second air dash rejected at zero quota")
-	_check(int(sig["count"]) >= 3 and (sig["last"] as Array) == [0, 2, 0, 1],
-		"air_charges_changed broadcasts current quota")
-	player.state_name = "climb"
-	player.parkour.is_climbing = true
-	player.cooldowns["Q"] = 1.0
-	var prior_dir := player.dodge_dir
-	_check(not player.try_skill("Q") and not player.try_dodge(Vector3.LEFT) and player.parkour.is_climbing
-		and player.state_name == "climb" and player.dodge_dir == prior_dir, "rejected skill/dash cannot detach a climber or steal facing")
-	player.parkour.cancel_traversal()
-	player.cooldowns["Q"] = 0.0
-	# 落地回满 2/1。
-	player.global_position = spawn
-	player.velocity = Vector3.ZERO
-	player.state_name = "jump"
-	for _i in range(10):
-		player._physics_process(STEP)
-	_check(player.is_on_floor() and player.jumps_left == 2 and player.air_dashes_left == 1,
-		"landing refills air charges to 2/1")
-	# 闪避取消窗口：技能仍需 0.12s 前摇；跳跃从第 1 帧（dodge_elapsed == 0）起即可随时取消，不再有 0.14s 锁。
-	player.cooldowns["Q"] = 0.0
-	player.mp = player.max_mp
-	player.try_dodge(Vector3.RIGHT)
-	player.dodge_elapsed = 0.05
-	_check(not player._can_cancel_into("skill") and player._can_cancel_into("jump"),
-		"dodge allows jump cancel from frame zero while skill stays locked")
-	player.dodge_elapsed = 0.15
-	_check(player.try_skill("Q"), "skill cancels dodge after 0.15s")
-	player.state_name = "dodge"
-	player.dodge_elapsed = 0.05
-	player.state_timer = 0.27
-	_check(player._can_jump(), "jump cancels dodge from frame zero")
-	# 施法释放后摇（cast_release_at + 0.16）可取消接闪避/攻击/跳/技能。
-	player.state_name = "idle"
-	player.cooldowns["Q"] = 0.0
-	player.mp = player.max_mp
-	player.try_skill("Q")
-	player.cast_fired = true
-	player.cast_elapsed = player.cast_release_at + 0.16
-	_check(player._can_cancel_into("dodge") and player._can_cancel_into("attack") and player._can_jump(),
-		"cast recovery cancelable into dodge/attack/jump")
-	_check(player.try_dodge(Vector3.RIGHT), "dodge out of cast recovery")
-	player.state_name = "cast"
-	player.cast_fired = true
-	player.cast_elapsed = player.cast_release_at + 0.16
-	_check(player.try_attack(), "attack out of cast recovery")
-	player.state_name = "cast"
-	player.cast_fired = true
-	player.cast_elapsed = player.cast_release_at + 0.16
-	player.cooldowns["Q"] = 0.0
-	player.mp = player.max_mp
-	_check(player.try_skill("Q"), "skill out of cast recovery")
-	# 攀岩攻技 100% 一致：攻击与技能都先脱离墙面再成功出招。
-	player.reset_for_new_round(spawn, face)
-	player.state_name = "climb"
-	player.parkour.is_climbing = true
-	player.cooldowns["Q"] = 0.0
-	player.mp = player.max_mp
-	_check(player.try_attack(), "attack exits climb")
-	_check(not player.parkour.is_climbing and player.state_name == "attack", "attack detaches wall")
-	player.state_name = "climb"
-	player.parkour.is_climbing = true
-	player.cooldowns["Q"] = 0.0
-	player.mp = player.max_mp
-	_check(player.try_skill("Q"), "skill exits climb")
-	_check(not player.parkour.is_climbing and player.state_name == "cast", "skill detaches wall identically")
-	player.air_charges_changed.disconnect(cb)
-	player.reset_for_new_round(spawn, face)
-
-## 闪避 ↔ 跳跃双向即时衔接回归：
-## 地面闪避第 1 帧/中段按跳立即取消进跳跃（清理无敌与收势、继承封顶惯性、保留二段跳）；
-## 起跳第 1 帧/上升期/下落期/二段跳后按闪避立即触发空中闪避（抑制坠落速度）；
-## 完整连段「地面起跳 → 空中闪避 → 闪避中立即二段跳」流畅成功；
-## 触屏虚拟按键 trigger_virtual_action 与键盘同权；落地后双配额回满。
-func _dodge_jump_bidirectional() -> void:
-	var spawn := Vector3(-4.0, 0.05, 0.0)
-	var face := Vector3(4.0, 0.05, 0.0)
-	arena.match_state = "fighting"
-
-	# —— 地面闪避 → 跳：第 1 帧（dodge_elapsed == 0）与中段按跳均立即取消进入跳跃 ——
-	player.reset_for_new_round(spawn, face)
-	dummy.reset_for_new_round(face, spawn)
-	for _i in range(3):
-		await get_tree().physics_frame
-	player.try_dodge(Vector3.RIGHT)
-	_check(player.state_name == "dodge" and player.dodge_elapsed == 0.0 and player._dodge_invulnerable,
-		"ground dodge entered with invulnerability at frame zero")
-	_check(player._can_cancel_into("jump") and player._can_jump(), "jump cancel available at dodge frame zero")
-	player._perform_jump()
-	_check(player.state_name == "jump" and player.jumps_left == 1 and player.velocity.y > 9.5,
-		"frame-zero dodge cancels into a full ground jump keeping the double jump")
-	_check(not player._dodge_invulnerable and player.invuln_timer == 0.0 and player.dodge_elapsed == 0.0
-		and player.dodge_recovery_timer == 0.0, "dodge invuln/elapsed/recovery fully cleared on jump cancel")
-
-	# 中段闪避跳：继承水平冲刺惯性（方向一致、速度封顶 2 倍移速）。
-	player.reset_for_new_round(spawn, face)
-	for _i in range(3):
-		await get_tree().physics_frame
-	player.try_dodge(Vector3.RIGHT)
-	player._update_dodge(STEP * 6.0)
-	var dash_flat := Vector2(player.velocity.x, player.velocity.z)
-	player._perform_jump()
-	var jump_flat := Vector2(player.velocity.x, player.velocity.z)
-	_check(player.state_name == "jump" and player.jumps_left == 1 and dash_flat.length() > 1.0
-		and jump_flat.dot(dash_flat) > 0.0 and jump_flat.length() <= player.move_speed * 2.0 + 0.001,
-		"mid-dodge jump keeps dash inertia with capped speed")
-
-	# —— 跳跃 → 闪避：起跳第 1 帧 / 上升期 / 下落期 / 二段跳后全部即时触发空中闪避 ——
-	# 起跳第 1 帧（takeoff_timer > 0 且仍在上冲）。
-	player.reset_for_new_round(spawn, face)
-	for _i in range(3):
-		await get_tree().physics_frame
-	player._perform_jump()
-	_check(player.takeoff_timer > 0.0 and player.velocity.y > 0.0, "takeoff window open at jump frame zero")
-	var dodge_t0 := player.try_dodge(Vector3.RIGHT)
-	_check(dodge_t0 and player.state_name == "dodge", "dodge triggers inside the takeoff window")
-
-	# 上升期（takeoff 已结束、速度仍向上）。
-	player.reset_for_new_round(spawn, face)
-	for _i in range(3):
-		await get_tree().physics_frame
-	player._perform_jump()
-	for _i in range(12):
-		player._physics_process(STEP)
-	_check(not player.is_on_floor() and player.takeoff_timer == 0.0 and player.velocity.y > 0.0,
-		"rising phase past takeoff")
-	player.air_dashes_left = FighterController.MAX_AIR_DASHES
-	var dodge_rise := player.try_dodge(Vector3.RIGHT)
-	_check(dodge_rise and player.state_name == "dodge" and player.air_dashes_left == 0,
-		"air dodge fires during rise and consumes the air quota")
-
-	# 下落期：空中闪避立即抑制坠落速度。
-	player.reset_for_new_round(spawn, face)
-	for _i in range(3):
-		await get_tree().physics_frame
-	player._perform_jump()
-	for _i in range(40):
-		player._physics_process(STEP)
-	_check(not player.is_on_floor() and player.velocity.y < 0.0, "falling phase reached")
-	player.air_dashes_left = FighterController.MAX_AIR_DASHES
-	var dodge_fall := player.try_dodge(Vector3.RIGHT)
-	_check(dodge_fall and player.state_name == "dodge", "air dodge fires during fall")
-	player._physics_process(STEP)
-	_check(player.velocity.y >= -1.26 and player.velocity.y <= -1.14,
-		"air dodge suppresses falling speed on the trigger frame")
-
-	# 二段跳后按闪避。
-	player.reset_for_new_round(spawn, face)
-	for _i in range(3):
-		await get_tree().physics_frame
-	player._perform_jump()
-	player._coyote_timer = 0.0
-	player._physics_process(STEP)
-	player._physics_process(STEP)
-	player._perform_jump()
-	_check(player.jumps_left == 0 and player.velocity.y > 9.0, "double jump executed mid-air")
-	player.air_dashes_left = FighterController.MAX_AIR_DASHES
-	var dodge_dj := player.try_dodge(Vector3.RIGHT)
-	_check(dodge_dj and player.state_name == "dodge" and player.air_dashes_left == 0,
-		"air dodge fires right after the double jump")
-
-	# —— 完整连段：地面起跳 → 空中闪避 → 闪避中立即二段跳 ——
-	player.reset_for_new_round(spawn, face)
-	for _i in range(3):
-		await get_tree().physics_frame
-	player._perform_jump()
-	player._coyote_timer = 0.0
-	player._physics_process(STEP)
-	player._physics_process(STEP)
-	_check(not player.is_on_floor() and player.jumps_left == 1, "chain: airborne with one jump left")
-	player.try_dodge(Vector3.RIGHT)
-	player._update_dodge(STEP)
-	var chain_dash := Vector2(player.velocity.x, player.velocity.z)
-	_check(player.state_name == "dodge" and player.air_dashes_left == 0 and chain_dash.length() > 1.0,
-		"chain: air dodge active with clear horizontal displacement")
-	var chain_can := player._can_jump()
-	player._perform_jump()
-	var chain_flat := Vector2(player.velocity.x, player.velocity.z)
-	_check(chain_can and player.state_name == "jump" and player.jumps_left == 0 and player.velocity.y > 9.0
-		and chain_flat.dot(chain_dash) > 0.0 and not player._dodge_invulnerable,
-		"chain: jump cancels the air dodge immediately, consumes the last jump, keeps dash momentum")
-
-	# —— 触屏虚拟按键 trigger_virtual_action：与键盘同权的双向即时衔接 ——
-	player.reset_for_new_round(spawn, face)
-	dummy.reset_for_new_round(face, spawn)
-	player.input_buffer.clear()
-	for _i in range(3):
-		await get_tree().physics_frame
-	player.trigger_virtual_action("jump")
-	await get_tree().physics_frame
-	_check(player.jumps_left == 1 and player.velocity.y > 9.0, "virtual jump executes at once")
-	for _i in range(8):
-		await get_tree().physics_frame
-	player.trigger_virtual_action("dodge")
-	await get_tree().physics_frame
-	_check(player.state_name == "dodge" and player.air_dashes_left == 0,
-		"virtual air dodge fires mid-jump without delay")
-	player.trigger_virtual_action("jump")
-	await get_tree().physics_frame
-	_check(player.state_name == "jump" and player.jumps_left == 0 and player.velocity.y > 9.0,
-		"virtual jump cancels the air dodge into a double jump")
-	# 落地后双配额回满。
-	player.global_position = Vector3(spawn.x, 0.05, spawn.z)
-	player.velocity = Vector3.ZERO
-	player.state_name = "jump"
-	for _i in range(10):
-		await get_tree().physics_frame
-	_check(player.is_on_floor() and player.jumps_left == 2 and player.air_dashes_left == 1,
-		"landing refills both air quotas after the virtual chain")
-
-	# —— 蹬墙宽限期内空中闪避中按跳：跳必须入缓冲（旧逻辑被 parkour.is_busy() 吞键）——
-	player.reset_for_new_round(spawn, face)
-	for _i in range(3):
-		await get_tree().physics_frame
-	player.global_position = spawn + Vector3(0, 2.0, 0)
-	player.velocity = Vector3.ZERO
-	player._physics_process(STEP)
-	_check(not player.is_on_floor(), "airborne fixture for wall-grace swallow case")
-	player.try_dodge(Vector3.RIGHT)
-	player.parkour._wall_grace = ParkourController.WALL_JUMP_GRACE
-	player.input_buffer.clear()
-	player.trigger_virtual_action("jump")
-	var grace_buffered := false
-	for entry in player.input_buffer:
-		if str(entry["action"]) == "jump":
-			grace_buffered = true
-	_check(player.parkour.is_busy() and grace_buffered,
-		"jump is buffered during dodge even when parkour is busy in the wall-jump grace window")
-	player.parkour.cancel_traversal()
-	player.reset_for_new_round(spawn, face)
 
 func _cast_and_round_edges() -> void:
 	var a := player.global_position
@@ -1233,192 +867,6 @@ func _cast_and_round_edges() -> void:
 	player.total_damage_dealt = old_damage
 	probe.free()
 
-## 大型建筑全挡 / 1~2 身位擦边放行 / 小型掩体严格阻挡（实跑真实物理射线 + 实跑弹道撞墙/放行）。
-func _obstacle_occlusion_rules() -> void:
-	if not ResourceLoader.exists(OBSTACLE_SIGHT_PATH):
-		_check(false, "ObstacleSight.gd must exist")
-		return
-	var os_script: GDScript = load(OBSTACLE_SIGHT_PATH) as GDScript
-	if os_script == null:
-		_check(false, "ObstacleSight script loads")
-		return
-	var large_box := StaticBody3D.new()
-	large_box.collision_layer = 1
-	var lcs := CollisionShape3D.new()
-	var lshape := BoxShape3D.new()
-	lshape.size = Vector3(8.0, 4.0, 6.0)
-	lcs.shape = lshape
-	large_box.add_child(lcs)
-	arena.add_child(large_box)
-	large_box.global_position = Vector3(0.0, 2.0, 0.0)
-	var small_cyl := StaticBody3D.new()
-	small_cyl.collision_layer = 1
-	var scs := CollisionShape3D.new()
-	var sshape := CylinderShape3D.new()
-	sshape.radius = 1.0
-	sshape.height = 3.5
-	scs.shape = sshape
-	small_cyl.add_child(scs)
-	arena.add_child(small_cyl)
-	small_cyl.global_position = Vector3(20.0, 1.75, 0.0)
-	# 复用下面两次物理同步。高空夹具与舞台自身的台体、柱子完全分离。
-	var high := _qa_box(Vector3(0, 15, 0), Vector3(25.44, 5, 6))
-	var thin := _qa_box(Vector3(15, 15, 2.7), Vector3(0.3, 6, 3.6))
-	await get_tree().physics_frame
-	await get_tree().physics_frame
-	_check(bool(os_script.call("is_large_structure", large_box))
-		and not bool(os_script.call("is_small_cover", large_box)), "large box classified as structure")
-	_check(bool(os_script.call("is_small_cover", small_cyl))
-		and not bool(os_script.call("is_large_structure", small_cyl)), "small cylinder classified as cover")
-	var w3d: World3D = arena.get_world_3d()
-	# 1) 大型建筑彻底挡住目标：中心与 ±1~2 身位全被遮蔽 → 必须阻挡，近战也不通。
-	var full: Dictionary = os_script.call("evaluate_shot", w3d, Vector3(-6.0, 1.2, 0.0), Vector3(6.0, 1.2, 0.0))
-	var melee_blocked: bool = not bool(os_script.call("has_melee_los", w3d, Vector3(-6.0, 1.2, 0.0), Vector3(6.0, 1.2, 0.0)))
-	_check(bool(full.get("blocked", false)) and not bool(full.get("edge_grace", true)) and melee_blocked,
-		"large structure fully blocks center shot and melee LOS")
-	# 2) 大型建筑仅遮挡 1~2 身位（z=2.6 < 半宽 3.0，但偏移 +0.9m 到 z=3.5 畅通）：放行并返回该建筑宽限 RID。
-	var edge: Dictionary = os_script.call("evaluate_shot", w3d, Vector3(-6.0, 1.2, 2.6), Vector3(6.0, 1.2, 2.6))
-	var grace_rids: Variant = edge.get("grace_rids", [])
-	_check(not bool(edge.get("blocked", true)) and bool(edge.get("edge_grace", false))
-		and (grace_rids is Array and (grace_rids as Array).has(large_box.get_rid())),
-		"1-2 body edge graze on large structure passes with grace RID")
-	# 3) 小型掩体（圆柱 Ø2.0m）：哪怕旁边 1.1m 就是空地，也绝不放行，必须严挡！
-	var small: Dictionary = os_script.call("evaluate_shot", w3d, Vector3(17.0, 1.2, 0.0), Vector3(23.0, 1.2, 0.0))
-	_check(bool(small.get("blocked", false)) and not bool(small.get("edge_grace", true))
-		and bool(small.get("small_cover", false)), "small cover strictly blocks despite easy sidestep")
-	# 4) 实弹撞墙 vs 擦边宽限对比：无宽限弹道撞大型建筑即消亡；带 grace_rids 弹道顺利穿边通过！
-	var p_wall := arena.spawn_projectile({
-		"type": "orb", "owner": player, "arena": arena, "pos": Vector3(-5.0, 1.5, 0.0), "dir": Vector3.RIGHT,
-		"speed": 30.0, "damage": 20.0, "radius": 0.5, "life": 2.0, "color": Color.CYAN,
-	})
-	var p_grace := arena.spawn_projectile({
-		"type": "orb", "owner": player, "arena": arena, "pos": Vector3(-5.0, 1.5, 2.6), "dir": Vector3.RIGHT,
-		"speed": 30.0, "damage": 20.0, "radius": 0.5, "life": 2.0, "color": Color.CYAN,
-		"grace_rids": [large_box.get_rid()],
-	})
-	var p_small := arena.spawn_projectile({
-		"type": "giant_whale", "owner": player, "arena": arena, "pos": Vector3(17.5, 1.5, 0.0), "dir": Vector3.RIGHT,
-		"speed": 30.0, "damage": 20.0, "radius": 1.0, "life": 2.0, "pierce": true, "color": Color.CYAN,
-	})
-	for _i in range(12):
-		if is_instance_valid(p_wall) and not p_wall.is_queued_for_deletion():
-			p_wall._process(0.03)
-		if is_instance_valid(p_grace) and not p_grace.is_queued_for_deletion():
-			p_grace._process(0.03)
-		if is_instance_valid(p_small) and not p_small.is_queued_for_deletion():
-			p_small._process(0.03)
-	var wall_stopped: bool = (not is_instance_valid(p_wall)) or p_wall.is_queued_for_deletion()
-	var grace_passed: bool = is_instance_valid(p_grace) and not p_grace.is_queued_for_deletion() and p_grace.global_position.x > 4.0
-	var small_stopped: bool = (not is_instance_valid(p_small)) or p_small.is_queued_for_deletion()
-	_check(wall_stopped, "projectile stops on fully occluding large building")
-	_check(grace_passed, "edge-graced projectile passes grazed large building cleanly")
-	_check(small_stopped, "even piercing signature projectile stops on small cover")
-	# 5) 瞬发 R 技能（whale R）隔大型建筑 / 小掩体绝不隔墙吸伤；AI 隔小掩体拒绝对墙盲射 Q 并触发侧移绕掩体。
-	var old_p_pos := player.global_position
-	var old_d_pos := dummy.global_position
-	player.reset_for_new_round(Vector3(-6.0, 0.05, 0.0), Vector3(6.0, 0.05, 0.0))
-	dummy.reset_for_new_round(Vector3(6.0, 0.05, 0.0), Vector3(-6.0, 0.05, 0.0))
-	player.opponent = dummy
-	dummy.opponent = player
-	dummy.invuln_timer = 0.0
-	var hp_behind_wall := dummy.hp
-	player._execute_skill("R", Vector3.RIGHT)
-	_check(is_equal_approx(dummy.hp, hp_behind_wall), "whale R instant AoE blocked by large building")
-	player.reset_for_new_round(Vector3(17.0, 0.05, 0.0), Vector3(23.0, 0.05, 0.0))
-	dummy.reset_for_new_round(Vector3(23.0, 0.05, 0.0), Vector3(17.0, 0.05, 0.0))
-	dummy.invuln_timer = 0.0
-	var hp_behind_cover := dummy.hp
-	player._execute_skill("R", Vector3.RIGHT)
-	_check(is_equal_approx(dummy.hp, hp_behind_cover), "whale R instant AoE blocked by small cover")
-	if is_instance_valid(arena.p2_ai):
-		var ai: FighterAI = arena.p2_ai
-		var old_diff := ai.difficulty
-		ai.difficulty = 1
-		ai.reset_timers()
-		ai._op = player
-		ai._update_geometry()
-		dummy.cooldowns["Q"] = 0.0
-		dummy.mp = dummy.max_mp
-		var ai_shot_ok: bool = ai._cast("Q", Vector3.LEFT)
-		_check(not ai_shot_ok and is_equal_approx(float(dummy.cooldowns["Q"]), 0.0) and ai._obstacle_strafe_timer > 0.0,
-			"FighterAI refuses blind Q through small cover and triggers obstacle strafe")
-		ai.difficulty = old_diff
-		ai.reset_timers()
-	_roof_and_sweep_edges(high, thin)
-	_camera_edges()
-	player.reset_for_new_round(old_p_pos, old_d_pos)
-	dummy.reset_for_new_round(old_d_pos, old_p_pos)
-	high.free()
-	thin.free()
-	arena._update_camera(0.0, true)
-	for p in [p_wall, p_grace, p_small]:
-		if is_instance_valid(p) and not p.is_queued_for_deletion():
-			p.queue_free()
-	await get_tree().process_frame
-	arena.remove_child(large_box)
-	large_box.free()
-	arena.remove_child(small_cyl)
-	small_cyl.free()
-
-func _qa_box(center: Vector3, size: Vector3) -> StaticBody3D:
-	var body := StaticBody3D.new()
-	var shape := BoxShape3D.new()
-	shape.size = size
-	var collision := CollisionShape3D.new()
-	collision.shape = shape
-	body.add_child(collision)
-	arena.add_child(body)
-	body.global_position = center
-	return body
-
-func _roof_and_sweep_edges(high: StaticBody3D, thin: StaticBody3D) -> void:
-	var world := arena.get_world_3d()
-	var near_edge := ObstacleSight.evaluate_shot(world, Vector3(-14, 15, 1.3), Vector3(14, 15, 1.3))
-	var deep := ObstacleSight.evaluate_shot(world, Vector3(-14, 15, 1.1), Vector3(14, 15, 1.1))
-	_check(ObstacleSight.is_large_structure(high) and near_edge.edge_grace and near_edge.grace_rids.has(high.get_rid())
-		and deep.blocked and not deep.edge_grace, "GIANT wall accepts a 1.7m graze but rejects 1.9m penetration")
-	var stacked := ObstacleSight.evaluate_shot(world, Vector3(-14, 15, 2.7), Vector3(16, 15, 2.7))
-	_check(stacked.blocked and stacked.small_cover and stacked.grace_rids.is_empty()
-		and not ObstacleSight.has_melee_los(world, Vector3(-14, 15, 2.7), Vector3(16, 15, 2.7)),
-		"a second small cover on the true line defeats large-edge grace for shots and melee")
-	_check(not ObstacleSight.has_melee_los(world, Vector3(0, 18, 2.7), Vector3(1, 15, 2.7))
-		and not ObstacleSight.has_melee_los(world, Vector3(15, 18.1, 2.7), Vector3(15, 17.9, 2.7)),
-		"steep roof and shallow small-cover top are both solid")
-	var chest := Vector3(14.7, 15, 2.7)
-	_check(ObstacleSight.clamp_spawn(world, chest, Vector3(16, 15, 2.7), []).is_equal_approx(chest),
-		"sub-margin muzzle clamp never pushes a projectile through the wall")
-	var roof_shot := arena.spawn_projectile({"owner": player, "arena": arena, "pos": Vector3(0, 17.55, 0),
-		"dir": Vector3(1, -0.1, 0), "speed": 20.0, "grace_rids": []})
-	roof_shot._process(0.05)
-	_check(roof_shot.is_queued_for_deletion(), "shallow per-frame sweep still stops at a high roof")
-	roof_shot.free()
-
-	var a := Vector3(14.2, 14.05, 2.7)
-	var b := Vector3(15.8, 14.05, 2.7)
-	player.reset_for_new_round(a, b)
-	dummy.reset_for_new_round(b, a)
-	player.attack_step = 4
-	player._resolve_melee_hit()
-	_check(dummy.hp == dummy.max_hp and player.combo_count == 0 and player.ult == 0.0, "thin cover prevents melee damage and combo credit")
-	var bolt := arena.spawn_projectile({"owner": player, "arena": arena, "pos": a + Vector3.UP * 0.95,
-		"dir": Vector3.RIGHT, "speed": 20.0, "radius": 1.2, "pierce": true, "grace_rids": [thin.get_rid()]})
-	bolt._process(0.01)
-	_check(not bolt.is_queued_for_deletion() and bolt.hit_targets.is_empty() and dummy.hp == dummy.max_hp,
-		"piercing radius cannot hit a hidden chest before the projectile center reaches cover")
-	bolt._process(0.04)
-	_check(bolt.is_queued_for_deletion() and dummy.hp == dummy.max_hp, "stale grace RID cannot exempt small cover")
-	bolt.free()
-	var before := arena.rain_timers.size()
-	var spawned := arena.spawn_gemini_supernova(player, Vector3.RIGHT, 7, 1.0)
-	var safe := spawned and arena.rain_timers.size() == before + 7
-	for i in range(before, arena.rain_timers.size()):
-		var star: Dictionary = arena.rain_timers[i]
-		var start: Vector3 = star.pos
-		safe = safe and start.is_finite() and start.x < 14.85 and start.x >= a.x
-		safe = safe and float(star.delay) >= (i - before) * 0.02
-	arena.rain_timers.resize(before)
-	_check(safe, "all seven supernova muzzles remain on the caster side and stagger by index")
-
 func _camera_edges() -> void:
 	var old_shake := AudioManager.camera_shake_enabled
 	var old_radius := arena.arena_builder.arena_radius
@@ -1470,60 +918,6 @@ func _camera_edges() -> void:
 	AudioManager.camera_shake_enabled = old_shake
 	arena.arena_builder.arena_radius = old_radius
 	player.set_lock_on(old_lock)
-
-## 第三批全屏冲击波/径向模糊/色散/故障抖动自然衰减归零；结界涟漪在开放/封闭/无头下安全。
-func _screen_fx_and_domain_ripple() -> void:
-	_check(arena.screen_fx != null, "arena owns ScreenFxLayer")
-	if arena.screen_fx == null:
-		return
-	var fx = arena.screen_fx
-	fx.clear_all()
-	fx.trigger_shockwave(Vector2(0.5, 0.5))
-	fx.trigger_radial_blur(Vector2(0.5, 0.5))
-	fx.trigger_chromatic()
-	fx.trigger_glitch()
-	_check(fx.get_active_effects().size() == 4, "all four screen pulses active")
-	for _i in range(5):
-		fx._process(0.25)
-	_check(fx.get_active_effects().is_empty() and not fx.visible, "screen pulses decay to zero and hide")
-	fx.trigger_shockwave()
-	fx.clear_all()
-	_check(fx.get_active_effects().is_empty() and not fx.visible, "clear_all empties and hides")
-	# 未激活时调用涟漪安全空操作；开放/封闭领域下调用均不报错（无头渲染守卫内部短路）。
-	arena.domain_overlay.cancel_all()
-	arena.domain_cutin.stop_cutin()
-	arena.domain_overlay.trigger_barrier_ripple(Vector3(10.0, 1.2, 0.0))
-	var old_barrier: int = int(GameState.domain_barrier_mode)
-	GameState.domain_barrier_mode = GameState.DomainBarrierMode.CLOSED
-	arena.activate_domain(player, Vector3.ZERO)
-	arena.domain_cutin.stop_cutin()
-	var closed_ok: bool = arena.domain_overlay.is_active and arena.domain_overlay.is_closed_barrier
-	arena.domain_overlay.trigger_barrier_ripple(Vector3(10.0, 1.2, 0.0))
-	arena.domain_overlay.cancel_all()
-	arena.domain_cutin.stop_cutin()
-	GameState.domain_barrier_mode = GameState.DomainBarrierMode.OPEN
-	arena.activate_domain(player, Vector3.ZERO)
-	arena.domain_cutin.stop_cutin()
-	var open_ok: bool = arena.domain_overlay.is_active and not arena.domain_overlay.is_closed_barrier
-	arena.domain_overlay.trigger_barrier_ripple(Vector3(10.0, 1.2, 0.0))
-	arena.domain_overlay.cancel_all()
-	arena.domain_cutin.stop_cutin()
-	GameState.domain_barrier_mode = old_barrier
-	_check(closed_ok and open_ok, "barrier ripple safe in closed and open domains")
-	# 领域斩入暗场时隐藏背景 banner_label，结束后恢复，避免旧横幅透字；战绩评级走 MatchHistory 单源。
-	arena.hud.show_banner("领域测试横幅", Color.WHITE, 1.0)
-	arena.hud.set_cutin_dim(true)
-	var hidden_in_cutin: bool = not arena.hud.banner_label.visible
-	arena.hud.set_cutin_dim(false)
-	var restored_after_cutin: bool = arena.hud.banner_label.visible
-	arena.hud.banner_label.text = ""
-	arena.hud.banner_timer = 0.0
-	_check(hidden_in_cutin and restored_after_cutin, "HUD hides banner_label during DomainCutin and restores after")
-	var hist_script = preload("res://scripts/autoload/MatchHistory.gd")
-	_check(hist_script.compute_result_rank("胜", true, 1.0, 12, 900.0, 2) == "S+"
-		and hist_script.compute_result_rank("负", true, 1.0, 12, 900.0, 2) == "A"
-		and hist_script.compute_result_rank("负", true, 0.0, 0, 50.0, 0) == "B",
-		"MatchHistory single-source result rank matches S+/A/B thresholds")
 
 ## 4P 混战切人（双击 Tab / 滚轮 / G）+ 鼠标自由镜头 + 镜头内软锁与技能自动锁定验收。
 func _ffa_targeting_and_mouse_camera() -> void:
@@ -2267,101 +1661,6 @@ func _camera_prefs_and_panel() -> void:
 	elif FileAccess.file_exists(GameState.SETTINGS_PATH):
 		DirAccess.remove_absolute(cfg_abs)
 
-## 克劳德领域传送门橙红配色：实例私有材质 / 渐变 / 灯光，且不污染下一次默认紫色传送门。
-func _claude_portal_tint() -> void:
-	var palette := {
-		"void_core": Color(0.94, 0.36, 0.16, 1.0),
-		"void_mid": Color(0.45, 0.11, 0.05, 1.0),
-		"void_edge": Color(0.06, 0.01, 0.01, 1.0),
-		"swirl_core": Color(1.0, 0.88, 0.64, 1.0),
-		"swirl_mid": Color(0.96, 0.44, 0.20, 1.0),
-		"swirl_edge": Color(0.80, 0.16, 0.10, 1.0),
-		"rim_core": Color(1.0, 0.90, 0.68, 1.0),
-		"rim_mid": Color(0.95, 0.48, 0.24, 1.0),
-		"rim_edge": Color(0.82, 0.18, 0.12, 1.0),
-		"mote_color": Color(1.0, 0.56, 0.26, 1.0),
-		"light_color": Color(0.96, 0.44, 0.22, 1.0),
-	}
-	var fx := VfxLibrary.spawn_arcane_portal(arena, Vector3.UP * 2.0, 0.0, 1.0, 1.6, false, palette)
-	_check(fx != null, "claude tinted portal spawns")
-	if fx == null:
-		return
-	var tint_ok := true
-	for layer: Dictionary in [
-		{"path": ^"Void", "core": palette["void_core"], "mid": palette["void_mid"], "edge": palette["void_edge"]},
-		{"path": ^"Swirl", "core": palette["swirl_core"], "mid": palette["swirl_mid"], "edge": palette["swirl_edge"]},
-		{"path": ^"Rim", "core": palette["rim_core"], "mid": palette["rim_mid"], "edge": palette["rim_edge"]},
-	]:
-		var mesh := fx.get_node_or_null(layer["path"]) as MeshInstance3D
-		if mesh == null or not (mesh.material_override is ShaderMaterial):
-			tint_ok = false
-			continue
-		var mat := mesh.material_override as ShaderMaterial
-		var core: Color = mat.get_shader_parameter(&"color_core")
-		var mid: Color = mat.get_shader_parameter(&"color_mid")
-		var edge: Color = mat.get_shader_parameter(&"color_edge")
-		tint_ok = tint_ok and core.is_equal_approx(layer["core"]) and mid.is_equal_approx(layer["mid"]) \
-			and edge.is_equal_approx(layer["edge"]) and core.r > core.b
-	_check(tint_ok, "claude portal Void/Swirl/Rim materials are orange-red")
-	var light := fx.get_node_or_null(^"Light") as OmniLight3D
-	_check(light != null and light.light_color.is_equal_approx(palette["light_color"]), "claude portal light is orange-red")
-	var motes := fx.get_node_or_null(^"Motes") as GPUParticles3D
-	var mote_ok := false
-	if motes != null and motes.process_material is ParticleProcessMaterial:
-		var pm := motes.process_material as ParticleProcessMaterial
-		var ramp := pm.color_ramp as GradientTexture1D
-		if ramp != null and ramp.gradient != null:
-			var cols := ramp.gradient.colors
-			mote_ok = cols.size() == 4 and cols[1].is_equal_approx(palette["mote_color"]) \
-				and is_zero_approx(cols[0].a) and is_zero_approx(cols[3].a) \
-				and is_equal_approx(cols[1].a, 1.0) and is_equal_approx(cols[2].a, 1.0)
-	_check(mote_ok, "claude portal motes ramp is orange with 0->1->1->0 alpha")
-	# 共享资源零污染：下一次默认传送门仍是原版紫色。
-	var fx2 := VfxLibrary.spawn_arcane_portal(arena, Vector3.UP * 2.0, 0.0, 1.0, 1.6, false)
-	var default_ok := false
-	if fx2 != null:
-		var void2 := fx2.get_node_or_null(^"Void") as MeshInstance3D
-		var mat2: ShaderMaterial = null
-		if void2 != null and void2.material_override is ShaderMaterial:
-			mat2 = void2.material_override as ShaderMaterial
-		if mat2 != null:
-			var core2: Color = mat2.get_shader_parameter(&"color_core")
-			default_ok = core2.b > core2.r
-		var motes2 := fx2.get_node_or_null(^"Motes") as GPUParticles3D
-		if motes2 != null and motes2.process_material is ParticleProcessMaterial:
-			var ramp2 := (motes2.process_material as ParticleProcessMaterial).color_ramp as GradientTexture1D
-			if ramp2 != null and ramp2.gradient != null and ramp2.gradient.colors.size() >= 2:
-				default_ok = default_ok and ramp2.gradient.colors[1].b > ramp2.gradient.colors[1].r
-		_check(default_ok and fx2 != fx, "default portal after tint stays purple (shared resource unpolluted)")
-		fx2.queue_free()
-	fx.queue_free()
-	await get_tree().process_frame
-	await get_tree().process_frame
-	# ArenaMain 路由：claude 施法者走橙红，其余角色保持默认紫。
-	var old_char := dummy.char_id
-	dummy.char_id = "claude"
-	var before_count := _portal_children().size()
-	arena._spawn_domain_portal(dummy)
-	var portals := _portal_children()
-	var routed_ok := false
-	if portals.size() > before_count:
-		var newest: Node3D = portals[portals.size() - 1]
-		var vm := newest.get_node_or_null(^"Void") as MeshInstance3D
-		if vm != null and vm.material_override is ShaderMaterial:
-			var vc: Color = (vm.material_override as ShaderMaterial).get_shader_parameter(&"color_core")
-			routed_ok = vc.is_equal_approx(Color(0.94, 0.36, 0.16, 1.0))
-		newest.queue_free()
-	dummy.char_id = old_char
-	_check(routed_ok, "ArenaMain._spawn_domain_portal routes claude to orange-red palette")
-	await get_tree().process_frame
-
-func _portal_children() -> Array[Node3D]:
-	var out: Array[Node3D] = []
-	for child in arena.get_children():
-		if child is Node3D and child.scene_file_path.ends_with("arcane_portal.tscn") and not child.is_queued_for_deletion():
-			out.append(child as Node3D)
-	return out
-
 ## 在场景上方同步步进，不加载模型、不推进战斗时钟。复用 ArenaMain 的真实结界查询。
 func _ai_tactics() -> void:
 	var old_format: GameState.MatchFormat = GameState.match_format
@@ -2412,7 +1711,7 @@ func _ai_tactics() -> void:
 	second.setup(arena.fighters[1], FighterAI.DIFF_MASTER)
 	first.set_physics_process(false)
 	second.set_physics_process(false)
-	_ai_mixed_domains(first, second, field)
+	CombatQaDomainChecks.run_ai_mixed_domains(self, first, second, field)
 	_ai_team_peel(first)
 	_ai_ffa_pressure(first, fixture)
 	_ai_reactions(first)
@@ -2433,85 +1732,6 @@ func _ai_tactics() -> void:
 	fixture.free()
 	_check(not is_instance_valid(first) and not is_instance_valid(second) and not is_instance_id_valid(actor_id),
 			"AI fixture frees both brains and their fighters synchronously")
-
-func _ai_mixed_domains(first: FighterAI, second: FighterAI, field: DomainOverlay) -> void:
-	var a: FighterController = first.fighter
-	var b: FighterController = second.fighter
-	a.opponent = b
-	b.opponent = a
-	first._op = b
-	second._op = a
-	a.position = Vector3.RIGHT * 11.0
-	b.position = Vector3.LEFT * 8.0
-	a.ult = a.max_ult
-	b.ult = b.max_ult
-	first._update_geometry()
-	second._update_geometry()
-	_check(FighterAI.AiDomain.own_closed(first) and not FighterAI.AiDomain.own_closed(second),
-			"AI mixed slot 0 CLOSED and slot 1 OPEN are independent")
-	_check(not first._can_cast("F") and second._can_cast("F") and FighterAI.AiDomain.approaching_cast(first),
-			"AI at 19m closes for CLOSED while OPEN has enough reach")
-	first._apply_movement(STEP, false)
-	_check(a.velocity.is_finite() and a.velocity.x < 0.0, "AI full CLOSED advances instead of holding its ranged spacing")
-	a.position = Vector3.RIGHT * 4.0
-	first._update_geometry()
-	_check(first._can_cast("F") and not FighterAI.AiDomain.approaching_cast(first), "AI CLOSED casts at 12m")
-
-	field.is_active = true
-	field.owner_fighter = b
-	field.is_closed_barrier = false
-	field.active_radius = GameState.DOMAIN_RADIUS_OPEN
-	field.global_position = b.global_position
-	a.position = Vector3.RIGHT * 16.0
-	a.ult = 0.0
-	first._update_geometry()
-	var evac: Vector3 = first._open_domain_evac_dir()
-	_check(first._enemy_domain_is_open() and evac.is_equal_approx(Vector3.RIGHT) and evac.is_finite(),
-			"AI hard escapes hostile OPEN radially from its actual off-center origin")
-	_check(FighterAI.AiDomain.own_open_active(second) and not second._enemy_domain_is_open(),
-			"AI OPEN owner kites instead of fleeing own domain")
-	first.difficulty = 1
-	_check(first._open_domain_evac_dir().is_zero_approx(), "AI standard keeps its friendly domain response")
-	first.difficulty = FighterAI.DIFF_MASTER
-	a.ult = a.max_ult
-	_check(first._can_cast("F") and first._open_domain_evac_dir().is_zero_approx(), "AI can counter outside own capture range")
-	a.ult = 0.0
-	a.position = Vector3.RIGHT * 17.7
-	_check(not first._domain_affects_me(arena) and first._guard_open_edge(Vector3.LEFT).x >= 0.0,
-			"AI stops at OPEN edge after debuff clears")
-	field.global_position = Vector3.ZERO
-	_check(first._open_domain_evac_dir().is_zero_approx(), "AI does not chase an unreachable concentric exit")
-	field.global_position = b.global_position
-	a.position = Vector3.LEFT * 21.0
-	var route: Vector3 = first._open_domain_evac_dir()
-	var travel: float = first._ray_exit_circle_t(Vector2(-13.0, 0.0), Vector2(route.x, route.z), field.active_radius + 0.25)
-	var end_pos: Vector3 = a.position + route * travel
-	_check(route.is_normalized() and end_pos.is_finite() and end_pos.distance_to(b.position) > field.active_radius \
-			and end_pos.length() <= arena.get_arena_radius() - GameState.CHAR_FOOTPRINT * 0.5 + 0.01,
-			"AI blocked radial exit takes the reachable arena and domain intersection")
-
-	# 让场上结界与阵主当前槽位相反，验证决策优先使用真实场景。
-	field.is_closed_barrier = true
-	field.active_radius = GameState.DOMAIN_RADIUS_CLOSED
-	a.position = Vector3.RIGHT * 10.0
-	var guard: Vector3 = FighterAI.AiDomain.guard_enemy_edge(first, Vector3.LEFT)
-	_check(not first._enemy_domain_is_open() and not first._enemy_closed_barrier_active() \
-			and guard.x >= 0.0 and absf(guard.z) > 0.1, "AI outside CLOSED patrols without charging into debuff")
-	a.position = Vector3.LEFT * 5.0
-	a.ult = a.max_ult
-	arena._domain_trapped_ids[a.get_instance_id()] = true
-	first._domain_roll_done = true
-	first._domain_roll_pass = false
-	first._update_geometry()
-	_check(first._enemy_closed_barrier_active() and FighterAI.AiDomain.try_counter(first) and a.cast_slot == "F",
-			"AI full-health CLOSED captive prioritizes actual counter cast")
-	a._abort_cast(false)
-	a.ult = 0.0
-	a.velocity = Vector3.ZERO
-	field.is_active = false
-	field.owner_fighter = null
-	arena._domain_trapped_ids.clear()
-	first.reset_timers()
 
 func _ai_team_peel(brain: FighterAI) -> void:
 	GameState.match_format = GameState.MatchFormat.TEAM_2V2
@@ -2632,81 +1852,3 @@ func _ai_reactions(brain: FighterAI) -> void:
 	_check(brain._breakaway.is_zero_approx() and not brain._peeling and brain._dodge_jump_after < 0.0 \
 			and brain._threat_seen.is_empty(), "AI round reset clears pressure and dodge follow-up state")
 
-## Wave 4 Batch 1 三项核心缺陷确定性回归：
-## 1) ChatGPT 开放领域过载减速跨物理帧保留，不被封闭结界清理逻辑误抹除；
-## 2) 同帧缓冲 dodge + jump 不在第 0 帧吞掉闪避，且下一帧仍可正常跳取消；
-## 3) 战中 KO 彻底清空领域/护盾/深度思考/环绕光球与状态可视节点。
-func _wave4_core_regressions() -> void:
-	# 1. ChatGPT 开放领域 overload_timer 跨物理帧存活
-	var dummy_slot := dummy.fighter_slot
-	var old_barrier := GameState.slot_domain_barriers[dummy_slot]
-	var old_custom := GameState.is_slot_barrier_customized(dummy_slot)
-	GameState.set_slot_domain_barrier(dummy_slot, GameState.DomainBarrierMode.OPEN)
-	player.reset_for_new_round(Vector3.LEFT * 4.0, Vector3.RIGHT * 4.0)
-	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)
-	arena.match_state = "fighting"
-	arena.domain_overlay.cancel_all()
-	arena.domain_cutin.stop_cutin()
-	arena.activate_domain(dummy, Vector3.ZERO)
-	arena.domain_cutin.stop_cutin()
-	arena.apply_domain_tick(dummy, "chatgpt")
-	var open_ok := arena.is_domain_active() and not arena.is_domain_closed_barrier() and player.overload_timer > 0.0
-	for _i in range(2):
-		arena._physics_process(STEP)
-		player._physics_process(STEP)
-	_check(open_ok and player.overload_timer > 0.0,
-		"ChatGPT OPEN domain overload_timer survives subsequent physics ticks")
-	arena.domain_overlay.cancel_all()
-	arena.domain_cutin.stop_cutin()
-	GameState.set_slot_domain_barrier(dummy_slot, old_barrier, old_custom)
-
-	# 2. 同帧 dodge + jump 缓冲不于第 0 帧吞掉闪避，下一帧仍可顺滑跳取消
-	player.reset_for_new_round(Vector3.LEFT * 4.0, Vector3.RIGHT * 4.0)
-	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)
-	player.dodge_recovery_timer = 0.0
-	player.invuln_timer = 0.0
-	player.input_buffer.clear()
-	player._buffer_action("dodge", Vector3.RIGHT)
-	player._buffer_action("jump", Vector3.ZERO)
-	player._physics_process(STEP)
-	var dodge_kept := player.state_name == "dodge" and player.invuln_timer > 0.0
-	_check(dodge_kept, "same-frame dodge+jump buffer does not swallow dodge on frame 0")
-	player._physics_process(STEP)
-	var jump_launched: bool = player.state_name != "dodge" and player.velocity.y > 0.0 \
-		and player.takeoff_timer > 0.0 and player.invuln_timer == 0.0
-	player._physics_process(STEP)
-	_check(jump_launched and player.state_name == "jump",
-		"buffered jump still cancels dodge cleanly on the following tick")
-	player.input_buffer.clear()
-
-	# 3. 战中 KO 彻底清理领域状态、护盾、深度思考与环绕光球
-	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)
-	dummy.silence_timer = 2.0
-	dummy.overload_timer = 2.0
-	dummy.shield_timer = 3.0
-	dummy.deep_think_timer = 3.0
-	dummy.domain_buff_id = "chatgpt"
-	dummy.domain_debuff_id = "whale"
-	dummy.domain_status_text = "测试状态"
-	dummy.domain_billing_acc = 18.0
-	dummy._perfect_trail = 0.4
-	dummy._spawn_orbit_orbs()
-	dummy._update_visual_status(0.0)
-	var had_orbs := not dummy.orbit_orbs.is_empty() and dummy.orbit_timer > 0.0
-	dummy._finish_ko(false)
-	await get_tree().process_frame
-	var timers_clean := dummy.is_dead and dummy.state_name == "ko" \
-		and dummy.silence_timer == 0.0 and dummy.overload_timer == 0.0 \
-		and dummy.shield_timer == 0.0 and dummy.deep_think_timer == 0.0 \
-		and dummy.domain_buff_id.is_empty() and dummy.domain_debuff_id.is_empty() \
-		and dummy.domain_status_text.is_empty() and dummy.domain_billing_acc == 0.0 \
-		and dummy._perfect_trail == 0.0
-	var orbs_clean := had_orbs and dummy.orbit_orbs.is_empty() \
-		and dummy.orbit_timer == 0.0 and dummy.orbit_fire_timer == 0.0
-	var visuals_clean: bool = (dummy.shield_mesh == null or not dummy.shield_mesh.visible) \
-		and (dummy.think_ring == null or not dummy.think_ring.visible) \
-		and (dummy.silence_label == null or dummy.silence_label.text.is_empty())
-	_check(timers_clean and orbs_clean and visuals_clean,
-		"mid-match KO clears domain/shield/deep_think/orbit orbs and status visuals (timers=%s orbs=%s visuals=%s)" % [timers_clean, orbs_clean, visuals_clean])
-	player.reset_for_new_round(Vector3.LEFT * 4.0, Vector3.RIGHT * 4.0)
-	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)

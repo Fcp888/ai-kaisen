@@ -4,16 +4,28 @@ class_name ParkourController
 
 signal climb_started()
 signal climb_ended()
+signal wall_slide_started()
+signal wall_slide_ended()
 signal mantle_started()
 signal wall_jumped()
 signal stamina_changed(cur: float, max_val: float)
 
 const MAX_STAMINA: float = 100.0
 const CLIMB_SPEED: float = 5.8
-const WALL_JUMP_UP: float = 11.4
+const WALL_SLIDE_MAX_SPEED: float = 1.8
+const WALL_SLIDE_GRIP_DAMP: float = 28.0
+const WALL_SLIDE_GRAVITY: float = 4.2
+const WALL_SLIDE_STICK_PULL: float = 1.8
+const WALL_SLIDE_LATERAL_SPEED: float = 3.2
+const WALL_SLIDE_CHECK_DIST: float = 0.78
+const WALL_MAX_NORMAL_Y: float = 0.35
+const WALL_JUMP_UP: float = 12.2
 const WALL_JUMP_AWAY: float = 9.4
+const WALL_JUMP_AWAY_SAME: float = 4.4
+const WALL_REGRAB_COOLDOWN: float = 0.16
+const WALL_JUMP_STEER_WINDOW: float = 0.14
 const MANTLE_DURATION: float = 0.26
-const WALL_JUMP_GRACE := 0.10
+const WALL_JUMP_GRACE := 0.12
 const MANTLE_EXTRA_REACH := 0.12
 const WALL_CHECK_DIST: float = 1.08
 # 边角探测：脚踝/胸口双高度 × 0°/±24° 扇形射线，消除直角边漏探。
@@ -34,9 +46,14 @@ const MANTLE_OVERRUN := 0.24  # 低帧率下给每步 0.36m 的限速留出追�
 var body: CharacterBody3D = null
 var stamina: float = MAX_STAMINA
 var is_climbing: bool = false
+var is_wall_sliding: bool = false
 var is_mantling: bool = false
 var is_edge_assist: bool = false
 var wall_normal: Vector3 = Vector3.FORWARD
+var wall_slide_speed: float = 0.0
+var wall_jump_count: int = 0
+var wall_grip_time: float = 0.0
+var wall_jump_steer_timer: float = 0.0
 var grab_cooldown: float = 0.0
 var mantle_elapsed: float = 0.0
 var mantle_duration: float = MANTLE_DURATION
@@ -58,20 +75,29 @@ func _physics_process(delta: float) -> void:
 	if _interrupted():
 		cancel_traversal(0.0)
 	elif is_instance_valid(body) and body.get("state_name") in ["attack", "cast", "dodge", "victory"]:
-		if is_climbing or is_mantling or is_edge_assist or _wall_grace > 0.0:
+		if is_climbing or is_wall_sliding or is_mantling or is_edge_assist or _wall_grace > 0.0:
 			cancel_traversal(0.18)
 		else:
 			grab_cooldown = maxf(0.0, grab_cooldown - delta)
+			wall_jump_steer_timer = maxf(0.0, wall_jump_steer_timer - delta)
 			_wall_jump_anim_timer = 0.0
 
 func _interrupted() -> bool:
 	return is_instance_valid(body) and (body.get("is_dead") == true or ("hitstun_timer" in body and float(body.get("hitstun_timer")) > 0.0))
 
+func is_wall_gripping() -> bool:
+	return is_wall_sliding or is_climbing
+
 func cancel_traversal(cooldown: float = 0.24) -> void:
 	var was_climbing := is_climbing
+	var was_sliding := is_wall_sliding
 	is_climbing = false
+	is_wall_sliding = false
 	is_mantling = false
 	is_edge_assist = false
+	wall_slide_speed = 0.0
+	wall_grip_time = 0.0
+	wall_jump_steer_timer = 0.0
 	mantle_elapsed = 0.0
 	mantle_duration = MANTLE_DURATION
 	mantle_start = Vector3.ZERO
@@ -85,9 +111,12 @@ func cancel_traversal(cooldown: float = 0.24) -> void:
 	grab_cooldown = maxf(cooldown, 0.0) if is_finite(cooldown) else 0.0
 	if was_climbing:
 		climb_ended.emit()
+	if was_sliding:
+		wall_slide_ended.emit()
 
 func reset_for_new_round() -> void:
 	cancel_traversal(0.0)
+	wall_jump_count = 0
 	stamina = MAX_STAMINA
 	stamina_changed.emit(stamina, MAX_STAMINA)
 
@@ -95,7 +124,7 @@ func is_busy() -> bool:
 	# 输入层在 step_traversal 前询问，避免同一次按键先消耗普通跳跃。
 	if not is_instance_valid(body) or body.is_queued_for_deletion() or not body.is_inside_tree():
 		return false
-	return is_climbing or is_mantling or is_edge_assist or _can_grace_jump(get_physics_process_delta_time())
+	return is_climbing or is_wall_sliding or is_mantling or is_edge_assist or _can_grace_jump(get_physics_process_delta_time())
 
 func _can_grace_jump(dt: float) -> bool:
 	return _wall_grace > 0.0 and _wall_grace + 0.000001 >= dt and not body.is_on_floor()
@@ -103,7 +132,7 @@ func _can_grace_jump(dt: float) -> bool:
 func get_recommended_anim() -> String:
 	if is_mantling:
 		return "Ledge_Mantle"
-	if is_climbing:
+	if is_climbing or is_wall_sliding:
 		return "Wall_Climb"
 	if _wall_jump_anim_timer > 0.0:
 		return "Wall_Jump"
@@ -133,9 +162,18 @@ func _is_valid_climb_hit(hit: Dictionary) -> bool:
 	if hit.is_empty():
 		return false
 	var n: Vector3 = hit.get("normal", Vector3.UP)
-	if not n.is_finite() or n.length_squared() < 0.000001 or absf(n.normalized().y) > 0.28:
+	if not n.is_finite() or n.length_squared() < 0.000001 or absf(n.normalized().y) >= WALL_MAX_NORMAL_Y:
 		return false
-	return _is_climbable(hit.get("collider"))
+	if not _is_climbable(hit.get("collider")):
+		return false
+	# 防止贴近圆形竞技场最外圈空气墙误触发攀附。
+	if is_instance_valid(body) and hit.has("position"):
+		var hp: Vector3 = hit["position"]
+		var radius := float(body.call("_effective_arena_radius")) if body.has_method("_effective_arena_radius") else GameState.get_active_arena_radius()
+		var limit := maxf(1.0, radius - 0.5)
+		if is_finite(radius) and (hp.x * hp.x + hp.z * hp.z) > limit * limit:
+			return false
+	return true
 
 func _can_land_at(top: Vector3) -> bool:
 	if not is_instance_valid(body) or not body.is_inside_tree() or not top.is_finite():
@@ -225,45 +263,80 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 	# 跑酷只使用水平意图，空闪的垂直速度不能把探针指向天花板或脚下。
 	wish_dir = Vector3(wish_dir.x, 0, wish_dir.z).limit_length() if wish_dir.is_finite() else Vector3.ZERO
 	grab_cooldown = maxf(0.0, grab_cooldown - dt)
+	wall_jump_steer_timer = maxf(0.0, wall_jump_steer_timer - dt)
 	_wall_jump_anim_timer = maxf(0.0, _wall_jump_anim_timer - dt)
+	if body.is_on_floor():
+		wall_jump_count = 0
 
 	# 1) 正在翻越台沿（含短翻越 edge assist）
 	if is_mantling:
 		return _step_mantle(dt)
 
-	if jump_just_pressed and (is_climbing or _can_grace_jump(dt)):
+	# 2) 贴墙起跳 / 宽限期内蹬墙跳（可重复连跳攀登高建筑）
+	if jump_just_pressed and (is_climbing or is_wall_sliding or _can_grace_jump(dt)):
 		var was_climbing := is_climbing
+		var was_sliding := is_wall_sliding
 		_wall_grace = 0.0
 		is_climbing = false
-		grab_cooldown = 0.24
-		_wall_jump_anim_timer = 0.36
+		is_wall_sliding = false
+		wall_slide_speed = 0.0
+		wall_grip_time = 0.0
+		grab_cooldown = WALL_REGRAB_COOLDOWN
+		wall_jump_steer_timer = WALL_JUMP_STEER_WINDOW
+		_wall_jump_anim_timer = 0.34
+		wall_jump_count += 1
 		wall_normal = Vector3(wall_normal.x, 0, wall_normal.z).normalized()
-		body.velocity = wall_normal * WALL_JUMP_AWAY + Vector3.UP * WALL_JUMP_UP
-		body.rotation.y = atan2(-wall_normal.x, -wall_normal.z)
+		var pushing_away_jump := wish_dir.length_squared() > 0.04 and wish_dir.dot(wall_normal) > 0.35
+		var away_speed := WALL_JUMP_AWAY if pushing_away_jump else WALL_JUMP_AWAY_SAME
+		var tangent := Vector3.UP.cross(wall_normal).normalized()
+		var lateral_boost := Vector3.ZERO if pushing_away_jump else tangent * (wish_dir.dot(tangent) * 3.0)
+		body.velocity = wall_normal * away_speed + lateral_boost + Vector3.UP * WALL_JUMP_UP
+		if pushing_away_jump:
+			body.rotation.y = atan2(-wall_normal.x, -wall_normal.z)
+		if "takeoff_timer" in body:
+			body.set("takeoff_timer", FighterController.TAKEOFF_TIME)
 		refresh_air_charges(body, 1)
 		AudioManager.play("whoosh_light", -2.0)
 		if was_climbing:
 			climb_ended.emit()
+		if was_sliding:
+			wall_slide_ended.emit()
 		wall_jumped.emit()
 		_spawn_traversal_fx(true)
 		return true
 
 	_wall_grace = 0.0 if body.is_on_floor() else maxf(0.0, _wall_grace - dt)
 
-	# 2) 正在攀岩
-	if is_climbing:
+	# 3) 正在抓墙缓降（Wall-Grip / Wall-Slide）
+	if is_climbing or is_wall_sliding:
+		if body.is_on_floor():
+			is_climbing = false
+			is_wall_sliding = false
+			wall_slide_speed = 0.0
+			wall_grip_time = 0.0
+			_wall_grace = 0.0
+			wall_jump_count = 0
+			climb_ended.emit()
+			wall_slide_ended.emit()
+			return false
 		if body.is_on_ceiling():
 			cancel_traversal()
 			return false
 		var into := Vector3(-wall_normal.x, 0.0, -wall_normal.z).normalized()
-		var check_from := body.global_position + Vector3(0, 1.02, 0)
+		var check_from := body.global_position + Vector3(0, PROBE_CHEST_HEIGHT, 0)
 		var hit := _raycast(check_from, check_from + into * (WALL_CHECK_DIST + 0.35))
-		var pushing_away := wish_dir.length_squared() > 0.04 and wish_dir.dot(wall_normal) > 0.55
-		if hit.is_empty() or not _is_valid_climb_hit(hit) or pushing_away or stamina <= 0.5:
+		wall_grip_time += dt
+		var pushing_away := wish_dir.length_squared() > 0.04 and wish_dir.dot(wall_normal) > 0.45
+		var released_stick := wish_dir.length_squared() < 0.04 and wall_grip_time >= 0.08
+		if hit.is_empty() or not _is_valid_climb_hit(hit) or pushing_away or released_stick or stamina <= 0.5:
 			is_climbing = false
-			grab_cooldown = 0.14
+			is_wall_sliding = false
+			wall_slide_speed = 0.0
+			wall_grip_time = 0.0
+			grab_cooldown = 0.12
 			_wall_grace = WALL_JUMP_GRACE if stamina > 0.5 else 0.0
 			climb_ended.emit()
+			wall_slide_ended.emit()
 			return false
 
 		wall_normal = (hit["normal"] as Vector3).normalized()
@@ -272,22 +345,33 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 		if not ledge.is_empty():
 			_begin_mantle(ledge["position"] as Vector3, ledge["collider"])
 			climb_ended.emit()
+			wall_slide_ended.emit()
 			return true
 
 		into = -Vector3(wall_normal.x, 0.0, wall_normal.z).normalized()
 		var tangent := Vector3.UP.cross(wall_normal).normalized()
-		var lateral := wish_dir.dot(tangent) * 3.6
-		body.velocity = (tangent * lateral + Vector3.UP * CLIMB_SPEED + into * 1.4).limit_length(0.30 / dt)
-		body.rotation.y = lerp_angle(body.rotation.y, atan2(-into.x, -into.z), minf(1.0, dt * 14.0))
-		stamina = maxf(0.0, stamina - dt * 14.0)
+		var lateral := wish_dir.dot(tangent) * WALL_SLIDE_LATERAL_SPEED
+		var vy := body.velocity.y
+		if vy < -WALL_SLIDE_MAX_SPEED:
+			vy = move_toward(vy, -WALL_SLIDE_MAX_SPEED, WALL_SLIDE_GRIP_DAMP * dt)
+		else:
+			vy = maxf(vy - WALL_SLIDE_GRAVITY * dt, -WALL_SLIDE_MAX_SPEED)
+		wall_slide_speed = maxf(0.0, -vy)
+		body.velocity = Vector3(
+			tangent.x * lateral + into.x * WALL_SLIDE_STICK_PULL,
+			vy,
+			tangent.z * lateral + into.z * WALL_SLIDE_STICK_PULL
+		)
+		body.rotation.y = lerp_angle(body.rotation.y, atan2(-into.x, -into.z), minf(1.0, dt * 16.0))
+		stamina = maxf(0.0, stamina - dt * 5.5)
 		stamina_changed.emit(stamina, MAX_STAMINA)
 		_step_sfx_timer -= dt
 		if _step_sfx_timer <= 0.0:
-			_step_sfx_timer = 0.24
-			AudioManager.play("climb_step", -6.0)
+			_step_sfx_timer = 0.36
+			AudioManager.play("climb_step", -9.0)
 		return true
 
-	# 3) 未在攀岩：回复体力并探测前方可攀爬墙面
+	# 4) 未贴墙：回复体力并探测前方可攀爬墙面
 	var regen := 36.0 if body.is_on_floor() else 14.0
 	if stamina < MAX_STAMINA:
 		stamina = minf(MAX_STAMINA, stamina + regen * dt)
@@ -301,28 +385,47 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 		return false
 	var wn := (hit["normal"] as Vector3).normalized()
 
-	# 矮墙边缘直接触发抓边翻越，否则进入攀岩
+	# 矮墙边缘直接触发抓边翻越（地面与空中均支持）
 	var ledge := _probe_ledge_top_dir(wn, hit["position"] as Vector3, probe_dir)
 	if not ledge.is_empty():
 		wall_normal = wn
 		_begin_mantle(ledge["position"] as Vector3, ledge["collider"])
 		return true
 
-	# 只有脚踝碰到且没有安全落点时，下一帧胸口必然抓空。
-	if (hit["position"] as Vector3).y < body.global_position.y + PROBE_CHEST_HEIGHT - MANTLE_SLOP:
+	# 高墙抓握缓降仅在空中生效，避免地面步行撞墙误吸附
+	if body.is_on_floor():
+		return false
+	var hit_pos := hit["position"] as Vector3
+	if hit_pos.y < body.global_position.y + PROBE_CHEST_HEIGHT - MANTLE_SLOP:
+		return false
+	var flat_dx := hit_pos.x - body.global_position.x
+	var flat_dz := hit_pos.z - body.global_position.z
+	if flat_dx * flat_dx + flat_dz * flat_dz > WALL_SLIDE_CHECK_DIST * WALL_SLIDE_CHECK_DIST:
 		return false
 	wall_normal = wn
-	_wall_contact = hit["position"]
+	_wall_contact = hit_pos
 	is_climbing = true
-	body.velocity = Vector3.ZERO
-	_step_sfx_timer = 0.05
+	is_wall_sliding = true
+	wall_grip_time = 0.0
+	# 触墙首帧立刻接住下落重量，形成“抓住墙面”的停顿阻尼感。
+	var caught_vy := lerpf(body.velocity.y, -WALL_SLIDE_MAX_SPEED, 0.58) if body.velocity.y < -WALL_SLIDE_MAX_SPEED else minf(body.velocity.y, 2.2)
+	wall_slide_speed = maxf(0.0, -caught_vy)
+	var into := -Vector3(wn.x, 0.0, wn.z).normalized()
+	body.velocity = Vector3(into.x * WALL_SLIDE_STICK_PULL, caught_vy, into.z * WALL_SLIDE_STICK_PULL)
+	_step_sfx_timer = 0.14
+	AudioManager.play("climb_step", -7.0)
 	climb_started.emit()
+	wall_slide_started.emit()
 	return true
 
 # 统一启动翻越：默认时长 MANTLE_DURATION，边缘辅助登台用更短的 EDGE_ASSIST_DURATION。
 func _begin_mantle(top_pos: Vector3, support: StaticBody3D, short_mantle: bool = false) -> void:
 	_mantle_support = support
 	is_climbing = false
+	is_wall_sliding = false
+	wall_slide_speed = 0.0
+	wall_grip_time = 0.0
+	wall_jump_steer_timer = 0.0
 	_wall_grace = 0.0
 	_step_sfx_timer = 0.0
 	is_mantling = true
@@ -373,6 +476,7 @@ func _finish_mantle() -> void:
 	var away := Vector3(-wall_normal.x, 0.0, -wall_normal.z)
 	away = away.normalized() if away.length_squared() > 0.000001 else Vector3.FORWARD
 	cancel_traversal(0.0)
+	wall_jump_count = 0
 	body.velocity = away * 3.5
 	refresh_air_charges(body)
 

@@ -6,6 +6,11 @@ const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 const GHOST_LIFE := 0.24
 const GHOST_LIMIT := 3
+const SKIP_BONE_KEYS := {"pelvis": true, "skirt": true, "tail": true, "clavicle": true}
+const COL_SILENCE := Color(1.0, 0.16, 0.22)
+const COL_OVERLOAD := Color(0.45, 0.90, 1.0)
+const COL_DOMAIN_STATUS := Color(1.0, 0.72, 0.30)
+const COL_DEEP_THINK := Color(0.32, 0.92, 1.0)
 
 # 让每个角色自己的脚圈持有表现状态。换模时旧圈连同子层一起退场。
 class StatusRing extends MeshInstance3D:
@@ -48,18 +53,24 @@ static func begin_cast_glow(fighter: FighterController) -> void:
 	ring.charge = VfxLib.attach_motif(ring, fighter.char_id, colors.primary, colors.core, _low_perf(fighter))
 	if ring.charge == null:
 		return
-	var axis: Vector3 = fighter.global_basis.inverse() * fighter.cast_aim
-	if fighter.cast_slot == CombatIds.SLOT_R:
-		axis = Vector3.UP
-	ring.charge.position = Vector3.UP * 1.04 + axis * 0.65
-	ring.charge.quaternion = Quaternion(Vector3.BACK, axis.normalized())
-	var size: float = 0.64 if fighter.cast_slot == CombatIds.SLOT_Q else 0.92
+	var is_ult_slot: bool = fighter.cast_slot == CombatIds.SLOT_R
+	var axis: Vector3 = Vector3.UP if is_ult_slot else (fighter.global_basis.inverse() * fighter.cast_aim)
+	if not axis.is_finite() or axis.length_squared() < 0.0001:
+		axis = Vector3.FORWARD
+	else:
+		axis = axis.normalized()
+	ring.charge.position = Vector3.UP * 0.42 if is_ult_slot else (Vector3.UP * 1.04 + axis * 0.65)
+	ring.charge.quaternion = Quaternion(Vector3.BACK, axis)
+	var size: float = 1.06 if is_ult_slot else (0.66 if fighter.cast_slot == CombatIds.SLOT_Q else 0.94)
 	ring.charge.scale = Vector3.ONE * size
 	var mat: StandardMaterial3D = ring.charge.material_override as StandardMaterial3D
-	mat.albedo_color.a = 0.24
+	mat.albedo_color.a = 0.28
+	var dur: float = maxf(fighter.cast_release_at, 0.04)
+	var spin: float = 1.25 if fighter.cast_slot != CombatIds.SLOT_Q else 0.70
 	var tw: Tween = ring.charge.create_tween().set_parallel()
-	tw.tween_property(ring.charge, "scale", Vector3.ONE * 0.22, fighter.cast_release_at).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
-	tw.tween_property(mat, "albedo_color:a", 0.94, fighter.cast_release_at)
+	tw.tween_property(ring.charge, "scale", Vector3.ONE * 0.22, dur).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	tw.tween_property(ring.charge, "quaternion", ring.charge.quaternion * Quaternion(Vector3.BACK, spin), dur)
+	tw.tween_property(mat, "albedo_color:a", 0.96, dur)
 	tw.chain().tween_callback(ring.charge.queue_free)
 
 
@@ -225,7 +236,7 @@ static func _update_aura(fighter: FighterController, ring: StatusRing, dt: float
 
 static func update_visual_status(fighter: FighterController, dt: float) -> void:
 	var ring: StatusRing = fighter._fighter_ring as StatusRing
-	if fighter.is_dead or fighter.state_name in ["ko", "victory"]:
+	if fighter.is_dead or fighter.state_name == "ko" or fighter.state_name == "victory":
 		if is_instance_valid(ring) and not ring.closed:
 			_clear_combat_status(fighter, true)
 		return
@@ -236,12 +247,18 @@ static func update_visual_status(fighter: FighterController, dt: float) -> void:
 	elif is_instance_valid(ring):
 		_update_aura(fighter, ring, dt)
 	if fighter.shield_mesh != null:
-		fighter.shield_mesh.visible = fighter.shield_timer > 0.0
-		fighter.shield_mesh.rotation.y += dt * 2.5
+		var show_shield: bool = fighter.shield_timer > 0.0
+		if fighter.shield_mesh.visible != show_shield:
+			fighter.shield_mesh.visible = show_shield
+		if show_shield:
+			fighter.shield_mesh.rotation.y += dt * 2.5
 	if fighter.think_ring != null:
-		fighter.think_ring.visible = fighter.deep_think_timer > 0.0
-		fighter.think_ring.rotation.x += dt * 4.0
-		fighter.think_ring.rotation.y += dt * 5.2
+		var show_think: bool = fighter.deep_think_timer > 0.0
+		if fighter.think_ring.visible != show_think:
+			fighter.think_ring.visible = show_think
+		if show_think:
+			fighter.think_ring.rotation.x += dt * 4.0
+			fighter.think_ring.rotation.y += dt * 5.2
 	fighter.domain_status_text = ""
 	match fighter.domain_debuff_id:
 		CombatIds.CHAR_WHALE:
@@ -253,20 +270,27 @@ static func update_visual_status(fighter: FighterController, dt: float) -> void:
 		CombatIds.CHAR_GEMINI:
 			fighter.domain_status_text = "多模态星穹中"
 	if fighter.silence_label != null:
+		var label_text: String = ""
+		var label_color: Color = COL_SILENCE
+		var has_label: bool = true
 		if fighter.silence_timer > 0.0:
-			fighter.silence_label.text = "【封禁中 %.1fs】" % fighter.silence_timer
-			fighter.silence_label.modulate = Color(1.0, 0.16, 0.22)
+			label_text = "【封禁中 %.1fs】" % fighter.silence_timer
+			label_color = COL_SILENCE
 		elif fighter.overload_timer > 0.0:
-			fighter.silence_label.text = "信息过载！"
-			fighter.silence_label.modulate = Color(0.45, 0.90, 1.0)
+			label_text = "信息过载！"
+			label_color = COL_OVERLOAD
 		elif fighter.domain_status_text != "":
-			fighter.silence_label.text = fighter.domain_status_text
-			fighter.silence_label.modulate = Color(1.0, 0.72, 0.30)
+			label_text = fighter.domain_status_text
+			label_color = COL_DOMAIN_STATUS
 		elif fighter.deep_think_timer > 0.0:
-			fighter.silence_label.text = "R1 深度思考 ×1.65"
-			fighter.silence_label.modulate = Color(0.32, 0.92, 1.0)
+			label_text = "R1 深度思考 ×1.65"
+			label_color = COL_DEEP_THINK
 		else:
-			fighter.silence_label.text = ""
+			has_label = false
+		if fighter.silence_label.text != label_text:
+			fighter.silence_label.text = label_text
+		if has_label and not fighter.silence_label.modulate.is_equal_approx(label_color):
+			fighter.silence_label.modulate = label_color
 
 static func spawn_second_jump_rings(fighter: FighterController) -> void:
 	if not is_instance_valid(fighter.arena_ref):
@@ -283,7 +307,8 @@ static func spawn_second_jump_rings(fighter: FighterController) -> void:
 		spawn_dust(fighter, fighter.global_position + Vector3(0, 0.08, 0), accent, 1.1)
 
 static func update_step_dust(fighter: FighterController, dt: float) -> void:
-	if not fighter.is_on_floor() or Vector2(fighter.velocity.x, fighter.velocity.z).length() <= 5.0:
+	var horiz_sq: float = fighter.velocity.x * fighter.velocity.x + fighter.velocity.z * fighter.velocity.z
+	if not fighter.is_on_floor() or horiz_sq <= 25.0:
 		fighter._step_elapsed = 0.0
 		return
 	fighter._step_elapsed += dt
@@ -333,7 +358,7 @@ static func _freeze_pose(ghost: DodgeEcho, skeleton: Skeleton3D) -> void:
 		if parent_index < 0:
 			continue
 		var key: String = String(skeleton.get_bone_name(i)).to_lower().get_slice(".", 0)
-		if key in ["pelvis", "skirt", "tail", "clavicle"]:
+		if SKIP_BONE_KEYS.has(key):
 			continue
 		var start: Vector3 = skeleton.get_bone_global_pose(parent_index).origin
 		var end: Vector3 = skeleton.get_bone_global_pose(i).origin
@@ -421,8 +446,11 @@ static func fade_ghosts(fighter: FighterController, delta: float) -> void:
 	# 客机 _finish_ko(false) 不发 defeated。胜者也可能暂停物理帧，_process 仍在。
 	var ring: StatusRing = fighter._fighter_ring as StatusRing
 	if is_instance_valid(ring):
-		if fighter.is_dead or fighter.state_name == "victory" or (fighter.arena_ref is ArenaMain
-				and (fighter.arena_ref as ArenaMain).match_state in ["ko", "over"]):
+		var match_ended: bool = false
+		if fighter.arena_ref is ArenaMain:
+			var st: String = (fighter.arena_ref as ArenaMain).match_state
+			match_ended = st == "ko" or st == "over"
+		if fighter.is_dead or fighter.state_name == "victory" or match_ended:
 			if not ring.closed:
 				_clear_combat_status(fighter, true)
 			return
@@ -451,6 +479,8 @@ static func spawn_dust(fighter: FighterController, pos: Vector3, col: Color, rad
 		fighter.arena_ref.spawn_fx_burst(pos, Color(col, 0.55), maxi(4, int(radius * 5.0)), 0.24, 0.32)
 
 static func flash_body(fighter: FighterController, duration: float, tint: Color, energy: float) -> void:
+	if fighter.is_dead or not fighter.is_inside_tree() or fighter.is_queued_for_deletion():
+		return
 	if not is_finite(duration) or duration <= 0.0 or not is_finite(energy):
 		return
 	fighter.flash_timer = duration
@@ -458,19 +488,31 @@ static func flash_body(fighter: FighterController, duration: float, tint: Color,
 	if not is_instance_valid(fighter._hit_light):
 		fighter._hit_light = OmniLight3D.new()
 		fighter._hit_light.position = Vector3(0, 1.1, -0.65)
-		fighter._hit_light.omni_range = 1.8
+		fighter._hit_light.omni_range = 1.85
+		fighter._hit_light.omni_attenuation = 1.6
+		fighter._hit_light.shadow_enabled = false
 		fighter.add_child(fighter._hit_light)
 	fighter._hit_light.light_color = tint
-	fighter._hit_light.light_energy = energy
+	fighter._hit_light.light_energy = maxf(energy, 0.0)
 	fighter._hit_light.visible = true
 
 static func fade_flash(fighter: FighterController, now: int) -> void:
+	if fighter.is_dead:
+		if fighter.flash_timer > 0.0 or fighter._flash_until_usec != 0:
+			fighter.flash_timer = 0.0
+			fighter._flash_until_usec = 0
+		if is_instance_valid(fighter._hit_light) and fighter._hit_light.visible:
+			fighter._hit_light.light_energy = 0.0
+			fighter._hit_light.visible = false
+		return
 	if fighter.flash_timer <= 0.0:
 		return
 	var left: float = clampf((fighter._flash_until_usec - now) / 1_000_000.0, 0.0, fighter.flash_timer)
 	if is_instance_valid(fighter._hit_light):
 		fighter._hit_light.light_energy *= left / fighter.flash_timer
-		fighter._hit_light.visible = left > 0.0
+		var keep_visible: bool = left > 0.0
+		if fighter._hit_light.visible != keep_visible:
+			fighter._hit_light.visible = keep_visible
 	fighter.flash_timer = left
 
 # 正式场景在受击结算后读真实类型。第三方场地保留 spawn_fx_burst 兼容路径。

@@ -3,7 +3,7 @@ extends Node
 
 const SETTINGS_PATH := "user://settings.cfg"
 const SETTINGS_SECTION := "settings"
-const APP_VERSION: String = "v0.15.9"
+const APP_VERSION: String = "v0.16.0"
 const ARENA_RADIUS: float = 25.5   # 直径 51m ≈ 人物占地宽度 (1.7m) 的 30 倍 (1:30 大圆形角斗场!)
 const DOMAIN_RADIUS_CLOSED: float = 17.5
 const DOMAIN_RADIUS_OPEN: float = 25.5
@@ -26,6 +26,7 @@ signal touch_mode_changed(active: bool)
 signal touch_prefs_changed()
 signal haptics_changed(enabled: bool)
 signal camera_prefs_changed()
+signal slot_config_changed(slot: int)
 
 enum MatchFormat { DUEL_1V1, FFA_4P, TEAM_2V2 }
 enum DomainBarrierMode { CLOSED, OPEN }
@@ -73,9 +74,11 @@ var _slot_char_custom: Array[bool] = [false, false, false, false]
 var domain_barrier_mode: int = DomainBarrierMode.CLOSED:
 	set(value):
 		domain_barrier_mode = DomainBarrierMode.OPEN if value == DomainBarrierMode.OPEN else DomainBarrierMode.CLOSED
+		_ensure_slot_arrays()
 		for slot in range(slot_domain_barriers.size()):
 			if not _slot_barrier_custom[slot]:
 				slot_domain_barriers[slot] = domain_barrier_mode
+		slot_config_changed.emit(-1)
 var arena_scale_mode: int = ArenaScaleMode.STANDARD:
 	set(value):
 		arena_scale_mode = ArenaScaleMode.GIANT if value == ArenaScaleMode.GIANT else ArenaScaleMode.STANDARD
@@ -110,9 +113,11 @@ var remote_char_id: String:
 var ai_difficulty: int = 1:
 	set(value):
 		ai_difficulty = clampi(value, 0, AI_DIFFICULTY_MAX)
+		_ensure_slot_arrays()
 		for slot in range(slot_ai_difficulties.size()):
 			if not _slot_diff_custom[slot]:
 				slot_ai_difficulties[slot] = ai_difficulty
+		slot_config_changed.emit(-1)
 var match_rounds_to_win: int = 1:
 	set(value):
 		match_rounds_to_win = clampi(value, 1, 2)
@@ -477,19 +482,41 @@ func get_domain_radius(mode: Variant = -1) -> float:
 	# 与联机配置一致，只有显式 OPEN 才使用开放半径。
 	return DOMAIN_RADIUS_OPEN if m == DomainBarrierMode.OPEN else DOMAIN_RADIUS_CLOSED
 
+func _ensure_slot_arrays() -> void:
+	var count := DEFAULT_SLOT_CHARS.size()
+	while slot_chars.size() < count:
+		slot_chars.append(DEFAULT_SLOT_CHARS[slot_chars.size()])
+	while slot_domain_barriers.size() < count:
+		slot_domain_barriers.append(domain_barrier_mode)
+	while slot_ai_difficulties.size() < count:
+		slot_ai_difficulties.append(ai_difficulty)
+	while _slot_barrier_custom.size() < count:
+		_slot_barrier_custom.append(false)
+	while _slot_diff_custom.size() < count:
+		_slot_diff_custom.append(false)
+	while _slot_char_custom.size() < count:
+		_slot_char_custom.append(false)
+
 func get_slot_domain_barrier(slot: int) -> int:
-	if slot < 0 or slot >= slot_domain_barriers.size():
+	if slot < 0 or slot >= DEFAULT_SLOT_CHARS.size():
 		return domain_barrier_mode
-	return slot_domain_barriers[slot]
+	if slot >= slot_domain_barriers.size():
+		return domain_barrier_mode
+	return DomainBarrierMode.OPEN if slot_domain_barriers[slot] == DomainBarrierMode.OPEN else DomainBarrierMode.CLOSED
 
 func set_slot_domain_barrier(slot: int, mode_val: int, custom: bool = true) -> void:
-	if slot < 0 or slot >= slot_domain_barriers.size():
+	if slot < 0 or slot >= DEFAULT_SLOT_CHARS.size():
 		return
+	_ensure_slot_arrays()
 	slot_domain_barriers[slot] = DomainBarrierMode.OPEN if mode_val == DomainBarrierMode.OPEN else DomainBarrierMode.CLOSED
 	_slot_barrier_custom[slot] = custom
+	slot_config_changed.emit(slot)
 
 func is_slot_barrier_customized(slot: int) -> bool:
 	return slot >= 0 and slot < _slot_barrier_custom.size() and _slot_barrier_custom[slot]
+
+func get_domain_barrier_name(mode_val: int) -> String:
+	return "开放领域" if mode_val == DomainBarrierMode.OPEN else "封闭结界"
 
 func get_local_domain_barrier() -> int:
 	return get_slot_domain_barrier(_local_slot)
@@ -498,20 +525,27 @@ func set_local_domain_barrier(mode_val: int) -> void:
 	set_slot_domain_barrier(_local_slot, mode_val, true)
 
 func is_closed_domain(slot: int = -1) -> bool:
-	if slot >= 0 and slot < 4:
+	if slot >= 0 and slot < DEFAULT_SLOT_CHARS.size():
 		return get_slot_domain_barrier(slot) != DomainBarrierMode.OPEN
 	return domain_barrier_mode != DomainBarrierMode.OPEN
 
 func get_slot_ai_difficulty(slot: int) -> int:
-	if slot < 0 or slot >= slot_ai_difficulties.size():
+	if slot < 0 or slot >= DEFAULT_SLOT_CHARS.size():
 		return ai_difficulty
-	return slot_ai_difficulties[slot]
+	if slot >= slot_ai_difficulties.size():
+		return ai_difficulty
+	return clampi(slot_ai_difficulties[slot], 0, AI_DIFFICULTY_MAX)
 
 func set_slot_ai_difficulty(slot: int, diff: int, custom: bool = true) -> void:
-	if slot < 0 or slot >= slot_ai_difficulties.size():
+	if slot < 0 or slot >= DEFAULT_SLOT_CHARS.size():
 		return
+	_ensure_slot_arrays()
 	slot_ai_difficulties[slot] = clampi(diff, 0, AI_DIFFICULTY_MAX)
 	_slot_diff_custom[slot] = custom
+	slot_config_changed.emit(slot)
+
+func is_slot_ai_difficulty_customized(slot: int) -> bool:
+	return slot >= 0 and slot < _slot_diff_custom.size() and _slot_diff_custom[slot]
 
 func get_ai_difficulty_name(diff: int) -> String:
 	return AI_DIFF_NAMES[clampi(diff, 0, AI_DIFFICULTY_MAX)]
@@ -561,24 +595,52 @@ func _slot_char(slot: int) -> String:
 		return slot_chars[slot]
 	return DEFAULT_SLOT_CHARS[slot]
 
+func get_slot_char(slot: int) -> String:
+	return _slot_char(slot)
+
 func set_slot_char(slot: int, char_id: String, custom: bool = true) -> void:
 	if slot < 0 or slot >= DEFAULT_SLOT_CHARS.size() or not CHARACTERS.has(char_id):
 		return
-	while slot_chars.size() < DEFAULT_SLOT_CHARS.size():
-		slot_chars.append(DEFAULT_SLOT_CHARS[slot_chars.size()])
+	_ensure_slot_arrays()
 	slot_chars[slot] = char_id
 	_slot_char_custom[slot] = custom
+	slot_config_changed.emit(slot)
 
 func is_slot_char_customized(slot: int) -> bool:
 	return slot >= 0 and slot < _slot_char_custom.size() and _slot_char_custom[slot]
 
+func get_slot_config(slot: int) -> Dictionary:
+	return {
+		"slot": slot,
+		"char_id": get_slot_char(slot),
+		"ai_difficulty": get_slot_ai_difficulty(slot),
+		"barrier_mode": get_slot_domain_barrier(slot),
+		"is_char_custom": is_slot_char_customized(slot),
+		"is_diff_custom": is_slot_ai_difficulty_customized(slot),
+		"is_barrier_custom": is_slot_barrier_customized(slot),
+	}
+
+func reset_slot_customization(slot: int) -> void:
+	if slot < 0 or slot >= DEFAULT_SLOT_CHARS.size():
+		return
+	_ensure_slot_arrays()
+	_slot_barrier_custom[slot] = false
+	_slot_diff_custom[slot] = false
+	_slot_char_custom[slot] = false
+	slot_domain_barriers[slot] = domain_barrier_mode
+	slot_ai_difficulties[slot] = ai_difficulty
+	slot_chars[slot] = DEFAULT_SLOT_CHARS[slot]
+	slot_config_changed.emit(slot)
+
 func reset_slot_customizations() -> void:
+	_ensure_slot_arrays()
 	_slot_barrier_custom.fill(false)
 	_slot_diff_custom.fill(false)
 	_slot_char_custom.fill(false)
 	slot_domain_barriers.fill(domain_barrier_mode)
 	slot_ai_difficulties.fill(ai_difficulty)
 	slot_chars.assign(DEFAULT_SLOT_CHARS)
+	slot_config_changed.emit(-1)
 
 func sync_lan_peers(peers: Dictionary, local_peer_id: int) -> void:
 	# 先按槽重建归属，再应用选角。重复归属由较小 peer_id 胜出，和字典迭代顺序无关。

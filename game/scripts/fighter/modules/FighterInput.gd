@@ -8,11 +8,19 @@ const INPUT_PRIORITY: Dictionary = {
 }
 
 static func expire_buffer(fighter: FighterController, dt: float) -> void:
-	for i in range(fighter.input_buffer.size() - 1, -1, -1):
-		var entry: Dictionary = fighter.input_buffer[i]
-		entry["ttl"] = float(entry["ttl"]) - dt
-		if float(entry["ttl"]) <= 0.0:
-			fighter.input_buffer.remove_at(i)
+	var queue := fighter.input_buffer
+	var i := queue.size()
+	while i > 0:
+		i -= 1
+		var entry: Dictionary = queue[i]
+		# 触屏事件在物理步前到达，键盘在本步过期检查后才采样。两者都从首次可消费时计时。
+		if entry.erase("fresh"):
+			continue
+		var remaining := float(entry["ttl"]) - dt
+		if remaining > 0.0:
+			entry["ttl"] = remaining
+		else:
+			queue.remove_at(i)
 
 static func action_pressed(action: String) -> bool:
 	return InputMap.has_action(action) and Input.is_action_pressed(action)
@@ -20,58 +28,48 @@ static func action_pressed(action: String) -> bool:
 static func action_just_pressed(action: String) -> bool:
 	return InputMap.has_action(action) and Input.is_action_just_pressed(action)
 
+static func _input_blocked(fighter: FighterController) -> bool:
+	if KeybindManager.is_rebind_open or fighter.is_dead or fighter.state_name == "victory":
+		return true
+	var arena := fighter.arena_ref
+	if arena is ArenaMain:
+		return not arena.is_match_running()
+	return is_instance_valid(arena) and arena.has_method("is_match_running") and not arena.is_match_running()
+
 static func handle_player_input(fighter: FighterController, _dt: float) -> void:
-	if KeybindManager.is_rebind_open or (fighter.arena_ref != null
-			and fighter.arena_ref.has_method("is_match_running") and not fighter.arena_ref.is_match_running()):
+	if _input_blocked(fighter):
 		fighter.wish_dir = Vector3.ZERO
+		fighter._parkour_jump_edge = false
+		fighter._virtual_jump_pending = false
+		fighter.input_buffer.clear()
 		return
 	if action_just_pressed("lock_toggle"):
 		fighter._handle_lock_toggle_input()
 	fighter.wish_dir = read_wish_direction(fighter)
-	var dodge_hint: Vector3 = fighter.wish_dir
-	if dodge_hint.length_squared() < 0.01:
-		dodge_hint = Vector3(fighter.velocity.x, 0.0, fighter.velocity.z)
-	if action_just_pressed("jump"):
-		fighter._parkour_jump_edge = true
-		# 闪避状态下 step_traversal 被排除，跑酷不会接管这次跳跃：必须直接入缓冲，避免蹬墙宽限期内吞键。
-		if fighter.parkour == null or not fighter.parkour.is_busy() or fighter.state_name == "dodge":
-			buffer_action(fighter, "jump", Vector3.ZERO)
-	if action_just_pressed("dodge"):
-		buffer_action(fighter, "dodge", dodge_hint)
-	if action_just_pressed("attack"):
-		buffer_action(fighter, "attack", Vector3.ZERO)
-	if action_just_pressed("skill_q"):
-		buffer_action(fighter, "skill_q", Vector3.ZERO)
-	if action_just_pressed("skill_e"):
-		buffer_action(fighter, "skill_e", Vector3.ZERO)
-	if action_just_pressed("skill_r"):
-		buffer_action(fighter, "skill_r", Vector3.ZERO)
-	if action_just_pressed("skill_f"):
-		buffer_action(fighter, "skill_f", Vector3.ZERO)
+	for action: String in INPUT_PRIORITY:
+		if action_just_pressed(action):
+			_queue_press(fighter, action, false)
 
 static func trigger_virtual_action(fighter: FighterController, action: String) -> void:
-	if (not fighter.is_local_player or fighter.is_ai or fighter.is_dead
-			or fighter.state_name == "victory" or KeybindManager.is_rebind_open):
+	if not fighter.is_local_player or fighter.is_ai or _input_blocked(fighter):
 		return
-	if (fighter.arena_ref != null and fighter.arena_ref.has_method("is_match_running")
-			and not fighter.arena_ref.is_match_running()):
-		return
-	match action:
-		"lock_toggle":
-			fighter._handle_lock_toggle_input()
-		"jump":
-			fighter._parkour_jump_edge = true
+	if action == "lock_toggle":
+		fighter._handle_lock_toggle_input()
+	elif INPUT_PRIORITY.has(action):
+		_queue_press(fighter, action, true)
+
+static func _queue_press(fighter: FighterController, action: String, touch: bool) -> void:
+	var hint := Vector3.ZERO
+	if action == "jump":
+		fighter._parkour_jump_edge = true
+		if touch:
 			fighter._virtual_jump_pending = true
-			# 与键盘路径一致：闪避中跑酷不会接管跳跃，直接入缓冲避免吞键。
-			if fighter.parkour == null or not fighter.parkour.is_busy() or fighter.state_name == "dodge":
-				buffer_action(fighter, "jump", Vector3.ZERO)
-		"dodge":
-			var dodge_hint: Vector3 = fighter.wish_dir
-			if dodge_hint.length_squared() < 0.01:
-				dodge_hint = Vector3(fighter.velocity.x, 0.0, fighter.velocity.z)
-			buffer_action(fighter, "dodge", dodge_hint)
-		"attack", "skill_q", "skill_e", "skill_r", "skill_f":
-			buffer_action(fighter, action, Vector3.ZERO)
+	elif action == "dodge":
+		# 摇杆和按钮可能在同一物理步之间先后触发，此时 wish_dir 仍是上一帧的方向。
+		hint = read_wish_direction(fighter) if touch else fighter.wish_dir
+		if hint.length_squared() < 0.01:
+			hint = Vector3(fighter.velocity.x, 0.0, fighter.velocity.z)
+	_enqueue(fighter, action, hint, touch)
 
 static func read_wish_direction(fighter: FighterController) -> Vector3:
 	if KeybindManager.is_rebind_open:
@@ -88,7 +86,7 @@ static func read_wish_direction(fighter: FighterController) -> Vector3:
 	var in_vec: Vector2 = Vector2.ZERO
 	if kb_vec.length_squared() > 0.0:
 		in_vec = kb_vec.normalized()
-	elif fighter.virtual_move_vec.length() > 0.14:
+	elif fighter.virtual_move_vec.length_squared() > 0.14 * 0.14:
 		in_vec = fighter.virtual_move_vec.limit_length(1.0)
 	if in_vec.length_squared() < 0.0001:
 		return Vector3.ZERO
@@ -100,42 +98,56 @@ static func read_wish_direction(fighter: FighterController) -> Vector3:
 	return Vector3(in_vec.x, 0.0, in_vec.y).limit_length(1.0)
 
 static func buffer_action(fighter: FighterController, action: String, dir_hint: Vector3) -> void:
-	for entry in fighter.input_buffer:
-		if str(entry["action"]) == action:
+	_enqueue(fighter, action, dir_hint, false)
+
+static func _enqueue(fighter: FighterController, action: String, dir_hint: Vector3, touch: bool) -> void:
+	var priority := int(INPUT_PRIORITY.get(action, -1))
+	if priority < 0:
+		return
+	# 每种动作最多一条。只在按下时有序插入，帧首、帧尾消费无需建索引数组或排序。
+	var queue := fighter.input_buffer
+	var i := 0
+	while i < queue.size():
+		var entry: Dictionary = queue[i]
+		if entry["action"] == action:
 			entry["ttl"] = INPUT_BUFFER_WINDOW
 			entry["dir"] = dir_hint
+			if touch:
+				entry["fresh"] = true
 			return
-	fighter.input_buffer.append({"action": action, "dir": dir_hint, "ttl": INPUT_BUFFER_WINDOW})
-	if fighter.input_buffer.size() > 8:
-		fighter.input_buffer.pop_front()
+		if int(INPUT_PRIORITY[entry["action"]]) > priority:
+			break
+		i += 1
+	var press := {"action": action, "dir": dir_hint, "ttl": INPUT_BUFFER_WINDOW}
+	if touch:
+		press["fresh"] = true
+	queue.insert(i, press)
 
 static func consume_input_buffer(fighter: FighterController) -> bool:
-	# 按优先级排序消费：skill_f > dodge > jump > skill_e/r/q > attack，杜绝动作衔接掉键。
-	if fighter.input_buffer.is_empty():
+	var queue := fighter.input_buffer
+	if queue.is_empty() or fighter.hitstun_timer > 0.0:
 		return false
-	var order: Array[int] = []
-	for i in range(fighter.input_buffer.size()):
-		order.append(i)
-	order.sort_custom(func(a: int, b: int) -> bool:
-		var pa: int = int(INPUT_PRIORITY.get(str(fighter.input_buffer[a]["action"]), 99))
-		var pb: int = int(INPUT_PRIORITY.get(str(fighter.input_buffer[b]["action"]), 99))
-		if pa != pb:
-			return pa < pb
-		return a < b)
-	for idx in order:
-		if idx >= fighter.input_buffer.size():
-			continue
-		var entry: Dictionary = fighter.input_buffer[idx]
-		var action: String = str(entry["action"])
-		var buffered_dir: Vector3 = entry.get("dir", Vector3.ZERO)
+	if (fighter.state_name == "cast" and not fighter.cast_fired
+			or fighter.state_name == "attack" and not fighter.attack_hit_done):
+		return false
+	# 高优先级动作暂不可用时继续尝试，保留未成功的按键直到过期。
+	var idx := 0
+	while idx < queue.size():
+		var entry: Dictionary = queue[idx]
 		var succeeded: bool = false
-		match action:
+		match entry["action"]:
 			"jump":
-				if fighter._can_jump():
+				var parkour := fighter.parkour
+				# 只有本帧确实会执行的蹬墙才接管按键。翻越期间留到登台，出招/闪避中按普通取消处理。
+				if (is_instance_valid(parkour) and fighter.state_name != "dodge"
+						and fighter.state_name != "attack" and fighter.state_name != "cast" and parkour.is_busy()):
+					succeeded = fighter._parkour_jump_edge and not parkour.is_mantling and fighter.overload_timer <= 0.0
+				elif fighter._can_jump():
+					fighter._parkour_jump_edge = false
 					fighter._perform_jump()
 					succeeded = true
 			"dodge":
-				succeeded = fighter.try_dodge(buffered_dir)
+				succeeded = fighter.try_dodge(entry["dir"])
 			"attack":
 				succeeded = fighter.try_attack()
 			"skill_q":
@@ -148,6 +160,10 @@ static func consume_input_buffer(fighter: FighterController) -> bool:
 				succeeded = fighter.try_skill(CombatIds.SLOT_F)
 		if succeeded:
 			# 领域扣费可能同步 KO 并清空整个缓冲。
-			fighter.input_buffer.erase(entry)
+			if idx < queue.size() and is_same(queue[idx], entry):
+				queue.remove_at(idx)
+			else:
+				queue.erase(entry)
 			return true
+		idx += 1
 	return false

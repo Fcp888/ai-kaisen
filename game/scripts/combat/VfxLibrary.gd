@@ -19,15 +19,67 @@ const SCENES := {
 	"campfire": "res://addons/emberset/effects/fire/campfire.tscn",
 }
 const COMBAT_CORE := ["lightning", "impact", "azure", "steel", "gold"]
+const SIZED_SCENES := {"lightning": true, "portal": true, "loot": true, "impact": true}
+const MANUAL_PLAY_SCENES := {"azure": true, "steel": true}
+const MOTIF_CACHE_LIMIT := 128
+const PORTAL_TINT_LAYERS := [
+	{"path": ^"Void", "core": "void_core", "mid": "void_mid", "edge": "void_edge"},
+	{"path": ^"Swirl", "core": "swirl_core", "mid": "swirl_mid", "edge": "swirl_edge"},
+	{"path": ^"Rim", "core": "rim_core", "mid": "rim_mid", "edge": "rim_edge"},
+]
+const PORTAL_COLOR_PARAMS := [
+	["color_core", "core"],
+	["color_mid", "mid"],
+	["color_edge", "edge"],
+]
 const SWORD_SLASH_SHADER_PATH := "res://assets/vfx_shaders/batch3/sword_slash_arc.gdshader"
 static var _scene_cache: Dictionary = {}
 static var _slash_arc_shader: Shader = null
+static var _motif_mesh_cache: Dictionary = {}
+static var _motif_mat_template: StandardMaterial3D = null
+static var _slash_quad_cache: Dictionary = {}
 
 
-## 在战斗加载阶段调用。仅缓存场景资源，重复调用不会创建节点或计时器。
+static func _ensure_exit_hook() -> void:
+	var tree := Engine.get_main_loop() as SceneTree
+	if tree != null and is_instance_valid(tree.root) and not tree.root.tree_exiting.is_connected(clear_cache):
+		tree.root.tree_exiting.connect(clear_cache, Object.CONNECT_ONE_SHOT)
+
+
+static func _get_motif_material_template() -> StandardMaterial3D:
+	if _motif_mat_template == null:
+		var mat := StandardMaterial3D.new()
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.vertex_color_use_as_albedo = true
+		mat.vertex_color_is_srgb = true
+		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		_motif_mat_template = mat
+		_ensure_exit_hook()
+	return _motif_mat_template
+
+
+static func _get_slash_quad(heavy: bool, black_flash: bool) -> QuadMesh:
+	var key: String = "bf" if black_flash else ("heavy" if heavy else "light")
+	var quad := _slash_quad_cache.get(key) as QuadMesh
+	if quad == null:
+		quad = QuadMesh.new()
+		var side := 3.9 if black_flash else (3.35 if heavy else 2.55)
+		quad.size = Vector2(side, side)
+		_slash_quad_cache[key] = quad
+		_ensure_exit_hook()
+	return quad
+
+
+## 在战斗加载阶段调用。仅缓存场景与共享渲染资源，重复调用不会创建节点或计时器。
 static func preload_combat_core() -> void:
 	for key in COMBAT_CORE:
 		_load_scene(key)
+	_get_motif_material_template()
+	if _slash_arc_shader == null and ResourceLoader.exists(SWORD_SLASH_SHADER_PATH, "Shader"):
+		_slash_arc_shader = ResourceLoader.load(SWORD_SLASH_SHADER_PATH, "Shader") as Shader
+		if _slash_arc_shader != null:
+			_ensure_exit_hook()
 
 
 ## 只返回计数快照，避免 QA 持有资源引用影响清理。
@@ -48,6 +100,9 @@ static func get_cache_stats() -> Dictionary:
 static func clear_cache() -> void:
 	_scene_cache.clear()
 	_slash_arc_shader = null
+	_motif_mesh_cache.clear()
+	_motif_mat_template = null
+	_slash_quad_cache.clear()
 	# 手动清空时也解除独立场景的退出兜底，下次首次加载再挂接。
 	var tree := Engine.get_main_loop() as SceneTree
 	if tree != null and is_instance_valid(tree.root) and tree.root.tree_exiting.is_connected(clear_cache):
@@ -96,10 +151,7 @@ static func _load_scene(key: String) -> PackedScene:
 		if scene == null:
 			return null
 		# 独立舞台测试也会生成拾取特效，但没有 ArenaMain._exit_tree()。
-		if _scene_cache.is_empty():
-			var tree := Engine.get_main_loop() as SceneTree
-			if tree != null and is_instance_valid(tree.root) and not tree.root.tree_exiting.is_connected(clear_cache):
-				tree.root.tree_exiting.connect(clear_cache, Object.CONNECT_ONE_SHOT)
+		_ensure_exit_hook()
 		_scene_cache[path] = scene
 	return scene
 
@@ -132,10 +184,10 @@ static func _spawn(key: String, parent: Node, pos: Vector3, yaw: float, factor: 
 			light.light_specular *= 0.06
 	# Place before _ready so autoplay particles start at the correct origin.
 	var s := maxf(factor, 0.05)
-	if key in ["lightning", "portal", "loot", "impact"]:
+	if SIZED_SCENES.has(key):
 		fx.set(&"size", float(fx.get(&"size")) * s)
 		s = 1.0
-	if key in ["azure", "steel"]:
+	if MANUAL_PLAY_SCENES.has(key):
 		fx.set(&"autoplay", false)
 	var pose := Transform3D(Basis(Vector3.UP, yaw).scaled(Vector3.ONE * s), pos)
 	if parent is Node3D:
@@ -230,95 +282,102 @@ static func combat_colors(char_id: String) -> Dictionary:
 	var colors: Dictionary = CombatFeelConfig.get_accent_pair(char_id)
 	match char_id:
 		"whale":
+			colors.primary = Color("#0a66ff")
 			colors.core = colors.rim
+		"chatgpt":
+			colors.primary = Color("#e4f3ff")
+			colors.core = Color("#ffffff")
 		"claude":
 			colors.primary = Color("#ff5126")
+			colors.core = Color("#ffd470")
 		"gemini":
+			colors.primary = Color("#683eff")
 			colors.core = Color("#ffda74")
 	return colors
 
 
-## 施法、尾迹、接触点共用同一轮廓。只复用几何数据，不在角色模型或预设材质上写色。
+## 施法、尾迹、接触点共用同一轮廓。按 (style, primary, core, low_perf) 缓存网格，零重复建面与 PSO 抖动。
 static func attach_motif(parent: Node3D, style: String, primary: Color, core: Color,
 		low_perf: bool = false) -> MeshInstance3D:
 	if not _live(parent):
 		return null
-	var mesh: StrokeMesh = StrokeMesh.new()
-	mesh.resource_name = style
-	var slices: int = 16 if low_perf else 32
-	mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
-	match style:
-		CombatFeelConfig.HIT_KIND_LIGHT:
-			mesh.lance(Vector3(-0.95, -0.48, 0), Vector3(1.05, 0.54, 0), Vector3(-0.045, 0.09, 0), core)
-			mesh.spray(5 if low_perf else 9, 1.25, 0.78, 0.035, primary, core)
-		CombatFeelConfig.HIT_KIND_HEAVY:
-			mesh.band(slices, 0.96, 0.21, Color("#210817"))
-			mesh.band(slices, 1.0, 0.07, primary)
-			mesh.band(slices, 0.72, 0.06, core)
-			mesh.spray(10 if low_perf else 21, 1.15, 1.35, 0.052, primary, core)
-		CombatFeelConfig.HIT_KIND_LAUNCH:
-			for i in 2:
-				mesh.band(slices, 0.76 - i * 0.18, 0.09, core if i else primary, PI * i, TAU * 1.35, 1.35)
-			mesh.spray(6 if low_perf else 12, 1.7, 0.64, 0.05, primary, core)
-		CombatFeelConfig.HIT_KIND_PROJECTILE:
-			mesh.band(slices, 0.76, 0.065, primary)
-			mesh.band(slices, 0.63, 0.028, core)
-			mesh.spray(5 if low_perf else 10, 1.68, 0.68, 0.032, primary, core)
-		CombatFeelConfig.HIT_KIND_BEAM:
-			for i in 2:
-				mesh.band(7, 0.72, 0.055, Color(core, 0.46), PI * i + 0.4, 1.7)
-			mesh.spray(3 if low_perf else 5, 0.48, 1.05, 0.044, primary, core)
-		CombatFeelConfig.HIT_KIND_SHOCKWAVE:
-			mesh.band(slices, 1.0, 0.044, primary)
-			for i in 6:
-				mesh.band(5, 0.92, 0.19, Color(core, 0.56), i * TAU / 6.0, 0.98, 0.075)
-			mesh.spray(10 if low_perf else 20, 0.08, 1.32, 0.04, primary, core)
-		CombatFeelConfig.HIT_KIND_GUARD:
-			mesh.band(6, 0.94, 0.055, primary)
-			mesh.band(6, 0.29, 0.042, core)
-			for i in 6:
-				var ang: float = (float(i) + 0.5) * TAU / 6.0
-				mesh.band(6, 0.26, 0.026, Color(primary, 0.72), 0.0, TAU, 0.0,
-						Vector3(cos(ang), sin(ang), 0.0) * 0.5)
-		CombatFeelConfig.HIT_KIND_KO:
-			mesh.band(slices, 1.0, 0.04, core)
-			mesh.band(slices, 0.83, 0.11, primary)
-			for i in 12:
-				mesh.band(3, 1.09, 0.14, core, i * TAU / 12.0, 0.42)
-			mesh.spray(16 if low_perf else 32, 2.1, 1.26, 0.032, primary, core)
-		"whale":
-			for i in 3:
-				mesh.band(slices, 1.0 - i * 0.19, 0.115 - i * 0.02, core if i == 1 else primary,
-						TAU * i / 3.0, 4.9, 0.35)
-		"claude":
-			mesh.band(4, 1.0, 0.11, primary, PI * 0.25)
-			mesh.band(4, 0.81, 0.035, core, PI * 0.25)
-			for i in 4:
-				mesh.band(4, 0.27, 0.09, core, PI * 0.25, TAU, 0.0, Vector3.RIGHT.rotated(Vector3.BACK, PI * i * 0.5) * 0.34)
-		"gemini":
-			mesh.band(4, 0.72, 0.07, primary)
-			for i in 4:
-				var spoke: Vector3 = Vector3.RIGHT.rotated(Vector3.BACK, PI * i * 0.5)
-				mesh.lance(-spoke * 0.28, spoke * 1.18, spoke.cross(Vector3.BACK) * 0.16, core)
-				mesh.lance(Vector3.ZERO, spoke.rotated(Vector3.BACK, PI * 0.25) * 0.7, spoke * 0.13, primary)
-		"chatgpt":
-			mesh.band(slices, 1.0, 0.04, core)
-			mesh.band(slices, 0.8, 0.075, primary)
-			for i in 2:
-				mesh.band(12, 1.12, 0.09, primary, PI * i - 0.85, 1.7, 0.16)
-		"dodge", "combo":
-			for i in 3:
-				mesh.band(10, 1.0, 0.075, primary, TAU * i / 3.0, 1.92, 0.16)
-				mesh.band(8, 0.88, 0.045, core, TAU * i / 3.0 + 0.38, 1.46, 0.26)
-		_:
-			mesh.band(slices, 1.0, 0.055, primary)
-	mesh.surface_end()
-	var mat: StandardMaterial3D = StandardMaterial3D.new()
-	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mat.vertex_color_use_as_albedo = true
-	mat.vertex_color_is_srgb = true
-	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	var cache_key: String = "%s|%d|%d|%d" % [style, primary.to_rgba32(), core.to_rgba32(), 1 if low_perf else 0]
+	var mesh: StrokeMesh = _motif_mesh_cache.get(cache_key) as StrokeMesh
+	if mesh == null:
+		mesh = StrokeMesh.new()
+		mesh.resource_name = style
+		var slices: int = 16 if low_perf else 32
+		mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+		match style:
+			CombatFeelConfig.HIT_KIND_LIGHT:
+				mesh.lance(Vector3(-0.95, -0.48, 0), Vector3(1.05, 0.54, 0), Vector3(-0.045, 0.09, 0), core)
+				mesh.spray(5 if low_perf else 9, 1.25, 0.78, 0.035, primary, core)
+			CombatFeelConfig.HIT_KIND_HEAVY:
+				mesh.band(slices, 0.96, 0.21, Color("#210817"))
+				mesh.band(slices, 1.0, 0.07, primary)
+				mesh.band(slices, 0.72, 0.06, core)
+				mesh.spray(10 if low_perf else 21, 1.15, 1.35, 0.052, primary, core)
+			CombatFeelConfig.HIT_KIND_LAUNCH:
+				for i in 2:
+					mesh.band(slices, 0.76 - i * 0.18, 0.09, core if i else primary, PI * i, TAU * 1.35, 1.35)
+				mesh.spray(6 if low_perf else 12, 1.7, 0.64, 0.05, primary, core)
+			CombatFeelConfig.HIT_KIND_PROJECTILE:
+				mesh.band(slices, 0.76, 0.065, primary)
+				mesh.band(slices, 0.63, 0.028, core)
+				mesh.spray(5 if low_perf else 10, 1.68, 0.68, 0.032, primary, core)
+			CombatFeelConfig.HIT_KIND_BEAM:
+				for i in 2:
+					mesh.band(7, 0.72, 0.055, Color(core, 0.46), PI * i + 0.4, 1.7)
+				mesh.spray(3 if low_perf else 5, 0.48, 1.05, 0.044, primary, core)
+			CombatFeelConfig.HIT_KIND_SHOCKWAVE:
+				mesh.band(slices, 1.0, 0.044, primary)
+				for i in 6:
+					mesh.band(5, 0.92, 0.19, Color(core, 0.56), i * TAU / 6.0, 0.98, 0.075)
+				mesh.spray(10 if low_perf else 20, 0.08, 1.32, 0.04, primary, core)
+			CombatFeelConfig.HIT_KIND_GUARD:
+				mesh.band(6, 0.94, 0.055, primary)
+				mesh.band(6, 0.29, 0.042, core)
+				for i in 6:
+					var ang: float = (float(i) + 0.5) * TAU / 6.0
+					mesh.band(6, 0.26, 0.026, Color(primary, 0.72), 0.0, TAU, 0.0,
+							Vector3(cos(ang), sin(ang), 0.0) * 0.5)
+			CombatFeelConfig.HIT_KIND_KO:
+				mesh.band(slices, 1.0, 0.04, core)
+				mesh.band(slices, 0.83, 0.11, primary)
+				for i in 12:
+					mesh.band(3, 1.09, 0.14, core, i * TAU / 12.0, 0.42)
+				mesh.spray(16 if low_perf else 32, 2.1, 1.26, 0.032, primary, core)
+			"whale":
+				for i in 3:
+					mesh.band(slices, 1.0 - i * 0.18, 0.115 - i * 0.02, core if i == 1 else primary,
+							TAU * i / 3.0, 4.9, 0.35)
+			"claude":
+				mesh.band(4, 1.0, 0.11, primary, PI * 0.25)
+				mesh.band(4, 0.81, 0.035, core, PI * 0.25)
+				for i in 4:
+					mesh.band(4, 0.27, 0.09, core, PI * 0.25, TAU, 0.0, Vector3.RIGHT.rotated(Vector3.BACK, PI * i * 0.5) * 0.34)
+			"gemini":
+				mesh.band(4, 0.72, 0.07, primary)
+				for i in 4:
+					var spoke: Vector3 = Vector3.RIGHT.rotated(Vector3.BACK, PI * i * 0.5)
+					mesh.lance(-spoke * 0.28, spoke * 1.18, spoke.cross(Vector3.BACK) * 0.16, core)
+					mesh.lance(Vector3.ZERO, spoke.rotated(Vector3.BACK, PI * 0.25) * 0.7, spoke * 0.13, primary)
+			"chatgpt":
+				mesh.band(slices, 1.0, 0.045, core)
+				mesh.band(slices, 0.8, 0.075, primary)
+				for i in 2:
+					mesh.band(12, 1.14, 0.095, core if i == 0 else primary, PI * i - 0.85, 1.7, 0.16)
+			"dodge", "combo":
+				for i in 3:
+					mesh.band(10, 1.0, 0.075, primary, TAU * i / 3.0, 1.92, 0.16)
+					mesh.band(8, 0.88, 0.045, core, TAU * i / 3.0 + 0.38, 1.46, 0.26)
+			_:
+				mesh.band(slices, 1.0, 0.055, primary)
+		mesh.surface_end()
+		if _motif_mesh_cache.size() < MOTIF_CACHE_LIMIT:
+			_motif_mesh_cache[cache_key] = mesh
+			_ensure_exit_hook()
+	var mat: StandardMaterial3D = _get_motif_material_template().duplicate() as StandardMaterial3D
 	var layer: MeshInstance3D = MeshInstance3D.new()
 	layer.mesh = mesh
 	layer.material_override = mat
@@ -391,18 +450,13 @@ static func spawn_arcane_portal(parent: Node, pos: Vector3, yaw: float = 0.0, sc
 ## 实例私有配色：Void / Swirl / Rim 材质先 duplicate 再写色，Motes 渐变与 Light 同步换色。
 ## 绝不写回共享 .tscn 子资源，下一次默认召唤仍是原版紫色传送门。
 static func _apply_portal_tint(fx: Node3D, palette: Dictionary) -> void:
-	var layers: Array[Dictionary] = [
-		{"path": ^"Void", "core": "void_core", "mid": "void_mid", "edge": "void_edge"},
-		{"path": ^"Swirl", "core": "swirl_core", "mid": "swirl_mid", "edge": "swirl_edge"},
-		{"path": ^"Rim", "core": "rim_core", "mid": "rim_mid", "edge": "rim_edge"},
-	]
-	for layer: Dictionary in layers:
+	for layer: Dictionary in PORTAL_TINT_LAYERS:
 		var mesh := fx.get_node_or_null(layer["path"]) as MeshInstance3D
 		if mesh == null or not (mesh.material_override is ShaderMaterial):
 			continue
 		var mat := (mesh.material_override as ShaderMaterial).duplicate() as ShaderMaterial
-		for pair: Array in [["color_core", layer["core"]], ["color_mid", layer["mid"]], ["color_edge", layer["edge"]]]:
-			var col: Variant = palette.get(pair[1])
+		for pair: Array in PORTAL_COLOR_PARAMS:
+			var col: Variant = palette.get(layer[pair[1]])
 			if col is Color:
 				mat.set_shader_parameter(StringName(pair[0]), col)
 		mesh.material_override = mat
@@ -467,16 +521,12 @@ static func spawn_sword_slash_arc(
 		return null
 	if _slash_arc_shader == null and ResourceLoader.exists(SWORD_SLASH_SHADER_PATH, "Shader"):
 		_slash_arc_shader = ResourceLoader.load(SWORD_SLASH_SHADER_PATH, "Shader") as Shader
-		var tree := Engine.get_main_loop() as SceneTree
-		if tree != null and is_instance_valid(tree.root) and not tree.root.tree_exiting.is_connected(clear_cache):
-			tree.root.tree_exiting.connect(clear_cache, Object.CONNECT_ONE_SHOT)
+		if _slash_arc_shader != null:
+			_ensure_exit_hook()
 	if _slash_arc_shader == null:
 		return null
 	var mesh := MeshInstance3D.new()
-	var quad := QuadMesh.new()
-	var side := 3.9 if black_flash else (3.35 if heavy else 2.55)
-	quad.size = Vector2(side, side)
-	mesh.mesh = quad
+	mesh.mesh = _get_slash_quad(heavy, black_flash)
 	mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var mat := ShaderMaterial.new()
 	mat.shader = _slash_arc_shader

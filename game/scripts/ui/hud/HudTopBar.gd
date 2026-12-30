@@ -8,6 +8,8 @@ const SlantedMeterBar = preload("res://scripts/ui/hud/SlantedMeterBar.gd")
 const FighterHeader = preload("res://scripts/ui/hud/FighterHeader.gd")
 const DomainClashBar = preload("res://scripts/ui/hud/DomainClashBar.gd")
 
+var top_container: HBoxContainer
+var mid_panel: PanelContainer
 var left_header: FighterHeader
 var right_header: FighterHeader
 var p1_hp: CombatHealthBar
@@ -26,6 +28,7 @@ var domain_clash_bar: DomainClashBar
 
 func build(root: Control, settings_text: String, help_text: String, ping_color: Color) -> void:
 	var top := HBoxContainer.new()
+	top_container = top
 	top.set_anchors_preset(Control.PRESET_TOP_WIDE)
 	top.offset_left = 36; top.offset_right = -36; top.offset_top = 20; top.offset_bottom = 110
 	top.add_theme_constant_override("separation", 24)
@@ -47,6 +50,8 @@ func _build_left(top: HBoxContainer) -> void:
 	left_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	left_header = FighterHeader.new(false, _make_domain_badge(), _make_status_badge())
 	left_header.title.add_theme_color_override("font_color", Color(0.95, 0.98, 1.0))
+	left_header.title.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.88))
+	left_header.title.add_theme_constant_override("outline_size", 3)
 	left_box.add_child(left_header)
 	# 兼容字段：旧残影条隐藏保留（真实残影由 CombatHealthBar 内部三层残影精确绘制）
 	p1_hp_ghost = HudMeters.make_ghost_bar(Color(1.0, 0.82, 0.35, 0.85))
@@ -62,23 +67,27 @@ func _build_left(top: HBoxContainer) -> void:
 	top.add_child(left_box)
 
 func _build_clock(top: HBoxContainer, ping_color: Color) -> void:
-	# 中央计时徽章（金边深色徽章：计时 + 角斗场状态/局域网 Ping，在任何特效下都清晰！）
-	var mid_panel := PanelContainer.new()
+	# 中央计时徽章（金边深色玻璃徽章：计时 + 角斗场状态/局域网 Ping，在任何特效下都清晰！）
+	mid_panel = PanelContainer.new()
 	mid_panel.custom_minimum_size = Vector2(192 if NetworkManager.is_lan_active() else 156, 66)
 	mid_panel.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
-	var mp_st := HudStyle.frame(Color(0.04, 0.06, 0.12, 0.86), Color(1.0, 0.84, 0.35, 0.65), 2, 12)
-	mp_st.shadow_color = Color(0, 0, 0, 0.5)
-	mp_st.shadow_size = 4
+	var mp_st := HudStyle.frame(Color(0.032, 0.050, 0.105, 0.90), Color(0.95, 0.80, 0.36, 0.78), 2, 12)
+	mp_st.shadow_color = Color(0.0, 0.0, 0.0, 0.55)
+	mp_st.shadow_size = 5
 	mid_panel.add_theme_stylebox_override("panel", mp_st)
 	var mid := VBoxContainer.new()
 	mid.alignment = BoxContainer.ALIGNMENT_CENTER
 	mid.add_theme_constant_override("separation", 0)
 	timer_label = HudStyle.centered_label(28)
 	timer_label.text = "00:00"
-	timer_label.add_theme_color_override("font_color", Color(1.0, 0.95, 0.80))
+	timer_label.add_theme_color_override("font_color", Color(1.0, 0.95, 0.82))
+	timer_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.90))
+	timer_label.add_theme_constant_override("outline_size", 3)
 	mid.add_child(timer_label)
 	ping_label = HudStyle.centered_label(12)
 	ping_label.add_theme_color_override("font_color", ping_color)
+	ping_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.86))
+	ping_label.add_theme_constant_override("outline_size", 2)
 	mid.add_child(ping_label)
 	mid_panel.add_child(mid)
 	top.add_child(mid_panel)
@@ -91,6 +100,8 @@ func _build_right(top: HBoxContainer, settings_text: String, help_text: String) 
 	p2_name_row.add_theme_constant_override("separation", 10)
 	right_header = FighterHeader.new(true, _make_domain_badge(), _make_status_badge())
 	right_header.title.add_theme_color_override("font_color", Color(1.0, 0.94, 0.94))
+	right_header.title.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.88))
+	right_header.title.add_theme_constant_override("outline_size", 3)
 	p2_name_row.add_child(right_header)
 	var p2_btn_gap := Control.new()
 	p2_btn_gap.custom_minimum_size = Vector2(12, 0)
@@ -156,7 +167,9 @@ static func _make_domain_badge() -> PanelContainer:
 	badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	badge.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
-	var st := HudStyle.frame(Color(0.04, 0.06, 0.10, 0.92), Color(0.88, 0.73, 0.34, 0.95), 1, 3, 6, 1)
+	var st := HudStyle.frame(Color(0.035, 0.055, 0.105, 0.93), Color(0.90, 0.75, 0.36, 0.95), 1, 4, 6, 1)
+	st.shadow_color = Color(0.0, 0.0, 0.0, 0.36)
+	st.shadow_size = 2
 	badge.add_theme_stylebox_override("panel", st)
 	var lb := Label.new()
 	lb.name = "DomainText"
@@ -168,6 +181,7 @@ static func _make_domain_badge() -> PanelContainer:
 	lb.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
 	lb.add_theme_constant_override("outline_size", 3)
 	badge.add_child(lb)
+	badge.set_meta("_badge_label", lb)
 	return badge
 
 static func _make_status_badge() -> PanelContainer:
@@ -178,6 +192,7 @@ static func _make_status_badge() -> PanelContainer:
 	var style := badge.get_theme_stylebox("panel") as StyleBoxFlat
 	style.content_margin_left = 5
 	style.content_margin_right = 5
+	badge.set_meta("_badge_label", label)
 	return badge
 
 static func set_header_text(label: Label, value: String) -> void:
@@ -195,31 +210,36 @@ static func update_status_badge(badge: PanelContainer, fighter: FighterControlle
 	if not is_instance_valid(badge):
 		return
 	if not is_instance_valid(fighter) or fighter.is_dead or fighter.hp <= 0.0:
-		badge.hide()
+		if badge.visible:
+			badge.hide()
 		return
 	var silence := fighter.silence_timer > 0.05
 	var overload := fighter.overload_timer > 0.05
 	var shield := fighter.shield_timer > 0.05
 	if not (silence or overload or shield):
-		badge.hide()
+		if badge.visible:
+			badge.hide()
 		return
-	var parts := PackedStringArray()
+	var text := ""
 	if silence:
-		parts.append("封禁 %.1fs" % fighter.silence_timer)
+		text = "封禁 %.1fs" % fighter.silence_timer
 	if overload:
-		parts.append("过载 %.1fs" % fighter.overload_timer)
+		text = ("过载 %.1fs" % fighter.overload_timer) if text.is_empty() else ("%s · 过载 %.1fs" % [text, fighter.overload_timer])
 	if shield:
-		parts.append("护盾 %.1fs" % fighter.shield_timer)
+		text = ("护盾 %.1fs" % fighter.shield_timer) if text.is_empty() else ("%s · 护盾 %.1fs" % [text, fighter.shield_timer])
 	var accent := Color("#8EF5DA")
 	if silence:
 		accent = Color("#FF697B")
 	elif overload:
 		accent = Color("#52D6FF")
-	var label := badge.get_node_or_null("StatusText") as Label
+	var label: Label = badge.get_meta("_badge_label", null) as Label
+	if not is_instance_valid(label):
+		label = badge.get_node_or_null("StatusText") as Label
 	if label == null:
-		badge.hide()
+		if badge.visible:
+			badge.hide()
 		return
-	set_header_text(label, " · ".join(parts))
+	set_header_text(label, text)
 	var style := badge.get_theme_stylebox("panel") as StyleBoxFlat
 	if style != null and style.border_color != accent:
 		style.border_color = accent
@@ -242,9 +262,12 @@ static func _compact_domain_text(text: String) -> String:
 static func update_domain_badge(badge: PanelContainer, text: String, col: Color, time_left: float, barrier_tag: String) -> void:
 	if not is_instance_valid(badge):
 		return
-	var lb := badge.get_node_or_null("DomainText") as Label
+	var lb: Label = badge.get_meta("_badge_label", null) as Label
+	if not is_instance_valid(lb):
+		lb = badge.get_node_or_null("DomainText") as Label
 	if text.is_empty() or lb == null:
-		badge.visible = false
+		if badge.visible:
+			badge.visible = false
 		return
 	var urgent := time_left > 0.0 and time_left <= 1.25
 	var st: StyleBoxFlat = badge.get_theme_stylebox("panel") as StyleBoxFlat
@@ -264,4 +287,5 @@ static func update_domain_badge(badge: PanelContainer, text: String, col: Color,
 	var font_color := Color("#FFE3A3") if urgent else col.lightened(0.58)
 	if lb.get_theme_color("font_color") != font_color:
 		lb.add_theme_color_override("font_color", font_color)
-	badge.visible = true
+	if not badge.visible:
+		badge.visible = true

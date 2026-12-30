@@ -77,13 +77,18 @@ const MIN_PITCH := 0.50
 const MAX_PITCH := 1.80
 const IMPACT_WINDOW_MS := 650
 const IMPACTS := ["hit_light", "hit_heavy", "impact_whale", "impact_fengjin", "impact_domain"]
+const IMPACT_SET := {
+	"hit_light": true, "hit_heavy": true,
+	"impact_whale": true, "impact_fengjin": true, "impact_domain": true,
+}
 const ACCENT_LENGTHS := {"air_dash": 0.19, "perfect_chime": 0.25, "launch_sweep": 0.20, "low_pulse": 0.38}
 const ACCENT_COOLDOWNS := {"air_dash": 85, "perfect_chime": 100, "launch_sweep": 90, "low_pulse": 720}
-# 按真实毫秒限流。UI、KO、领域、拾取和技能就绪不共用打击音的冷却。
+# 按真实毫秒限流。UI、KO、领域展开、拾取和技能就绪不共用打击音的冷却。
 const THROTTLED_SFX := {
 	"hit_light": 45, "hit_heavy": 60, "whoosh_light": SFX_THROTTLE_MS, "whoosh_heavy": 50,
-	"skill_star": 55, "skill_supernova": 75, "climb_step": 55, "shield": 45,
-	"impact_whale": 65, "impact_fengjin": 65,
+	"skill_star": 55, "skill_supernova": 75, "skill_whale": 60, "skill_fengjin": 60,
+	"climb_step": 55, "shield": 45, "dodge": 45, "buff": 50,
+	"impact_whale": 65, "impact_fengjin": 65, "impact_domain": 75,
 }
 # 源 WAV 峰值接近满幅，施法调用还会叠加最多 +4 dB。保留单次 UI 点击的原电平。
 const SFX_TRIM_DB := {
@@ -252,7 +257,7 @@ func _notification(what: int) -> void:
 		_: return
 	if not _bgm_ready():
 		return
-	if what in [NOTIFICATION_APPLICATION_RESUMED, NOTIFICATION_APPLICATION_FOCUS_IN, NOTIFICATION_UNPAUSED]:
+	if what == NOTIFICATION_APPLICATION_RESUMED or what == NOTIFICATION_APPLICATION_FOCUS_IN or what == NOTIFICATION_UNPAUSED:
 		_sync_audio_output_device(true)
 	if _app_paused or _unfocused:
 		_stop_sfx()
@@ -505,7 +510,7 @@ func _acquire_voice(sfx: String) -> SfxVoice:
 	return target
 
 func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> bool:
-	if sfx not in IMPACTS:
+	if not IMPACT_SET.has(sfx):
 		return _play_voice(sfx, volume_db, pitch_jitter, pitch)
 	var now := Time.get_ticks_msec()
 	var step := 1
@@ -517,13 +522,18 @@ func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: floa
 		_melee_step = 0
 	elif _impact_runs.has(sfx):
 		var run: Dictionary = _impact_runs[sfx]
-		if now - int(run.at) <= IMPACT_WINDOW_MS:
-			step = mini(int(run.step) + 1, 15)
+		if now - int(run["at"]) <= IMPACT_WINDOW_MS:
+			step = mini(int(run["step"]) + 1, 15)
 	var mix := impact_variation(step, pitch, pitch_jitter if pitch_jitter > 0.0 else 0.035)
 	if not _play_voice(sfx, volume_db + linear_to_db(mix.y), 0.0, mix.x):
 		return false
 	if not counted:
-		_impact_runs[sfx] = {"at": now, "step": step}
+		if _impact_runs.has(sfx):
+			var existing: Dictionary = _impact_runs[sfx]
+			existing["at"] = now
+			existing["step"] = step
+		else:
+			_impact_runs[sfx] = {"at": now, "step": step}
 	return true
 
 func _play_voice(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> bool:
@@ -544,7 +554,10 @@ func _play_voice(sfx: String, volume_db: float, pitch_jitter: float, pitch: floa
 	target.process_mode = PROCESS_MODE_ALWAYS if sfx == "ui_click" else PROCESS_MODE_INHERIT
 	target.stream_paused = false
 	target.stream = sound
-	target.volume_db += volume_db + float(SFX_TRIM_DB.get(sfx, 0.0)) + sfx_volume_db + linear_to_db(maxf(master_volume, 0.01))
+	target.volume_db = clampf(
+		target.volume_db + volume_db + float(SFX_TRIM_DB.get(sfx, 0.0)) + sfx_volume_db + linear_to_db(maxf(master_volume, 0.01)),
+		-60.0, 6.0
+	)
 	# 围绕调用方的基准音高微调，显式 0 保持固定音高。独立随机源不消耗战斗随机数。
 	if pitch_jitter > 0.0 and is_finite(pitch_jitter):
 		var spread := minf(pitch_jitter, 0.06)
@@ -620,9 +633,10 @@ func _set_gate(value: float) -> void:
 	_mix_bgm()
 
 func _pause_music(paused: bool) -> void:
-	for player: AudioStreamPlayer in [bgm_player, _outgoing]:
-		if is_instance_valid(player) and player.has_stream_playback():
-			player.stream_paused = paused
+	if is_instance_valid(bgm_player) and bgm_player.has_stream_playback():
+		bgm_player.stream_paused = paused
+	if is_instance_valid(_outgoing) and _outgoing.has_stream_playback():
+		_outgoing.stream_paused = paused
 
 func _finish_gate() -> void:
 	_gate_tween = null

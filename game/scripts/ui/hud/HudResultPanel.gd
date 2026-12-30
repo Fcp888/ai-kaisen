@@ -14,6 +14,8 @@ var rank_stamp: RankStamp
 var stats_row: HBoxContainer
 var rematch_button: Button
 var lobby_button: Button
+var _panel_style: StyleBoxFlat
+var _cached_outcome := ""
 
 func _init() -> void:
 	set_anchors_preset(Control.PRESET_CENTER)
@@ -23,8 +25,10 @@ func _init() -> void:
 	offset_bottom = 155
 	grow_horizontal = Control.GROW_DIRECTION_BOTH
 	grow_vertical = Control.GROW_DIRECTION_BOTH
-	var rp_st := HudStyle.frame(Color(0.05, 0.07, 0.14, 0.94), Color(0.45, 0.82, 1.0, 0.9), 3, 16, -1, 12)
-	add_theme_stylebox_override("panel", rp_st)
+	_panel_style = HudStyle.frame(Color(0.036, 0.052, 0.112, 0.95), Color(0.45, 0.82, 1.0, 0.92), 2, 16, 22, 16)
+	_panel_style.shadow_color = Color(0.0, 0.0, 0.0, 0.65)
+	_panel_style.shadow_size = 12
+	add_theme_stylebox_override("panel", _panel_style)
 	visible = false
 
 func build(values: Array[Label]) -> void:
@@ -32,10 +36,18 @@ func build(values: Array[Label]) -> void:
 	rv.alignment = BoxContainer.ALIGNMENT_CENTER
 	rv.add_theme_constant_override("separation", 10)
 	title_label = HudStyle.centered_label(44)
+	title_label.add_theme_color_override("font_color", Color("#FFF0B8"))
+	title_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.92))
+	title_label.add_theme_constant_override("outline_size", 5)
 	title_label.resized.connect(func(): title_label.pivot_offset = title_label.size * 0.5)
 	subtitle_label = HudStyle.centered_label(20)
-	quote_label = HudStyle.centered_label(17)
-	quote_label.add_theme_color_override("font_color", Color("#d9bf88"))
+	subtitle_label.add_theme_color_override("font_color", Color("#D8ECFF"))
+	subtitle_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.85))
+	subtitle_label.add_theme_constant_override("outline_size", 2)
+	quote_label = HudStyle.centered_label(16)
+	quote_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	quote_label.custom_minimum_size.x = 460
+	quote_label.add_theme_color_override("font_color", Color("#e5cb94"))
 	var italic := FontVariation.new()
 	italic.base_font = subtitle_label.get_theme_font("font")
 	italic.variation_transform = Transform2D(Vector2.RIGHT, Vector2(-0.16, 1), Vector2.ZERO)
@@ -43,9 +55,11 @@ func build(values: Array[Label]) -> void:
 	quote_label.hide()
 	mvp_label = Label.new()
 	mvp_label.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	mvp_label.add_theme_font_size_override("font_size", 16)
-	mvp_label.add_theme_color_override("font_color", Color("#ffdf91"))
-	var badge := HudStyle.frame(Color("#392d1c"), Color("#97733b"), 1, 16, 16, 4)
+	mvp_label.add_theme_font_size_override("font_size", 15)
+	mvp_label.add_theme_color_override("font_color", Color("#ffe39c"))
+	var badge := HudStyle.frame(Color("#2e2314ee"), Color("#c99c4a"), 1, 14, 16, 4)
+	badge.shadow_color = Color(0.0, 0.0, 0.0, 0.35)
+	badge.shadow_size = 3
 	mvp_label.add_theme_stylebox_override("normal", badge)
 	mvp_label.hide()
 	rank_stamp = RankStamp.new()
@@ -53,7 +67,7 @@ func build(values: Array[Label]) -> void:
 	rank_stamp.resized.connect(func(): rank_stamp.pivot_offset = rank_stamp.size * 0.5)
 	var btn_row := HBoxContainer.new()
 	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	btn_row.add_theme_constant_override("separation", 20)
+	btn_row.add_theme_constant_override("separation", 18)
 	_build_stats(values)
 	_build_buttons(btn_row)
 	rv.add_child(title_label)
@@ -65,30 +79,73 @@ func build(values: Array[Label]) -> void:
 	rv.add_child(btn_row)
 	add_child(rv)
 
+## 按胜负平切换结算卡氛围边色与标题色调，仅在结果类型变化时覆写主题。
+func apply_outcome_theme(title: String, sub: String) -> void:
+	var s := sub.strip_edges().to_lower()
+	var t := title.strip_edges().to_lower()
+	var is_draw := s.contains("平") or s.contains("draw") or t.contains("平") or t.contains("draw")
+	var is_loss := (not is_draw) and (
+		s.contains("败") or s.contains("负") or s.contains("输")
+		or s.contains("lose") or s.contains("loss") or s.contains("defeat") or s.contains("fail")
+		or t.contains("败") or t.contains("负") or t.contains("lose") or t.contains("defeat")
+	)
+	var kind := "draw" if is_draw else ("loss" if is_loss else "win")
+	if _cached_outcome == kind:
+		return
+	_cached_outcome = kind
+	if kind == "win":
+		_panel_style.border_color = Color("#F5C85B")
+		title_label.add_theme_color_override("font_color", Color("#FFF0B8"))
+	elif kind == "loss":
+		_panel_style.border_color = Color("#E05A6D")
+		title_label.add_theme_color_override("font_color", Color("#FFD0D8"))
+	else:
+		_panel_style.border_color = Color("#58D8F5")
+		title_label.add_theme_color_override("font_color", Color("#DCF6FF"))
+
 func _build_stats(values: Array[Label]) -> void:
 	stats_row = HBoxContainer.new()
 	stats_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	stats_row.add_theme_constant_override("separation", 10)
 	for caption in ["本局用时", "最大连击", "累计伤害", "领域展开"]:
+		var card := PanelContainer.new()
+		card.custom_minimum_size = Vector2(118, 56)
+		card.add_theme_stylebox_override("panel", HudStyle.frame(Color(0.055, 0.085, 0.165, 0.80), Color(0.42, 0.66, 0.90, 0.30), 1, 8, 8, 6))
 		var column := VBoxContainer.new()
-		column.custom_minimum_size.x = 122
+		column.alignment = BoxContainer.ALIGNMENT_CENTER
+		column.add_theme_constant_override("separation", 2)
 		var heading := Label.new()
 		heading.text = caption
 		heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		heading.add_theme_color_override("font_color", Color("#a5cee9"))
-		var value := HudStyle.centered_label(23)
-		value.add_theme_color_override("font_color", Color("#ffe2a3"))
+		heading.add_theme_font_size_override("font_size", 12)
+		heading.add_theme_color_override("font_color", Color("#9ec8e8"))
+		var value := HudStyle.centered_label(22)
+		value.add_theme_color_override("font_color", Color("#ffe4a6"))
+		value.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.80))
+		value.add_theme_constant_override("outline_size", 2)
 		column.add_child(heading)
 		column.add_child(value)
-		stats_row.add_child(column)
+		card.add_child(column)
+		stats_row.add_child(card)
 		values.append(value)
 
 func _build_buttons(btn_row: HBoxContainer) -> void:
 	rematch_button = HudStyle.action_button("再来一局")
+	rematch_button.add_theme_stylebox_override("normal", HudStyle.frame(Color("#2a2212ee"), Color("#e8bc5c"), 2, 8, 12, 6))
+	rematch_button.add_theme_stylebox_override("hover", HudStyle.frame(Color("#473718f5"), Color("#ffe083"), 2, 8, 12, 6))
+	rematch_button.add_theme_stylebox_override("pressed", HudStyle.frame(Color("#5c441af5"), Color("#fff0b0"), 2, 8, 12, 6))
+	rematch_button.add_theme_stylebox_override("disabled", HudStyle.frame(Color("#121722b8"), Color("#4b586e"), 1, 8, 12, 6))
+	rematch_button.add_theme_color_override("font_disabled_color", Color("#7e8ea6"))
 	lobby_button = HudStyle.action_button("返回大厅")
+	lobby_button.add_theme_color_override("font_color", Color("#c8ecff"))
+	lobby_button.add_theme_stylebox_override("normal", HudStyle.frame(Color("#0f1c30ec"), Color("#4c86ad"), 1, 8, 12, 6))
+	lobby_button.add_theme_stylebox_override("hover", HudStyle.frame(Color("#18304ff5"), Color("#78d4ff"), 1, 8, 12, 6))
+	lobby_button.add_theme_stylebox_override("pressed", HudStyle.frame(Color("#22426bf5"), Color("#aeeaff"), 1, 8, 12, 6))
 	for button: Button in [rematch_button, lobby_button]:
 		button.custom_minimum_size = Vector2(172, 46)
 		button.add_theme_font_size_override("font_size", 18)
 		button.focus_mode = Control.FOCUS_ALL
+		button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 		btn_row.add_child(button)
 
 static func winner_id(title: String, stats: Dictionary, all_fighters: Array[FighterController]) -> String:

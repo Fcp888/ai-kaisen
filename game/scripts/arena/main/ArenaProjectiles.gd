@@ -23,6 +23,7 @@ static func spawn_projectile(arena: ArenaMain, params: Dictionary) -> Projectile
 	if not p.is_inside_tree():
 		p.free()
 		return null
+	p.add_to_group(&"_arena_proj")
 	p.setup(params)
 	return p if ArenaMain._live(p) else null
 
@@ -54,12 +55,13 @@ static func spawn_gemini_supernova(arena: ArenaMain, caster: FighterController, 
 		right = Vector3.RIGHT
 	var caster_chest := caster.global_position + Vector3.UP * 1.25
 	var caster_exc: Array[RID] = [caster.get_rid()]
+	var world := arena.get_world_3d()
 	for i in range(count):
 		var arc_ang := lerpf(-1.15, 1.15, float(i) / float(count - 1)) if count > 1 else 0.0
 		var ring_off := right * sin(arc_ang) * 3.8 + Vector3.UP * (1.2 + cos(arc_ang) * 2.1 + (i % 3) * 0.55)
 		var start_p := caster.global_position + ring_off + aim * 1.6
 		# 贴墙释放时夹逼星辰出生点，杜绝外环星弹直接刷进建筑背面穿模。
-		start_p = Sight.clamp_spawn(arena.get_world_3d(), caster_chest, start_p, caster_exc)
+		start_p = Sight.clamp_spawn(world, caster_chest, start_p, caster_exc)
 		var spread := right * sin(arc_ang) * 0.22 + Vector3.UP * randf_range(-0.08, 0.14)
 		var d: Vector3 = (aim + spread).normalized()
 		arena.rain_timers.append({
@@ -75,19 +77,34 @@ static func spawn_gemini_supernova(arena: ArenaMain, caster: FighterController, 
 
 
 static func update_rain(arena: ArenaMain, delta: float) -> void:
-	for i in range(arena.rain_timers.size() - 1, -1, -1):
-		var r: Dictionary = arena.rain_timers[i]
-		r["delay"] = float(r["delay"]) - delta
-		if float(r["delay"]) <= 0.0:
+	var timers := arena.rain_timers
+	if timers.is_empty():
+		return
+	if not arena._arena_live():
+		timers.clear()
+		return
+	var homing_cache: Dictionary = {}
+	for i in range(timers.size() - 1, -1, -1):
+		var r: Dictionary = timers[i]
+		var delay_left := float(r["delay"]) - delta
+		r["delay"] = delay_left
+		if delay_left <= 0.0:
 			if ArenaMain._live(r["caster"]):
 				var caster: FighterController = r["caster"]
 				if r.has("dir"):
+					var cid := caster.get_instance_id()
+					var target: Variant
+					if homing_cache.has(cid):
+						target = homing_cache[cid]
+					else:
+						target = caster._resolve_living_enemy()
+						homing_cache[cid] = target
 					arena.spawn_projectile({
 						"type": r["type"], "owner": caster, "arena": arena,
 						"pos": r["pos"], "dir": r["dir"], "speed": r["speed"],
 						"damage": r["dmg"], "radius": 1.1 if r["type"] == "gemini_super_star" else 0.72,
 						"life": 2.4, "knockback": 7.5, "knockup": 2.5, "pierce": false,
-						"color": Color(0.76, 0.40, 1.0), "homing_target": caster._resolve_living_enemy(), "homing_strength": 3.4,
+						"color": Color(0.76, 0.40, 1.0), "homing_target": target, "homing_strength": 3.4,
 					})
 				else:
 					arena.spawn_projectile({
@@ -97,4 +114,4 @@ static func update_rain(arena: ArenaMain, delta: float) -> void:
 						"life": 1.4, "knockback": 4.0, "knockup": 2.0, "pierce": false,
 						"color": Color(0.84, 0.45, 1.0),
 					})
-			arena.rain_timers.remove_at(i)
+			timers.remove_at(i)
