@@ -14,12 +14,14 @@ static func make_overlay() -> ColorRect:
 	fx_sh.code = """
 shader_type canvas_item;
 uniform int u_mode = 0;
-uniform float u_intensity = 0.0;
+uniform float u_intensity : hint_range(0.0, 1.0) = 0.0;
 uniform float u_time = 0.0;
 
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
 
 void fragment() {
+	float intensity = u_intensity >= 0.0 && u_intensity <= 1.0 ? u_intensity : 0.0;
+	float phase = u_time >= 0.0 && u_time < 1000000.0 ? mod(u_time, 12.5663706) : 0.0;
 	vec2 c = UV - 0.5;
 	float vig = smoothstep(0.30, 0.82, length(c * vec2(1.28, 1.0)));
 	vec2 edge_d2 = min(UV, vec2(1.0) - UV);
@@ -28,44 +30,44 @@ void fragment() {
 	float a = 0.0;
 	if (u_mode == 1) {
 		// 封禁：克制的猩红警戒边闪烁
-		float pulse = 0.65 + 0.35 * sin(u_time * 8.0);
+		float pulse = 0.65 + 0.35 * sin(phase * 8.0);
 		col = vec3(1.0, 0.08, 0.12);
-		a = vig * 0.34 * pulse * u_intensity;
+		a = vig * 0.34 * pulse;
 	} else if (u_mode == 2) {
 		// 算力过载：低亮度青紫边缘脉冲 + 极轻扫描线，不白屏不糊眼
-		float pulse = 0.65 + 0.35 * sin(u_time * 5.5);
-		vec3 edge = mix(vec3(0.20, 0.85, 1.0), vec3(0.75, 0.35, 1.0), 0.5 + 0.5 * sin(u_time * 2.5));
-		float scan = 0.5 + 0.5 * sin(UV.y * 420.0 + u_time * 14.0);
+		float pulse = 0.65 + 0.35 * sin(phase * 5.5);
+		vec3 edge = mix(vec3(0.20, 0.85, 1.0), vec3(0.75, 0.35, 1.0), 0.5 + 0.5 * sin(phase * 2.5));
+		float scan = 0.5 + 0.5 * sin(UV.y * 420.0 + phase * 14.0);
 		col = edge;
-		a = (vig * 0.28 * pulse + scan * 0.010 * vig) * u_intensity;
+		a = vig * (0.28 * pulse + scan * 0.010);
 	} else if (u_mode == 3) {
 		// 大招释放瞬间：最大 alpha 限制为 0.28，保留大阵线条锐度
-		float ang = atan(c.y, (c.x == 0.0 && c.y == 0.0) ? 1.0 : c.x);
+		float ang = atan(c.y, abs(c.x) < 0.00001 ? 0.00001 : c.x);
 		float seg = floor((ang / 6.28318 + 0.5) * 40.0);
 		float rnd = hash(vec2(seg, 1.0));
 		float lines = step(0.45, rnd) * pow(max(0.0, sin(ang * 40.0)), 3.0);
 		col = vec3(1.0, 0.96, 0.82);
-		a = vig * lines * 0.28 * u_intensity;
+		a = vig * lines * 0.28;
 	} else if (u_mode == 4) {
 		// 按量计费：深青与暗金双层锐利细框脉动
 		float outer_line = 1.0 - smoothstep(0.0010, 0.0024, abs(edge_d - 0.007));
 		float inner_line = 1.0 - smoothstep(0.0008, 0.0018, abs(edge_d - 0.018));
-		float pulse = 0.65 + 0.35 * sin(u_time * 5.5);
+		float pulse = 0.65 + 0.35 * sin(phase * 5.5);
 		vec3 gold = vec3(0.88, 0.72, 0.30);
 		vec3 teal = vec3(0.10, 0.76, 0.70);
 		col = mix(gold, teal, inner_line);
-		a = (outer_line * 0.50 + inner_line * 0.40 + vig * 0.055) * pulse * u_intensity;
+		a = (outer_line * 0.50 + inner_line * 0.40 + vig * 0.055) * pulse;
 	} else if (u_mode == 5) {
 		// 合规审查：暗红与暗金双层锐利细框脉动
 		float outer_line = 1.0 - smoothstep(0.0010, 0.0024, abs(edge_d - 0.007));
 		float inner_line = 1.0 - smoothstep(0.0008, 0.0018, abs(edge_d - 0.018));
-		float pulse = 0.65 + 0.35 * sin(u_time * 6.5);
+		float pulse = 0.65 + 0.35 * sin(phase * 6.5);
 		vec3 gold = vec3(0.86, 0.68, 0.28);
 		vec3 crimson = vec3(0.84, 0.12, 0.18);
 		col = mix(gold, crimson, inner_line);
-		a = (outer_line * 0.52 + inner_line * 0.42 + vig * 0.06) * pulse * u_intensity;
+		a = (outer_line * 0.52 + inner_line * 0.42 + vig * 0.06) * pulse;
 	}
-	COLOR = vec4(col, clamp(a, 0.0, 0.56));
+	COLOR = vec4(col, clamp(a * intensity, 0.0, 0.56));
 }
 """
 	var fx_mat := ShaderMaterial.new()
@@ -78,33 +80,47 @@ void fragment() {
 	return fx_rect
 
 static func hit_direction_angle(attacker_world_pos: Vector3, local_fighter: FighterController, cam: Camera3D) -> float:
+	if not attacker_world_pos.is_finite():
+		return -PI * 0.5
 	var ref_pos := Vector3.ZERO
-	if is_instance_valid(local_fighter):
+	if is_instance_valid(local_fighter) and local_fighter.is_inside_tree():
 		ref_pos = local_fighter.global_position
-	elif cam != null:
+	elif is_instance_valid(cam) and cam.is_inside_tree():
 		ref_pos = cam.global_position
 	var rel := attacker_world_pos - ref_pos
 	rel.y = 0.0
 	var right_v := Vector3.RIGHT
 	var fwd_v := Vector3.FORWARD
-	if cam != null:
+	if is_instance_valid(cam) and cam.is_inside_tree() and cam.global_transform.is_finite():
 		var cb := cam.global_transform.basis
 		right_v = Vector3(cb.x.x, 0.0, cb.x.z)
 		fwd_v = Vector3(-cb.z.x, 0.0, -cb.z.z)
 		right_v = right_v.normalized() if right_v.length_squared() > 0.00001 else Vector3.RIGHT
 		fwd_v = fwd_v.normalized() if fwd_v.length_squared() > 0.00001 else Vector3.FORWARD
-	if rel.length_squared() < 0.0001:
+	if not rel.is_finite() or rel.length_squared() < 0.0001:
 		rel = fwd_v
 	return Vector2(rel.dot(right_v), -rel.dot(fwd_v)).angle()
 
+## 慢呼吸叠加轻微回拍。HUD 负责低血量进出过渡，边缘亮度始终低于 0.21。
+static func urgency_alpha(urgency: float, ui_time: float = 0.0) -> float:
+	if not is_finite(urgency) or not is_finite(ui_time):
+		return 0.0
+	var phase := fposmod(ui_time, 1.32) * TAU / 1.32
+	var breath := 0.5 - 0.5 * cos(phase)
+	var beat := pow(maxf(0.0, sin(phase + 0.32)), 8.0)
+	return clampf(urgency, 0.0, 1.0) * (0.068 + 0.094 * breath + 0.04 * beat)
+
 static func draw_urgency(edges: Control, urgency: float, ui_time: float) -> void:
 	var bounds := edges.size
-	if urgency > 0.0:
-		var alpha := urgency * (0.14 + 0.07 * sin(ui_time * 5.0))
-		for i in range(24):
-			var inset := 1.0 + i * 2.0
-			var strength := 1.0 if i == 0 else 0.72 * pow(1.0 - i / 24.0, 2.0)
-			edges.draw_rect(Rect2(Vector2.ONE * inset, bounds - Vector2.ONE * inset * 2.0), Color(0.95, 0.04, 0.14, alpha * strength), false, 2.0)
+	var alpha := urgency_alpha(urgency, ui_time)
+	if alpha <= 0.0 or not bounds.is_finite() or minf(bounds.x, bounds.y) < 64.0:
+		return
+	var stride := clampf(minf(bounds.x, bounds.y) * (0.060 + 0.11 * alpha) / 24.0, 1.0, 4.0)
+	for i in range(24):
+		var inset := (float(i) + 0.5) * stride
+		var strength := pow(1.0 - i / 24.0, 2.4)
+		var tint := Color(0.95, 0.04, 0.14, alpha * strength)
+		edges.draw_rect(Rect2(Vector2.ONE * inset, bounds - Vector2.ONE * inset * 2.0), tint, false, stride)
 
 static func draw_hit_directions(edges: Control, hits: Array[Dictionary], duration: float) -> void:
 	var bounds := edges.size
@@ -115,12 +131,13 @@ static func draw_hit_directions(edges: Control, hits: Array[Dictionary], duratio
 	if radius < 24.0:
 		radius = 160.0
 	for item in hits:
-		var dur := maxf(float(item.get("duration", duration)), 0.01)
-		var alpha := clampf(float(item.get("remaining", 0.0)) / dur, 0.0, 1.0)
-		if alpha <= 0.001:
-			continue
-		var heavy := bool(item.get("heavy", false))
+		var dur := float(item.get("duration", duration))
+		var left := float(item.get("remaining", 0.0))
 		var ang := float(item.get("angle", 0.0))
+		if not is_finite(dur) or not is_finite(left) or not is_finite(ang) or dur <= 0.0 or left <= 0.0:
+			continue
+		var alpha := smoothstep(0.0, 0.85, clampf(left / maxf(dur, 0.01), 0.0, 1.0))
+		var heavy := bool(item.get("heavy", false))
 		var half_span := 0.46 if heavy else 0.34
 		var arc_w := 15.0 if heavy else 9.5
 		var half_w := arc_w * 0.5
@@ -166,10 +183,10 @@ static func draw_hit_directions(edges: Control, hits: Array[Dictionary], duratio
 static func draw_offscreen_enemies(edges: Control, all_fighters: Array[FighterController], local_fighter: FighterController, lab: PanelContainer) -> void:
 	var bounds := edges.size
 	var cam := edges.get_viewport().get_camera_3d()
-	if cam == null:
+	if cam == null or not bounds.is_finite() or not cam.global_transform.is_finite() or minf(bounds.x, bounds.y) < 64.0:
 		return
 	var center := bounds * 0.5
-	var limit := center - Vector2(40, 148)
+	var limit := (center - Vector2(40, 148)).max(Vector2.ONE)
 	var used: Array[Vector2] = []
 	for f in all_fighters:
 		if not is_instance_valid(f) or not f.is_inside_tree() or f == local_fighter or f.is_dead or f.hp <= 0:
@@ -187,13 +204,15 @@ static func draw_offscreen_enemies(edges: Control, all_fighters: Array[FighterCo
 			if Rect2(Vector2.ZERO, bounds).has_point(point):
 				continue
 			dir = point - center
+		if not dir.is_finite() or dir.length_squared() < 0.00001:
+			continue
 		dir = dir.normalized()
 		var ratio := dir.abs() / limit
 		var side := ratio.x > ratio.y
-		var pos := center + dir / maxf(ratio.x, ratio.y)
+		var pos := center + dir / maxf(maxf(ratio.x, ratio.y), 0.00001)
 		# 右侧避开队伍信息和技能轮，同方向敌人沿边错位。
 		if side and dir.x > 0:
-			pos.y = clampf(pos.y, 254, bounds.y - 306)
+			pos.y = clampf(pos.y, minf(254.0, center.y), maxf(bounds.y - 306.0, center.y))
 		elif not side and dir.y > 0:
 			pos.x = minf(pos.x, bounds.x - 294)
 		var step := Vector2.DOWN if side else Vector2.RIGHT
@@ -222,16 +241,17 @@ static func _draw_enemy_marker(edges: Control, pos: Vector2, dir: Vector2, ink: 
 
 static func update_edges(edges: Control, hits: Array[Dictionary], delta: float, show_warning: bool, result_visible: bool) -> void:
 	var was_active := edges.visible
+	var step := maxf(0.0, delta) if is_finite(delta) else 0.0
 	if result_visible:
 		hits.clear()
 	elif not hits.is_empty():
 		for i in range(hits.size() - 1, -1, -1):
-			var left := float(hits[i].get("remaining", 0.0)) - delta
-			if left <= 0.0:
+			var left := float(hits[i].get("remaining", 0.0)) - step
+			if not is_finite(left) or left <= 0.0:
 				hits.remove_at(i)
 			else:
 				hits[i]["remaining"] = left
 	var has_hits := not hits.is_empty() and not result_visible
-	edges.visible = show_warning or has_hits
+	edges.visible = not result_visible and (show_warning or has_hits)
 	if edges.visible or was_active:
 		edges.queue_redraw()

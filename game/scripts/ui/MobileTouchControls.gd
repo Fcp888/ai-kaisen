@@ -16,6 +16,8 @@ const STICK_DEADZONE: float = 0.15
 const MOUSE_FINGER_ID: int = -99
 const TOP_RESERVED := 116.0
 const AUX_HIT_PADDING := 8.0
+const LOOK_DEADZONE := 5.0
+const PRESS_DURATION := 0.21
 
 var controls_active: bool = false
 var training_panel: Control
@@ -32,12 +34,21 @@ var _stick_vec: Vector2 = Vector2.ZERO
 var _stick_origin := Vector2.ZERO
 var _cam_finger: int = -1
 var _cam_last_pos: Vector2 = Vector2.ZERO
+var _cam_origin := Vector2.ZERO
+var _cam_committed := false
+var _cam_speed := 0.0
+var _cam_sample_us := 0
 var _cam_drag_dist: float = 0.0
 var _cam_down_ms := 0
 var _last_cam_tap_ms: int = 0
 var _last_cam_tap_pos: Vector2 = Vector2.ZERO
 var _button_fingers: Dictionary = {}   # finger_index -> action_id
 var _action_pulses: Dictionary = {}    # action_id -> remaining flash [0..1]
+var _jumps := 2
+var _dashes := 1
+var _can_jump := true
+var _can_dodge := true
+var _airborne := false
 
 # 领域（skill_f）满能外圈提示：仅在触控激活且就绪时推进呼吸相位并重绘
 var _ult_ready: bool = false
@@ -146,6 +157,18 @@ func set_lock_state(locked: bool) -> void:
 		if visible:
 			queue_redraw()
 
+## 只改变显示。落指仍立即透传给战斗输入缓冲，绝不依据上一帧的状态挡掉取消动作。
+func set_movement_state(jumps: int, dashes: int, jump_ok: bool, dodge_ok: bool, airborne: bool) -> void:
+	if _jumps == jumps and _dashes == dashes and _can_jump == jump_ok and _can_dodge == dodge_ok and _airborne == airborne:
+		return
+	_jumps = jumps
+	_dashes = dashes
+	_can_jump = jump_ok
+	_can_dodge = dodge_ok
+	_airborne = airborne
+	if controls_active and is_visible_in_tree():
+		queue_redraw()
+
 ## 由 HUD 同步领域就绪/濒死反杀状态；controls_active=false 或稳态 ready=false 时不触发任何重绘
 func set_ult_ready_state(ready: bool, critical: bool = false) -> void:
 	var next_critical := ready and critical
@@ -182,7 +205,7 @@ func set_skill_disc_rects(rects: Dictionary) -> void:
 			var center := rect.get_center()
 			var margin := (center - _touch_area.position).min(_touch_area.end - center)
 			var radius := minf(maxf(rect.size.x, rect.size.y) * 0.5 + 10.0 * _layout_scale, minf(margin.x, margin.y))
-			if radius > 6.0: # 绘制按压反馈时还需向内缩 6px
+			if radius > 6.0:
 				circles[str(action_key)] = {"center": center, "radius": radius}
 	if circles == _skill_hit_circles:
 		return
@@ -198,10 +221,7 @@ func reset_touches() -> void:
 	_stick_vec = Vector2.ZERO
 	_stick_origin = Vector2.ZERO
 	_dynamic_stick_center = get_stick_center()
-	_cam_finger = -1
-	_cam_last_pos = Vector2.ZERO
-	_cam_drag_dist = 0.0
-	_cam_down_ms = 0
+	_clear_look()
 	_last_cam_tap_ms = 0
 	_last_cam_tap_pos = Vector2.ZERO
 	_button_fingers.clear()
@@ -250,27 +270,26 @@ func _rebuild_aux_layout() -> void:
 	_aux_buttons.clear()
 	var w := _touch_area.end.x
 	var h := _touch_area.end.y
-	# R 热区半径 44px，跳键还要计入 8px 触控扩展。标准档也需上移。
-	var growth := maxf(_touch_scale - 1.0, 0.0) * 40.0
-	var jump_lift := 10.0 + (_touch_scale - 1.0) * 40.0
+	# 跳闪沿 Q 盘左侧排成一列，中心距约 95px。最大档含热区扩展仍留 10px。
+	# 三档只变半径，肌肉记忆与落指中心一致。
 	_aux_buttons.append({
 		"action": "dodge",
 		"label": "闪",
-		"center": Vector2(w - 310.0 - growth, h - 68.0),
+		"center": Vector2(w - 322.0, h - 56.0),
 		"radius": 30.0 * _touch_scale,
 		"accent": Color(0.32, 0.92, 0.88),
 	})
 	_aux_buttons.append({
 		"action": "jump",
 		"label": "跳",
-		"center": Vector2(w - 58.0, h - 300.0 - jump_lift),
+		"center": Vector2(w - 318.0, h - 151.0),
 		"radius": 30.0 * _touch_scale,
 		"accent": Color(0.56, 0.86, 1.0),
 	})
 	_aux_buttons.append({
 		"action": "lock_toggle",
 		"label": "锁",
-		"center": Vector2(w - 308.0 - growth, h - 146.0 - growth),
+		"center": Vector2(w - 261.0, h - 247.0),
 		"radius": 25.0 * _touch_scale,
 		"accent": Color(1.0, 0.84, 0.36),
 	})
@@ -278,7 +297,7 @@ func _rebuild_aux_layout() -> void:
 		_aux_buttons.append({
 			"action": "cycle_target",
 			"label": "切",
-			"center": Vector2(w - 280.0 - growth, h - 220.0 - growth),
+			"center": Vector2(w - 58.0, h - 318.0),
 			"radius": 24.0 * _touch_scale,
 			"accent": Color(0.76, 0.64, 1.0),
 		})
@@ -305,7 +324,7 @@ func _process(delta: float) -> void:
 	if _ult_ready:
 		_ult_pulse_time += delta
 	for k in _action_pulses.keys():
-		var next_v: float = float(_action_pulses[k]) - delta * 3.8
+		var next_v: float = float(_action_pulses[k]) - delta / PRESS_DURATION
 		if next_v <= 0.0:
 			_action_pulses.erase(k)
 		else:
@@ -332,7 +351,9 @@ func _input(event: InputEvent) -> void:
 			if te.index == _cam_finger and not canceled:
 				# 系统可能合并中间拖动，只在抬手时给出最终坐标。
 				var release := _to_local_pos(te.position)
-				canceled = not release.is_finite() or not _touch_area.has_point(release) or _cam_drag_dist + release.distance_to(_cam_last_pos) >= 18.0
+				canceled = not release.is_finite() or not _touch_area.has_point(release)
+				if not canceled and release != _cam_last_pos:
+					_handle_pointer_drag(te.index, release, release - _cam_last_pos)
 			if _handle_pointer_up(te.index, canceled):
 				get_viewport().set_input_as_handled()
 		elif _handle_pointer_down(te.index, _to_local_pos(te.position)):
@@ -342,7 +363,8 @@ func _input(event: InputEvent) -> void:
 		if de.index < 0:
 			return
 		var local_pos := _to_local_pos(de.position)
-		if _handle_pointer_drag(de.index, local_pos, de.relative):
+		var basis_inv := get_global_transform_with_canvas().affine_inverse()
+		if _handle_pointer_drag(de.index, local_pos, basis_inv.basis_xform(de.relative), basis_inv.basis_xform(de.velocity)):
 			get_viewport().set_input_as_handled()
 	elif event is InputEventMouseButton:
 		# PC 在「始终开启」模式下允许直接用鼠标拖动摇杆与点击触控按钮预览测试
@@ -420,6 +442,8 @@ func _handle_pointer_down(finger_id: int, pos: Vector2, is_mouse: bool = false) 
 	# 2) 右下动作与技能圆盘
 	var hit_action := _hit_test_action(pos)
 	if hit_action != "":
+		_last_cam_tap_ms = 0
+		_last_cam_tap_pos = Vector2.ZERO
 		_button_fingers[finger_id] = hit_action
 		_action_pulses[hit_action] = 1.0
 		_trigger_haptic(hit_action)
@@ -430,25 +454,61 @@ func _handle_pointer_down(finger_id: int, pos: Vector2, is_mouse: bool = false) 
 	if not is_mouse and _cam_finger == -1 and pos.x >= mid.x:
 		_cam_finger = finger_id
 		_cam_down_ms = Time.get_ticks_msec()
+		_cam_origin = pos
+		_cam_sample_us = Time.get_ticks_usec()
 		_cam_last_pos = pos
 		_cam_drag_dist = 0.0
 		return true
 	return false
 
-func _handle_pointer_drag(finger_id: int, pos: Vector2, relative: Vector2) -> bool:
+func _clear_look() -> void:
+	_cam_finger = -1
+	_cam_origin = Vector2.ZERO
+	_cam_last_pos = Vector2.ZERO
+	_cam_drag_dist = 0.0
+	_cam_down_ms = 0
+	_cam_sample_us = 0
+	_cam_speed = 0.0
+	_cam_committed = false
+
+static func look_gain(speed: float) -> float:
+	return lerpf(0.72, 1.08, smoothstep(80.0, 1150.0, speed))
+
+func _handle_pointer_drag(finger_id: int, pos: Vector2, relative: Vector2, velocity: Vector2 = Vector2.ZERO) -> bool:
 	if not pos.is_finite():
 		return _handle_pointer_up(finger_id, true)
 	if finger_id == _stick_finger:
 		_update_stick_from_pos(pos)
 		return true
 	if finger_id == _cam_finger:
-		var delta := relative if relative.is_finite() and relative.length_squared() > 0.0001 else (pos - _cam_last_pos)
+		# 位移使用触控层局部坐标。速度仅决定增益，不把平滑后的向量拖到反向或抬手之后。
+		var delta := pos - _cam_last_pos
+		if delta.is_zero_approx() and relative.is_finite():
+			delta = relative
 		if not is_finite(delta.length_squared()):
 			return _handle_pointer_up(finger_id, true)
-		_cam_drag_dist += delta.length()
+		var now := Time.get_ticks_usec()
+		var dt := clampf(float(now - _cam_sample_us) * 0.000001, 1.0 / 240.0, 0.05)
+		_cam_sample_us = now
 		_cam_last_pos = pos
+		var displacement := pos - _cam_origin
+		_cam_drag_dist = maxf(_cam_drag_dist, displacement.length())
+		if not _cam_committed:
+			# 只在起手扣一次死区。连续细调不会逐帧丢位移，原地抖动也不会累积成滑动。
+			var slop := LOOK_DEADZONE * maxf(0.7, _layout_scale)
+			if _cam_drag_dist <= slop:
+				return true
+			_cam_committed = true
+			_last_cam_tap_ms = 0
+			_last_cam_tap_pos = Vector2.ZERO
+			delta = displacement - displacement.normalized() * slop
 		if delta.length_squared() > 0.0001:
-			camera_dragged.emit(delta)
+			var speed := velocity.length()
+			if not is_finite(speed) or speed < 1.0:
+				speed = delta.length() / dt
+			speed = minf(speed, 1800.0)
+			_cam_speed = speed if _cam_speed <= 0.0 else lerpf(_cam_speed, speed, 1.0 - exp(-dt * 32.0))
+			camera_dragged.emit(delta * look_gain(_cam_speed))
 		return true
 	return _button_fingers.has(finger_id)
 
@@ -461,13 +521,10 @@ func _handle_pointer_up(finger_id: int, canceled: bool = false) -> bool:
 		queue_redraw()
 		return true
 	if finger_id == _cam_finger:
-		_cam_finger = -1
-		var tap_pos := _cam_last_pos
+		var tap_pos := _cam_origin
 		var now := Time.get_ticks_msec()
-		var is_tap := not canceled and _cam_drag_dist < 18.0 and now - _cam_down_ms <= 340
-		_cam_down_ms = 0
-		_cam_last_pos = Vector2.ZERO
-		_cam_drag_dist = 0.0
+		var is_tap := not canceled and not _cam_committed and now - _cam_down_ms <= 340
+		_clear_look()
 		if not is_tap:
 			_last_cam_tap_ms = 0
 			_last_cam_tap_pos = Vector2.ZERO
@@ -515,6 +572,16 @@ func _trigger_haptic(action: String) -> void:
 			ms = 8
 		Input.vibrate_handheld(ms)
 
+## 按下立刻压实内圈，松手后扩散圈在原热区内收尾。不会跨过跳闪之间的间隙。
+func _draw_press(center: Vector2, radius: float, pad: float, ink: Color, held: bool, pulse: float) -> void:
+	if held:
+		draw_arc(center, radius + pad * 0.32, 0.0, TAU, 56, Color("#FFF1BD"), 2.6, true)
+	if pulse <= 0.0:
+		return
+	var wave_radius := radius + pad * (0.80 - 0.92 * pulse * pulse)
+	var light := ink.lerp(Color.WHITE, 0.58)
+	draw_arc(center, maxf(1.0, wave_radius), 0.0, TAU, 56, Color(light, pulse), 1.2 + 1.8 * pulse, true)
+
 func _draw() -> void:
 	if not controls_active or not size.is_finite() or size.x <= 0.0 or size.y <= 0.0:
 		return
@@ -550,13 +617,12 @@ func _draw() -> void:
 	for act_key in _skill_hit_circles:
 		var info: Dictionary = _skill_hit_circles[act_key]
 		var c: Vector2 = info["center"]
-		var r: float = float(info["radius"]) - 6.0
+		var pad := 10.0 * _layout_scale
+		var r := maxf(1.0, float(info["radius"]) - pad)
 		var held := held_actions.has(act_key)
 		var pulse := float(_action_pulses.get(act_key, 0.0))
-		if held:
-			draw_arc(c, r + 3.5, 0.0, TAU, 48, Color(1.0, 0.92, 0.55, 0.92), 3.0, true)
-		if pulse > 0.01:
-			draw_arc(c, r + 4.0 + (1.0 - pulse) * 14.0, 0.0, TAU, 48, Color(0.45, 0.95, 1.0, 0.82 * pulse), 2.2, true)
+		var ink := Color("#FFD362") if act_key == "skill_f" else Color("#73E2FF")
+		_draw_press(c, r, pad, ink, held, pulse)
 
 	# 2.1) 领域就绪外圈：暗金细底线 + 炽金呼吸环；濒死反杀切换为快节奏金红双环（纯锐线、无外发光）
 	if _ult_ready and _skill_hit_circles.has("skill_f"):
@@ -586,19 +652,37 @@ func _draw() -> void:
 		var acc: Color = btn["accent"]
 		var held := held_actions.has(act)
 		var pulse := float(_action_pulses.get(act, 0.0))
-		var draw_r := r * (0.91 if held else 1.0)
+		var draw_r := r * (1.0 - 0.075 * maxf(pulse, 0.65 if held else 0.0))
 		var txt := str(btn["label"])
+		var pips := 0
+		var stock := 0
 		if act == "lock_toggle":
 			txt = "锁" if _locked_visual else "自"
 			acc = Color(1.0, 0.84, 0.36) if _locked_visual else Color(0.62, 0.72, 0.84)
+		elif act == "jump":
+			pips = FighterController.MAX_JUMPS
+			stock = _jumps
+			if not _can_jump:
+				acc = Color("#8497B5")
+		elif act == "dodge":
+			if _airborne:
+				txt = "空闪"
+				pips = FighterController.MAX_AIR_DASHES
+				stock = _dashes
+			if not _can_dodge:
+				acc = Color("#8497B5")
 
 		draw_circle(c, draw_r + 2.5, Color(0.01, 0.016, 0.032, 0.86), true, -1.0, true)
 		var bg := acc.darkened(0.66) if held else Color(0.05, 0.08, 0.15, 0.82)
 		bg.a = 0.90 if held else 0.82
 		draw_circle(c, draw_r, bg, true, -1.0, true)
 		draw_arc(c, draw_r, 0.0, TAU, 40, acc, 2.2 if held else 1.8, true)
-		if pulse > 0.01:
-			draw_arc(c, draw_r + 3.0 + (1.0 - pulse) * 10.0, 0.0, TAU, 36, Color(acc.r, acc.g, acc.b, 0.78 * pulse), 2.0, true)
-		var fs := roundi((17.0 if r >= 28.0 * _touch_scale else 15.0) * _touch_scale)
-		draw_string_outline(font, Vector2(c.x - draw_r, c.y + fs * 0.36), txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, 3, Color(0.01, 0.02, 0.05, 0.95))
-		draw_string(font, Vector2(c.x - draw_r, c.y + fs * 0.36), txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, acc.lightened(0.45))
+		_draw_press(c, r, AUX_HIT_PADDING, acc, held, pulse)
+		var fs := maxi(8, roundi(draw_r * (0.50 if txt.length() > 1 else 0.59)))
+		var base := Vector2(c.x - draw_r, c.y + fs * 0.36 - (draw_r * 0.12 if pips > 0 else 0.0))
+		draw_string_outline(font, base, txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, 3, Color(0.01, 0.02, 0.05, 0.95))
+		draw_string(font, base, txt, HORIZONTAL_ALIGNMENT_CENTER, draw_r * 2.0, fs, acc.lightened(0.45))
+		for i in range(pips):
+			var center := c + Vector2((float(i) - (pips - 1) * 0.5) * 0.32, 0.48) * draw_r
+			var full := i < stock
+			draw_circle(center, maxf(1.0, draw_r * 0.087), acc, full, -1.0 if full else 1.2, true)

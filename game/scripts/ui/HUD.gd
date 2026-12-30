@@ -75,6 +75,7 @@ var _frame_adv_label: Label = null
 var last_frame_advantage: int = 0
 var _previous_p2_stun: float = 0.0
 var _lab_collapsed: bool = false
+var _last_hit_damage := 0.0
 var _lab_values: Array[Label] = []
 var _training_peak_dps: float = 0.0
 var _dps_heading: Label
@@ -588,7 +589,10 @@ func _build_training(root: Control) -> void:
 		dummy.text = "木桩: " + DUMMY_NAMES[_dummy_mode]
 		training_toggle_changed.emit("dummy_mode", _dummy_mode)
 	)
-	_training_reset_btn.pressed.connect(func(): training_reset_pos_requested.emit())
+	_training_reset_btn.pressed.connect(func():
+		clear_training_hit_telemetry()
+		training_reset_pos_requested.emit()
+	)
 	_spot_button.pressed.connect(cycle_training_spot)
 	set_training_spot(0)
 	update_training_stats(0, 0, 0)
@@ -745,6 +749,7 @@ func _reset_match_ui() -> void:
 	domain_clash_bar.hide()
 	clear_training_frames()
 	update_training_stats(0.0, 0.0, 0.0)
+	clear_training_hit_telemetry()
 	if GameState.mode != GameState.GameMode.TRAINING:
 		set_training_visible(false)
 	HudSkillFan.reset_cooldowns(skill_cards)
@@ -810,6 +815,9 @@ func _process(delta: float) -> void:
 	_update_bars(delta)
 	_update_combo_damage()
 	_update_skills(delta)
+	_sync_touch_movement_state()
+	_sync_combo_decay()
+	_update_training_telemetry()
 	if banner_timer > 0.0:
 		banner_timer -= delta
 		if banner_timer <= 0.0:
@@ -917,6 +925,45 @@ func _update_skills(delta: float) -> void:
 
 	if touch_controls != null and is_instance_valid(touch_controls) and touch_controls.has_method("set_ult_ready_state"):
 		touch_controls.set_ult_ready_state(ult_ready, is_critical_ult)
+
+## 每帧把本机角色的跳/闪资源与可用态同步给手机触控层（豆点与「空闪」字样只读真实状态）。
+## 角色无效时回落安全默认：豆点归零、跳闪灰置、非滞空。
+func _sync_touch_movement_state() -> void:
+	if touch_controls == null or not is_instance_valid(touch_controls) or not touch_controls.has_method("set_movement_state"):
+		return
+	var me := _valid_local_fighter()
+	if me == null:
+		touch_controls.set_movement_state(0, 0, false, false, false)
+		return
+	# 与 try_dodge 同一滞空判定：起跳瞬间起跳后仍按空中闪避显示空闪与豆点。
+	var airborne := not me.is_on_floor() or (me.takeoff_timer > 0.0 and me.velocity.y > 0.0)
+	var jump_ok: bool = me._can_jump()
+	var dodge_ok: bool = me._can_cancel_into("dodge") and (not airborne or me.air_dashes_left > 0)
+	touch_controls.set_movement_state(me.jumps_left, me.air_dashes_left, jump_ok, dodge_ok, airborne)
+
+## 连击衰减条每帧平滑走表：跟随 FighterVitals 的 combo_decay 倒计时；
+## 角色无效或连击已断（<2）时归零隐藏，由 show_count/show_damage 在起手时重启窗口。
+func _sync_combo_decay() -> void:
+	if _combo_view == null:
+		return
+	var me := _valid_local_fighter()
+	var decay := me.combo_decay if me != null and me.combo_count >= 2 else 0.0
+	_combo_view.sync_decay(decay, false)
+
+## 训练场可见时把木桩最近一次受击类型/单次伤害/硬直浮空状态喂给面板；重置训练场与开新局时清空。
+func _update_training_telemetry() -> void:
+	if _lab == null or not is_instance_valid(_lab) or not _lab.visible or not _lab.has_method("update_hit_telemetry"):
+		return
+	var dummy := p2 if is_instance_valid(p2) else null
+	if dummy == null:
+		return
+	_lab.update_hit_telemetry(dummy.last_hit_kind, _last_hit_damage,
+		dummy.hitstun_timer > 0.0 or dummy.state_name == "hit", not dummy.is_on_floor())
+
+func clear_training_hit_telemetry() -> void:
+	_last_hit_damage = 0.0
+	if _lab != null and is_instance_valid(_lab) and _lab.has_method("clear_hit_telemetry"):
+		_lab.clear_hit_telemetry()
 
 func set_round_score(p1_w: int, p2_w: int, to_win: int) -> void:
 	var next := Vector2i(maxi(0, p1_w), maxi(0, p2_w))
@@ -1291,7 +1338,10 @@ func _update_hover() -> void:
 	_tip_card.hide()
 
 func _track_duel_hp(current: float, _maximum: float) -> void:
-	_duel_damage += maxf(0.0, _last_hp - current)
+	var damage := maxf(0.0, _last_hp - current)
+	_duel_damage += damage
+	if damage > 0.0:
+		_last_hit_damage = damage
 	_last_hp = current
 
 func _on_combo_changed(count: int) -> void:

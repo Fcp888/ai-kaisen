@@ -3,6 +3,8 @@ extends RefCounted
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const Pose = preload("res://scripts/fighter/modules/FighterVisualPose.gd")
+const RISE_FALLBACK := "cc0/cc0_ninja_jump"
 const SPELL_ENTER := "cc0/cc0_spell_enter"
 const SPELL_SHOOT := "cc0/cc0_spell_shoot"
 const LAND_FALLBACK := "cc0/cc0_jump_land"
@@ -30,19 +32,37 @@ static func configure_loop_anims(anim_player: AnimationPlayer) -> void:
 static func anim_blend(anim_cur: String, target: String, requested: float) -> float:
 	if requested <= 0.0 or anim_cur.is_empty():
 		return 0.0
+	# 取消动作只混合两三帧，收势留长一点。命中、无敌与跳数仍按物理帧计算。
+	var from_dash := anim_cur.begins_with("Dodge") or anim_cur == DODGE_FALLBACK
+	var from_air := anim_cur in ["Jump_Rise", RISE_FALLBACK, "Jump_Air", "Wall_Jump"]
+	var from_land := anim_cur in ["Jump_Land", LAND_FALLBACK]
+	if target in ["Jump_Rise", RISE_FALLBACK]:
+		return minf(requested, 0.045 if from_dash or from_air or from_land else 0.065)
+	if target.begins_with("Dodge") or target == DODGE_FALLBACK:
+		return minf(requested, 0.042 if from_air or from_land else 0.055)
+	if target in ["Jump_Land", LAND_FALLBACK]:
+		return minf(requested, 0.050)
+	if target == "Victory":
+		return 0.16
 	if target == "Run" and anim_cur == "Idle":
 		return 0.15
 	if target == "Idle" and anim_cur == "Run":
 		return 0.20
 	if target in ["Idle", "Run"]:
+		if from_dash or from_air or from_land:
+			return 0.125 if target == "Idle" else 0.095
 		if anim_cur.begins_with("Hit_"):
 			return 0.14
 		return 0.16 if target == "Idle" else 0.15
 	if target == "Jump_Air":
+		if from_dash:
+			return 0.075
 		return 0.12 if anim_cur.begins_with("Hit_") else 0.11
 	if target.begins_with("Hit_"):
 		return 0.035
 	if target.begins_with("Melee_") or target.begins_with("Punch_") or target.begins_with("Kick_"):
+		if from_dash or from_air or from_land:
+			return minf(requested, 0.050)
 		return 0.09 if anim_cur.begins_with("Melee_") else 0.065
 	if target == SPELL_SHOOT:
 		return 0.05
@@ -95,8 +115,30 @@ static func set_base_anim_speed(fighter: FighterController, base_speed: float) -
 	fighter._local_hitstop_base_anim_speed = base_speed
 	fighter.anim_player.speed_scale = base_speed * fighter._local_hitstop_scale
 
+static func play_intro(fighter: FighterController, duration: float) -> void:
+	if fighter.is_dead or fighter.hp <= 0.0 or fighter.state_name != "idle":
+		return
+	# 借用原生骨骼片的手势，绝不调用 try_skill 或广播施法事件。
+	var clip: String = Pose.style_for(fighter.char_id).intro
+	var length := get_clip_length(fighter.anim_player, clip)
+	if length > 0.0:
+		play_anim(fighter, clip, 0.11, length / maxf(0.1, duration), true)
+
 static func play_anim(fighter: FighterController, aname: String, blend: float = 0.12,
 		speed_s: float = 1.0, restart: bool = false) -> void:
+	# KO 只由 _finish_ko 进入。迟到的同步动画、AI 待机和残留连段都不能抢回终态。
+	if fighter.is_dead or fighter.state_name == "ko":
+		if aname != "KO_Death" or fighter.anim_cur == "KO_Death":
+			return
+	elif aname == "KO_Death":
+		return
+	elif fighter.state_name == "victory" or fighter.anim_cur == "Victory":
+		if aname != "Victory":
+			return
+		if fighter.anim_cur != "Victory":
+			Pose.victory_pose(fighter)
+	elif aname == "Victory":
+		return
 	if not is_instance_valid(fighter.anim_player):
 		return
 	# FighterAI 也会直接请求待机或跑步，避免同帧盖掉落地缓冲。
@@ -105,8 +147,8 @@ static func play_anim(fighter: FighterController, aname: String, blend: float = 
 			return
 	var target: String = aname
 	if not fighter.anim_player.has_animation(aname):
-		if aname == "Jump_Rise" and fighter.anim_player.has_animation("cc0/cc0_ninja_jump"):
-			target = "cc0/cc0_ninja_jump"
+		if aname == "Jump_Rise" and fighter.anim_player.has_animation(RISE_FALLBACK):
+			target = RISE_FALLBACK
 		elif aname == "Jump_Land" and fighter.anim_player.has_animation(LAND_FALLBACK):
 			target = LAND_FALLBACK
 			# 只有 1.25 秒的 CC0 备用片需要加速，原生落地仅 0.47 秒。
@@ -119,6 +161,14 @@ static func play_anim(fighter: FighterController, aname: String, blend: float = 
 					break
 			if not fighter.anim_player.has_animation(target):
 				return
+	if target == "Idle":
+		speed_s *= float(Pose.style_for(fighter.char_id).idle_rate)
+	elif target == "Victory":
+		speed_s *= float(Pose.style_for(fighter.char_id).win_rate)
+	elif target in ["Jump_Rise", RISE_FALLBACK] and fighter.takeoff_timer > 0.0:
+		# _update_locomotion 每帧请求 1.1 倍速，二段跳保留起跳时的快拍再收回。
+		var push := smoothstep(0.0, FighterController.TAKEOFF_TIME, fighter.takeoff_timer)
+		speed_s = lerpf(1.10, 1.25 if fighter.jumps_left == 0 else 1.15, push)
 	var rate: float = clampf(speed_s, 0.05, 4.0) if is_finite(speed_s) else 1.0
 	var same_clip: bool = fighter.anim_cur == target
 	if same_clip and not restart:
@@ -194,7 +244,7 @@ static func play_attack_anim(fighter: FighterController, p: float) -> void:
 	if clip_length > 0.0:
 		tempo *= clip_length / maxf(fighter.attack_duration, 0.01)
 	play_anim(fighter, clip, 0.065, tempo, p == 0.0)
-	if p == 0.0 and clip == "Melee_4" and clip_length > 0.0 and is_instance_valid(fighter.anim_player):
+	if p == 0.0 and clip == "Melee_4" and fighter.anim_cur == clip and clip_length > 0.0 and is_instance_valid(fighter.anim_player):
 		# 原片第 16/32 帧伸腿。淡入时从蓄力第 3 帧起播，p=0.34 时接近第 16 帧。
 		fighter.anim_player.seek(clip_length * (3.0 / 32.0), false)
 

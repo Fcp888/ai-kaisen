@@ -9,6 +9,9 @@ const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
 # 轮播待机动作状态机
 const SHOWCASE_BLEND := 0.32
 const SHOWCASE_HOP_TIME := 0.60
+const ENTRY_TIME := 0.34
+const ENTRY_YAW := 0.30
+const SPIN_DRAG := 5.6
 const SPELL_ENTER := "cc0/cc0_spell_enter"
 const SPELL_SHOOT := "cc0/cc0_spell_shoot"
 const DOMAIN_RAISE := "cc0/cc0_domain_raise"
@@ -64,7 +67,14 @@ var cam_target_look: Vector3 = Vector3(0.45, 0.96, 0.0)
 var cam_cur_pos: Vector3 = Vector3(-0.22, 1.32, 3.22)
 var cam_cur_look: Vector3 = Vector3(0.45, 0.96, 0.0)
 
-var is_dragging_stage: bool = false
+var _entry_left := 0.0
+var _last_drag_yaw := 0.0
+var is_dragging_stage: bool = false:
+	set(value):
+		if value and not is_dragging_stage and is_instance_valid(turntable):
+			_last_drag_yaw = turntable.rotation.y
+			_entry_left = 0.0
+		is_dragging_stage = value
 var drag_vel: float = 0.0
 var drag_idle_cooldown: float = 0.0
 var world_env: WorldEnvironment = null
@@ -303,6 +313,8 @@ func tint_showcase(tint: Color) -> void:
 		accent_tween.tween_property(_gold_ring_mesh, "scale", Vector3.ONE, 0.28).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 
 func clear_preview() -> void:
+	_entry_left = 0.0
+	drag_vel = 0.0
 	if is_instance_valid(preview_ap):
 		preview_ap.stop(true)
 	preview_ap = null
@@ -345,6 +357,7 @@ func showcase_color(char_id: String, fallback: Color) -> Color:
 
 func refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
 	drag_idle_cooldown = 0.0
+	drag_vel = 0.0
 	showcase_idx = 0
 	var info := GameState.get_char(char_id)
 	var col: Color = info.get("color", Color(0.4, 0.8, 1.0))
@@ -356,7 +369,8 @@ func refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
 	# 重复点当前角色只重播致意，不重新实例化模型和动作库。
 	if char_id != _preview_char_id or not showcase_ready():
 		load_preview_model(char_id, str(info.get("model", "")))
-		turntable.rotation.y = stage_front_yaw() + (0.0 if quiet_idle else 0.28)
+		_entry_left = ENTRY_TIME if not quiet_idle and is_instance_valid(preview_node) else 0.0
+		turntable.rotation.y = stage_front_yaw() + ENTRY_YAW * _entry_weight(_entry_left)
 	var ready_to_play: bool = showcase_ready()
 	if is_instance_valid(stage_pose_btn):
 		stage_pose_btn.disabled = not ready_to_play
@@ -478,21 +492,35 @@ func advance_clock(delta: float) -> void:
 	menu_time += delta
 	if menu_sky_mat:
 		menu_sky_mat.set_shader_parameter("u_time", menu_time)
+	if is_instance_valid(rim):
+		# 只调能量，颜色仍交给换人补间。深色角色适度补光，浅色皮肤不过曝。
+		var luminance := rim.light_color.get_luminance()
+		var breathe := sin(menu_time * TAU / 3.8 - 0.4)
+		rim.light_energy = 0.84 - 0.12 * luminance + 0.052 * breathe + 0.14 * (_entry_left / ENTRY_TIME)
 
 func update_camera(delta: float) -> void:
 	# 镜头平滑切换 + 呼吸微动
 	var breathe := Vector3(sin(menu_time * 0.55) * 0.04, cos(menu_time * 0.42) * 0.025, 0.0)
-	cam_cur_pos = cam_cur_pos.lerp(cam_target_pos + breathe, minf(1.0, delta * 5.2))
-	cam_cur_look = cam_cur_look.lerp(cam_target_look, minf(1.0, delta * 6.0))
+	cam_cur_pos = cam_cur_pos.lerp(cam_target_pos + breathe, 1.0 - exp(-delta * 5.2))
+	cam_cur_look = cam_cur_look.lerp(cam_target_look, 1.0 - exp(-delta * 6.0))
 	if camera:
 		camera.look_at_from_position(cam_cur_pos, cam_cur_look, Vector3.UP)
+
+## 轻微越过正面后停稳，终点角速度为零。只动转台及模型外层，不改骨架或动画资源。
+static func _entry_weight(left: float) -> float:
+	var u := clampf(left / ENTRY_TIME, 0.0, 1.0)
+	return u * u * (2.4 * u - 1.4)
 
 func update_turntable(delta: float) -> void:
 	if not is_instance_valid(turntable):
 		return
+	var entering := _entry_left > 0.0
+	_entry_left = maxf(0.0, _entry_left - delta)
+	var entry := _entry_weight(_entry_left)
 	# 轻微移重心，脚底仍贴着台面。腾跃原片只有收腿姿势，补一段原地小跳。
 	var breath := sin(menu_time * TAU / 3.2)
 	if is_instance_valid(preview_node):
+		preview_node.scale = Vector3.ONE * (1.0 - 0.055 * entry)
 		preview_node.rotation.z = 0.005 * breath
 		if showcase_active_clip == NINJA_JUMP:
 			var t := clampf(showcase_clip_left / SHOWCASE_HOP_TIME, 0.0, 1.0)
@@ -503,14 +531,25 @@ func update_turntable(delta: float) -> void:
 		ped_mat.emission_energy_multiplier = 0.35 + 0.035 * breath
 
 	if is_dragging_stage:
-		# 按住不动再松手时消掉上一次甩动的惯性。
-		drag_vel *= exp(-delta * 16.0)
+		# 触摸设备偶尔只上报位置。用帧间实际转角补足速度，停指后快速消除余速。
+		var moved := angle_difference(_last_drag_yaw, turntable.rotation.y)
+		_last_drag_yaw = turntable.rotation.y
+		if absf(moved) > 0.0001 and delta > 0.0:
+			var sample := clampf(moved / delta, -4.5, 4.5)
+			drag_vel = lerpf(drag_vel, sample, 1.0 - exp(-delta * 42.0))
+		else:
+			drag_vel *= exp(-delta * 22.0)
+		return
+	if entering:
+		turntable.rotation.y = stage_front_yaw() + ENTRY_YAW * entry
 		return
 	drag_idle_cooldown = maxf(0.0, drag_idle_cooldown - delta)
 	if absf(drag_vel) > 0.002:
-		var decay := exp(-delta * 6.5)
-		turntable.rotation.y += drag_vel * (1.0 - decay) / 6.5
+		var decay := exp(-delta * SPIN_DRAG)
+		turntable.rotation.y += drag_vel * (1.0 - decay) / SPIN_DRAG
 		drag_vel *= decay
+		if absf(drag_vel) <= 0.002:
+			drag_vel = 0.0
 	elif drag_idle_cooldown <= 0.0:
 		# 放手后留出观察时间，再缓慢回正。待机只小幅摆转，亮相始终面向镜头。
 		var idle := showcase_active_clip == "Idle"

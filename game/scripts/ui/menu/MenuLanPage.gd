@@ -6,8 +6,32 @@ signal config_changed
 
 const MenuStyle = preload("res://scripts/ui/menu/MenuStyle.gd")
 const MenuMatchOptions = preload("res://scripts/ui/menu/MenuMatchOptions.gd")
+const MenuRosterPage = preload("res://scripts/ui/menu/MenuRosterPage.gd")
 
 const LAN_SCAN_DOTS: Array[String] = [".", "..", "..."]
+const CLOSED_INK := Color("#FFD484")
+const OPEN_INK := Color("#65EBC8")
+enum Discovery { IDLE, SCANNING, JOINING, CONNECTED, HOSTING, FULL }
+
+## 用主菜单的时钟驱动，离开联机页就停。状态点和扫线都在固定宽度内绘制。
+class ScanBeacon extends Control:
+	var phase := 0.0
+	var tint := Color.WHITE
+	var sweeping := false
+
+	func _init() -> void:
+		custom_minimum_size = Vector2(26, 26)
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	func _draw() -> void:
+		var c := size * 0.5
+		draw_circle(c, 10.0, Color(tint, 0.09), true, -1.0, true)
+		draw_arc(c, 10.0, 0.0, TAU, 40, Color(tint, 0.45), 1.2, true)
+		if sweeping:
+			draw_arc(c, 5.5, 0.0, TAU, 24, Color(tint, 0.30), 1.0, true)
+			draw_arc(c, 10.0, phase - 1.2, phase, 14, tint, 2.0, true)
+			draw_line(c, c + Vector2.from_angle(phase) * 10.0, tint, 1.4, true)
+		draw_circle(c, 2.0 if sweeping else 4.0, tint, true, -1.0, true)
 
 var _menu_root: Node
 var _options: MenuMatchOptions
@@ -19,6 +43,16 @@ var lan_ip_input: LineEdit = null
 var lan_rooms_box: VBoxContainer = null
 var lan_empty_label: Label = null
 var _lan_scan_step: int = -1
+var _scan_beacon: ScanBeacon
+var _scan_caption: Label
+var _room_count_label: Label
+var _room_count := 0
+var _available_count := 0
+var _discovery_mode := -1
+var _refresh_button: Button
+var _room_list: PanelContainer
+var _host_controls: VBoxContainer
+var _manual_controls: VBoxContainer
 var lan_matchup_label: Label = null
 var lan_slots_grid: GridContainer = null
 var lan_slot_cards: Array[PanelContainer] = []
@@ -27,6 +61,7 @@ var lan_slot_heads: Array[Label] = []
 var lan_slot_owners: Array[Label] = []
 var lan_slot_chars: Array[Label] = []
 var lan_slot_meta: Array[Label] = []
+var lan_slot_tiers: Array[Label] = []
 var lan_slot_ai_bars: Array[HBoxContainer] = []
 var lan_slot_ai_char_btns: Array[Button] = []
 var lan_slot_ai_diff_btns: Array[Button] = []
@@ -42,21 +77,34 @@ func build(root: Control) -> void:
 	var compact := root.get_viewport().get_visible_rect().size.y < 777
 	page_lan = PanelContainer.new()
 	page_lan.set_anchors_preset(Control.PRESET_LEFT_WIDE)
-	page_lan.offset_left = 44; page_lan.offset_top = 74 if compact else 80; page_lan.offset_right = 620; page_lan.offset_bottom = -20 if compact else -28
+	page_lan.offset_left = 44
+	page_lan.offset_top = 74 if compact else 80
+	page_lan.offset_bottom = -20 if compact else -28
 	page_lan.add_theme_stylebox_override("panel", MenuStyle.style_box(Color(0.04, 0.06, 0.13, 0.84), Color(0.38, 0.92, 0.66, 0.48), 1, 12, 4))
 	root.add_child(page_lan)
+	# Godot 4.4 对静态方法 Callable 判重时忽略绑定参数：MenuRosterPage.build 已把
+	# fit_setup_page 占在同一 root.resized 上，本页再 bind 会被判为重复连接并静默丢弃，
+	# 导致联机页永远收不到窗口缩放事件。改连本页实例方法，两页回调互不冲突。
+	if not root.resized.is_connected(_fit_page):
+		root.resized.connect(_fit_page)
+	_fit_page()
 
 	var mg := MarginContainer.new()
-	mg.add_theme_constant_override("margin_left", 22); mg.add_theme_constant_override("margin_right", 22)
+	mg.add_theme_constant_override("margin_left", 16)
+	mg.add_theme_constant_override("margin_right", 16)
 	mg.add_theme_constant_override("margin_top", 6 if compact else 12); mg.add_theme_constant_override("margin_bottom", 6 if compact else 12)
 	page_lan.add_child(mg)
 
+	var stack := VBoxContainer.new()
+	stack.add_theme_constant_override("separation", 4)
+	mg.add_child(stack)
 	var lan_scroll := ScrollContainer.new()
 	lan_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	lan_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
 	lan_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	lan_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	mg.add_child(lan_scroll)
+	lan_scroll.follow_focus = true
+	stack.add_child(lan_scroll)
 
 	var vb := VBoxContainer.new()
 	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -65,13 +113,26 @@ func build(root: Control) -> void:
 
 	_build_fighters(vb)
 	_build_invite(vb, compact)
-	_build_host_controls(vb, compact)
+	_host_controls = VBoxContainer.new()
+	_host_controls.add_theme_constant_override("separation", 2)
+	vb.add_child(_host_controls)
+	_build_host_controls(_host_controls, compact)
 	_build_discovery(vb, compact)
-	_build_manual_join(vb, compact)
+	_manual_controls = VBoxContainer.new()
+	vb.add_child(_manual_controls)
+	_build_manual_join(_manual_controls, compact)
 	_build_match_rules(vb, compact)
 	_build_lobby(vb, compact)
-	_build_start_button(vb, compact)
+	# 连接失败、等待原因和开战按钮不随房间列表滚走。
+	stack.add_child(lan_status_label)
+	_build_start_button(stack, compact)
 	refresh_lan_lobby()
+
+## 本页独立缩放回调：MenuRosterPage 已占用 root.resized 上的静态方法 Callable，
+## 页面级回调必须走实例方法，避免重复连接报错与回调丢失。主菜单卸载时随 ui_root 一并释放。
+func _fit_page() -> void:
+	if is_instance_valid(page_lan):
+		MenuRosterPage.fit_setup_page(page_lan)
 
 func _build_fighters(vb: VBoxContainer) -> void:
 	# 顶部角色快切
@@ -180,18 +241,21 @@ func _build_host_controls(vb: VBoxContainer, compact: bool) -> void:
 	vb.add_child(host_row)
 
 func _build_discovery(vb: VBoxContainer, compact: bool) -> void:
-	# 自动发现房间列表
-	var s_lbl := Label.new()
-	s_lbl.text = "同 WiFi / 手机热点直连，无需输 IP；搜不到时点下方折叠填入房主 IP"
-	s_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	s_lbl.add_theme_font_size_override("font_size", 13)
-	s_lbl.add_theme_color_override("font_color", Color(0.72, 0.86, 0.96))
 	var discovery_row := HBoxContainer.new()
-	discovery_row.add_child(s_lbl)
+	discovery_row.add_theme_constant_override("separation", 8)
+	_scan_beacon = ScanBeacon.new()
+	discovery_row.add_child(_scan_beacon)
+	_scan_caption = MenuStyle.make_label(discovery_row, "", 14, Color.WHITE)
+	_scan_caption.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_scan_caption.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_room_count_label = MenuStyle.make_label(discovery_row, "", 13, Color.WHITE)
 	var refresh := Button.new()
+	_refresh_button = refresh
 	refresh.text = "刷新房间"
+	refresh.tooltip_text = "重新搜索同一 Wi-Fi 或热点内的房间"
 	refresh.custom_minimum_size = Vector2(88, 36 if compact else 40)
 	refresh.add_theme_font_size_override("font_size", 13)
+	MenuStyle.style_button(refresh, Color("#113037"), Color("#18464F"), Color("#3B857F"), OPEN_INK, 8)
 	refresh.pressed.connect(func():
 		AudioManager.play("ui_click")
 		NetworkManager.refresh_discovery()
@@ -200,6 +264,7 @@ func _build_discovery(vb: VBoxContainer, compact: bool) -> void:
 	vb.add_child(discovery_row)
 
 	var list_panel := PanelContainer.new()
+	_room_list = list_panel
 	list_panel.custom_minimum_size = Vector2(0, 64 if compact else 96)
 	list_panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	list_panel.add_theme_stylebox_override("panel", MenuStyle.style_box(Color(0.03, 0.05, 0.10, 0.72), Color(0.28, 0.44, 0.66, 0.42), 1, 8))
@@ -208,6 +273,8 @@ func _build_discovery(vb: VBoxContainer, compact: bool) -> void:
 	lmg.add_theme_constant_override("margin_top", 8); lmg.add_theme_constant_override("margin_bottom", 8)
 	list_panel.add_child(lmg)
 	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.follow_focus = true
 	lmg.add_child(scroll)
 	lan_rooms_box = VBoxContainer.new()
 	lan_rooms_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -299,6 +366,10 @@ func _build_match_rules(vb: VBoxContainer, compact: bool) -> void:
 
 	var lan_domain_scale_row := _options.build_domain_scale_switches(26 if compact else 28)
 	vb.add_child(lan_domain_scale_row)
+	# 预览阶段和客户端发出选择后不会立刻收到房主广播，先读本机槽位。
+	for button: Button in _options.domain_mode_btns:
+		if button.get_parent() == lan_domain_scale_row:
+			button.pressed.connect(refresh_lan_lobby)
 
 	_options.lan_domain_scale_hint = Label.new()
 	_options.lan_domain_scale_hint.name = "DomainScaleHintLabel"
@@ -315,7 +386,8 @@ func _build_lobby(vb: VBoxContainer, compact: bool) -> void:
 	var status_card := PanelContainer.new()
 	status_card.add_theme_stylebox_override("panel", MenuStyle.style_box(Color(0.06, 0.08, 0.16, 0.80), Color(0.95, 0.78, 0.34, 0.38), 1, 8))
 	var smg := MarginContainer.new()
-	smg.add_theme_constant_override("margin_left", 14); smg.add_theme_constant_override("margin_right", 14)
+	smg.add_theme_constant_override("margin_left", 8)
+	smg.add_theme_constant_override("margin_right", 8)
 	smg.add_theme_constant_override("margin_top", 4 if compact else 6); smg.add_theme_constant_override("margin_bottom", 4 if compact else 6)
 	status_card.add_child(smg)
 	var svb := VBoxContainer.new()
@@ -340,6 +412,7 @@ func _build_lobby(vb: VBoxContainer, compact: bool) -> void:
 	lan_slot_owners.clear()
 	lan_slot_chars.clear()
 	lan_slot_meta.clear()
+	lan_slot_tiers.clear()
 	lan_slot_ai_bars.clear()
 	lan_slot_ai_char_btns.clear()
 	lan_slot_ai_diff_btns.clear()
@@ -349,10 +422,9 @@ func _build_lobby(vb: VBoxContainer, compact: bool) -> void:
 
 	lan_status_label = Label.new()
 	lan_status_label.text = "准备就绪：建房或加入房间后即可开战。"
-	lan_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD
+	lan_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	lan_status_label.add_theme_font_size_override("font_size", 12)
 	lan_status_label.add_theme_color_override("font_color", Color(1.0, 0.86, 0.40))
-	svb.add_child(lan_status_label)
 	vb.add_child(status_card)
 
 func _build_start_button(vb: VBoxContainer, compact: bool) -> void:
@@ -399,12 +471,22 @@ func make_lan_slot_card(slot_idx: int, compact: bool = false) -> PanelContainer:
 	vb.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	hb.add_child(vb)
 
+	var identity := HBoxContainer.new()
+	identity.add_theme_constant_override("separation", 2)
+	identity.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vb.add_child(identity)
 	var head := Label.new()
 	head.text = "P%d" % (slot_idx + 1)
+	head.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	head.add_theme_font_size_override("font_size", 11)
 	head.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	head.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	vb.add_child(head)
+	identity.add_child(head)
+	var tier := MenuStyle.make_label(identity, "", 10, Color.WHITE)
+	tier.name = "DifficultyBadge"
+	tier.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tier.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	tier.hide()
 
 	var owner_l := Label.new()
 	owner_l.text = "AI 补位"
@@ -421,8 +503,9 @@ func make_lan_slot_card(slot_idx: int, compact: bool = false) -> PanelContainer:
 	vb.add_child(char_l)
 
 	var meta_l := Label.new()
-	meta_l.text = "封闭"
-	meta_l.add_theme_font_size_override("font_size", 10)
+	meta_l.name = "DomainBadge"
+	meta_l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	meta_l.add_theme_font_size_override("font_size", 11)
 	meta_l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	meta_l.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	vb.add_child(meta_l)
@@ -434,7 +517,8 @@ func make_lan_slot_card(slot_idx: int, compact: bool = false) -> PanelContainer:
 	var s_fixed := slot_idx
 	var b_char := _make_slot_mini_btn("换角", "点击为该 AI 单独切换出战角色", func():
 		AudioManager.play("ui_click", -3.0)
-		var cur_c := GameState.slot_chars[s_fixed] if s_fixed < GameState.slot_chars.size() else "whale"
+		# 从屏幕上实际展示的补位角色开始轮换，避免第一次点击仍是原人选。
+		var cur_c := str(card.get_meta("character_id", "whale"))
 		var idx := GameState.CHAR_ORDER.find(cur_c)
 		var next_c: String = GameState.CHAR_ORDER[(idx + 1) % GameState.CHAR_ORDER.size()]
 		NetworkManager.host_set_ai_slot_char(s_fixed, next_c)
@@ -464,6 +548,7 @@ func make_lan_slot_card(slot_idx: int, compact: bool = false) -> PanelContainer:
 	lan_slot_owners.append(owner_l)
 	lan_slot_chars.append(char_l)
 	lan_slot_meta.append(meta_l)
+	lan_slot_tiers.append(tier)
 	lan_slot_ai_bars.append(ai_bar)
 	lan_slot_ai_char_btns.append(b_char)
 	lan_slot_ai_diff_btns.append(b_diff)
@@ -474,14 +559,36 @@ func _make_slot_mini_btn(txt: String, tip: String, cb: Callable) -> Button:
 	var btn := Button.new()
 	btn.text = txt
 	btn.tooltip_text = tip
-	btn.custom_minimum_size = Vector2(0, 20)
+	btn.custom_minimum_size = Vector2(0, 24)
 	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	btn.clip_text = true
-	btn.add_theme_font_size_override("font_size", 10)
+	btn.add_theme_font_size_override("font_size", 11)
+	btn.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 	btn.add_theme_color_override("font_color", Color(0.92, 0.96, 1.0))
 	MenuStyle.style_button(btn, Color(0.10, 0.16, 0.28, 0.92), Color(0.16, 0.26, 0.42, 1.0), Color(0.45, 0.72, 0.96, 0.55), Color(0.82, 0.94, 1.0, 0.95), 4)
 	btn.pressed.connect(cb)
 	return btn
+
+static func domain_badge_text(mode: int) -> String:
+	var title := "开放" if mode == GameState.DomainBarrierMode.OPEN else "封闭"
+	return "%s %.1fm" % [title, GameState.get_domain_radius(mode)]
+
+static func _set_badge(badge: Label, caption: String, ink: Color, enclosed: bool = false) -> void:
+	if badge.text == caption:
+		return
+	badge.text = caption
+	var frame := MenuStyle.style_box(Color(ink.darkened(0.80), 0.96), Color(ink, 0.62), 1, 4 if enclosed else 16)
+	frame.content_margin_left = 4
+	frame.content_margin_right = 4
+	badge.add_theme_stylebox_override("normal", frame)
+	badge.add_theme_color_override("font_color", ink)
+
+static func _tint_action(button: Button, caption: String, ink: Color) -> void:
+	if button.text == caption and button.get_theme_color("font_color") == ink:
+		return
+	button.text = caption
+	button.add_theme_color_override("font_color", ink)
+	MenuStyle.style_button(button, ink.darkened(0.83), ink.darkened(0.68), Color(ink, 0.50), ink, 7)
 
 func refresh_lan_ip() -> String:
 	var ips := GameState.get_lan_ips()
@@ -529,6 +636,13 @@ func compute_lan_slot_states(fmt: int, peers: Dictionary) -> Array[Dictionary]:
 		var used_c := str(peers[k2].get("char", ""))
 		if used_c != "":
 			remaining.erase(used_c)
+	if not in_room:
+		remaining.erase(GameState.local_char_id)
+	for idx in range(expected):
+		if slot_to_peer.has(idx) or (not in_room and idx == 0):
+			continue
+		if GameState.is_slot_char_customized(idx) and idx < GameState.slot_chars.size():
+			remaining.erase(GameState.slot_chars[idx])
 
 	for s in range(4):
 		var active: bool = s < expected
@@ -570,8 +684,8 @@ func compute_lan_slot_states(fmt: int, peers: Dictionary) -> Array[Dictionary]:
 				owner_col = Color(0.52, 0.98, 0.72)
 				cid = GameState.local_char_id
 			elif not GameState.is_slot_char_customized(s):
-				if not remaining.has(cid):
-					cid = str(remaining[0]) if not remaining.is_empty() else str(GameState.CHAR_ORDER[s % GameState.CHAR_ORDER.size()])
+				if not remaining.has(cid) and not remaining.is_empty():
+					cid = str(remaining[0])
 				remaining.erase(cid)
 
 		states.append({
@@ -621,6 +735,7 @@ func refresh_lan_lobby() -> void:
 
 	_refresh_slots(fmt, peers)
 	_refresh_start_button(fmt, peers)
+	_sync_discovery(true)
 
 func _refresh_slots(fmt: int, peers: Dictionary) -> void:
 	var states: Array[Dictionary] = compute_lan_slot_states(fmt, peers)
@@ -632,10 +747,15 @@ func _refresh_slots(fmt: int, peers: Dictionary) -> void:
 		var head: Label = lan_slot_heads[s]
 		var owner_l: Label = lan_slot_owners[s]
 		var char_l: Label = lan_slot_chars[s]
-		var meta_l: Label = lan_slot_meta[s] if s < lan_slot_meta.size() else null
-		var ai_bar: HBoxContainer = lan_slot_ai_bars[s] if s < lan_slot_ai_bars.size() else null
+		var meta_l: Label = lan_slot_meta[s]
+		var tier: Label = lan_slot_tiers[s]
+		var ai_bar: HBoxContainer = lan_slot_ai_bars[s]
 		var active: bool = st["active"]
 		var team_col: Color = st["team_col"]
+		var ai_slot: bool = st["is_ai"]
+		tier.visible = ai_slot
+		meta_l.visible = active
+		ai_bar.visible = ai_slot and can_edit_ai
 
 		if not active:
 			card.add_theme_stylebox_override("panel", MenuStyle.style_box(Color(0.05, 0.06, 0.10, 0.62), Color(0.26, 0.30, 0.38, 0.38), 1, 6))
@@ -646,13 +766,12 @@ func _refresh_slots(fmt: int, peers: Dictionary) -> void:
 			owner_l.add_theme_color_override("font_color", Color(0.50, 0.54, 0.62))
 			char_l.text = "—"
 			char_l.add_theme_color_override("font_color", Color(0.42, 0.45, 0.52))
-			if meta_l != null:
-				meta_l.text = ""
-			if ai_bar != null:
-				ai_bar.visible = false
+			meta_l.text = ""
+			tier.text = ""
 			continue
 
 		var cid: String = st["char_id"]
+		card.set_meta("character_id", cid)
 		var info := GameState.get_char(cid)
 		var acc: Color = info["accent"]
 		var bg_col := Color(0.08, 0.11, 0.20, 0.94)
@@ -682,17 +801,21 @@ func _refresh_slots(fmt: int, peers: Dictionary) -> void:
 
 		var b_mode: int = int(st.get("barrier", GameState.DomainBarrierMode.CLOSED))
 		var b_txt := "开放" if b_mode == GameState.DomainBarrierMode.OPEN else "封闭"
-		var b_col := Color("#93e5c5") if b_mode == GameState.DomainBarrierMode.OPEN else Color("#f0d286")
-		var is_ai_slot: bool = bool(st.get("is_ai", false))
-		var d_name := GameState.get_ai_difficulty_name(int(st.get("ai_diff", 1)))
-		if meta_l != null:
-			meta_l.text = ("%s · %s领域" % [d_name, b_txt]) if is_ai_slot else ("%s领域" % b_txt)
-			meta_l.add_theme_color_override("font_color", b_col)
-		if ai_bar != null:
-			ai_bar.visible = is_ai_slot and can_edit_ai
-			if ai_bar.visible:
-				lan_slot_ai_diff_btns[s].text = d_name
-				lan_slot_ai_barrier_btns[s].text = b_txt
+		var closed := b_mode == GameState.DomainBarrierMode.CLOSED
+		var b_col := CLOSED_INK if closed else OPEN_INK
+		_set_badge(meta_l, domain_badge_text(b_mode), b_col, closed)
+		if ai_slot:
+			var level := int(st["ai_diff"])
+			var ink := MenuRosterPage.difficulty_color(level)
+			var d_name := GameState.get_ai_difficulty_name(level)
+			_set_badge(tier, "%d · %s" % [level + 1, d_name], ink)
+			_tint_action(lan_slot_ai_diff_btns[s], d_name, ink)
+			_tint_action(lan_slot_ai_barrier_btns[s], b_txt, b_col)
+			lan_slot_ai_barrier_btns[s].tooltip_text = "%s · 点击切换为%s" % [
+				meta_l.text, domain_badge_text(GameState.DomainBarrierMode.OPEN if closed else GameState.DomainBarrierMode.CLOSED)
+			]
+		else:
+			tier.text = ""
 
 func _refresh_start_button(fmt: int, peers: Dictionary) -> void:
 	if lan_start_btn != null:
@@ -780,32 +903,90 @@ func int_or(raw: Variant, fallback: int) -> int:
 
 func make_lan_empty_label() -> Label:
 	var lbl := Label.new()
-	lbl.text = "正在扫描同 WiFi / 热点下的房间 .\n（暂未发现时，可让房主报出 IP 在下方直连）"
+	lbl.text = "暂未发现房间  ·  请连接同一 Wi-Fi 或热点\n也可以在下方粘贴邀请口令或输入房主 IP"
 	lbl.add_theme_font_size_override("font_size", 13)
 	lbl.add_theme_color_override("font_color", Color(0.58, 0.68, 0.80))
 	lbl.autowrap_mode = TextServer.AUTOWRAP_OFF
 	lbl.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	return lbl
 
+func _current_discovery_mode() -> int:
+	if NetworkManager.is_hosting:
+		return Discovery.FULL if NetworkManager.lobby_peers.size() >= GameState.get_expected_fighter_count() else Discovery.HOSTING
+	if NetworkManager.is_client_connected:
+		return Discovery.CONNECTED
+	if NetworkManager.peer != null:
+		return Discovery.JOINING
+	# 监听端口被占用时仍可能经主动探测套接字收到回复。
+	var probing := NetworkManager._lan_discovery_active or Time.get_ticks_msec() < NetworkManager._discovery_until_ms
+	if probing and (NetworkManager._udp_listen != null or NetworkManager._udp_send != null):
+		return Discovery.SCANNING
+	return Discovery.IDLE
+
+func _sync_discovery(force: bool = false) -> void:
+	if not is_instance_valid(_scan_beacon):
+		return
+	var mode := _current_discovery_mode()
+	if not force and mode == _discovery_mode:
+		return
+	if mode != _discovery_mode:
+		_discovery_mode = mode
+		_lan_scan_step = -1
+	var browsing := mode in [Discovery.IDLE, Discovery.SCANNING]
+	_refresh_button.visible = browsing
+	_room_list.visible = browsing
+	_host_controls.visible = browsing
+	_manual_controls.visible = browsing
+	_scan_beacon.sweeping = mode in [Discovery.SCANNING, Discovery.HOSTING, Discovery.JOINING]
+	_scan_beacon.tint = OPEN_INK
+	match mode:
+		Discovery.SCANNING:
+			_scan_caption.text = "UDP 搜索中 " + LAN_SCAN_DOTS[maxi(_lan_scan_step, 0)]
+		Discovery.HOSTING:
+			_scan_caption.text = "房主 · UDP 广播中"
+		Discovery.FULL:
+			_scan_caption.text = "房间已满 · 广播暂停"
+			_scan_beacon.tint = CLOSED_INK
+		Discovery.JOINING:
+			_scan_caption.text = "正在连接房主"
+			_scan_beacon.tint = CLOSED_INK
+		Discovery.CONNECTED:
+			_scan_caption.text = "已加入房间"
+		_:
+			_scan_caption.text = "UDP 未扫描 · 可手动直连"
+			_scan_beacon.tint = Color("#B4C6E0")
+	_scan_caption.add_theme_color_override("font_color", _scan_beacon.tint)
+	_scan_beacon.queue_redraw()
+	if browsing:
+		_room_count_label.text = "%d 间房 · %d 可加入" % [_room_count, _available_count]
+		_room_count_label.add_theme_color_override("font_color", OPEN_INK if _available_count > 0 else Color("#B4C6E0"))
+	else:
+		_room_count_label.text = "" if mode == Discovery.JOINING else "%d / %d 人" % [
+			NetworkManager.lobby_peers.size(), GameState.get_expected_fighter_count()]
+		_room_count_label.add_theme_color_override("font_color", Color.WHITE)
+
 func update_lan_scan_dots(menu_time: float) -> void:
-	if lan_empty_label == null or not is_instance_valid(lan_empty_label) or not lan_empty_label.is_visible_in_tree():
+	if not is_instance_valid(page_lan) or not page_lan.is_visible_in_tree():
+		return
+	var columns := 2 if MenuStyle.is_touch_input_active() or page_lan.size.x < 600.0 else 4
+	if lan_slots_grid.columns != columns:
+		lan_slots_grid.columns = columns
+	_sync_discovery()
+	if not _scan_beacon.sweeping:
+		return
+	_scan_beacon.phase = fposmod(menu_time * 3.4, TAU)
+	_scan_beacon.queue_redraw()
+	if _discovery_mode != Discovery.SCANNING:
 		return
 	var step := int(floor(menu_time / 0.38)) % LAN_SCAN_DOTS.size()
 	if step != _lan_scan_step:
 		_lan_scan_step = step
-		lan_empty_label.text = "正在扫描同 WiFi / 热点下的房间 %s\n（暂未发现时，可让房主报出 IP 在下方直连）" % LAN_SCAN_DOTS[step]
-	lan_empty_label.modulate.a = lerpf(0.78, 1.0, 0.5 + 0.5 * sin(menu_time * 3.2))
+		_scan_caption.text = "UDP 搜索中 %s" % LAN_SCAN_DOTS[step]
 
 func on_rooms_updated(rooms: Array, menu_time: float) -> void:
 	if lan_rooms_box == null:
 		return
-	for c in lan_rooms_box.get_children():
-		if c == lan_empty_label and rooms.is_empty():
-			continue
-		if c == lan_empty_label:
-			lan_empty_label = null
-		lan_rooms_box.remove_child(c)
-		c.queue_free()
 	var valid_rooms: Array[Dictionary] = []
 	for r in rooms:
 		# 畸形条目（非字典 / 缺 IP / 缺端口）单独跳过，不得让一条坏数据中断整批房间刷新。
@@ -816,17 +997,28 @@ func on_rooms_updated(rooms: Array, menu_time: float) -> void:
 		if not rip_raw is String or not NetworkManager.valid_room_endpoint(rip_raw, rport_raw):
 			continue
 		valid_rooms.append(r)
+	for c in lan_rooms_box.get_children():
+		if c == lan_empty_label and valid_rooms.is_empty():
+			continue
+		if c == lan_empty_label:
+			lan_empty_label = null
+		lan_rooms_box.remove_child(c)
+		c.queue_free()
+	_room_count = valid_rooms.size()
+	_available_count = 0
 	if valid_rooms.is_empty():
 		if lan_empty_label == null or not is_instance_valid(lan_empty_label):
 			lan_empty_label = make_lan_empty_label()
 		if lan_empty_label.get_parent() != lan_rooms_box:
 			lan_rooms_box.add_child(lan_empty_label)
 		lan_rooms_box.move_child(lan_empty_label, 0)
-		_lan_scan_step = -1
-		update_lan_scan_dots(menu_time)
-		return
 	for r in valid_rooms:
-		lan_rooms_box.add_child(_make_room_button(r))
+		var button := _make_room_button(r)
+		lan_rooms_box.add_child(button)
+		if not button.disabled:
+			_available_count += 1
+	_sync_discovery(true)
+	update_lan_scan_dots(menu_time)
 
 func _make_room_button(room: Dictionary) -> Button:
 	var rip: String = str(room["ip"])
@@ -835,7 +1027,7 @@ func _make_room_button(room: Dictionary) -> Button:
 	button.custom_minimum_size.y = 44
 	button.clip_text = true
 	button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	button.add_theme_font_size_override("font_size", 14)
+	button.add_theme_font_size_override("font_size", 13)
 	var stage: Dictionary = GameState.STAGE_META.get(room.get("stage", ""), {})
 	var title: String = str(room.get("name", "")).replace("\n", " ").replace("\r", " ")
 	var fmt: int = int_or(room.get("format", GameState.MatchFormat.DUEL_1V1), GameState.MatchFormat.DUEL_1V1)
@@ -846,14 +1038,19 @@ func _make_room_button(room: Dictionary) -> Button:
 		format_text = "4P"
 	var barrier := "开放" if int_or(room.get("barrier", 0), 0) == GameState.DomainBarrierMode.OPEN else "封闭"
 	var scale := "4.5×" if int_or(room.get("scale", 0), 0) == GameState.ArenaScaleMode.GIANT else "1×"
-	var capacity := 2 if fmt == GameState.MatchFormat.DUEL_1V1 else 4
+	var capacity := 4 if fmt in [GameState.MatchFormat.FFA_4P, GameState.MatchFormat.TEAM_2V2] else 2
+	var maximum := clampi(int_or(room.get("max_players", capacity), capacity), 2, 4)
+	var players := clampi(int_or(room.get("players", 1), 1), 1, maximum)
+	button.disabled = players >= maximum
 	var details := "%s  %s  %s·%s  %d/%d人  %s" % [
 		stage.get("name", "未知场地"), format_text, barrier, scale,
-		int_or(room.get("players", 1), 1), int_or(room.get("max_players", capacity), capacity), rip,
+		players, maximum, rip,
 	]
 	var short_title := title if title.length() <= 10 else title.left(9) + "…"
-	button.text = "%s  %s" % [short_title, details]
+	button.text = "%s  %s  %s" % ["已满" if button.disabled else "加入", short_title, details]
 	button.tooltip_text = "%s  %s:%d" % [title, details, rport]
+	button.add_theme_color_override("font_disabled_color", Color("#A9BBD1"))
+	button.mouse_default_cursor_shape = Control.CURSOR_ARROW if button.disabled else Control.CURSOR_POINTING_HAND
 	MenuStyle.style_button(button, Color(0.08, 0.20, 0.16, 0.90), Color(0.12, 0.32, 0.24, 1.0), Color(0.38, 0.92, 0.66, 0.60), Color(0.70, 1.0, 0.85, 1.0), 6)
 	button.pressed.connect(func():
 		AudioManager.play("ui_click")

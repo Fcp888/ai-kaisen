@@ -12,6 +12,22 @@ var dummy_button: Button
 var frame_adv_label: Label
 var dps_heading: Label
 var meter: TrainingMeter
+var hit_telemetry_label: Label
+
+## 最近一次受击的 8 类中文标签，与 CombatFeelConfig.HIT_KIND_* 一一对应。
+const HIT_KIND_LABELS := {
+	"light_slash": "轻击",
+	"heavy_finisher": "重击终结",
+	"launch_air": "挑飞浮空",
+	"projectile": "飞行物",
+	"beam_tick": "光束持续",
+	"shockwave": "冲击波",
+	"guard_shield": "护盾格挡",
+	"ko_blow": "终结击倒",
+}
+
+static func hit_kind_label(kind: String) -> String:
+	return str(HIT_KIND_LABELS.get(kind.strip_edges(), ""))
 
 func _init() -> void:
 	position = Vector2(36, 132)
@@ -25,12 +41,44 @@ func build(values: Array[Label], dummy_name: String, option_changed: Signal) -> 
 	rows.add_child(body)
 	_build_stats(values, option_changed)
 	_build_actions(dummy_name)
+	_build_hit_telemetry()
 	meter = TrainingMeter.new()
 	body.add_child(meter)
 	var legend := HudStyle.centered_label(12)
 	legend.text = "上 P1 / 下 P2    绿=起手  红=判定  蓝=后摇  青=闪避  橙=硬直"
 	legend.add_theme_color_override("font_color", Color("#cbd5e1"))
 	body.add_child(legend)
+
+## 紧凑单行受击遥测：类型 + 单次伤害 + 硬直/浮空状态。默认 --，重置清空，不占折叠条与安全区外空间。
+func _build_hit_telemetry() -> void:
+	hit_telemetry_label = HudStyle.centered_label(12)
+	hit_telemetry_label.text = "最近受击: --"
+	hit_telemetry_label.add_theme_color_override("font_color", Color("#A8C5E8"))
+	body.add_child(hit_telemetry_label)
+
+## 木桩最近一次受击：类型 + 单次伤害 + 硬直/浮空状态。未知类型按清空处理。
+func update_hit_telemetry(kind: String, damage: float, stunned: bool, airborne: bool) -> void:
+	if hit_telemetry_label == null or not is_instance_valid(hit_telemetry_label):
+		return
+	var label := hit_kind_label(kind)
+	if label.is_empty():
+		clear_hit_telemetry()
+		return
+	var text := "最近受击: %s %d" % [label, maxi(0, roundi(damage))]
+	if stunned:
+		text += " · 硬直"
+	if airborne:
+		text += " · 浮空"
+	if hit_telemetry_label.text != text:
+		hit_telemetry_label.text = text
+		hit_telemetry_label.add_theme_color_override("font_color", Color("#FFD166"))
+
+func clear_hit_telemetry() -> void:
+	if hit_telemetry_label == null or not is_instance_valid(hit_telemetry_label):
+		return
+	if hit_telemetry_label.text != "最近受击: --":
+		hit_telemetry_label.text = "最近受击: --"
+		hit_telemetry_label.add_theme_color_override("font_color", Color("#A8C5E8"))
 
 func _build_header(rows: VBoxContainer) -> void:
 	# 顶部小条：训练场标题 + 收起/展开按钮（收起时仅保留此条，方便手机/小屏无遮挡练连招；默认展开）

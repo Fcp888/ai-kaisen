@@ -1,203 +1,339 @@
 extends RefCounted
-## 伤害和状态飘字共用扇形槽位、活跃上限和逐帧动画。
+## 飘字保留在所属场景中。按镜头平面避让，命中后只读取表现数据，不回写战斗结果。
+
+const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const POOL := &"_combat_popup_pool"
+const CLASH_SHOWN := &"_combat_clash_shown"
+const INK := Color(0.012, 0.018, 0.046, 1.0)
+const STYLES := {
+	"light":     {"font": 58, "priority": 10, "amp": 0.12, "dur": 0.72, "rise": 1.48, "color": Color.WHITE},
+	"beam":      {"font": 49, "priority": 9,  "amp": 0.08, "dur": 0.56, "rise": 1.22, "color": Color("#c5f7ff")},
+	"heavy":     {"font": 78, "priority": 12, "amp": 0.32, "dur": 0.86, "rise": 1.72, "color": Color("#ffcb50")},
+	"launch":    {"font": 80, "priority": 13, "amp": 0.36, "dur": 0.90, "rise": 2.35, "color": Color("#d1a3ff")},
+	"burst":     {"font": 96, "priority": 14, "amp": 0.45, "dur": 0.98, "rise": 1.94, "color": Color("#ff683c")},
+	"counter":   {"font": 90, "priority": 16, "amp": 0.42, "dur": 0.95, "rise": 1.78, "color": Color("#ff637e")},
+	"guard":     {"font": 64, "priority": 11, "amp": 0.10, "dur": 0.74, "rise": 1.08, "color": Color("#82edff")},
+	"perfect":   {"font": 84, "priority": 16, "amp": 0.35, "dur": 0.98, "rise": 1.68, "color": Color("#fff08a")},
+	"heal":      {"font": 70, "priority": 13, "amp": 0.18, "dur": 0.94, "rise": 1.62, "color": Color("#64ffb2")},
+	"shield":    {"font": 70, "priority": 13, "amp": 0.16, "dur": 0.92, "rise": 1.30, "color": Color("#65cbff")},
+	"clash":     {"font": 90, "priority": 17, "amp": 0.30, "dur": 1.12, "rise": 1.35, "color": Color("#ffd678")},
+	"status":    {"font": 72, "priority": 13, "amp": 0.20, "dur": 0.88, "rise": 1.40},
+}
 
 
 static func fan_axis(arena: ArenaMain) -> Vector3:
-	# 沿镜头水平右方向展开扇面，任意机位下左右交错都落在屏幕横向。
 	if ArenaMain._live(arena.camera):
 		var cam_x := arena.camera.global_transform.basis.x
 		cam_x.y = 0.0
-		if cam_x.length_squared() > 0.0001:
+		if cam_x.is_finite() and cam_x.length_squared() > 0.0001:
 			return cam_x.normalized()
 	return Vector3.RIGHT
 
 
 static func lateral_busy(arena: ArenaMain, lateral: float) -> bool:
 	for d in arena.dmg_labels:
-		if absf(float(d["lateral"]) - lateral) > 0.01:
-			continue
-		var t := float(d["age"]) / maxf(0.05, float(d["dur"]))
-		# 只避让仍贴近出字点、还清晰可见的旧字；已飘到高处的旧字不占位。
-		if t < 0.45:
+		if absf(float(d.lateral) - lateral) < 0.01 and float(d.age) < float(d.dur) * 0.45:
 			return true
 	return false
 
 
 static func next_slot(arena: ArenaMain) -> int:
 	var now := Time.get_ticks_msec()
-	var rapid := now - arena._popup_last_spawn_ms <= ArenaMain.POPUP_FAN_RESET_MSEC
 	var count: int = ArenaMain.POPUP_FAN_OFFSETS.size()
-	if arena.dmg_labels.is_empty():
+	if arena.dmg_labels.is_empty() or now - arena._popup_last_spawn_ms > ArenaMain.POPUP_FAN_RESET_MSEC:
 		arena._popup_slot_idx = 0
-	elif not rapid:
-		# 新一轮出字重新从扇面外侧起扇；目标扇位仍有旧字时顺延，避免叠字。
-		var probe := 0
-		while probe < count and arena._popup_lateral_busy(float(ArenaMain.POPUP_FAN_OFFSETS[probe])):
-			probe += 1
-		arena._popup_slot_idx = probe % count
 	var slot: int = arena._popup_slot_idx % count
-	arena._popup_slot_idx = (arena._popup_slot_idx + 1) % count
+	arena._popup_slot_idx = (slot + 1) % count
 	arena._popup_last_spawn_ms = now
 	return slot
 
 
+static func _acquire(arena: ArenaMain) -> Label3D:
+	# 高负载时先让淡出的连射和普攻让位，池中节点始终挂在 arena 下。
+	while arena.dmg_labels.size() >= ArenaMain.POPUP_MAX_ACTIVE:
+		var retire := 0
+		var lowest := INF
+		for i in arena.dmg_labels.size():
+			var old: Dictionary = arena.dmg_labels[i]
+			var score := float(old.get("priority", 10)) - 8.0 * float(old.age) / float(old.dur)
+			if score < lowest:
+				retire = i
+				lowest = score
+		var entry: Dictionary = arena.dmg_labels.pop_at(retire)
+		if ArenaMain._live(entry.node):
+			return entry.node as Label3D
+		arena._retire_fx(entry.node)
+	var pool: Array = arena.get_meta(POOL, [])
+	while not pool.is_empty():
+		var cached: Variant = pool.pop_back()
+		if ArenaMain._live(cached):
+			return cached as Label3D
+		arena._retire_fx(cached)
+	var lb := Label3D.new()
+	lb.pixel_size = ArenaMain.POPUP_PIXEL_SIZE
+	lb.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	lb.no_depth_test = true
+	lb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	arena.add_child(lb)
+	return lb
+
+
 static func register_popup(arena: ArenaMain, lb: Label3D, d: Dictionary) -> void:
-	# 同时活跃飘字上限：超限回收最旧节点，杜绝群殴叠字掉帧与 ObjectDB 残留。
 	while arena.dmg_labels.size() >= ArenaMain.POPUP_MAX_ACTIVE:
 		var oldest: Dictionary = arena.dmg_labels.pop_front()
 		arena._retire_fx(oldest.get("node"))
 	arena.dmg_labels.append(d)
 	arena._apply_popup_pose(lb, d)
+	lb.show()
 
 
 static func clear_popups(arena: ArenaMain) -> void:
 	for d in arena.dmg_labels:
 		arena._retire_fx(d.get("node"))
 	arena.dmg_labels.clear()
+	for lb in arena.get_meta(POOL, []):
+		arena._retire_fx(lb)
+	arena.remove_meta(POOL)
+	arena.remove_meta(CLASH_SHOWN)
 	arena._popup_slot_idx = 0
 	arena._popup_last_spawn_ms = -100000
 
 
+static func _status_kind(message: String) -> String:
+	var msg := message.to_lower()
+	if "对顶" in msg or "对拼" in msg or "clash" in msg:
+		return "clash"
+	if "闪避" in msg or "perfect dodge" in msg:
+		return "perfect"
+	if "格挡" in msg or "减伤" in msg or "防御" in msg or "block" in msg or "guard" in msg:
+		return "guard"
+	if "护盾" in msg or "shield" in msg:
+		return "shield"
+	if "生命" in msg or "治疗" in msg or "回血" in msg or "heal" in msg:
+		return "heal"
+	if "反击" in msg or "暴击" in msg or "黑闪" in msg or "crit" in msg or "counter" in msg:
+		return "counter"
+	if "挑空" in msg or "击飞" in msg or "launch" in msg:
+		return "launch"
+	if "重击" in msg or "终结" in msg or "finisher" in msg:
+		return "heavy"
+	return "status"
+
+
+static func _style(lb: Label3D, d: Dictionary, kind: String) -> void:
+	var style: Dictionary = STYLES[kind]
+	var amp := float(style.amp)
+	var tint: Color = style.get("color", d.tint)
+	if d.ban:
+		tint = Color("#ff4658")
+	lb.font_size = style.font
+	lb.outline_size = maxi(18, roundi(lb.font_size * 0.30))
+	lb.render_priority = style.priority
+	lb.outline_render_priority = lb.render_priority - 1
+	d.kind = kind
+	d.priority = style.priority
+	d.dur = style.dur
+	d.rise = style.rise
+	d.drift = 0.10 if d.status else 0.20 + amp * 0.24
+	d.base_color = tint
+	d.pop_amp = amp
+	d.pop_damp = 15.0 - 12.0 * amp
+	d.pop_freq = 24.0 - 13.0 * amp
+	d.peak_at = 0.036 + amp * 0.075
+	d.flash = 0.085 if amp >= 0.30 else 0.0
+	d.flash_color = tint.lerp(Color.WHITE, 0.70)
+	# Label3D 的 AABB 可能仍是上条池化文字。用当前字体排版尺寸，预留描边和弹出峰值。
+	var font := lb.font if lb.font != null else ThemeDB.fallback_font
+	var width := font.get_string_size(lb.text, HORIZONTAL_ALIGNMENT_LEFT, -1, lb.font_size).x
+	var size := Vector2(width, lb.font_size) + Vector2.ONE * lb.outline_size * 1.5
+	d.half = size * (0.5 * lb.pixel_size * (1.0 + amp))
+
+
+# 将不同深度的旧字投到新字所在平面，再求每条横向候选线上最近的空位。
+# 同一目标左右交替。两名角色在镜头里重合时也避让，远处互不遮挡的两组则独立起扇。
+static func _place(arena: ArenaMain, d: Dictionary) -> void:
+	var origin: Vector3 = d.origin
+	var right: Vector3 = d.right
+	var up: Vector3 = d.up
+	var half: Vector2 = d.half
+	var side := float(d.side)
+	var forward := up.cross(right)
+	var camera_pos := origin - forward
+	if ArenaMain._live(arena.camera) and arena.camera.global_position.is_finite():
+		camera_pos = arena.camera.global_position
+	var depth := maxf(0.1, (origin - camera_pos).dot(forward))
+	var blocked: Array[Rect2] = []
+	for old in arena.dmg_labels:
+		if old.node == d.node or not ArenaMain._live(old.node) or float(old.age) >= float(old.dur) * 0.88:
+			continue
+		var rel: Vector3 = old.node.position - camera_pos
+		var old_depth := rel.dot(forward)
+		if old_depth <= 0.01:
+			continue
+		var ratio := depth / old_depth
+		var delta := rel * ratio + camera_pos - origin
+		var center := Vector2(delta.dot(right), delta.dot(up))
+		var margin: Vector2 = half + (old.half as Vector2) * ratio + Vector2(0.07, 0.05)
+		blocked.append(Rect2(center - margin, margin * 2.0))
+		if old.target_id == d.target_id and (int(d.target_id) != 0 or origin.distance_squared_to(old.origin) < 2.25):
+			side = -float(old.side)
+	blocked.sort_custom(func(a: Rect2, b: Rect2) -> bool: return a.position.y < b.position.y)
+	var inner := maxf(0.55, half.x + 0.05) * side
+	var outer := inner + (half.x + 0.92) * side
+	var columns := [inner, -inner, outer, -outer, 0.0]
+	if d.status:
+		columns = [0.0, inner, -inner, outer, -outer]
+	var best := INF
+	for x: float in columns:
+		var y := 0.0
+		for rect in blocked:
+			if rect.has_point(Vector2(x, y)):
+				y = rect.end.y + 0.001
+		var cost := y + absf(x) * 0.40
+		if not d.status and x == 0.0:
+			cost += 0.60
+		if cost < best:
+			best = cost
+			d.lateral = x
+			d.lift = y
+			d.side = signf(x) if x != 0.0 else side
+
+
 static func apply_pose(lb: Label3D, d: Dictionary) -> void:
-	var age := float(d["age"])
-	var dur := maxf(0.05, float(d["dur"]))
-	var t := clampf(age / dur, 0.0, 1.0)
-	# 抛物线弧：起手快、顶点缓；横向沿扇位继续外扩，连段越打越散开。
+	var age := float(d.age)
+	var t := clampf(age / maxf(0.05, float(d.dur)), 0.0, 1.0)
 	var arc := t * (2.0 - t)
-	var lateral := float(d["lateral"])
-	var x_off := lateral + signf(lateral) * float(d["drift"]) * arc
-	var origin: Vector3 = d["origin"]
-	var right: Vector3 = d["right"]
-	lb.position = origin + right * x_off + Vector3.UP * (float(d["rise"]) * arc)
-	# 阻尼弹性缩放：重击 1.35×、高爆发 1.60× 起跳，随后弹性回落并收敛到 1.0×。
-	var s := 1.0
-	if age < 0.62:
-		s = 1.0 + float(d["pop_amp"]) * exp(-float(d["pop_damp"]) * age) * cos(float(d["pop_freq"]) * age)
-	lb.scale = Vector3.ONE * s
-	# 分级配色 + 命中瞬间热闪 + 后段淡出（前 60% 生命满不透明，保证可读）。
-	var base_col: Color = d["base_color"]
-	var col := base_col
-	var flash := float(d["flash"])
-	if flash > 0.0 and age < flash:
-		var flash_col: Color = d["flash_color"]
-		col = base_col.lerp(flash_col, 1.0 - age / flash)
-	col.a = base_col.a * (1.0 - smoothstep(0.62, 1.0, t))
+	var lateral := float(d.lateral)
+	var x := lateral + signf(lateral) * float(d.drift) * arc
+	var up: Vector3 = d.get("up", Vector3.UP)
+	lb.position = d.origin + d.right * x + up * (float(d.get("lift", 0.0)) + float(d.rise) * arc)
+	# 短促放大后按阻尼回弹；大小、字色和描边共享同一时钟。
+	var peak := float(d.get("peak_at", 0.05))
+	var tail := maxf(0.0, age - peak)
+	var spring := 1.0 + float(d.pop_amp) * exp(-float(d.pop_damp) * tail) * cos(float(d.pop_freq) * tail)
+	lb.scale = Vector3.ONE * lerpf(0.70, spring, smoothstep(0.0, peak, age))
+	var col: Color = d.base_color
+	if age < float(d.flash):
+		col = col.lerp(d.flash_color, 1.0 - age / float(d.flash))
+	col.a *= 1.0 - smoothstep(0.62, 1.0, t)
 	lb.modulate = col
+	lb.outline_modulate = Color(INK, col.a)
+
+
+static func _target_at(arena: ArenaMain, feet: Vector3) -> FighterController:
+	# 旧接口只传坐标。只在出字点精确对应角色时关联，不能把领域扣费或弹道对拼误认成受击。
+	var target: FighterController = null
+	for f in arena.fighters:
+		if ArenaMain._live(f) and f.global_position.distance_squared_to(feet) < 0.0001:
+			if target == null or f._flash_until_usec > target._flash_until_usec:
+				target = f
+	return target
+
+
+static func _spawn(arena: ArenaMain, origin: Vector3, message: String, kind: String,
+		tint: Color, target: FighterController, tier: int = -1, ban: bool = false) -> void:
+	var lb := _acquire(arena)
+	lb.text = message
+	var slot := arena._next_popup_slot()
+	var right := arena._popup_fan_axis()
+	var up := Vector3.UP
+	if ArenaMain._live(arena.camera) and arena.camera.global_basis.is_finite():
+		up = arena.camera.global_basis.y.normalized()
+	var watch := tier >= 0 and target != null and target.flash_timer > 0.0
+	var d := {
+		"node": lb, "age": 0.0, "origin": origin, "right": right, "up": up,
+		"lateral": 0.0, "lift": 0.0, "side": signf(float(ArenaMain.POPUP_FAN_OFFSETS[slot])),
+		"tint": tint, "status": tier < 0, "tier": tier, "ban": ban,
+		"target_id": target.get_instance_id() if target != null else 0,
+		"pending_slot": target.fighter_slot if watch else -1,
+	}
+	_style(lb, d, kind)
+	_place(arena, d)
+	arena._register_popup(lb, d)
 
 
 static func spawn_status_text(arena: ArenaMain, pos: Vector3, message: String, tint: Color) -> void:
-	if not arena._arena_live():
+	if not arena._arena_live() or not pos.is_finite() or message.is_empty():
 		return
-	var lb := Label3D.new()
-	lb.text = message
-	lb.font_size = 80
-	lb.outline_size = 22
-	lb.outline_modulate = Color(0.0, 0.0, 0.0, 1.0)
-	lb.pixel_size = ArenaMain.POPUP_PIXEL_SIZE
-	lb.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	lb.no_depth_test = true
-	lb.render_priority = 13
-	lb.modulate = tint
-	arena.add_child(lb)
-	var slot := arena._next_popup_slot()
-	var lateral: float = float(ArenaMain.POPUP_FAN_OFFSETS[slot])
-	var right := arena._popup_fan_axis()
-	var origin := pos + Vector3.UP * 3.05
-	lb.position = origin + right * lateral
-	arena._register_popup(lb, {
-		"node": lb, "age": 0.0, "dur": 0.88,
-		"origin": origin, "right": right,
-		"lateral": lateral, "drift": 0.20, "rise": 1.40,
-		"base_color": tint,
-		"pop_amp": 0.22, "pop_damp": 10.0, "pop_freq": 20.0,
-		"flash": 0.0, "flash_color": tint,
-	})
+	_spawn(arena, pos + Vector3.UP * 3.05, message, _status_kind(message), tint, _target_at(arena, pos))
+
+
+# take_hit 在飘字创建后才提交 last_hit_kind。下一条同目标数字入队前或首个表现帧补齐一次，
+# 不使用延迟回调，绝不让同帧后一次受击把前一次数字全染成同色。
+static func _resolve_damage(arena: ArenaMain, d: Dictionary) -> void:
+	if int(d.pending_slot) < 0:
+		return
+	var f := arena.get_fighter_by_slot(int(d.pending_slot))
+	d.pending_slot = -1
+	if not ArenaMain._live(f) or f.get_instance_id() != int(d.target_id) or not ArenaMain._live(d.node):
+		return
+	var kind: String = d.kind
+	if f.is_dead or f.last_hit_kind == Feel.HIT_KIND_KO:
+		kind = "burst"
+	elif f.shield_timer > 0.0 or f.last_hit_kind == Feel.HIT_KIND_GUARD:
+		kind = "guard"
+	elif f.last_hit_kind == Feel.HIT_KIND_LAUNCH:
+		kind = "launch"
+	elif f.last_hit_kind == Feel.HIT_KIND_BEAM and int(d.tier) == 0:
+		kind = "beam"
+	elif f.last_hit_kind == Feel.HIT_KIND_HEAVY and int(d.tier) < 2:
+		kind = "heavy"
+	if kind != d.kind:
+		_style(d.node, d, kind)
+		_place(arena, d)
+		apply_pose(d.node, d)
 
 
 static func spawn_damage_text(arena: ArenaMain, pos: Vector3, amount: int, heavy: bool, is_ban: bool) -> void:
-	if not arena._arena_live():
+	if not arena._arena_live() or not pos.is_finite():
 		return
-	# 三级伤害分级：<70 普攻白字；70–139 重击/技能金橙；>=140 高爆发/大招/破阵炽金红。
+	var target := _target_at(arena, pos - Vector3.UP * 2.05)
+	if target != null:
+		for d in arena.dmg_labels:
+			if int(d.target_id) == target.get_instance_id():
+				_resolve_damage(arena, d)
 	var tier := 0
 	if amount >= ArenaMain.POPUP_DAMAGE_BURST_MIN:
 		tier = 2
 	elif amount >= ArenaMain.POPUP_DAMAGE_HEAVY_MIN or heavy or is_ban:
 		tier = 1
-	var font_size := 58
-	var outline_size := 18
-	var color := Color(1.0, 1.0, 1.0)
-	var pop_amp := 0.10
-	var pop_damp := 15.0
-	var pop_freq := 22.0
-	var dur := 0.72
-	var rise := 1.50
-	var drift := 0.26
-	var flash := 0.0
-	var flash_color := Color(1.0, 1.0, 1.0)
-	var priority := 10
-	if tier == 1:
-		font_size = 78
-		outline_size = 20
-		color = Color(1.0, 0.78, 0.24)
-		pop_amp = 0.35
-		pop_damp = 9.0
-		pop_freq = 19.0
-		dur = 0.86
-		rise = 1.75
-		drift = 0.30
-		flash = 0.06
-		flash_color = Color(1.0, 0.96, 0.74)
-		priority = 11
-	elif tier == 2:
-		font_size = 100
-		outline_size = 26
-		color = Color(1.0, 0.34, 0.14)
-		pop_amp = 0.60
-		pop_damp = 8.0
-		pop_freq = 16.0
-		dur = 0.98
-		rise = 2.00
-		drift = 0.34
-		flash = 0.08
-		flash_color = Color(1.0, 0.90, 0.55)
-		priority = 12
-	if is_ban:
-		# 封禁伤害保留原语义绯红，不并入金橙/炽金红分级色。
-		color = Color(1.0, 0.22, 0.28)
-		flash_color = Color(1.0, 0.80, 0.76)
-	var lb := Label3D.new()
-	lb.text = "-" + str(amount)
-	lb.font_size = font_size
-	lb.outline_size = outline_size
-	lb.outline_modulate = Color(0.0, 0.0, 0.0, 1.0)
-	lb.pixel_size = ArenaMain.POPUP_PIXEL_SIZE
-	lb.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	lb.no_depth_test = true
-	lb.render_priority = priority
-	lb.modulate = color
-	arena.add_child(lb)
-	var slot := arena._next_popup_slot()
-	var lateral: float = float(ArenaMain.POPUP_FAN_OFFSETS[slot])
-	var right := arena._popup_fan_axis()
-	lb.position = pos + right * lateral
-	arena._register_popup(lb, {
-		"node": lb, "age": 0.0, "dur": dur,
-		"origin": pos, "right": right,
-		"lateral": lateral, "drift": drift, "rise": rise,
-		"tier": tier, "base_color": color,
-		"pop_amp": pop_amp, "pop_damp": pop_damp, "pop_freq": pop_freq,
-		"flash": flash, "flash_color": flash_color,
-	})
+	var kind: String = ["light", "heavy", "burst"][tier]
+	if target != null and target.shield_timer > 0.0:
+		kind = "guard"
+	_spawn(arena, pos, "-" + str(amount), kind, Color.WHITE, target, tier, is_ban)
+
+
+static func _clash_callout(arena: ArenaMain) -> void:
+	if not arena.is_clash_active() or arena.match_state != "fighting":
+		arena.remove_meta(CLASH_SHOWN)
+		return
+	if arena.has_meta(CLASH_SHOWN) or (ArenaMain._live(arena.domain_cutin) and arena.domain_cutin.is_playing_cutin()):
+		return
+	arena.set_meta(CLASH_SHOWN, true)
+	var owner := arena.domain_overlay.owner_fighter as Node3D
+	var challenger := arena.domain_overlay.challenger_fighter as Node3D
+	if ArenaMain._live(owner) and ArenaMain._live(challenger):
+		spawn_status_text(arena, (owner.global_position + challenger.global_position) * 0.5, "阵法对顶!", Color.WHITE)
 
 
 static func update(arena: ArenaMain, delta: float) -> void:
+	if not arena._arena_live() or not is_finite(delta) or delta < 0.0:
+		return
+	_clash_callout(arena)
 	for i in range(arena.dmg_labels.size() - 1, -1, -1):
 		var d: Dictionary = arena.dmg_labels[i]
 		var lb: Variant = d.get("node")
-		var age := float(d["age"]) + delta
-		d["age"] = age
-		if age >= float(d["dur"]) or not ArenaMain._live(lb):
+		if not ArenaMain._live(lb):
 			arena._retire_fx(lb)
 			arena.dmg_labels.remove_at(i)
 			continue
+		d.age = float(d.age) + delta
+		if float(d.age) >= float(d.dur):
+			arena.dmg_labels.remove_at(i)
+			lb.hide()
+			var pool: Array = arena.get_meta(POOL, [])
+			pool.append(lb)
+			arena.set_meta(POOL, pool)
+			continue
+		_resolve_damage(arena, d)
 		arena._apply_popup_pose(lb as Label3D, d)

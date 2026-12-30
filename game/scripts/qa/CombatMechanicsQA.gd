@@ -4,6 +4,11 @@ const CombatFeelConfig = preload("res://scripts/combat/CombatFeelConfig.gd")
 const VfxLibrary = preload("res://scripts/combat/VfxLibrary.gd")
 const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
 const FighterSkeletonRig = preload("res://scripts/fighter/FighterSkeletonRig.gd")
+const CombatIds = preload("res://scripts/combat/CombatIds.gd")
+const ArenaTargeting = preload("res://scripts/arena/main/ArenaTargeting.gd")
+const ArenaPopups = preload("res://scripts/arena/main/ArenaPopups.gd")
+const ArenaMatchFlow = preload("res://scripts/arena/main/ArenaMatchFlow.gd")
+const FighterVisualPose = preload("res://scripts/fighter/modules/FighterVisualPose.gd")
 const CC0_CLIPS := [
 	&"cc0_spell_enter", &"cc0_spell_shoot", &"cc0_sword", &"cc0_jump_start",
 	&"cc0_jump_land", &"cc0_dodge_fwd", &"cc0_domain_raise", &"cc0_ninja_jump",
@@ -662,7 +667,7 @@ func _check_hitstop_merge() -> void:
 	arena.trigger_local_hitstop(player, dummy, CombatFeelConfig.get_projectile_profile("vortex"))
 	_check(not player.is_local_hitstop_active() and not dummy.is_local_hitstop_active(), "zero-duration damage leaves both speeds alone")
 	arena.trigger_local_hitstop(player, dummy, {"local_hitstop": 0.09, "local_time_scale": 0.4})
-	var deadline := player._local_hitstop_until_usec
+	var deadline: int = player._local_hitstop_until_usec
 	arena.trigger_local_hitstop(player, dummy, {"local_hitstop": 0.02, "local_time_scale": 0.125})
 	arena.trigger_local_hitstop(player, dummy, {"local_hitstop": 0.03, "local_time_scale": 0.5})
 	_check(player._local_hitstop_until_usec == deadline and is_equal_approx(player.anim_player.speed_scale, 1.25 * 0.125)
@@ -1406,7 +1411,7 @@ func _roof_and_sweep_edges(high: StaticBody3D, thin: StaticBody3D) -> void:
 	var spawned := arena.spawn_gemini_supernova(player, Vector3.RIGHT, 7, 1.0)
 	var safe := spawned and arena.rain_timers.size() == before + 7
 	for i in range(before, arena.rain_timers.size()):
-		var star := arena.rain_timers[i]
+		var star: Dictionary = arena.rain_timers[i]
 		var start: Vector3 = star.pos
 		safe = safe and start.is_finite() and start.x < 14.85 and start.x >= a.x
 		safe = safe and float(star.delay) >= (i - before) * 0.02
@@ -1532,6 +1537,7 @@ func _ffa_targeting_and_mouse_camera() -> void:
 	var ffa: ArenaMain = ArenaMain.new()
 	get_tree().root.add_child(ffa)
 	await get_tree().process_frame
+	_check_intro_choreography(ffa)
 	ffa.match_state = "fighting"
 	for f in ffa.fighters:
 		f.set_physics_process(false)
@@ -1575,7 +1581,7 @@ func _ffa_targeting_and_mouse_camera() -> void:
 	me.set_lock_on(false, false)
 	ffa._update_camera(0.0, true)
 	# 自由视角原本朝正北 (-Z，_camera_yaw=0)，鼠标右移让镜头转到朝正东 (+X，_camera_yaw=-PI/2)。
-	var yaw_step := (PI * 0.5) / ffa.MOUSE_YAW_SENS
+	var yaw_step: float = (PI * 0.5) / ffa.MOUSE_YAW_SENS
 	ffa.apply_mouse_camera_delta(Vector2(yaw_step, -60.0))
 	for _i in range(18):
 		ffa._update_camera(STEP)
@@ -1590,7 +1596,7 @@ func _ffa_targeting_and_mouse_camera() -> void:
 	me.mp = me.max_mp
 	me.cooldowns["Q"] = 0.0
 	var cast_ok := me.try_skill("Q")
-	var facing_e2 := -me.global_transform.basis.z
+	var facing_e2: Vector3 = -me.global_transform.basis.z
 	_check(cast_ok and Vector2(facing_e2.x, facing_e2.z).normalized().dot(Vector2(dir_to_e2.x, dir_to_e2.z).normalized()) > 0.95,
 		"free camera try_skill auto-faces and locks onto in-camera enemy e2")
 	me._refund_unfired_cast(false)
@@ -1629,6 +1635,10 @@ func _ffa_targeting_and_mouse_camera() -> void:
 	_check(absf(ffa.cam_user_yaw) < absf(yaw_offset) * 0.25,
 		"hard-lock mouse yaw offset eases back to center after stillness")
 
+	_check_target_cycle(ffa)
+	_check_pose_profiles(ffa)
+	await _check_popup_lifecycle(ffa)
+	_check_round_outcomes(ffa)
 	ffa.queue_free()
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -1636,6 +1646,418 @@ func _ffa_targeting_and_mouse_camera() -> void:
 	GameState.mode = old_mode
 	GameState.selected_stage_id = old_stage
 	GameState.slot_chars = old_slots
+
+## 开场演出：4 角色姿态有限、不施法、不扣蓝、不吃输入；收势回待机；跨过倒计时进 fighting 且 4P 不慢放。
+func _check_intro_choreography(ffa: ArenaMain) -> void:
+	var old_scale := Engine.time_scale
+	Engine.time_scale = 1.0
+	ffa.match_state = "intro"
+	ffa.intro_timer = ArenaMatchFlow.INTRO_SECONDS
+	ffa._show_round_intro(1)
+	var mp_before: Dictionary = {}
+	for f in ffa.fighters:
+		if ArenaMain._live(f):
+			f.input_buffer.clear()
+			mp_before[f.get_instance_id()] = f.mp
+	# 推进数帧演出，让 intro_pose 真正落到 model_root。
+	for _i in range(3):
+		ArenaMatchFlow.update_clock(ffa, STEP)
+	var finite_ok := true
+	var no_action_ok := true
+	for f in ffa.fighters:
+		if not ArenaMain._live(f):
+			continue
+		finite_ok = finite_ok and is_instance_valid(f.model_root) and f.model_root.transform.is_finite()
+		no_action_ok = no_action_ok and f.state_name == "idle" and f.cast_slot.is_empty() \
+			and not f.cast_fired and is_equal_approx(f.mp, float(mp_before.get(f.get_instance_id(), f.mp)))
+	var me := ffa.get_local_fighter()
+	if ArenaMain._live(me):
+		me.input_buffer.clear()
+		me.trigger_virtual_action("attack")
+		no_action_ok = no_action_ok and me.input_buffer.is_empty()
+	_check(finite_ok, "intro flourish drives finite pose on all four fighters")
+	_check(no_action_ok, "intro flourish never casts or deducts MP or eats input")
+	# 跨过倒计时末帧进入 fighting。
+	while ffa.match_state == "intro" and ffa.intro_timer > 0.0:
+		ArenaMatchFlow.update_clock(ffa, STEP)
+	_check(ffa.match_state == "fighting", "intro countdown crosses into fighting state")
+	_check(is_equal_approx(Engine.time_scale, 1.0), "4P intro keeps global time scale at 1.0")
+	var settle_ok := true
+	for f in ffa.fighters:
+		if ArenaMain._live(f) and not f.is_dead:
+			settle_ok = settle_ok and f.state_name == "idle" and is_instance_valid(f.model_root) \
+				and f.model_root.transform.is_finite()
+	_check(settle_ok, "intro settles every fighter back to idle with a finite pose")
+	Engine.time_scale = old_scale
+
+## 4P 环状切敌补充回归：环遍历 / 交叉跑位 / 准星脉冲归零 / 同方位排序确定性 / 远敌软锁优先 /
+## 大幅转镜换硬锁 / 血量归零即换人 / 2v2 排除友军。
+func _check_target_cycle(ffa: ArenaMain) -> void:
+	var me := ffa.get_local_fighter()
+	if not ArenaMain._live(me):
+		return
+	var enemies := ffa._sorted_living_enemies(me)
+	_check(enemies.size() == 3, "4P FFA exposes all three living enemies")
+	if enemies.size() < 3:
+		return
+	var saved: Dictionary = {}
+	for f in ffa.fighters:
+		if ArenaMain._live(f):
+			saved[f.get_instance_id()] = {
+				"pos": f.global_position, "rot": f.rotation.y, "hp": f.hp, "dead": f.is_dead,
+				"team": f.team_id, "opp": f.opponent,
+			}
+	var old_lock := me.lock_on
+	var old_opp := me.opponent
+	var old_yaw := ffa.cam_user_yaw
+	var old_idle := ffa._cam_mouse_idle_time
+	var old_cam_pos := ffa.camera.global_position
+	var old_cam_xform := ffa.camera.global_transform
+
+	var a := enemies[0]
+	var b := enemies[1]
+	var c := enemies[2]
+
+	# 1. 环状切敌遍历全部 3 名对手（含交叉跑位不卡同一人）。
+	me.global_position = Vector3(0, 0.2, 0)
+	a.global_position = Vector3(0, 0.2, -6)
+	b.global_position = Vector3(6, 0.2, 0)
+	c.global_position = Vector3(-6, 0.2, 0)
+	ffa.remove_meta(ArenaTargeting.CYCLE_ORDER)
+	me.opponent = a
+	var visited := { a.get_instance_id(): true }
+	for _i in range(3):
+		ffa.cycle_local_target(1)
+		visited[me.opponent.get_instance_id()] = true
+	_check(visited.size() == 3, "Tab cycle traverses all three enemies without sticking")
+	var before_cross := me.opponent
+	var tmp := b.global_position
+	b.global_position = c.global_position
+	c.global_position = tmp
+	ffa.cycle_local_target(1)
+	_check(me.opponent != before_cross, "crossed enemy positions still switch to a different target")
+
+	# 2. 准星脉冲：切换打时间戳并放大，结束归零并清除时间戳。
+	ffa._notify_target_switched(me.opponent)
+	_check(ffa.has_meta(ArenaTargeting.SWITCH_AT), "target switch stamps the reticle pulse timestamp")
+	_check(ffa._reticle_diamond.scale.x > 1.0 and ffa._reticle_ring.scale.x > 1.0,
+		"target switch expands the reticle pulse")
+	ArenaTargeting._pulse(ffa, ArenaTargeting.PULSE_MS)
+	_check(not ffa.has_meta(ArenaTargeting.SWITCH_AT), "reticle pulse clears its timestamp when finished")
+	_check(ffa._reticle_diamond.scale.is_equal_approx(Vector3.ONE)
+		and ffa._reticle_ring.scale.is_equal_approx(Vector3.ONE),
+		"reticle pulse returns both meshes to unit scale")
+
+	# 3. 同方位排序确定性：同角度近者在前，重复排序结果一致。
+	me.global_position = Vector3(0, 0.2, 0)
+	a.global_position = Vector3(0, 0.2, -5)
+	b.global_position = Vector3(0, 0.2, -9)
+	c.global_position = Vector3(8, 0.2, 0)
+	var s1 := ffa._sorted_living_enemies(me)
+	var s2 := ffa._sorted_living_enemies(me)
+	var deterministic := s1.size() == s2.size()
+	for i in mini(s1.size(), s2.size()):
+		deterministic = deterministic and s1[i] == s2[i]
+	var near_first := s1.find(a) < s1.find(b)
+	_check(deterministic and near_first, "same-azimuth enemies sort deterministically with the nearer first")
+
+	# 4. 镜头中心远敌软锁优先（近敌虽在锥内但更偏轴）。
+	me.global_position = Vector3(0, 0.2, 0)
+	a.global_position = Vector3(0, 0.2, -12)
+	b.global_position = Vector3(5, 0.2, -8)
+	c.global_position = Vector3(0, 0.2, 20)
+	ffa.camera.global_position = Vector3(0, 4, 10)
+	ffa.camera.look_at(Vector3(0, 1, -10), Vector3.UP)
+	var center_pick := ffa.find_camera_target(me, ArenaMain.SOFT_LOCK_CONE_DEG, ArenaMain.SOFT_LOCK_MAX_DIST)
+	_check(center_pick == a, "soft lock prefers the far enemy centered in camera over the near off-axis enemy")
+
+	# 5. 大幅转镜换硬锁：硬锁下大幅偏航把准星带离当前目标时，重锁到镜头中心的敌人。
+	me.set_lock_on(true, false)
+	me.opponent = b
+	a.global_position = Vector3(12, 0.2, 0)
+	b.global_position = Vector3(0, 0.2, -12)
+	c.global_position = Vector3(-12, 0.2, 0)
+	ffa.cam_user_yaw = 0.6
+	ffa._cam_mouse_idle_time = 0.0
+	ffa.camera.global_position = Vector3(0, 4, 0)
+	ffa.camera.look_at(Vector3(30, 0, 0), Vector3.UP)
+	ArenaTargeting.refresh_opponent(ffa)
+	_check(me.opponent == a, "large camera turn hard-relocks onto the enemy centered in view")
+
+	# 6. 血量归零立刻切走。
+	me.set_lock_on(true, false)
+	me.opponent = b
+	b.hp = 0.0
+	b.is_dead = true
+	ArenaTargeting.refresh_opponent(ffa)
+	_check(me.opponent != b, "zero-HP opponent is dropped and retargeted immediately")
+
+	# 7. 2v2 排除友军。
+	var old_fmt := GameState.match_format
+	GameState.match_format = GameState.MatchFormat.TEAM_2V2
+	me.team_id = 0
+	a.team_id = 0
+	b.team_id = 1
+	c.team_id = 1
+	b.is_dead = false
+	b.hp = b.max_hp
+	var foes := ffa._living_enemies(me)
+	var all_enemy := foes.size() == 2
+	for e in foes:
+		all_enemy = all_enemy and not GameState.are_allies(me.team_id, e.team_id, GameState.match_format)
+	_check(all_enemy, "2v2 target cycle excludes allied fighters")
+	GameState.match_format = old_fmt
+
+	# 还原场景与角色状态。
+	me.lock_on = old_lock
+	me.opponent = old_opp
+	ffa.cam_user_yaw = old_yaw
+	ffa._cam_mouse_idle_time = old_idle
+	ffa.camera.global_position = old_cam_pos
+	ffa.camera.global_transform = old_cam_xform
+	for f in ffa.fighters:
+		if ArenaMain._live(f) and saved.has(f.get_instance_id()):
+			var st: Dictionary = saved[f.get_instance_id()]
+			f.global_position = st.pos
+			f.rotation.y = st.rot
+			f.hp = st.hp
+			f.is_dead = st.dead
+			f.team_id = st.team
+			f.opponent = st.opp
+
+## 4 角色风格档案差异 / 待机奔跑前倾与转向侧倾 / 着地压缩 / 胜利站姿均有限无 NaN，并安全复原角色状态。
+func _check_pose_profiles(ffa: ArenaMain) -> void:
+	var chars := [CombatIds.CHAR_CHATGPT, CombatIds.CHAR_CLAUDE, CombatIds.CHAR_GEMINI, CombatIds.CHAR_WHALE]
+	var seen := {}
+	var data_finite := true
+	for cid in chars:
+		var s: Dictionary = FighterVisualPose.style_for(cid)
+		seen["%s|%s|%s|%s" % [s.poise, s.stride, s.win, s.guard]] = true
+		for field: String in ["poise", "stride", "hang", "guard", "win"]:
+			var v: Vector3 = s[field]
+			data_finite = data_finite and v.is_finite()
+		data_finite = data_finite and is_finite(float(s.idle_rate)) and is_finite(float(s.win_rate))
+	_check(seen.size() == 4, "four character pose profiles are distinct")
+	_check(data_finite, "pose profile constants are finite")
+	_check(FighterVisualPose.style_for("deepseek") == FighterVisualPose.style_for(CombatIds.CHAR_WHALE),
+		"deepseek aliases the whale pose profile")
+	_check(FighterVisualPose.style_for("kimi_unknown") == FighterVisualPose.style_for(CombatIds.CHAR_CHATGPT),
+		"unknown char falls back to the chatgpt pose profile")
+
+	# 运行时：把每个角色依次驱动过待机 / 奔跑前倾+转向侧倾 / 着地压缩 / 胜利站姿，全程有限无 NaN。
+	var saved: Array[Dictionary] = []
+	var runtime_ok := true
+	for f in ffa.fighters:
+		if not ArenaMain._live(f):
+			continue
+		saved.append({
+			"f": f, "pos": f.global_position, "rot": f.rotation.y, "state": f.state_name,
+			"hp": f.hp, "dead": f.is_dead, "vel": f.velocity,
+			"landing": f.landing_timer, "impact": f.landing_impact, "anim": f.anim_cur,
+		})
+		f.is_dead = false
+		f.hp = f.max_hp
+		f.brake_timer = 0.0
+		f._coast_left = 0.0
+		# 待机。
+		f.state_name = "idle"
+		f.velocity = Vector3.ZERO
+		f.prev_flat_vel = Vector3.ZERO
+		f.prev_yaw = f.rotation.y
+		FighterVisualPose.measure_motion(f, STEP)
+		FighterVisualPose.update_procedural_body_lean(f, STEP)
+		runtime_ok = runtime_ok and is_instance_valid(f.model_root) and f.model_root.transform.is_finite()
+		# 奔跑前倾 + 转向侧倾。
+		f.state_name = "run"
+		f.velocity = -f.global_transform.basis.z * f.move_speed
+		f.prev_flat_vel = Vector3.ZERO
+		f.prev_yaw = f.rotation.y
+		FighterVisualPose.measure_motion(f, STEP)
+		f.yaw_velocity = 1.2
+		FighterVisualPose.update_procedural_body_lean(f, STEP)
+		runtime_ok = runtime_ok and f.model_root.transform.is_finite()
+		# 着地压缩缓冲。
+		f.state_name = "idle"
+		f.landing_timer = FighterController.LANDING_TIME
+		f.landing_impact = 1.0
+		FighterVisualPose.update_procedural_body_lean(f, STEP)
+		runtime_ok = runtime_ok and f.model_root.transform.is_finite()
+		# 胜利站姿。
+		f.state_name = "victory"
+		FighterVisualPose.victory_pose(f)
+		runtime_ok = runtime_ok and f.model_root.transform.is_finite()
+	_check(runtime_ok, "procedural pose (idle/run/bank/landing/victory) stays finite for every fighter")
+	var springs_ok := true
+	for f in ffa.fighters:
+		if not ArenaMain._live(f):
+			continue
+		springs_ok = springs_ok and is_finite(f.spring_pitch) and is_finite(f.spring_roll) \
+			and is_finite(f.spring_yaw) and is_finite(f.spring_y) and is_finite(f.spring_stretch) \
+			and is_finite(f._breath_phase)
+	_check(springs_ok, "pose spring state stays finite and NaN-free")
+
+	# 安全复原角色状态，避免污染后续浮字与回合检查。
+	for e in saved:
+		var f: FighterController = e.f
+		if not is_instance_valid(f):
+			continue
+		f._reset_visual_pose()
+		f.global_position = e.pos
+		f.rotation.y = e.rot
+		f.state_name = e.state
+		f.hp = e.hp
+		f.is_dead = e.dead
+		f.velocity = e.vel
+		f.landing_timer = e.landing
+		f.landing_impact = e.impact
+		f.anim_cur = e.anim
+
+## ArenaPopups 浮字生命周期：同目标防重叠、语义分层、清场零残留（不使用 create_timer）。
+func _check_popup_lifecycle(ffa: ArenaMain) -> void:
+	var me := ffa.get_local_fighter()
+	if not ArenaMain._live(me):
+		return
+	me.flash_timer = 0.0
+	ffa._clear_popups()
+
+	# 同目标连击多条浮字 + 轻重语义：不叠在同一坐标。
+	var origin := me.global_position + Vector3(0, 2.05, 0)
+	ffa.spawn_damage_text(origin, 12, false, false)
+	ffa.spawn_damage_text(origin, 34, false, false)
+	ffa.spawn_damage_text(origin, 88, true, false)
+	var me_id := me.get_instance_id()
+	var same_target: Array = []
+	for d in ffa.dmg_labels:
+		if int(d.get("target_id", 0)) == me_id:
+			same_target.append(d)
+	var coords := {}
+	for d in same_target:
+		coords["%0.3f,%0.3f" % [float(d.lateral), float(d.lift)]] = true
+	_check(same_target.size() == 3 and coords.size() == same_target.size(),
+		"same-target combo popups spread to distinct coordinates")
+
+	# 不同语义类型（轻/重/挑飞/格挡/闪避/治疗/领域）层级区分。
+	var status_pos := Vector3(0, 8, 0)
+	ffa.spawn_status_text(status_pos, "挑空!", Color.WHITE)
+	ffa.spawn_status_text(status_pos, "格挡!", Color.WHITE)
+	ffa.spawn_status_text(status_pos, "完美闪避!", Color.WHITE)
+	ffa.spawn_status_text(status_pos, "治疗 +50", Color.WHITE)
+	ffa.spawn_status_text(status_pos, "阵法对顶!", Color.WHITE)
+	var kinds := {}
+	var prios := {}
+	for d in ffa.dmg_labels:
+		kinds[str(d.get("kind", ""))] = true
+		prios[int(d.get("priority", 0))] = true
+	var semantic_ok := true
+	for k in ["light", "heavy", "launch", "guard", "perfect", "heal", "clash"]:
+		semantic_ok = semantic_ok and kinds.has(k)
+	_check(semantic_ok, "popup layering distinguishes light/heavy/launch/guard/dodge/heal/domain kinds")
+	_check(prios.size() >= 6, "popup kinds map to distinct render-priority layers")
+
+	# 清场后零残留（不含 create_timer，只用 process_frame 等 queue_free 完成）。
+	ffa._clear_popups()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var leftover := 0
+	for child in ffa.get_children():
+		if child is Label3D:
+			leftover += 1
+	_check(ffa.dmg_labels.is_empty() and leftover == 0 and ffa._popup_slot_idx == 0
+		and not ffa.has_meta(ArenaPopups.POOL) and not ffa.has_meta(ArenaPopups.CLASH_SHOWN),
+		"popup clear leaves zero residue")
+
+## ArenaMatchFlow 回合收口：退场 / KO / 平局 / KO_Death 不被迟到动画覆盖 / LAN 非房主忽略本地裁决，
+## 以及 4P/LAN 下 time_scale 恒为 1.0；并还原 GameState.mode / match_format 等全局状态。
+func _check_round_outcomes(ffa: ArenaMain) -> void:
+	var old_mode := GameState.mode
+	var old_format := GameState.match_format
+	var old_wins_p1 := GameState.round_wins_p1
+	var old_wins_p2 := GameState.round_wins_p2
+	var old_round_num := GameState.current_round_num
+	var old_scale := Engine.time_scale
+	var old_match_state := ffa.match_state
+	var old_winner := ffa._winner
+	var old_ko_loser := ffa._ko_loser
+	Engine.time_scale = 1.0
+
+	var fighters := ffa.fighters
+	if fighters.size() < 4:
+		Engine.time_scale = old_scale
+		return
+	var me := ffa.get_local_fighter()
+
+	# 退场：只倒一人，对局继续，不进入 KO。
+	_set_ffa_all_alive(ffa)
+	ffa.match_state = "fighting"
+	ffa._winner = null
+	fighters[1].is_dead = true
+	fighters[1].hp = 0.0
+	ffa._on_fighter_defeated(fighters[1])
+	_check(ffa.match_state == "fighting" and ffa._winner == null,
+		"single 4P elimination keeps the match running (退场 not KO)")
+
+	# KO：只剩一人存活，判定胜者并进入 ko，4P 不慢放。
+	_set_ffa_all_alive(ffa)
+	ffa.match_state = "fighting"
+	for i in range(1, fighters.size()):
+		fighters[i].is_dead = true
+		fighters[i].hp = 0.0
+	ffa._on_fighter_defeated(fighters[1])
+	_check(ffa.match_state == "ko" and ffa._winner == me, "4P KO sets the last survivor as winner")
+	_check(is_equal_approx(Engine.time_scale, 1.0), "4P KO never slows global time scale")
+
+	# 平局：全员倒地，进入 over 且无胜者。
+	_set_ffa_all_alive(ffa)
+	ffa.match_state = "fighting"
+	for f in fighters:
+		f.is_dead = true
+		f.hp = 0.0
+	ffa._on_fighter_defeated(fighters[0])
+	_check(ffa.match_state == "over" and ffa._winner == null, "all-down 4P draw closes into over with no winner")
+
+	# KO_Death 不被迟到动画覆盖。
+	var probe := fighters[2]
+	probe.is_dead = false
+	probe.hp = probe.max_hp
+	probe.state_name = "idle"
+	probe.anim_cur = ""
+	probe._finish_ko(false)
+	var ko_clip := probe.anim_cur
+	probe._play_anim("Idle", 0.1, 1.0)
+	probe._play_anim("Run", 0.1, 1.0)
+	probe._play_anim("Victory", 0.1, 1.0)
+	_check(probe.state_name == "ko" and probe.is_dead and probe.anim_cur == ko_clip,
+		"KO_Death resists late Idle/Run/Victory animation override")
+
+	# 权威联机护栏：LAN 非房主忽略本地裁决。
+	_set_ffa_all_alive(ffa)
+	ffa.match_state = "fighting"
+	ffa._winner = null
+	fighters[1].is_dead = true
+	fighters[1].hp = 0.0
+	GameState.mode = GameState.GameMode.LAN_CLIENT
+	ffa._on_fighter_defeated(fighters[1])
+	_check(ffa.match_state == "fighting" and ffa._winner == null,
+		"LAN non-host ignores the local defeat verdict")
+
+	# 还原全局与场景状态，避免污染后续测试。
+	GameState.match_format = old_format
+	GameState.mode = old_mode
+	GameState.round_wins_p1 = old_wins_p1
+	GameState.round_wins_p2 = old_wins_p2
+	GameState.current_round_num = old_round_num
+	Engine.time_scale = old_scale
+	ffa.match_state = old_match_state
+	ffa._winner = old_winner
+	ffa._ko_loser = old_ko_loser
+	_set_ffa_all_alive(ffa)
+
+func _set_ffa_all_alive(ffa: ArenaMain) -> void:
+	for f in ffa.fighters:
+		if ArenaMain._live(f):
+			f.is_dead = false
+			f.hp = f.max_hp
+			f.state_name = "idle"
 
 ## 个性化镜头：GameState 单一数据源 / 持久化 / ArenaMain 五参数实时消费 / 面板交互与零泄漏销毁。
 ## 全程备份并还原 user://settings.cfg 与内存默认值，不污染本机配置与后续测试。

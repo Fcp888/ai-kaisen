@@ -11,6 +11,9 @@ class TestSettings extends SettingsPanel:
 		pass
 
 const History = preload("res://scripts/autoload/MatchHistory.gd")
+const MenuLanPage = preload("res://scripts/ui/menu/MenuLanPage.gd")
+const MenuRosterPage = preload("res://scripts/ui/menu/MenuRosterPage.gd")
+const MenuShowcase3D = preload("res://scripts/ui/menu/MenuShowcase3D.gd")
 
 # Keep the original bytes off the write path. The callback must never await.
 static func with_empty_history(run_test: Callable) -> bool:
@@ -62,6 +65,7 @@ func _run() -> void:
 			"legacy stage fallback [%s]" % legacy)
 	check(with_empty_history(_match_history), "history fixture and cleanup")
 	_lan_ips()
+	_menu_pages()
 	_lan_lobby()
 	_lan_resilience()
 	_audio()
@@ -100,6 +104,149 @@ func _lan_ips() -> void:
 		"10.0.1", "10.0.0.1.2", "10..0.1", "10.0.0.", "10.256.0.1", "192.168.1.999",
 		"10.-1.0.1", "10.0.+1.2", "10.0.01.2", "10.0.a.1", "172.16.0.1 ",
 	])).is_empty(), "LAN requires four canonical IPv4 octets")
+
+# 选人/联机/展示页升级回归：入场曲线、七档配色、选中标记、机制徽章、扫描信标、
+# 满房禁用、每槽封闭/开放样式，以及两页 resized 回调互不重复。
+func _menu_pages() -> void:
+	# MenuShowcase3D 入场稳定曲线：起点 0、终点 1，全程有限，仅前半段轻微负冲，后半段单调爬升停稳。
+	var entry_min := 1.0
+	var entry_ok: bool = is_equal_approx(MenuShowcase3D._entry_weight(0.0), 0.0) \
+		and is_equal_approx(MenuShowcase3D._entry_weight(MenuShowcase3D.ENTRY_TIME), 1.0)
+	var tail_ok := true
+	for i in range(25):
+		var w := MenuShowcase3D._entry_weight(MenuShowcase3D.ENTRY_TIME * i / 24.0)
+		if not is_finite(w):
+			entry_ok = false
+		entry_min = minf(entry_min, w)
+		if i >= 15:
+			var prev := MenuShowcase3D._entry_weight(MenuShowcase3D.ENTRY_TIME * (i - 1) / 24.0)
+			if w < prev - 0.0001 or w < 0.0:
+				tail_ok = false
+	check(entry_ok and entry_min >= -0.08 and tail_ok,
+		"MenuShowcase3D 入场稳定曲线 0→1 有限、无深负冲且后半段单调")
+
+	# MenuRosterPage 七档难度配色完整映射与越界钳制
+	var colors_ok: bool = MenuRosterPage.DIFFICULTY_COLORS.size() == 7 \
+		and MenuRosterPage.ROSTER_DIFF_NAMES.size() == 7
+	var map_ok := true
+	for lv in range(7):
+		if MenuRosterPage.difficulty_color(lv) != MenuRosterPage.DIFFICULTY_COLORS[lv]:
+			map_ok = false
+	check(colors_ok and map_ok and MenuRosterPage.difficulty_color(-4) == MenuRosterPage.DIFFICULTY_COLORS[0]
+		and MenuRosterPage.difficulty_color(42) == MenuRosterPage.DIFFICULTY_COLORS[6],
+		"MenuRosterPage 七档难度配色完整映射且越界钳制")
+
+	# SelectionMark：选中进入 0.24s 稳定动画，取消立即复位并停帧
+	var mark := MenuRosterPage.SelectionMark.new(Color("#75E3AB"), false)
+	add_child(mark)
+	mark.select(true)
+	var mark_on: bool = mark.selected and is_equal_approx(mark.remaining, MenuRosterPage.SelectionMark.SETTLE) \
+		and mark.is_processing()
+	mark.select(false)
+	var mark_off: bool = not mark.selected and is_zero_approx(mark.remaining) and not mark.is_processing()
+	check(mark.name == "SelectionMark" and mark.mouse_filter == Control.MOUSE_FILTER_IGNORE and mark_on and mark_off,
+		"SelectionMark 选中进入稳定动画，取消立即复位并停帧")
+	remove_child(mark)
+	mark.free()
+
+	var nm := NetworkManager
+	var old_hosting: bool = nm.is_hosting
+	var old_client: bool = nm.is_client_connected
+	var old_peer = nm.peer
+	var old_active: bool = nm._lan_discovery_active
+	var old_until: int = nm._discovery_until_ms
+	var old_udp_send = nm._udp_send
+	var old_udp_listen = nm._udp_listen
+	var old_peers: Dictionary = nm.lobby_peers
+
+	var menu := MainMenu.new()
+	add_child(menu)
+	menu.current_page = MainMenu.Page.LAN
+	# 修复回归核心：两页各占一条互异回调，杜绝 4.4 静态方法 Callable 判重丢失。
+	var conns: Array = menu.ui_root.resized.get_connections()
+	var unique_conns: bool = conns.size() == 2
+	if unique_conns:
+		for i in range(conns.size()):
+			for j in range(i):
+				if conns[i]["callable"] == conns[j]["callable"]:
+					unique_conns = false
+	check(unique_conns, "主菜单 resized 仅两页各一条互异回调，无重复信号连接报错")
+
+	# 满房禁用态与可加入房间：满员禁用并标「已满」，可加入保持可用
+	nm.is_hosting = false
+	nm.is_client_connected = false
+	nm.peer = null
+	menu._on_rooms_updated([
+		{"ip": "192.168.1.20", "port": GameState.DEFAULT_PORT, "name": "满员房", "stage": "star_temple",
+			"format": GameState.MatchFormat.DUEL_1V1, "players": 2, "max_players": 2},
+		{"ip": "192.168.1.21", "port": GameState.DEFAULT_PORT, "name": "可加入房", "stage": "star_temple",
+			"format": GameState.MatchFormat.DUEL_1V1, "players": 1, "max_players": 2},
+	])
+	var full_btn: Button = menu.lan_rooms_box.get_child(0) as Button
+	var open_btn: Button = menu.lan_rooms_box.get_child(1) as Button
+	check(full_btn != null and full_btn.disabled and full_btn.text.begins_with("已满")
+		and open_btn != null and not open_btn.disabled and open_btn.text.begins_with("加入")
+		and full_btn.mouse_default_cursor_shape == Control.CURSOR_ARROW
+		and open_btn.mouse_default_cursor_shape == Control.CURSOR_POINTING_HAND,
+		"LAN 房间列表满房禁用并标注已满，可加入房间保持可用")
+
+	# 每槽领域徽章：封闭 17.5m 方正描边，开放 25.5m 大圆角，配色区分
+	var meta_closed: Label = menu._lan.lan_slot_meta[0]
+	var meta_open: Label = menu._lan.lan_slot_meta[1]
+	meta_closed.text = ""
+	meta_open.text = ""
+	MenuLanPage._set_badge(meta_closed, MenuLanPage.domain_badge_text(GameState.DomainBarrierMode.CLOSED), MenuLanPage.CLOSED_INK, true)
+	MenuLanPage._set_badge(meta_open, MenuLanPage.domain_badge_text(GameState.DomainBarrierMode.OPEN), MenuLanPage.OPEN_INK, false)
+	var closed_style := meta_closed.get_theme_stylebox("normal") as StyleBoxFlat
+	var open_style := meta_open.get_theme_stylebox("normal") as StyleBoxFlat
+	check(MenuLanPage.domain_badge_text(GameState.DomainBarrierMode.CLOSED) == "封闭 17.5m"
+		and MenuLanPage.domain_badge_text(GameState.DomainBarrierMode.OPEN) == "开放 25.5m"
+		and meta_closed.text == "封闭 17.5m" and meta_open.text == "开放 25.5m"
+		and meta_closed.get_theme_color("font_color") == MenuLanPage.CLOSED_INK
+		and meta_open.get_theme_color("font_color") == MenuLanPage.OPEN_INK
+		and closed_style != null and open_style != null
+		and is_equal_approx(closed_style.corner_radius_top_left, 4.0)
+		and is_equal_approx(open_style.corner_radius_top_left, 16.0),
+		"LAN 每槽领域徽章封闭 17.5m 方正描边 / 开放 25.5m 大圆角且配色区分")
+
+	# 扫描信标：搜索中扫线并保留浏览区，满房琥珀色停扫并隐藏房间区
+	nm._lan_discovery_active = true
+	nm._discovery_until_ms = Time.get_ticks_msec() + 60000
+	nm._udp_send = PacketPeerUDP.new()
+	menu._lan._sync_discovery(true)
+	var scanning_ok: bool = menu._lan._scan_beacon.sweeping \
+		and menu._lan._scan_caption.text.begins_with("UDP 搜索中") \
+		and menu._lan._refresh_button.visible and menu._lan._room_list.visible \
+		and menu._lan._scan_beacon.tint == MenuLanPage.OPEN_INK
+	nm.is_hosting = true
+	nm.lobby_peers = {1: {"slot": 0, "char": "whale"}, 2: {"slot": 1, "char": "claude"}}
+	menu._lan._sync_discovery(true)
+	var full_ok: bool = menu._lan._scan_caption.text == "房间已满 · 广播暂停" \
+		and menu._lan._scan_beacon.tint == MenuLanPage.CLOSED_INK \
+		and not menu._lan._scan_beacon.sweeping \
+		and not menu._lan._room_list.visible and not menu._lan._host_controls.visible \
+		and menu._lan._room_count_label.text == "2 / 2 人"
+	check(scanning_ok and full_ok, "LAN 扫描信标搜索扫线可浏览，满房琥珀色停扫隐藏房间区")
+
+	# 机制徽章：领域效果短标签 + 领域技能说明
+	menu._refresh_roster_info()
+	var badge: Label = menu._roster._mechanic_badge
+	var local_info := GameState.get_char(GameState.local_char_id)
+	check(badge != null and badge.name == "MechanicBadge"
+		and badge.text == str(local_info["domain"]["effect_tag"]).get_slice(" · ", 1)
+		and badge.tooltip_text == str(local_info["skills"]["F"]["desc"]),
+		"选人页机制徽章显示领域效果与领域技能说明")
+
+	remove_child(menu)
+	menu.free()
+	nm.is_hosting = old_hosting
+	nm.is_client_connected = old_client
+	nm.peer = old_peer
+	nm._lan_discovery_active = old_active
+	nm._discovery_until_ms = old_until
+	nm._udp_send = old_udp_send
+	nm._udp_listen = old_udp_listen
+	nm.lobby_peers = old_peers
 
 func _lan_lobby() -> void:
 	var old_format := GameState.match_format

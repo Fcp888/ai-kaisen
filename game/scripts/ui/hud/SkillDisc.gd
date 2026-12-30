@@ -1,9 +1,12 @@
 extends Control
-## 右下角圆形扇形技能盘单元：StyleBoxFlat(999) 圆底 + 抗锯齿 draw_arc 双环/冷却弧/能量弧，纯锐利线条无光晕
+## 右下角技能盘。冷却、缺蓝、封禁与领域就绪分别使用数字弧、警示字、红封和金色呼吸环。
 
 const HudStyle = preload("res://scripts/ui/hud/HudStyle.gd")
 
 const TAU_F: float = 6.28318530718
+const READY_DURATION := 0.26
+const MP_WARNING := Color("#FFB379")
+const COOLDOWN_INK := Color("#90C9FF")
 
 var diameter: float = 68.0
 var slot_id: String = "Q"
@@ -25,8 +28,8 @@ var ready_name: String = ""
 var key_text: String = ""
 var base_cd: float = 3.0
 var cd_value: float = 0.0
-const READY_DURATION := 0.24
 var ready_left := 0.0
+var ready_enabled := true
 var cd_total: float = 3.0
 var ult_ratio: float = 0.0
 var ult_full: bool = false
@@ -123,18 +126,28 @@ func sync_now() -> void:
 	_label_sig = ""
 	_apply_labels()
 
+func is_ready() -> bool:
+	return ready_enabled and not is_melee and not silenced and mp_enough and cd_value <= 0.0 and (not is_ult or ult_full)
+
+func ult_halo_strength() -> float:
+	if not is_ult or not is_ready():
+		return 0.0
+	var period := 0.84 if critical_ult else 1.6
+	return 0.54 - 0.28 * cos(anim_time * TAU_F / period)
+
 func update_cooldown(cd: float, delta: float, allow_flash: bool) -> void:
-	if allow_flash and cd_value > 0.0 and cd == 0.0:
+	var was_cooling := cd_value > 0.0
+	cd_value = maxf(cd, 0.0) if is_finite(cd) else 0.0
+	var can_flash := allow_flash and is_finite(cd) and is_ready()
+	if can_flash and was_cooling:
 		ready_left = READY_DURATION
 		pivot_offset = size * 0.5
 	elif ready_left > 0.0:
-		ready_left = maxf(0.0, ready_left - delta) if allow_flash and cd == 0.0 else 0.0
+		ready_left = maxf(0.0, ready_left - maxf(delta, 0.0)) if can_flash else 0.0
 	else:
-		cd_value = cd
 		return
-	cd_value = cd
 	var remaining := ready_left / READY_DURATION
-	scale = Vector2.ONE * (1.0 + 0.12 * remaining * remaining)
+	scale = Vector2.ONE * (1.0 + 0.085 * remaining * remaining)
 
 func tick_visuals() -> void:
 	_apply_labels()
@@ -151,20 +164,20 @@ func _apply_labels() -> void:
 	elif is_melee:
 		mode = "melee"
 	elif is_ult:
-		if ult_full and cd_value <= 0.01:
+		if is_ready():
 			mode = "ult_ready"
-		elif cd_value > 0.05 and ult_full:
+		elif cd_value > 0.0 and ult_full:
 			mode = "cd"
 			cd_txt = _cd_text(cd_value)
 		else:
 			mode = "ult_charge"
-			pct_txt = "%d%%" % clampi(int(floor(ult_ratio * 100.0)), 0, 99)
-	elif cd_value > 0.05:
+			pct_txt = "已满" if ult_full else "%d%%" % clampi(int(floor(ult_ratio * 100.0)), 0, 99)
+	elif cd_value > 0.0:
 		mode = "cd"
 		cd_txt = _cd_text(cd_value)
 
-	var flashing := ready_left > 0.0 and mp_enough and not ready_name.is_empty()
-	var display_name := ready_name if flashing else skill_name
+	var flashing := ready_left > 0.0 and is_ready()
+	var display_name := ready_name if flashing and not ready_name.is_empty() else skill_name
 	var sig := "%s|%s|%s|%s|%s|%d|%d" % [mode, cd_txt, pct_txt, display_name, key_text, int(mp_enough), int(flashing)]
 	if sig == _label_sig:
 		return
@@ -194,13 +207,22 @@ func _apply_labels() -> void:
 			title.add_theme_color_override("font_color", ncol)
 			title.add_theme_constant_override("outline_size", 2)
 			title.position.y = size.y * 0.5 - 26.0
-			sub.visible = false
+			sub.visible = not mp_enough
+			if not mp_enough:
+				title.text = skill_name.replace("\n", "")
+				title.add_theme_font_size_override("font_size", 10 if title.text.length() > 4 else 12)
+				title.position.y = size.y * 0.5 - 34.0
+				sub.text = "缺蓝"
+				sub.add_theme_font_size_override("font_size", 13)
+				sub.add_theme_color_override("font_color", MP_WARNING)
+				sub.add_theme_constant_override("outline_size", 2)
+				sub.position = Vector2(size.x * 0.5 - sub.size.x * 0.5, size.y * 0.5 - 15.0)
 		"cd":
 			title.visible = false
 			sub.visible = true
 			sub.text = cd_txt
 			sub.add_theme_font_size_override("font_size", 22)
-			sub.add_theme_color_override("font_color", Color(0.94, 0.98, 1.0))
+			sub.add_theme_color_override("font_color", COOLDOWN_INK.lightened(0.60))
 			sub.add_theme_constant_override("outline_size", 3)
 			sub.position = Vector2(size.x * 0.5 - sub.size.x * 0.5, size.y * 0.5 - 23.0)
 		"ult_charge":
@@ -295,15 +317,14 @@ func _draw() -> void:
 			draw_arc(c, r - 3.0, 0.0, TAU_F, 96, Color(1.0, 0.28, 0.30, 0.96), 2.4, true)
 			draw_arc(c, r - 8.5, 0.0, TAU_F, 96, Color(1.0, 0.62, 0.52, 0.34), 1.0, true)
 		elif is_ult:
-			if ult_full and cd_value <= 0.01:
+			var halo := ult_halo_strength()
+			if halo > 0.0:
 				draw_circle(c, r - 2.0, Color(0.36, 0.25, 0.07, 0.94), true, -1.0, true)
 				draw_arc(c, r - 5.5, 0.0, TAU_F, 96, Color(1.0, 0.86, 0.42, 0.75), 1.4, true)
 				draw_arc(c, r + 2.5, 0.0, TAU_F, 128, Color(1.0, 0.85, 0.40, 0.98), 3.2, true)
-				var pulse := 0.5 - 0.5 * cos(anim_time * TAU_F / 1.6)
-				var ring_gold := Color(1.0, 0.79, 0.28, 0.85 - 0.55 * pulse)
-				if critical_ult:
-					ring_gold = ring_gold.lerp(Color(1.0, 0.15, 0.12, ring_gold.a), 0.65 - 0.4 * pulse)
-				draw_arc(c, r + 6.0 + 3.0 * pulse, 0.0, TAU_F, 128, ring_gold, 1.8, true)
+				var ring_gold := Color("#FF8055") if critical_ult else Color("#FFD467")
+				draw_arc(c, r + 5.0, 0.0, TAU_F, 96, Color(ring_gold, 0.21 * halo), 7.0, true)
+				draw_arc(c, r + 5.0 + 3.5 * halo, 0.0, TAU_F, 96, Color(ring_gold, halo), 1.7, true)
 				var spin := fposmod(anim_time * 34.0, 360.0)
 				for k in range(4):
 					var a_start := deg_to_rad(spin + float(k) * 90.0 - 8.0)
@@ -317,10 +338,10 @@ func _draw() -> void:
 					draw_arc(c, r + 2.5, -PI * 0.5, end_a, maxi(16, int(112.0 * ratio)), Color(1.0, 0.80, 0.32, 0.98), 4.0, true)
 					var tip := c + Vector2(cos(end_a), sin(end_a)) * (r + 2.5)
 					draw_circle(tip, 2.2, Color(1.0, 0.95, 0.76, 1.0), true, -1.0, true)
-				if cd_value > 0.05:
+				if cd_value > 0.0:
 					var fcdr := clampf(cd_value / maxf(cd_total, 0.1), 0.0, 1.0)
 					draw_arc(c, r - 5.5, -PI * 0.5, -PI * 0.5 + TAU_F * fcdr, maxi(12, int(72.0 * fcdr)), Color(0.45, 0.80, 1.0, 0.70), 1.8, true)
-		elif cd_value > 0.05:
+		elif cd_value > 0.0:
 			var cdr := clampf(cd_value / maxf(cd_total, 0.1), 0.0, 1.0)
 			draw_circle(c, r - 1.5, Color(0.015, 0.025, 0.05, 0.56), true, -1.0, true)
 			if cdr > 0.01 and cdr < 0.995:
@@ -332,16 +353,18 @@ func _draw() -> void:
 					var a := lerpf(-PI * 0.5, a_end, float(s) / float(segs))
 					poly.append(c + Vector2(cos(a), sin(a)) * (r - 1.5))
 				draw_colored_polygon(poly, Color(0.01, 0.015, 0.03, 0.34))
-			draw_arc(c, r - 4.5, -PI * 0.5, -PI * 0.5 + TAU_F * maxf(cdr, 0.02), maxi(12, int(84.0 * maxf(cdr, 0.05))), accent.lightened(0.22), 3.0, true)
+			draw_arc(c, r - 4.5, -PI * 0.5, -PI * 0.5 + TAU_F * maxf(cdr, 0.02), maxi(12, int(84.0 * maxf(cdr, 0.05))), COOLDOWN_INK, 3.0, true)
 			draw_arc(c, r + 1.5, 0.0, TAU_F, 96, Color(accent.r, accent.g, accent.b, 0.42), 1.2, true)
 		elif not mp_enough:
-			draw_circle(c, r - 2.0, Color(0.03, 0.06, 0.11, 0.34), true, -1.0, true)
+			draw_circle(c, r - 2.0, Color("#2C1D22DC"), true, -1.0, true)
+			for start in [-2.45, 0.69]:
+				draw_arc(c, r - 3.0, start, start + 1.76, 28, MP_WARNING, 2.0, true)
 
-	if ready_left > 0.0:
+	if ready_left > 0.0 and is_ready():
 		var strength := ready_left / READY_DURATION
-		var ring := accent.lerp(Color.WHITE, 0.75)
-		ring.a = strength
-		draw_arc(c, r + 4.0 + 8.0 * (1.0 - strength), 0.0, TAU_F, 96, ring, 2.8, true)
+		var radius := r + 3.0 + 9.0 * (1.0 - strength * strength)
+		draw_arc(c, r - 3.0, 0.0, TAU_F, 80, Color(accent, 0.80 * strength), 3.0, true)
+		draw_arc(c, radius, 0.0, TAU_F, 96, Color(accent.lightened(0.76), strength), 1.5 + 1.6 * strength, true)
 
 	# 4) 底部小键位胶囊衬底（子 Label 在其上方绘制字样）
 	var pr := _pill_rect()
@@ -349,7 +372,7 @@ func _draw() -> void:
 	if silenced:
 		chosen_pill = pill_silence_style
 	elif is_ult:
-		chosen_pill = pill_gold_style if (ult_full and cd_value <= 0.01) else pill_style
+		chosen_pill = pill_gold_style if is_ready() else pill_style
 	elif is_melee:
 		chosen_pill = pill_gold_style
 	draw_style_box(chosen_pill, pr)

@@ -15,6 +15,9 @@ const PICKUP_COLORS := {
 const LOCAL_COLOR := Color(0.42, 0.98, 1.0)
 const ALLY_COLOR := Color(0.24, 0.94, 0.55)
 const ENEMY_COLOR := Color(1.0, 0.45, 0.42)
+const LOCK_INK := Color("#FFDA78")
+const DOT_EDGE := Color("#06101EF2")
+const HEIGHT_STEP := 1.6
 
 var arena_r: float = GameState.ARENA_RADIUS
 var domain_active: bool = false
@@ -54,8 +57,7 @@ func update_from_arena(radius: float, fighters: Array, local_f: Node, fallback: 
 	var dots: Array[Dictionary] = []
 	var roster_count := _collect_fighters(fighters, me, dots)
 	var gems := _collect_pickups(pickups)
-	var dom := _domain_snapshot(domain_info)
-	set_snapshot(safe_r, dom, dots, gems)
+	set_snapshot(safe_r, domain_info, dots, gems)
 	return GameState.is_giant_radius(safe_r) or roster_count > 2 or GameState.match_format == GameState.MatchFormat.TEAM_2V2
 
 static func _resolve_local(fighters: Array, local_f: Node, fallback: Node) -> Object:
@@ -72,9 +74,20 @@ static func _resolve_local(fighters: Array, local_f: Node, fallback: Node) -> Ob
 				break
 	return me
 
+static func elevation_for(delta_y: float) -> int:
+	if not is_finite(delta_y) or absf(delta_y) < HEIGHT_STEP:
+		return 0
+	return 1 if delta_y > 0.0 else -1
+
 static func _collect_fighters(fighters: Array, me: Object, dots: Array[Dictionary]) -> int:
 	# 角色点位：0=本机（亮青+朝向三角），1=友军（翠绿），2=敌方（珊瑚红）
 	var roster_count := 0
+	var local_y := NAN
+	var target: Object = null
+	if is_instance_valid(me) and bool(me.get("lock_on")) and not bool(me.get("is_dead")):
+		var candidate: Variant = me.get("opponent")
+		if candidate is Object and is_instance_valid(candidate):
+			target = candidate
 	if fighters != null:
 		for f in fighters:
 			if not (f is Object) or not is_instance_valid(f):
@@ -110,12 +123,19 @@ static func _collect_fighters(fighters: Array, me: Object, dots: Array[Dictionar
 			var kind := 2
 			if me != null and f == me:
 				kind = 0
+				local_y = fpos.y
 			elif me != null:
 				var mt: Variant = me.get("team_id")
 				var ft: Variant = f.get("team_id")
 				if mt != null and ft != null and GameState.are_allies(int(mt), int(ft), GameState.match_format):
 					kind = 1
-			dots.append({"x": fpos.x, "z": fpos.z, "kind": kind, "yaw": fyaw})
+			dots.append({
+				"x": fpos.x, "y": fpos.y, "z": fpos.z, "kind": kind, "yaw": fyaw,
+				"locked": kind == 2 and f == target,
+			})
+	# 本机未必位于数组开头。只保存数值快照，角色离场时无需管理节点引用。
+	for dot in dots:
+		dot["elevation"] = elevation_for(float(dot["y"]) - local_y)
 	return roster_count
 
 static func _collect_pickups(pickups: Array) -> Array[Dictionary]:
@@ -159,24 +179,25 @@ static func _domain_snapshot(domain_info: Dictionary) -> Dictionary:
 		var c_v: Variant = domain_info.get("center", Vector3.ZERO)
 		if c_v is Vector3 and c_v.is_finite():
 			dom["center"] = c_v
-		var r_v: Variant = domain_info.get("radius", 0.0)
+		dom["closed"] = bool(domain_info.get("closed", true))
+		# 保留权威快照的实际半径。仅在活动领域缺少半径时，按本次形态补全。
+		var fallback := GameState.get_domain_radius(dom["closed"]) if dom["active"] else 0.0
+		var r_v: Variant = domain_info.get("radius", fallback)
 		dom["radius"] = maxf(float(r_v), 0.0) if (r_v is int or r_v is float) and is_finite(float(r_v)) else 0.0
 		dom["active"] = dom["active"] and c_v is Vector3 and c_v.is_finite() and dom["radius"] > 0.0
-		dom["closed"] = bool(domain_info.get("closed", true))
 		var col_v: Variant = domain_info.get("color", null)
 		if col_v is Color:
 			dom["color"] = col_v
 	return dom
 
 func set_snapshot(p_arena_r: float, p_domain: Dictionary, p_fighters: Array[Dictionary], p_pickups: Array[Dictionary]) -> void:
-	arena_r = maxf(p_arena_r, 1.0)
-	domain_active = bool(p_domain.get("active", false))
-	var c_v: Variant = p_domain.get("center", Vector3.ZERO)
-	domain_center = c_v if c_v is Vector3 else Vector3.ZERO
-	var r_v: Variant = p_domain.get("radius", 0.0)
-	domain_radius = maxf(float(r_v), 0.0) if r_v != null else 0.0
-	domain_closed = bool(p_domain.get("closed", true))
-	var col_v: Variant = p_domain.get("color", null)
+	arena_r = maxf(p_arena_r, 1.0) if is_finite(p_arena_r) else 1.0
+	var dom := _domain_snapshot(p_domain)
+	domain_active = dom.active
+	domain_center = dom.center
+	domain_radius = dom.radius
+	domain_closed = dom.closed
+	var col_v: Variant = dom.color
 	if col_v is Color and (col_v as Color).a > 0.01 and ((col_v as Color).r + (col_v as Color).g + (col_v as Color).b) > 0.12:
 		domain_color = col_v
 	else:
@@ -187,8 +208,11 @@ func set_snapshot(p_arena_r: float, p_domain: Dictionary, p_fighters: Array[Dict
 
 func clear_snapshot() -> void:
 	domain_active = false
-	fighter_dots.clear()
-	pickup_dots.clear()
+	domain_closed = true
+	domain_radius = 0.0
+	domain_center = Vector3.ZERO
+	fighter_dots = []
+	pickup_dots = []
 	queue_redraw()
 
 func _map_world(x: float, z: float, limit: float = MAP_R) -> Vector2:
@@ -197,14 +221,27 @@ func _map_world(x: float, z: float, limit: float = MAP_R) -> Vector2:
 		off = off.normalized() * limit
 	return CENTER + off
 
+## 从指向场心的方向向两侧展开的可见半角。外扩波纹与实体边界须分别裁剪。
+static func ring_half_angle(distance: float, radius: float) -> float:
+	if radius <= 0.0 or distance >= MAP_R + radius:
+		return 0.0
+	if distance + radius <= MAP_R:
+		return PI
+	if distance + MAP_R <= radius:
+		return 0.0
+	var cos_half := (distance * distance + radius * radius - MAP_R * MAP_R) / (2.0 * distance * radius)
+	return acos(clampf(cos_half, -1.0, 1.0))
+
 func _draw_domain(dc: Vector2, dr: float) -> void:
 	var dist := dc.distance_to(CENTER)
 	if dist >= MAP_R + dr:
 		return
 	var pulse := 0.5 + 0.5 * sin(anim_time * 4.0)
 	var fill := Color(domain_color, 0.16 if domain_closed else 0.07 + 0.05 * pulse)
-	var start := 0.0
-	var span := TAU_F
+	var axis := (CENTER - dc).angle()
+	var half_arc := ring_half_angle(dist, dr)
+	var start := axis - half_arc
+	var span := half_arc * 2.0
 	if dist + dr <= MAP_R:
 		draw_circle(dc, dr, fill, true, -1.0, true)
 	elif dist + MAP_R <= dr:
@@ -213,12 +250,8 @@ func _draw_domain(dc: Vector2, dr: float) -> void:
 		return
 	else:
 		# 两圆相交：沿领域弧和场地弧围出交集，仅描领域弧。
-		var axis := (CENTER - dc).angle()
 		var chord := (dist * dist + dr * dr - MAP_R * MAP_R) / (2.0 * dist)
-		var half_arc := acos(clampf(chord / dr, -1.0, 1.0))
 		var map_half := acos(clampf((dist - chord) / MAP_R, -1.0, 1.0))
-		start = axis - half_arc
-		span = 2.0 * half_arc
 		var lens := PackedVector2Array()
 		var steps := maxi(2, ceili(span * 12.0))
 		var map_steps := maxi(2, ceili(map_half * 24.0))
@@ -230,13 +263,62 @@ func _draw_domain(dc: Vector2, dr: float) -> void:
 			draw_colored_polygon(lens, fill)
 	var bright := domain_color.lerp(Color.WHITE, 0.30)
 	if domain_closed:
-		draw_arc(dc, dr, start, start + span, 76, Color(bright, 0.98), 2.8, true)
+		draw_arc(dc, dr, start, start + span, 76, DOT_EDGE, 4.0, true)
+		draw_arc(dc, dr, start, start + span, 76, Color(bright, 0.98), 2.3, true)
 	else:
+		# 标准场居中开放时两圆恰好重合，波纹改向内收，避免盖住外圈刻度。
+		var wave := 0.5 - 0.5 * cos(anim_time * TAU / 1.8)
+		var wave_r := dr + (1.0 + 2.3 * wave) * (-1.0 if dr >= MAP_R and dist < 3.4 else 1.0)
+		var wave_half := ring_half_angle(dist, wave_r)
+		if wave_half > 0.001:
+			draw_arc(dc, wave_r, axis - wave_half, axis + wave_half, 76, Color(bright, 0.46 - 0.34 * wave), 1.25, true)
 		var count := maxi(1, roundi(span * dr / 7.0))
 		var step := span / count
 		for i in range(count):
 			var a := start + step * i
-			draw_arc(dc, dr, a, a + step * 0.62, 6, Color(bright, 0.52 + 0.30 * pulse), 1.6, true)
+			draw_arc(dc, dr, a, a + step * 0.62, 6, Color(bright, 0.68 + 0.30 * pulse), 1.9, true)
+
+static func elevation_position(p: Vector2, direction: int, locked: bool) -> Vector2:
+	var spacing := 11.5 if locked else 8.0
+	var marker := p + Vector2.UP * direction * spacing
+	if marker.distance_to(CENTER) > OUTER_R - 7.0:
+		# 靠近盘边时移到侧面，三角仍保持向上或向下。
+		marker = p + Vector2.RIGHT * (-spacing if p.x > CENTER.x else spacing)
+	return marker
+
+func _draw_elevation(p: Vector2, direction: int, locked: bool, col: Color) -> void:
+	var marker := elevation_position(p, direction, locked)
+	var tip := Vector2.UP * direction
+	for layer in range(2):
+		var r := 4.6 if layer == 0 else 3.0
+		draw_colored_polygon(PackedVector2Array([
+			marker + tip * r, marker + Vector2.RIGHT * r - tip * r * 0.65,
+			marker - Vector2.RIGHT * r - tip * r * 0.65,
+		]), DOT_EDGE if layer == 0 else col.lightened(0.54))
+
+func _draw_contact(dot: Dictionary, locked: bool) -> void:
+	var p := _map_world(float(dot.get("x", 0.0)), float(dot.get("z", 0.0)), MAP_R - 1.4)
+	var ally := int(dot.get("kind", 2)) == 1
+	var col := ALLY_COLOR if ally else ENEMY_COLOR
+	if ally:
+		draw_circle(p, 4.8, DOT_EDGE, true, -1.0, true)
+		draw_line(p + Vector2.LEFT * 3.3, p + Vector2.RIGHT * 3.3, col, 2.3, true)
+		draw_line(p + Vector2.UP * 3.3, p + Vector2.DOWN * 3.3, col, 2.3, true)
+	else:
+		for layer in range(2):
+			var r := 5.3 if layer == 0 else 3.7
+			draw_colored_polygon(PackedVector2Array([
+				p + Vector2.UP * r, p + Vector2.RIGHT * r, p + Vector2.DOWN * r, p + Vector2.LEFT * r,
+			]), DOT_EDGE if layer == 0 else col)
+	if locked:
+		var radius := 7.1 + 0.45 * sin(anim_time * 5.0)
+		for i in range(4):
+			var angle := (i + 0.5) * PI * 0.5
+			draw_arc(p, radius, angle - 0.50, angle + 0.50, 9, DOT_EDGE, 3.6, true)
+			draw_arc(p, radius, angle - 0.50, angle + 0.50, 9, LOCK_INK, 1.8, true)
+	var elevation := int(dot.get("elevation", 0))
+	if elevation != 0:
+		_draw_elevation(p, elevation, locked, col)
 
 func _draw() -> void:
 	var c := CENTER
@@ -270,8 +352,6 @@ func _draw() -> void:
 	# 4) 场心参考圈与领域标记均在角色层下方，偏心领域按真实圆心裁剪。
 	if domain_active and domain_radius > 0.0:
 		var dc := _map_world(domain_center.x, domain_center.z, -1.0)
-		if GameState.is_giant_radius(arena_r):
-			draw_arc(c, MAP_R * GameState.DOMAIN_RADIUS_CLOSED / arena_r, 0.0, TAU_F, 64, Color(0.78, 0.88, 1.0, 0.26), 0.8, true)
 		_draw_domain(dc, domain_radius * MAP_R / arena_r)
 		if GameState.is_giant_radius(arena_r) and dc.distance_to(c) <= MAP_R:
 			draw_circle(dc, 2.3, Color(0.02, 0.05, 0.10, 0.88), true, -1.0, true)
@@ -289,18 +369,19 @@ func _draw() -> void:
 		draw_circle(gp, 1.95 + 0.2 * tw, gcol, true, -1.0, true)
 		draw_circle(gp, 0.75, Color(1.0, 1.0, 1.0, 0.85), true, -1.0, true)
 
-	# 6) 角色点位：敌方珊瑚红 / 友军翠绿圆点，本机玩家最后叠画（亮青圆点 + 朝向小三角 + 定位呼吸环）
+	# 6) 队友十字、敌方菱形。锁定框压在其他敌人之上，本机朝向始终可见。
 	var local_dot: Dictionary = {}
+	var locked_dot: Dictionary = {}
 	for d in fighter_dots:
 		var kind := int(d.get("kind", 2))
 		if kind == 0:
 			local_dot = d
-			continue
-		var p := _map_world(float(d.get("x", 0.0)), float(d.get("z", 0.0)), MAP_R - 1.4)
-		var col: Color = ALLY_COLOR if kind == 1 else ENEMY_COLOR
-		draw_circle(p, 3.9, Color(0.01, 0.016, 0.03, 0.90), true, -1.0, true)
-		draw_circle(p, 2.7, col, true, -1.0, true)
-		draw_circle(p + Vector2(-0.6, -0.7), 0.8, Color(1.0, 1.0, 1.0, 0.55), true, -1.0, true)
+		elif kind == 2 and bool(d.get("locked", false)):
+			locked_dot = d
+		else:
+			_draw_contact(d, false)
+	if not locked_dot.is_empty():
+		_draw_contact(locked_dot, true)
 	if not local_dot.is_empty():
 		var pos := Vector2(float(local_dot.get("x", 0.0)), float(local_dot.get("z", 0.0)))
 		var lp := _map_world(pos.x, pos.y, MAP_R - 3.2)

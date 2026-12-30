@@ -13,6 +13,12 @@ const MenuHistoryModal = preload("res://scripts/ui/menu/MenuHistoryModal.gd")
 const HistoryStore = preload("res://scripts/autoload/MatchHistory.gd")
 
 const ROSTER_DIFF_NAMES: Array[String] = ["新手", "标准", "困难", "炼狱", "宗师", "魔王", "镜影"]
+# 与联机大厅共用七档配色。档名始终保留，不靠颜色辨认难度。
+const DIFFICULTY_COLORS := [
+	Color("#75E3AB"), Color("#67D9F5"), Color("#97AEFF"), Color("#FFB481"),
+	Color("#F9D16B"), Color("#FF7786"), Color("#D4A0FF"),
+]
+
 const ROSTER_DIFF_DESCS: Array[String] = [
 	"新手：慢反应、少闪避，适合练手（公平操作）",
 	"标准：有来有回的基础强度（默认基准，公平操作）",
@@ -31,6 +37,51 @@ const SKILL_TAGS := {
 	"超新星群": "7 颗四角星齐射",
 }
 
+## 选中标记单独绘制，不与 MenuStyle 的悬停缩放、边框补间争用属性。
+class SelectionMark extends Control:
+	const SETTLE := 0.24
+	var ink: Color
+	var selected := false
+	var remaining := 0.0
+	var small := false
+
+	func _init(tint: Color, mini: bool) -> void:
+		name = "SelectionMark"
+		ink = tint
+		small = mini
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		set_process(false)
+
+	func select(active: bool) -> void:
+		if active == selected:
+			return
+		selected = active
+		remaining = SETTLE if selected and is_visible_in_tree() else 0.0
+		set_process(remaining > 0.0)
+		queue_redraw()
+
+	func _process(delta: float) -> void:
+		remaining = maxf(0.0, remaining - delta)
+		if remaining == 0.0:
+			set_process(false)
+		queue_redraw()
+
+	func _draw() -> void:
+		if not selected:
+			return
+		var t := remaining / SETTLE
+		var r := (6.5 if small else 9.0) * (1.0 + 0.20 * t * t)
+		var center := Vector2(size.x - r - 5.0, r + 5.0)
+		if t > 0.0:
+			draw_rect(Rect2(Vector2.ZERO, size), Color(ink, 0.18 * t * t))
+		draw_circle(center, r + 1.5, Color("#0A1020"), true, -1.0, true)
+		draw_circle(center, r, ink.lightened(0.2), true, -1.0, true)
+		draw_polyline(PackedVector2Array([
+			center + Vector2(-0.56, -0.02) * r, center + Vector2(-0.16, 0.38) * r,
+			center + Vector2(0.56, -0.36) * r,
+		]), Color("#0A1020"), 2.0, true)
+
 var _options: MenuMatchOptions
 var roster_mode: GameState.GameMode = GameState.GameMode.VS_AI
 var page_roster: Control = null
@@ -44,6 +95,7 @@ var roster_diff_hint: Label = null
 var roster_bo_row: HBoxContainer
 var roster_hero_name: Label = null
 var roster_hero_tag: Label = null
+var _mechanic_badge: Label
 var roster_hero_record: Label = null
 var roster_hp_bar: ProgressBar = null
 var roster_spd_bar: ProgressBar = null
@@ -56,28 +108,44 @@ var roster_skill_rows: Dictionary = {}
 func _init(options: MenuMatchOptions) -> void:
 	_options = options
 
+static func difficulty_color(level: int) -> Color:
+	return DIFFICULTY_COLORS[clampi(level, 0, DIFFICULTY_COLORS.size() - 1)]
+
+## 两页共用安全区父节点。改变窗口尺寸时保留右侧转台的拖动空间。
+static func fit_setup_page(page: Control) -> void:
+	var safe := page.get_parent_control().size
+	page.offset_right = 44.0 + clampf(roundf(safe.x * 0.48), 576.0, 680.0)
+	page.offset_top = 74.0 if safe.y < 777.0 else 80.0
+	page.offset_bottom = -20.0 if safe.y < 777.0 else -28.0
+
 func build(root: Control, input_capsule: Button) -> void:
 	# 标准布局最小高度 669，加上顶部 80 和底部 28。
 	var compact := root.get_viewport().get_visible_rect().size.y < 777
 	page_roster = PanelContainer.new()
 	page_roster.set_anchors_preset(Control.PRESET_LEFT_WIDE)
-	page_roster.offset_left = 44; page_roster.offset_top = 80; page_roster.offset_right = 620; page_roster.offset_bottom = -28
+	page_roster.offset_left = 44
 	page_roster.add_theme_stylebox_override("panel", MenuStyle.style_box(Color(0.04, 0.06, 0.13, 0.84), Color(0.95, 0.78, 0.34, 0.45), 1, 12, 4))
 	root.add_child(page_roster)
+	root.resized.connect(fit_setup_page.bind(page_roster))
+	fit_setup_page(page_roster)
 
 	var mg := MarginContainer.new()
-	# 左右边框分别占 4px 和 1px，留出完整的 534px 内容区。
-	mg.add_theme_constant_override("margin_left", 18); mg.add_theme_constant_override("margin_right", 19)
+	mg.add_theme_constant_override("margin_left", 16)
+	mg.add_theme_constant_override("margin_right", 16)
 	mg.add_theme_constant_override("margin_top", 8 if compact else 12)
 	mg.add_theme_constant_override("margin_bottom", 8 if compact else 12)
 	page_roster.add_child(mg)
 
+	var stack := VBoxContainer.new()
+	stack.add_theme_constant_override("separation", 6)
+	mg.add_child(stack)
 	var roster_scroll := ScrollContainer.new()
+	roster_scroll.follow_focus = true
 	roster_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	roster_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
 	roster_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	roster_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	mg.add_child(roster_scroll)
+	stack.add_child(roster_scroll)
 
 	var vb := VBoxContainer.new()
 	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -91,7 +159,7 @@ func build(root: Control, input_capsule: Button) -> void:
 	_build_difficulty(vb, compact)
 	_build_stages(vb, compact)
 	_build_format_rules(vb, compact)
-	_build_actions(vb, input_capsule)
+	_build_actions(stack, input_capsule)
 
 	refresh_enemy_cards()
 	refresh_diff_btns()
@@ -121,15 +189,31 @@ func _build_fighters(vb: VBoxContainer, compact: bool) -> void:
 	var crow := HBoxContainer.new()
 	crow.add_theme_constant_override("separation", 10)
 	for cid in GameState.CHAR_ORDER:
-		var card := MenuStyle.portrait_card(cid, 120, 88 if compact else 110, true, func():
+		var card := MenuStyle.portrait_card(cid, 112, 94 if compact else 110, true, func():
 			AudioManager.play("ui_click")
 			GameState.local_char_id = cid
 			NetworkManager.send_char_choice(cid)
 			preview_requested.emit(cid)
 		)
+		var info := GameState.get_char(cid)
+		var accent: Color = info["accent"]
+		var role := MenuStyle.fighter_playstyle(info)
+		card.tooltip_text = "%s · %s\n%s" % [info["name"], role, info["domain"]["effect_tag"]]
+		var tag := MenuStyle.make_label(card, role.get_slice(" · ", 0), 11, accent.lightened(0.44))
+		tag.name = "RoleBadge"
+		tag.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		tag.position = Vector2(6, 6)
+		tag.add_theme_stylebox_override("normal", _badge_frame(accent))
+		card.add_child(SelectionMark.new(accent, false))
 		crow.add_child(card)
 		roster_char_cards[cid] = card
 	vb.add_child(crow)
+
+static func _badge_frame(ink: Color) -> StyleBoxFlat:
+	var frame := MenuStyle.style_box(Color("#091123F2"), Color(ink, 0.72), 1, 6)
+	frame.content_margin_left = 5
+	frame.content_margin_right = 5
+	return frame
 
 func _build_stats(vb: VBoxContainer, compact: bool) -> void:
 	# 当前角色数据条
@@ -145,7 +229,7 @@ func _build_stats(vb: VBoxContainer, compact: bool) -> void:
 	img.add_child(ivb)
 
 	var name_r := HBoxContainer.new()
-	name_r.add_theme_constant_override("separation", 12)
+	name_r.add_theme_constant_override("separation", 7)
 	roster_hero_name = Label.new()
 	roster_hero_name.add_theme_font_size_override("font_size", 19)
 	roster_hero_name.add_theme_color_override("font_color", Color(0.96, 0.98, 1.0))
@@ -155,9 +239,14 @@ func _build_stats(vb: VBoxContainer, compact: bool) -> void:
 	roster_hero_tag.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	roster_hero_tag.mouse_filter = Control.MOUSE_FILTER_PASS
 	roster_hero_tag.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	roster_hero_tag.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	roster_hero_tag.add_theme_font_size_override("font_size", 12 if compact else 13)
 	roster_hero_tag.add_theme_color_override("font_color", Color(0.55, 0.88, 1.0))
 	name_r.add_child(roster_hero_tag)
+	_mechanic_badge = MenuStyle.make_label(name_r, "", 11, Color.WHITE)
+	_mechanic_badge.name = "MechanicBadge"
+	_mechanic_badge.mouse_filter = Control.MOUSE_FILTER_PASS
+	_mechanic_badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	roster_hero_record = Label.new()
 	var pill := MenuStyle.style_box(Color("#30291f"), Color("#80683e"), 1, 10)
 	pill.content_margin_left = 8
@@ -242,6 +331,7 @@ func _build_opponents(vb: VBoxContainer) -> void:
 			GameState.remote_char_id = cid
 			refresh_enemy_cards()
 		)
+		ec.add_child(SelectionMark.new(Color("#FF7B81"), true))
 		erow.add_child(ec)
 		roster_enemy_cards[cid] = ec
 	vb.add_child(erow)
@@ -368,8 +458,6 @@ func _build_format_rules(vb: VBoxContainer, compact: bool) -> void:
 	vb.add_child(_options.roster_stage_desc_label)
 
 func _build_actions(vb: VBoxContainer, input_capsule: Button) -> void:
-	var sp := Control.new(); sp.size_flags_vertical = Control.SIZE_EXPAND_FILL; vb.add_child(sp)
-
 	# 底部主行动按钮
 	var act_row := HBoxContainer.new()
 	act_row.add_theme_constant_override("separation", 10)
@@ -441,6 +529,10 @@ func refresh_roster_cards() -> void:
 		var btn: Button = roster_char_cards[cid]
 		var info := GameState.get_char(cid)
 		var sel: bool = (cid == GameState.local_char_id)
+		var mark := btn.get_node("SelectionMark") as SelectionMark
+		mark.select(sel)
+		var line := btn.get_node("AccentLine") as ColorRect
+		line.modulate.a = 1.0 if sel else 0.36
 		var st := btn.get_theme_stylebox("normal") as StyleBoxFlat
 		if st:
 			st.border_color = info["accent"] if sel else Color(0.32, 0.40, 0.56, 0.50)
@@ -450,6 +542,8 @@ func refresh_enemy_cards() -> void:
 	for cid in roster_enemy_cards.keys():
 		var btn: Button = roster_enemy_cards[cid]
 		var sel: bool = (cid == GameState.remote_char_id)
+		var mark := btn.get_node("SelectionMark") as SelectionMark
+		mark.select(sel)
 		var st := btn.get_theme_stylebox("normal") as StyleBoxFlat
 		if st:
 			st.border_color = Color(1.0, 0.42, 0.42, 0.98) if sel else Color(0.32, 0.40, 0.56, 0.50)
@@ -463,30 +557,14 @@ func refresh_diff_btns() -> void:
 		var btn: Button = roster_diff_btns[i]
 		var idx: int = int(i)
 		var sel: bool = (idx == GameState.ai_difficulty)
+		var ink := difficulty_color(idx)
+		var bg := ink.darkened(0.71) if sel else Color("#10182C")
+		MenuStyle.style_button(btn, bg, ink.darkened(0.61), ink if sel else Color(ink, 0.35), ink.lightened(0.24), 14)
+		btn.add_theme_color_override("font_color", ink.lightened(0.4) if sel else ink)
+		btn.tooltip_text = ROSTER_DIFF_DESCS[idx]
 		if sel:
-			if idx == 5:
-				# 魔王：暗红底 + 金色警示描边
-				MenuStyle.style_button(btn, Color(0.24, 0.04, 0.06, 0.96), Color(0.36, 0.07, 0.08, 1.0), Color(1.0, 0.76, 0.26, 1.0), Color(1.0, 0.90, 0.52, 1.0), 6)
-				btn.add_theme_color_override("font_color", Color(1.0, 0.88, 0.52))
-			elif idx == 6:
-				# 镜影：暗紫青底 + 紫青描边
-				MenuStyle.style_button(btn, Color(0.14, 0.08, 0.26, 0.96), Color(0.10, 0.25, 0.30, 1.0), Color(0.58, 0.70, 1.0, 1.0), Color(0.30, 0.94, 1.0, 1.0), 6)
-				btn.add_theme_color_override("font_color", Color(0.76, 0.96, 1.0))
-			else:
-				MenuStyle.style_button(btn, Color(0.95, 0.78, 0.32, 0.92), Color(1.0, 0.86, 0.44, 1.0), Color(1.0, 0.92, 0.62, 0.95), Color(1.0, 0.96, 0.78, 1.0), 6)
-				btn.add_theme_color_override("font_color", Color(0.08, 0.06, 0.02))
-			if idx == 5 or idx == 6:
-				var special_n := btn.get_theme_stylebox("normal") as StyleBoxFlat
-				if special_n != null:
-					special_n.set_border_width_all(2)
-		else:
-			MenuStyle.style_button(btn, Color(0.07, 0.09, 0.18, 0.86), Color(0.13, 0.17, 0.28, 0.95), Color(0.34, 0.42, 0.60, 0.50), Color(0.95, 0.78, 0.34, 0.80), 6)
-			var unsel_col := Color(0.86, 0.90, 0.96)
-			if idx == 5:
-				unsel_col = Color(0.96, 0.72, 0.68)
-			elif idx == 6:
-				unsel_col = Color(0.76, 0.86, 1.0)
-			btn.add_theme_color_override("font_color", unsel_col)
+			var selected := btn.get_theme_stylebox("normal") as StyleBoxFlat
+			selected.set_border_width_all(2)
 	if roster_diff_hint != null:
 		var cur: int = clampi(GameState.ai_difficulty, 0, ROSTER_DIFF_DESCS.size() - 1)
 		if cur == 6:
@@ -507,6 +585,13 @@ func refresh_roster_info() -> void:
 	roster_hero_name.text = str(info["name"])
 	roster_hero_tag.text = MenuStyle.fighter_playstyle(info)
 	roster_hero_tag.tooltip_text = str(info["tag"])
+	var accent: Color = info["accent"]
+	roster_hero_tag.add_theme_color_override("font_color", accent.lightened(0.42))
+	var effect := str(info["domain"]["effect_tag"])
+	_mechanic_badge.text = effect.get_slice(" · ", 1)
+	_mechanic_badge.tooltip_text = str(info["skills"]["F"]["desc"])
+	_mechanic_badge.add_theme_color_override("font_color", accent.lightened(0.50))
+	_mechanic_badge.add_theme_stylebox_override("normal", _badge_frame(accent))
 	var played := 0
 	var wins := 0
 	for entry in HistoryStore.load_entries():

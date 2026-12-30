@@ -55,6 +55,260 @@ func _check_habit_boundaries() -> void:
 			and recent.matches_learned == 4 and PlayerHabitTracker.get_counter_tip(recent).contains("右闪"),
 			"单局 30 次左闪限重，第四局右闪可反超，缺席的旧连击峰值继续消退")
 
+## v0.15.6 回归：未绑定角色时 HUD 跳/闪同步、连击衰减与受击遥测回落安全默认。
+func _check_hud_fallback_defaults() -> void:
+	var hud := HUD.new()
+	add_child(hud)
+	hud._sync_touch_movement_state()
+	var tc: MobileTouchControls = hud.touch_controls
+	var move_ok: bool = tc != null and tc._jumps == 0 and tc._dashes == 0 \
+			and not tc._can_jump and not tc._can_dodge and not tc._airborne
+	hud._sync_combo_decay()
+	var combo_ok: bool = hud._combo_view != null and hud._combo_view.decay_bar != null \
+			and not hud._combo_view.decay_bar.visible
+	var telemetry_ok: bool = hud._lab != null and hud._lab.hit_telemetry_label != null \
+			and hud._lab.hit_telemetry_label.text == "最近受击: --"
+	hud._update_training_telemetry()
+	var telemetry_stay: bool = hud._lab.hit_telemetry_label.text == "最近受击: --"
+	# 裸双人绑定：验证 hp_changed 掉血捕获单次伤害（无真实场地处理器干扰）。
+	var me := FighterController.new()
+	var rival := FighterController.new()
+	me.char_id = "whale"
+	rival.char_id = "gemini"
+	me.is_local_player = true
+	hud.bind_fighters(me, rival)
+	hud._last_hp = 100.0
+	rival.hp_changed.emit(88.0, rival.max_hp)
+	var damage_ok: bool = is_equal_approx(hud._last_hit_damage, 12.0)
+	rival.hp_changed.emit(92.0, rival.max_hp)
+	var heal_ok: bool = is_equal_approx(hud._last_hit_damage, 12.0)
+	hud.bind_all_fighters([])
+	me.free()
+	rival.free()
+	remove_child(hud)
+	hud.queue_free()
+	await get_tree().process_frame
+	_expect(move_ok and combo_ok and telemetry_ok and telemetry_stay and damage_ok and heal_ok,
+		"HUD 未绑定回落安全默认、受击遥测保持 --，绑定后 hp_changed 掉血捕获单次伤害且回血不覆盖")
+
+## v0.15.6 回归：SkillDisc 就绪闪光、大招光环与「缺蓝」提示。
+func _check_skill_disc_states() -> void:
+	var disc := HUD.SkillDisc.new()
+	disc.cd_value = 1.0
+	disc.update_cooldown(0.0, 0.016, true)
+	var flash_on: bool = is_equal_approx(disc.ready_left, HUD.SkillDisc.READY_DURATION) and disc.scale.x > 1.0
+	disc.update_cooldown(0.0, 0.10, true)
+	var flash_decay: bool = disc.ready_left > 0.0 and disc.ready_left < HUD.SkillDisc.READY_DURATION
+	disc.update_cooldown(0.0, 0.016, false)
+	var flash_off: bool = is_zero_approx(disc.ready_left) and is_equal_approx(disc.scale.x, 1.0)
+	disc.mp_enough = false
+	disc._apply_labels()
+	var mp_ok: bool = disc.sub.visible and disc.sub.text == "缺蓝" \
+			and disc.sub.get_theme_color("font_color") == HUD.SkillDisc.MP_WARNING
+	disc.mp_enough = true
+	disc._apply_labels()
+	var mp_restore: bool = not disc.sub.visible
+	disc.free()
+	var ult := HUD.SkillDisc.new()
+	ult.is_ult = true
+	ult.ult_full = true
+	ult.anim_time = 0.0
+	var halo_a: float = ult.ult_halo_strength()
+	ult.anim_time = 0.42
+	var halo_b: float = ult.ult_halo_strength()
+	ult.ult_full = false
+	var halo_off: float = ult.ult_halo_strength()
+	var halo_ok: bool = halo_a > 0.0 and halo_b > 0.0 and is_zero_approx(halo_off) and not is_equal_approx(halo_a, halo_b)
+	ult.free()
+	_expect(flash_on and flash_decay and flash_off and mp_ok and mp_restore and halo_ok,
+		"SkillDisc 冷却结束就绪闪光缩放、缺蓝警示与恢复、大招满能光环呼吸且未满时熄灭")
+
+## v0.15.6 回归：HudCombo SSS 段位阈值与 sync_decay 衰减条平滑走表。
+func _check_combo_rank_and_decay() -> void:
+	var ranks_ok: bool = HUD.HudCombo.rank_for_hits(0) == "" and HUD.HudCombo.rank_for_hits(2) == "" \
+			and HUD.HudCombo.rank_for_hits(3) == "B" and HUD.HudCombo.rank_for_hits(5) == "A" \
+			and HUD.HudCombo.rank_for_hits(10) == "S" and HUD.HudCombo.rank_for_hits(15) == "SS" \
+			and HUD.HudCombo.rank_for_hits(20) == "SSS" and HUD.HudCombo.rank_for_hits(99) == "SSS"
+	var host := Control.new()
+	add_child(host)
+	var combo := HUD.HudCombo.new()
+	combo.build(host)
+	combo.sync_decay(2.0, true)
+	var full_ok: bool = combo.decay_bar.visible and is_equal_approx(combo.decay_bar.value, 1.0)
+	combo.sync_decay(1.0, false)
+	var half_ok: bool = combo.decay_bar.visible and is_equal_approx(combo.decay_bar.value, 0.5)
+	combo.sync_decay(0.0, false)
+	var zero_ok: bool = not combo.decay_bar.visible
+	combo.sync_decay(3.0, false)
+	var window_ok: bool = combo.decay_bar.visible and is_equal_approx(combo.decay_bar.value, 1.0)
+	combo.sync_decay(0.45, false)
+	var tint_ok: bool = combo.decay_bar.visible and combo._decay_fill.bg_color == Color("#FF806E") \
+			and is_equal_approx(combo.decay_bar.value, 0.15)
+	combo.sync_decay(0.0, true)
+	var hidden_ok: bool = not combo.decay_bar.visible
+	host.queue_free()
+	_expect(ranks_ok and full_ok and half_ok and zero_ok and window_ok and tint_ok and hidden_ok,
+		"HudCombo SSS 段位阈值与 sync_decay 全窗/半程/低值警示/归零隐藏")
+
+## v0.15.6 回归：MinimapRadar 高低差、封闭/开放领域半径回补与锁定目标高亮。
+func _check_minimap_radar_regression() -> void:
+	var ele_ok: bool = HUD.MinimapRadar.elevation_for(0.0) == 0 \
+			and HUD.MinimapRadar.elevation_for(3.2) == 1 and HUD.MinimapRadar.elevation_for(-3.2) == -1 \
+			and HUD.MinimapRadar.elevation_for(1.0) == 0 and HUD.MinimapRadar.elevation_for(-1.5) == 0 \
+			and HUD.MinimapRadar.elevation_for(NAN) == 0
+	var snap_closed: Dictionary = HUD.MinimapRadar._domain_snapshot({"active": true, "center": Vector3(3, 0, 1), "closed": true})
+	var snap_open: Dictionary = HUD.MinimapRadar._domain_snapshot({"active": true, "center": Vector3(3, 0, 1), "closed": false})
+	var domain_ok: bool = snap_closed.active and snap_closed.closed and is_equal_approx(snap_closed.radius, 17.5) \
+			and snap_open.active and not snap_open.closed and is_equal_approx(snap_open.radius, 25.5)
+	var me := FighterController.new()
+	var foe := FighterController.new()
+	me.is_local_player = true
+	me.lock_on = true
+	me.opponent = foe
+	me.position = Vector3.ZERO
+	me.rotation.y = 0.0
+	foe.position = Vector3(4, 0, 0)
+	foe.hp = 100.0
+	var dots: Array[Dictionary] = []
+	HUD.MinimapRadar._collect_fighters([me, foe], me, dots)
+	var lock_ok: bool = dots.size() == 2 and int(dots[0].kind) == 0 and int(dots[1].kind) == 2 \
+			and bool(dots[1].locked)
+	me.free()
+	foe.free()
+	_expect(ele_ok and domain_ok and lock_ok,
+		"MinimapRadar elevation_for 高低差、封闭 17.5m/开放 25.5m 领域半径回补与锁定目标高亮")
+
+## v0.15.6 回归：MobileTouchControls 跳/空闪豆点与「空闪」滞空切换。
+func _check_movement_state_dots(tc: MobileTouchControls) -> void:
+	tc.set_movement_state(1, 0, true, false, true)
+	var air_ok: bool = tc._jumps == 1 and tc._dashes == 0 and tc._can_jump and not tc._can_dodge and tc._airborne
+	tc.set_movement_state(2, 1, true, true, false)
+	var ground_ok: bool = tc._jumps == 2 and tc._dashes == 1 and tc._can_jump and tc._can_dodge and not tc._airborne
+	tc.set_movement_state(0, 0, false, false, false)
+	var exhausted_ok: bool = tc._jumps == 0 and tc._dashes == 0 and not tc._can_jump and not tc._can_dodge and not tc._airborne
+	tc.set_movement_state(2, 1, true, true, false)
+	_expect(air_ok and ground_ok and exhausted_ok,
+		"MobileTouchControls 跳/空闪豆点、跳闪灰置与滞空「空闪」状态实时切换")
+
+## v0.15.6 回归：右半屏镜头拖拽死区一次扣除与速度增益有界。
+func _check_camera_deadzone(tc: MobileTouchControls) -> void:
+	var drags: Array[Vector2] = []
+	var on_drag := func(d: Vector2): drags.append(d)
+	tc.camera_dragged.connect(on_drag)
+	var gain_ok: bool = is_equal_approx(MobileTouchControls.look_gain(0.0), 0.72) \
+			and is_equal_approx(MobileTouchControls.look_gain(1400.0), 1.08)
+	var gain_prev := -1.0
+	for s in [0.0, 80.0, 200.0, 500.0, 1150.0, 1400.0]:
+		var g := MobileTouchControls.look_gain(s)
+		if g < gain_prev - 0.001:
+			gain_ok = false
+		gain_prev = g
+	var right := Vector2(tc.size.x * 0.72, tc.size.y * 0.42)
+	var down := InputEventScreenTouch.new()
+	down.index = 30
+	down.pressed = true
+	down.position = tc.get_global_transform_with_canvas() * right
+	tc._input(down)
+	var sub_slop := InputEventScreenDrag.new()
+	sub_slop.index = 30
+	sub_slop.position = down.position + Vector2(3.0, 0.0)
+	sub_slop.relative = Vector2(3.0, 0.0)
+	tc._input(sub_slop)
+	var no_emit_inside: bool = drags.is_empty() and not tc._cam_committed \
+			and tc._cam_drag_dist <= MobileTouchControls.LOOK_DEADZONE + 0.01
+	var cross := InputEventScreenDrag.new()
+	cross.index = 30
+	cross.position = down.position + Vector2(8.0, 0.0)
+	cross.relative = Vector2(5.0, 0.0)
+	tc._input(cross)
+	var emitted_after: bool = drags.size() == 1 and tc._cam_committed \
+			and tc._cam_drag_dist > MobileTouchControls.LOOK_DEADZONE
+	var bounded: bool = emitted_after and drags[0].x >= 3.0 * 0.72 - 0.01 and drags[0].x <= 3.0 * 1.08 + 0.01
+	var up := InputEventScreenTouch.new()
+	up.index = 30
+	up.pressed = false
+	up.position = cross.position
+	tc._input(up)
+	var cleared: bool = tc._cam_finger == -1 and not tc._cam_committed and tc._cam_drag_dist == 0.0
+	tc.camera_dragged.disconnect(on_drag)
+	tc.reset_touches()
+	_expect(gain_ok and no_emit_inside and bounded and cleared,
+		"右半屏镜头拖拽死区一次扣除、[0.72,1.08] 有界速度增益，抬手复位")
+
+## v0.15.6 回归：HUD 每帧接线——触控跳/闪、连击衰减走表与训练场受击遥测。
+func _check_hud_sync_wiring(arena: ArenaMain) -> void:
+	var hud := arena.hud
+	var tc: MobileTouchControls = hud.touch_controls
+	var labels_ok: bool = HUD.HudTrainingPanel.hit_kind_label("light_slash") == "轻击" \
+			and HUD.HudTrainingPanel.hit_kind_label("heavy_finisher") == "重击终结" \
+			and HUD.HudTrainingPanel.hit_kind_label("launch_air") == "挑飞浮空" \
+			and HUD.HudTrainingPanel.hit_kind_label("projectile") == "飞行物" \
+			and HUD.HudTrainingPanel.hit_kind_label("beam_tick") == "光束持续" \
+			and HUD.HudTrainingPanel.hit_kind_label("shockwave") == "冲击波" \
+			and HUD.HudTrainingPanel.hit_kind_label("guard_shield") == "护盾格挡" \
+			and HUD.HudTrainingPanel.hit_kind_label("ko_blow") == "终结击倒" \
+			and HUD.HudTrainingPanel.hit_kind_label("unknown") == ""
+	_expect(labels_ok, "训练场受击遥测 8 类中文标签完整映射，未知类型回落空串")
+	hud.set_training_visible(true)
+	var old_jumps := arena.p1.jumps_left
+	var old_dashes := arena.p1.air_dashes_left
+	var was_dead := arena.p1.is_dead
+	arena.p1.jumps_left = 1
+	arena.p1.air_dashes_left = 0
+	hud._sync_touch_movement_state()
+	var jump_ok: bool = tc._jumps == 1 and tc._dashes == 0
+	arena.p1.is_dead = true
+	hud._sync_touch_movement_state()
+	var dead_ok: bool = not tc._can_jump and not tc._can_dodge
+	arena.p1.is_dead = was_dead
+	arena.p1.jumps_left = old_jumps
+	arena.p1.air_dashes_left = old_dashes
+	hud._sync_touch_movement_state()
+	_expect(jump_ok and dead_ok, "HUD 实时同步本机角色跳/空闪豆点与阵亡灰置")
+
+	var old_count := arena.p1.combo_count
+	var old_decay := arena.p1.combo_decay
+	arena.p1.combo_count = 3
+	arena.p1.combo_decay = 2.4
+	hud._sync_combo_decay()
+	var combo_ok: bool = hud._combo_view.decay_bar.visible and is_equal_approx(hud._combo_view.decay_bar.value, 1.0)
+	arena.p1.combo_decay = 1.2
+	hud._sync_combo_decay()
+	combo_ok = combo_ok and is_equal_approx(hud._combo_view.decay_bar.value, 0.5)
+	arena.p1.combo_count = 0
+	hud._sync_combo_decay()
+	combo_ok = combo_ok and not hud._combo_view.decay_bar.visible
+	arena.p1.combo_count = old_count
+	arena.p1.combo_decay = old_decay
+	hud._sync_combo_decay()
+	_expect(combo_ok, "HUD 每帧同步 combo_decay：满窗走表至半程，连击归零后衰减条隐藏")
+
+	var label: Label = hud._lab.hit_telemetry_label
+	var old_kind: String = arena.p2.last_hit_kind
+	var old_stun := arena.p2.hitstun_timer
+	var old_state: String = arena.p2.state_name
+	arena.p2.last_hit_kind = "beam_tick"
+	arena.p2.hitstun_timer = 0.4
+	arena.p2.state_name = "hit"
+	hud._last_hit_damage = 12.0
+	hud._update_training_telemetry()
+	var tele_ok: bool = label.text.begins_with("最近受击: 光束持续 12") and label.text.contains("硬直")
+	hud.clear_training_hit_telemetry()
+	var cleared_ok: bool = label.text == "最近受击: --" and is_zero_approx(hud._last_hit_damage)
+	_expect(tele_ok and cleared_ok, "训练场受击遥测显示类型/单次伤害/硬直并可清空回 --")
+	arena.p2.last_hit_kind = "launch_air"
+	hud._last_hit_damage = 22.0
+	hud._update_training_telemetry()
+	var after_hit: String = label.text
+	hud._training_reset_btn.pressed.emit()
+	var reset_ok: bool = label.text == "最近受击: --" and is_zero_approx(hud._last_hit_damage)
+	_expect(after_hit.begins_with("最近受击: 挑飞浮空") and reset_ok,
+		"训练场重置按钮联动清空受击遥测")
+	arena.p2.last_hit_kind = old_kind
+	arena.p2.hitstun_timer = old_stun
+	arena.p2.state_name = old_state
+	arena.match_state = "fighting"
+
 func _touch(tc: MobileTouchControls, finger: int, pos: Vector2, pressed: bool = true) -> void:
 	var event := InputEventScreenTouch.new()
 	event.index = finger
@@ -381,6 +635,10 @@ func _check_air_charge_badge(arena: ArenaMain) -> void:
 func _run() -> void:
 	await get_tree().process_frame
 	_check_habit_boundaries()
+	await _check_hud_fallback_defaults()
+	_check_skill_disc_states()
+	_check_combo_rank_and_decay()
+	_check_minimap_radar_regression()
 
 	# 1. GameState 触控模式枚举与信号
 	var orig_mode: int = int(GameState.touch_control_mode)
@@ -666,6 +924,8 @@ func _run() -> void:
 	GameState.set_touch_prefs(orig_opacity, orig_floating, orig_scale)
 	var prefs_restored: bool = int(GameState.touch_opacity_level) == orig_opacity and bool(GameState.touch_floating_stick) == orig_floating and int(GameState.touch_scale_level) == orig_scale and bool(mtc._floating_stick_enabled) == orig_floating and is_equal_approx(mtc.modulate.a, float(GameState.get_touch_opacity_alpha()))
 	_expect(drag_ok and zero_up and returned_home and prefs_restored, "浮动摇杆拖动输出有效方向、抬手立即归零并回位固定底盘，测后偏好复位")
+	_check_movement_state_dots(mtc)
+	_check_camera_deadzone(mtc)
 	mtc.queue_free()
 	await get_tree().process_frame
 
@@ -989,6 +1249,7 @@ func _run() -> void:
 	await _check_giant_radar(arena)
 	await _check_giant_domain_badges(arena)
 	await _check_air_charge_badge(arena)
+	_check_hud_sync_wiring(arena)
 
 	# 4.3 结算评级勋章（v0.11.5）：高战绩胜利 S+ 与低战绩败北 B 落章，结算卡与触控抑制联动
 	arena.p1.hp = arena.p1.max_hp

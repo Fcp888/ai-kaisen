@@ -30,6 +30,12 @@ var _outgoing: AudioStreamPlayer
 var _tracks: Dictionary = {}
 var _fade: Tween
 var _duck: Tween
+var _domain_ducked := false
+var _cutin_active := false
+var _clash_active := false
+var _impact_runs: Dictionary = {}
+var _melee_step := 0
+var _melee_frame := -1
 var _gate_tween: Tween
 var _gate := 1.0
 var _pitch_tween: Tween
@@ -67,6 +73,12 @@ const SFX_LIST := [
 	"climb_step", "mantle", "jump_pad", "pillar_break", "pickup_orb"
 ]
 const SFX_THROTTLE_MS := 35
+const MIN_PITCH := 0.50
+const MAX_PITCH := 1.80
+const IMPACT_WINDOW_MS := 650
+const IMPACTS := ["hit_light", "hit_heavy", "impact_whale", "impact_fengjin", "impact_domain"]
+const ACCENT_LENGTHS := {"air_dash": 0.19, "perfect_chime": 0.25, "launch_sweep": 0.20, "low_pulse": 0.38}
+const ACCENT_COOLDOWNS := {"air_dash": 85, "perfect_chime": 100, "launch_sweep": 90, "low_pulse": 720}
 # 按真实毫秒限流。UI、KO、领域、拾取和技能就绪不共用打击音的冷却。
 const THROTTLED_SFX := {
 	"hit_light": 45, "hit_heavy": 60, "whoosh_light": SFX_THROTTLE_MS, "whoosh_heavy": 50,
@@ -105,6 +117,8 @@ func _ready() -> void:
 			var sound := load(path) as AudioStreamWAV
 			if sound != null and sound.get_length() > 0.0:
 				_streams[sfx] = sound
+	for key: String in ACCENT_LENGTHS:
+		_streams[key] = _make_accent(key, float(ACCENT_LENGTHS[key]))
 	for i in range(12 if OS.has_feature("mobile") else 18):
 		var p := SfxVoice.new()
 		p.bus = _mix_bus
@@ -259,21 +273,76 @@ func _mix_tween() -> Tween:
 	return tween.set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
 
 func play(sfx: String, volume_db: float = 0.0, pitch_jitter: float = 0.06) -> void:
+	if pitch_jitter == 0.0:
+		_play_voice(sfx, volume_db, 0.0, 1.0)
+		return
 	_play_sound(sfx, volume_db, pitch_jitter, 1.0)
+
+# 仅在启动时生成四条短单声道 PCM，播放复用现有声道池。噪声不消耗战斗或音高随机序列。
+func _make_accent(key: String, seconds: float) -> AudioStreamWAV:
+	const RATE := 22050
+	var pcm := PackedByteArray()
+	var frames := roundi(seconds * RATE)
+	pcm.resize(frames * 2)
+	var noise := RandomNumberGenerator.new()
+	noise.seed = 731
+	var low := 0.0
+	var air := 0.0
+	for i in range(frames):
+		var t := float(i) / RATE
+		var u := t / seconds
+		var sample := 0.0
+		match key:
+			"air_dash":
+				# 两级低通之差形成上扫的带通气流。
+				var white := noise.randf_range(-1.0, 1.0)
+				air = lerpf(air, white, 0.24 + 0.67 * u)
+				low = lerpf(low, air, 0.04 + 0.22 * u)
+				sample = (air - low) * sin(PI * u)
+			"perfect_chime":
+				sample = (0.60 * sin(TAU * 1520.0 * t) + 0.22 * sin(TAU * 3260.0 * t)) * exp(-15.0 * t)
+			"launch_sweep":
+				sample = sin(TAU * (145.0 * t + 1480.0 * t * t)) * sin(PI * u) * (1.0 - 0.45 * u)
+			"low_pulse":
+				# 轻重双拍，保留少量谐波，在小扬声器上也听得见。
+				var beat := t if t < 0.16 else t - 0.16
+				var phase := TAU * (96.0 * beat - 90.0 * beat * beat)
+				var env := smoothstep(0.0, 0.009, beat) * (1.0 - smoothstep(0.024, 0.155, beat))
+				sample = (sin(phase) + 0.18 * sin(phase * 2.0)) * env * (0.78 if t < 0.16 else 0.46)
+		sample *= smoothstep(0.0, 0.004, t) * (1.0 - smoothstep(0.86, 1.0, u))
+		pcm.encode_s16(i * 2, roundi(clampf(sample, -1.0, 1.0) * 30000.0))
+	var wave := AudioStreamWAV.new()
+	wave.format = AudioStreamWAV.FORMAT_16_BITS
+	wave.mix_rate = RATE
+	wave.stereo = false
+	wave.data = pcm
+	return wave
+
+func play_air_dash(dodge_jump: bool = false) -> void:
+	_play_voice("air_dash", -9.0 if dodge_jump else -6.0, 0.04, 1.18 if dodge_jump else 1.0)
 
 func play_perfect_dodge() -> void:
 	_play_sound("dodge", -1.5, 0.0, 1.28)
-	_play_sound("buff", -13.0, 0.0, 1.42)
+	_play_voice("perfect_chime", -11.0, 0.0, 1.0)
+
+func play_launch() -> void:
+	_play_voice("launch_sweep", -11.0, 0.035, 1.0)
+
+func play_low_hp_pulse(urgency: float = 1.0) -> void:
+	if not is_finite(urgency) or urgency <= 0.0 or _ko_active:
+		return
+	_play_voice("low_pulse", lerpf(-19.0, -13.0, clampf(urgency, 0.0, 1.0)), 0.0, 1.0)
 
 func play_round_start() -> void:
-	set_ko_slowmo(false)
+	reset_combat_mix()
 	_play_sound("shield", -2.0, 0.0, 0.86)
 	_play_sound("ui_click", -7.0, 0.0, 1.16)
 
 func play_ko_impact() -> void:
 	_play_sound("ko", -2.0, 0.0, 1.0)
-	_play_sound("hit_heavy", -5.0, 0.0, 0.68)
+	_play_voice("hit_heavy", -5.0, 0.0, 0.68)
 	set_ko_slowmo(true)
+	_refresh_duck()
 
 func set_ko_slowmo(active: bool) -> void:
 	if active == _ko_active or not _bgm_ready():
@@ -296,7 +365,8 @@ func reset_ko_slowmo() -> void:
 			player.pitch_scale = player.base_pitch
 
 func _set_ko_mix(value: float) -> void:
-	_ko_mix = value
+	_ko_mix = clampf(value, 0.0, 1.0) if is_finite(value) else 0.0
+	value = _ko_mix
 	var music_pitch := lerpf(1.0, 0.72, value)
 	if is_instance_valid(bgm_player):
 		bgm_player.pitch_scale = music_pitch
@@ -321,7 +391,7 @@ func play_pickup(kind: String = "mp") -> void:
 		_play_sound("buff", -11.0, 0.0, 1.28 if kind == "ult" else 1.12)
 
 func play_projectile_clash() -> void:
-	if not _play_sound("hit_light", -3.0, 0.0, 1.36):
+	if not _play_voice("hit_light", -3.0, 0.0, 1.36):
 		return
 	_cancel_clash_echo()
 	_clash_echo = create_tween().set_ignore_time_scale(true)
@@ -341,29 +411,46 @@ func play_ui(kind: String) -> void:
 		"error": pitch = 0.86
 	_play_sound("ui_click", -9.0 if kind == "hover" else -1.5, 0.0, pitch)
 
+## FighterMelee 先发 combo_changed，再由 FighterController._play_sfx 同步送来本段音色。
+## 一次性消费，不能让四人局下一位玩家的音效沿用上一位的连击数。
+func note_melee_combo(combo_count: int) -> void:
+	_melee_step = clampi(combo_count, 0, 15)
+	_melee_frame = Engine.get_process_frames()
+
+func combo_pitch(combo_count: int = 1) -> float:
+	var step := clampi(combo_count, 1, 15)
+	return lerpf(1.0, 1.18, float(step - 1) / 14.0)
+
+## x 为基准音高，y 为线性振幅倍率。只用独立随机源，振幅在转为 dB 前扰动。
+func impact_variation(combo_count: int = 1, pitch: float = 1.0, spread: float = 0.04) -> Vector2:
+	var base := clampf(pitch, MIN_PITCH, MAX_PITCH) if is_finite(pitch) else 1.0
+	var jitter := clampf(spread, 0.03, 0.06) if is_finite(spread) else 0.04
+	var adjusted := base * combo_pitch(combo_count) * (1.0 + _pitch_rng.randf_range(-jitter, jitter))
+	return Vector2(clampf(adjusted, MIN_PITCH, MAX_PITCH), _pitch_rng.randf_range(0.955, 1.045))
+
 func play_hit_combo(heavy: bool, combo_count: int) -> void:
 	var step := clampi(combo_count, 1, 15)
-	var pitch := lerpf(1.0, 1.18, float(step - 1) / 14.0)
 	var bonus_db := 0.0
 	if step >= 10:
 		bonus_db = 1.6
 	elif step >= 5:
 		bonus_db = 0.8
-	_play_sound("hit_heavy" if heavy else "hit_light", bonus_db, 0.012, pitch)
+	var mix := impact_variation(step)
+	_play_voice("hit_heavy" if heavy else "hit_light", bonus_db + linear_to_db(mix.y), 0.0, mix.x)
 
 func play_prop_hit(hp_ratio: float, is_core: bool = false) -> void:
-	var r := clampf(hp_ratio, 0.0, 1.0)
+	var r := clampf(hp_ratio, 0.0, 1.0) if is_finite(hp_ratio) else 1.0
 	# Keep the ring on the same throttle as the primary hit.
 	if is_core:
-		if _play_sound("hit_heavy", -4.0, 0.0, lerpf(1.14, 0.82, r)):
+		if _play_voice("hit_heavy", -4.0, 0.0, lerpf(1.14, 0.82, r)):
 			_play_sound("shield", -10.0, 0.0, lerpf(1.22, 0.88, r))
-	elif _play_sound("hit_light", -3.5, 0.0, lerpf(1.32, 0.94, r)):
+	elif _play_voice("hit_light", -3.5, 0.0, lerpf(1.32, 0.94, r)):
 		_play_sound("shield", -11.0, 0.0, lerpf(1.42, 1.02, r))
 
 func play_prop_break(is_core: bool = false) -> void:
 	if is_core:
 		_play_sound("pillar_break", -0.5, 0.0, 0.86)
-		_play_sound("impact_domain", -7.0, 0.0, 1.18)
+		_play_voice("impact_domain", -7.0, 0.0, 1.18)
 	else:
 		_play_sound("pillar_break", -1.0, 0.0, 1.06)
 
@@ -371,9 +458,9 @@ func _sfx_priority(sfx: String) -> int:
 	match sfx:
 		"ko", "skill_domain", "impact_domain", "ui_click":
 			return Priority.CRITICAL
-		"skill_supernova", "skill_whale", "skill_fengjin", "impact_whale", "impact_fengjin", "pickup_orb":
+		"skill_supernova", "skill_whale", "skill_fengjin", "impact_whale", "impact_fengjin", "pickup_orb", "perfect_chime":
 			return Priority.SPECIAL
-		"whoosh_light", "whoosh_heavy", "climb_step", "mantle", "jump_pad":
+		"whoosh_light", "whoosh_heavy", "climb_step", "mantle", "jump_pad", "low_pulse", "air_dash", "launch_sweep":
 			return Priority.AMBIENT
 	return Priority.NORMAL
 
@@ -418,6 +505,28 @@ func _acquire_voice(sfx: String) -> SfxVoice:
 	return target
 
 func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> bool:
+	if sfx not in IMPACTS:
+		return _play_voice(sfx, volume_db, pitch_jitter, pitch)
+	var now := Time.get_ticks_msec()
+	var step := 1
+	# 技能和客机命中没有 combo_changed。按同类采样的实际起音计数，不把被限流的多段击算进去。
+	var melee := sfx == "hit_light" or sfx == "hit_heavy"
+	var counted := melee and _melee_step > 0 and _melee_frame == Engine.get_process_frames()
+	if counted:
+		step = _melee_step
+		_melee_step = 0
+	elif _impact_runs.has(sfx):
+		var run: Dictionary = _impact_runs[sfx]
+		if now - int(run.at) <= IMPACT_WINDOW_MS:
+			step = mini(int(run.step) + 1, 15)
+	var mix := impact_variation(step, pitch, pitch_jitter if pitch_jitter > 0.0 else 0.035)
+	if not _play_voice(sfx, volume_db + linear_to_db(mix.y), 0.0, mix.x):
+		return false
+	if not counted:
+		_impact_runs[sfx] = {"at": now, "step": step}
+	return true
+
+func _play_voice(sfx: String, volume_db: float, pitch_jitter: float, pitch: float) -> bool:
 	if _released or sfx_muted or _app_paused or _unfocused or not is_inside_tree() or is_queued_for_deletion():
 		return false
 	if sfx != "ui_click" and not can_process():
@@ -426,7 +535,7 @@ func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: floa
 	if sound == null or not is_finite(volume_db) or not is_finite(master_volume):
 		return false
 	var now_ms := Time.get_ticks_msec()
-	var interval := int(THROTTLED_SFX.get(sfx, 0))
+	var interval := int(THROTTLED_SFX.get(sfx, ACCENT_COOLDOWNS.get(sfx, 0)))
 	if interval > 0 and now_ms - int(_last_sfx_ms.get(sfx, -interval)) < interval:
 		return false
 	var target := _acquire_voice(sfx)
@@ -438,9 +547,9 @@ func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: floa
 	target.volume_db += volume_db + float(SFX_TRIM_DB.get(sfx, 0.0)) + sfx_volume_db + linear_to_db(maxf(master_volume, 0.01))
 	# 围绕调用方的基准音高微调，显式 0 保持固定音高。独立随机源不消耗战斗随机数。
 	if pitch_jitter > 0.0 and is_finite(pitch_jitter):
-		var spread := minf(pitch_jitter, 0.03 if interval > 0 else 0.08)
+		var spread := minf(pitch_jitter, 0.06)
 		pitch *= 1.0 + _pitch_rng.randf_range(-spread, spread)
-	target.base_pitch = maxf(pitch, 0.01) if is_finite(pitch) else 1.0
+	target.base_pitch = clampf(pitch, MIN_PITCH, MAX_PITCH) if is_finite(pitch) else 1.0
 	target.pitch_scale = target.base_pitch * (1.0 if sfx == "ui_click" else lerpf(1.0, 0.90, _ko_mix))
 	target.play()
 	if not target.has_stream_playback():
@@ -452,6 +561,8 @@ func _play_sound(sfx: String, volume_db: float, pitch_jitter: float, pitch: floa
 func _stop_sfx() -> void:
 	_cancel_clash_echo()
 	_last_sfx_ms.clear()
+	_impact_runs.clear()
+	_melee_step = 0
 	for player in _players:
 		if is_instance_valid(player):
 			player.stop()
@@ -605,11 +716,13 @@ func _swap_players() -> void:
 func play_bgm(track: String, fade_sec: float = 0.5) -> void:
 	var key := track.trim_prefix("bgm_").trim_suffix(".wav")
 	var music := _tracks.get(key) as AudioStreamWAV
-	if music == null or not _bgm_ready():
+	if not _bgm_ready():
 		return
-	if key == "menu":
-		_cancel_clash_echo()
-		set_bgm_duck(false)
+	# 场地重建可能请求同一首曲目。必须在同曲早退前清除上一局的压低和变调。
+	if key == "menu" or GameState.STAGE_META.has(key):
+		reset_combat_mix()
+	if music == null:
+		return
 	if _app_paused or _unfocused:
 		_pending_track = key
 		_pending_fade = fade_sec
@@ -659,38 +772,85 @@ func set_bgm_volume_db(db: float) -> void:
 	_mix_bgm()
 
 func _set_duck(value: float) -> void:
-	_duck_factor = value
+	_duck_factor = clampf(value, -9.0, 0.0) if is_finite(value) else 0.0
 	_mix_bgm()
 
 func set_bgm_duck(active: bool) -> void:
-	# ArenaMain 在 KO 结束和提前离场时都会解除压低。
 	if not _bgm_ready():
 		return
+	_domain_ducked = active
 	if not active:
+		_cutin_active = false
+		_clash_active = false
 		set_ko_slowmo(false)
+	_refresh_duck()
+
+## 普通展开、横幅/视频、对顶与 KO 共享一条包络，重触发从当前 dB 平滑接续。
+func set_domain_mix(cutin: bool = false, clash: bool = false) -> void:
+	if not _bgm_ready() or (_cutin_active == cutin and _clash_active == clash):
+		return
+	_cutin_active = cutin
+	_clash_active = clash
+	_refresh_duck()
+
+func _refresh_duck() -> void:
+	if not _bgm_ready():
+		return
 	_kill_tween(_duck)
 	_duck = null
-	var goal := -7.0 if active else 0.0
-	if is_equal_approx(_duck_factor, goal):
-		_set_duck(goal)
+	var goal := 0.0
+	var hold := 0.0
+	if _ko_active:
+		goal = -9.0
+		hold = 1.10
+	elif _clash_active:
+		goal = -7.5
+		hold = 5.1
+	elif _cutin_active:
+		goal = -6.5
+		hold = 6.1
+	elif _domain_ducked:
+		goal = -3.5
+		hold = 6.1
+	if is_zero_approx(goal) and is_zero_approx(_duck_factor):
+		_set_duck(0.0)
 		return
 	_duck = _mix_tween()
-	_duck.tween_method(_set_duck, _duck_factor, goal, 0.2)
+	var attack := 0.045 if _ko_active else 0.085
+	_duck.tween_method(_set_duck, _duck_factor, goal, attack if goal < _duck_factor else 0.32)
+	if hold > 0.0:
+		# 正常结束由场景立即换挡。场景中断、视频未回调等情况仍有有限时长的自动恢复。
+		_duck.tween_interval(hold)
+		_duck.tween_method(_set_duck, goal, 0.0, 0.36)
 	_duck.finished.connect(func() -> void: _duck = null)
+
+func reset_combat_mix() -> void:
+	_kill_tween(_duck)
+	_duck = null
+	_domain_ducked = false
+	_cutin_active = false
+	_clash_active = false
+	_set_duck(0.0)
+	reset_ko_slowmo()
+	_cancel_clash_echo()
+	_impact_runs.clear()
+	_last_sfx_ms.clear()
+	_melee_step = 0
+	_melee_frame = -1
+	for voice in _players:
+		if is_instance_valid(voice) and ACCENT_LENGTHS.has(voice.sfx_id):
+			voice.stop()
+			voice.stream = null
 
 func stop_all_audio() -> void:
 	_pending_track = ""
 	_pending_fade = 0.0
 	_stop_sfx()
-	for tween in [_pitch_tween, _fade, _duck, _gate_tween]:
-		if is_instance_valid(tween) and tween.is_valid():
-			tween.kill()
-	_pitch_tween = null
+	reset_combat_mix()
+	_kill_tween(_fade)
+	_kill_tween(_gate_tween)
 	_fade = null
-	_duck = null
 	_gate_tween = null
-	# 音高立即归位，不依赖任何 Tween；之后清空声道，杜绝 0.72 残留到下一次开局。
-	reset_ko_slowmo()
 	for player in [bgm_player, _outgoing]:
 		if is_instance_valid(player):
 			player.stop()
