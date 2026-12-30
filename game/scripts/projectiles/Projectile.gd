@@ -33,6 +33,13 @@ const DEFAULT_HITS := {
 	"vortex": Feel.HIT_KIND_BEAM, "whirlpool": Feel.HIT_KIND_BEAM,
 }
 var _heavy_bolt := false
+var _can_clash := false
+var _low_perf := false
+var _has_fighters := false
+var _has_arena_radius := false
+var _prop_builder: Node
+var _fengjin_arcs: Array[MeshInstance3D] = []
+var _trail_mat: StandardMaterial3D
 
 var proj_type: String = "orb"
 var hit_kind: String = Feel.HIT_KIND_PROJECTILE
@@ -104,18 +111,29 @@ static func preload_props() -> void:
 func _node_available(node: Variant) -> bool:
 	return is_instance_valid(node) and node is Node and not node.is_queued_for_deletion() and node.is_inside_tree()
 
+func _retire() -> void:
+	# 受击或爆炸回调可能已经清场。保留命中反馈自己的生命周期，弹体子树统一帧末释放。
+	if is_queued_for_deletion():
+		return
+	set_process(false)
+	hide()
+	queue_free()
+
 func _exit_tree() -> void:
 	# top_level 只改变坐标系，地环、尾迹与模型仍由弹体递归销毁。不要逐发清共享缓存。
 	arena_ref = null
 	owner_fighter = null
 	homing_target = null
+	_prop_builder = null
 	hit_targets.clear()
 	whale_rings.clear()
 	whale_ring_mats.clear()
 	blade_trail_mats.clear()
 	_ripples.clear()
+	_fengjin_arcs.clear()
 	_wake = null
 	_trail_mark = null
+	_trail_mat = null
 	bow_shield_mat = null
 	star_flare_mat = null
 	visual_root = null
@@ -128,7 +146,7 @@ func _exit_tree() -> void:
 	grace_rids.clear()
 
 func _is_low_perf() -> bool:
-	if not _node_available(arena_ref):
+	if OS.has_feature("mobile") or not _node_available(arena_ref):
 		return true
 	if arena_ref.has_method("_is_low_perf"):
 		return bool(arena_ref._is_low_perf())
@@ -144,11 +162,17 @@ func setup(params: Dictionary) -> void:
 	var heading: Vector3 = params.get("dir", Vector3.FORWARD)
 	if (not is_same(source, null) and not _node_available(source)) or (not is_same(arena, null) and not _node_available(arena)) \
 			or not start.is_finite() or not heading.is_finite():
-		queue_free()
+		_retire()
 		return
 	owner_fighter = source
 	arena_ref = arena
-	preload_props()
+	_low_perf = _is_low_perf()
+	_has_arena_radius = arena_ref != null and arena_ref.has_method("get_arena_radius")
+	_has_fighters = arena_ref != null and arena_ref.has_method("get_fighters")
+	if arena_ref != null:
+		var builder := arena_ref.get("arena_builder") as Node
+		if _node_available(builder) and builder.has_method("query_hit_destructibles"):
+			_prop_builder = builder
 	proj_type = str(params.get("type", "orb"))
 	# 延迟星雨/领域弹沿用旧工厂，按弹型补齐。近距离命中也不会被误判为平 A。
 	var explicit: String = str(params.get("hit_kind", "")).strip_edges().to_lower()
@@ -157,8 +181,7 @@ func setup(params: Dictionary) -> void:
 	if _visual_id.is_empty() and owner_fighter is FighterController:
 		_visual_id = (owner_fighter as FighterController).char_id
 	_heavy_bolt = proj_type in HEAVY_BOLTS
-	if _heavy_bolt or proj_type in LIGHT_BOLTS:
-		add_to_group("projectiles")
+	_can_clash = _heavy_bolt or proj_type in LIGHT_BOLTS
 	direction = Feel.safe_hit_dir(Vector3.ZERO, heading)
 	speed = float(params.get("speed", 22.0))
 	damage = float(params.get("damage", 40.0))
@@ -174,8 +197,12 @@ func setup(params: Dictionary) -> void:
 	homing_target = candidate if _node_available(candidate) and candidate is Node3D else null
 	homing_strength = float(params.get("homing_strength", 0.0))
 	if not is_finite(speed) or not is_finite(damage) or not is_finite(radius) or not is_finite(life_left) or not is_finite(homing_strength):
-		queue_free()
+		_retire()
 		return
+	if _can_clash:
+		add_to_group("projectiles")
+	if _heavy_bolt or proj_type in ["gemini_star", "gemini_super_star"]:
+		preload_props()
 	# 防穿模：调用方已评估过视线时直接沿用其 grace_rids，并跳过弹体自身的首次评估。
 	if params.has("grace_rids"):
 		_sight_evaluated = true
@@ -200,7 +227,8 @@ func setup(params: Dictionary) -> void:
 	_orient_to_dir()
 	if proj_type in HEAVY_IMPACT_TYPES:
 		_build_ground_ring()
-		_build_speed_streaks()
+		if not _low_perf:
+			_build_speed_streaks()
 
 func _build_speed_streaks() -> void:
 	# 弹体局部 +Z 指向后方，独立于 visual_root 的自旋。
@@ -227,7 +255,7 @@ func _build_speed_streaks() -> void:
 	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 
 func _get_arena_boundary_radius() -> float:
-	if _node_available(arena_ref) and arena_ref.has_method("get_arena_radius"):
+	if _has_arena_radius:
 		return arena_ref.get_arena_radius()
 	return GameState.get_active_arena_radius()
 
@@ -272,6 +300,7 @@ func _make_arc_band(r_in: float, r_out: float, arc_deg: float, segments: int, co
 	var mi := MeshInstance3D.new()
 	mi.mesh = am
 	mi.material_override = mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	return mi
 
 var _ground_ring: MeshInstance3D
@@ -309,9 +338,15 @@ void fragment() {
 
 func _sync_ground_ring() -> void:
 	if _node_available(_ground_ring):
-		_ground_ring.global_position = Vector3(global_position.x, 0.06, global_position.z)
+		var pos := global_position
+		pos.y = 0.06
+		if _ground_ring.global_position != pos:
+			_ground_ring.global_position = pos
 
 var _wake: MultiMesh
+var _wake_origins := PackedVector3Array()
+var _wake_seeds := PackedVector4Array()
+var _last_wake_age := 0.0
 var _seal: Node3D
 var _orbit: Node3D
 var _ripples: Array[Node3D] = []
@@ -394,7 +429,7 @@ func _build_orbit() -> void:
 		_ball(_orbit, pos * 1.7, Vector3.ONE * 0.15, Color(_accent, 0.9))
 
 func _build_vortex() -> void:
-	for i in range(3):
+	for i in range(2 if _low_perf else 3):
 		var layer := Node3D.new()
 		add_child(layer)
 		layer.position.y = i * 0.1
@@ -405,25 +440,24 @@ func _build_vortex() -> void:
 			layer.add_child(arc)
 			arc.rotation.x = PI * 0.5
 			arc.rotate_y(j * PI)
-	var low := _is_low_perf()
-	if low:
+	if _low_perf:
 		return
 	# 预设竖直，圆心高 1.3。平铺后抵消圆心偏移，让外沿留在漩涡内。
 	var portal_scale := clampf(radius / 1.5, 0.05, 0.65)
 	var origin := Vector3(global_position.x, 0.04, global_position.z + 1.3 * portal_scale)
-	var portal := VfxLib.spawn_arcane_portal(arena_ref, origin, 0.0, portal_scale, 1.2, low)
+	var portal := VfxLib.spawn_arcane_portal(arena_ref, origin, 0.0, portal_scale, 1.2, _low_perf)
 	if _node_available(portal):
 		portal.rotate_object_local(Vector3.RIGHT, -PI * 0.5)
 
 # 单次绘制的微网格池。飞行尾迹保留世界坐标，漩涡水滴跟随中心。
 func _build_wake() -> void:
-	var low: bool = _is_low_perf()
-	if not low and _ripples.is_empty() and _visual_id in CombatIds.ALL_CHARS:
+	if not _low_perf and _ripples.is_empty() and _visual_id in CombatIds.ALL_CHARS:
 		# 这层跟随局部飞行轴。后面的 MultiMesh 仍在世界坐标中保留追踪弹的弯曲航迹。
 		_trail_mark = VfxLib.attach_motif(self, _visual_id, Color(_primary, 0.62), Color(_accent, 0.72))
 		if _trail_mark != null:
 			_trail_mark.position.z = radius * 1.2
 			_trail_mark.scale = Vector3.ONE * maxf(radius, 0.1)
+			_trail_mat = _trail_mark.material_override as StandardMaterial3D
 	var batch := MultiMeshInstance3D.new()
 	batch.top_level = _ripples.is_empty()
 	add_child(batch)
@@ -438,7 +472,12 @@ func _build_wake() -> void:
 	_wake.transform_format = MultiMesh.TRANSFORM_3D
 	_wake.use_colors = true
 	var large: bool = proj_type in HEAVY_IMPACT_TYPES or not _ripples.is_empty()
-	_wake.instance_count = (18 if low else 36) if large else (8 if low else 16)
+	_wake.instance_count = (18 if _low_perf else 36) if large else (8 if _low_perf else 16)
+	# XY 为局部扩散方向，ZW 为粒径和散布系数。弯曲尾迹仅需保留上一帧的世界位置。
+	_wake_origins.resize(_wake.instance_count)
+	for i in _wake.instance_count:
+		var angle := i * 2.4
+		_wake_seeds.append(Vector4(cos(angle), sin(angle), 0.125 + 0.055 * sin(i * 4.1), 0.72 + 0.28 * cos(i * 1.7)))
 	if proj_type.begins_with("gemini_"):
 		var star := SurfaceTool.new()
 		star.begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -470,6 +509,12 @@ func _build_wake() -> void:
 	_wake.visible_instance_count = 0
 
 func _update_wake(delta: float) -> void:
+	# 只限装饰采样。用两次采样间的实际时长补齐位移，追踪、碰撞和地环仍逐帧更新。
+	if _low_perf:
+		if _previous_count > 0 and floori(age * 30.0) == floori(_last_wake_age * 30.0):
+			return
+		delta = age - _last_wake_age
+		_last_wake_age = age
 	if _node_available(_trail_mark):
 		var phase: float = fposmod(age * 3.8, 1.0)
 		var extent: float = maxf(radius, 0.1)
@@ -483,13 +528,15 @@ func _update_wake(delta: float) -> void:
 			CombatIds.CHAR_CHATGPT:
 				_trail_mark.position.z = extent * (0.55 + phase * 2.8)
 				extent *= 0.62 + phase * 0.85
-				(_trail_mark.material_override as StandardMaterial3D).albedo_color.a = sin(phase * PI)
+				if _trail_mat != null:
+					_trail_mat.albedo_color.a = sin(phase * PI)
 			CombatIds.CHAR_GEMINI:
 				_trail_mark.rotation.z = -age * 6.0
 				extent *= 0.94 + 0.14 * sin(age * 19.0)
 		_trail_mark.scale = Vector3.ONE * extent
-	var duration := 0.46 if _wake.instance_count > 16 else 0.32
 	var count := _wake.instance_count
+	var duration := 0.46 if count > 16 else 0.32
+	var cycle := age / duration
 	var vortex := not _ripples.is_empty()
 	for i in range(_ripples.size()):
 		if _node_available(_ripples[i]):
@@ -498,43 +545,56 @@ func _update_wake(delta: float) -> void:
 		_seal.rotation.z = 0.17 * sin(age * 3.2)
 	if _node_available(_orbit):
 		_orbit.rotation.z = -age * 12.0
-	var visible_count := count if vortex else mini(count, 1 + int(age / duration * count))
-	_wake.visible_instance_count = visible_count
+	var visible_count := count if vortex else mini(count, 1 + int(cycle * count))
+	if visible_count != _previous_count:
+		_wake.visible_instance_count = visible_count
+	var source := global_transform
+	var whale := proj_type == "giant_whale"
+	var page := _visual_id == CombatIds.CHAR_CLAUDE
+	var dragon := _visual_id == CombatIds.CHAR_CHATGPT
+	var star := proj_type.begins_with("gemini_")
+	var spread := radius * 0.42
+	var tail := radius * 0.68
+	var ring_basis := Basis.IDENTITY
+	if whale:
+		spread = 1.24
+		tail = 2.3
+	elif page:
+		spread = 1.95 if proj_type == "fengjin" else radius * 0.55
+	elif dragon:
+		spread = 0.08
+		ring_basis = source.basis * Basis(Vector3.RIGHT, PI * 0.5)
 	for i in range(visible_count):
-		var t := fposmod(age / duration - float(i) / count, 1.0)
+		var t := fposmod(cycle - float(i) / count, 1.0)
 		var angle := i * 2.4
-		var size := (0.08 + 0.055 * sin(i * 4.1) + 0.045) * (1.0 - t * 0.68)
+		var particle := _wake_seeds[i]
+		var size := particle.z * (1.0 - t * 0.68)
 		var col := _primary.lerp(_accent, t)
-		var pose := _wake.get_instance_transform(i)
+		var origin: Vector3
 		if vortex:
 			var radial := Vector3.RIGHT.rotated(Vector3.UP, angle + t * 5.6)
-			pose.origin = radial * radius * (1.0 - t) + Vector3.UP * (0.32 - t * 0.42)
+			origin = radial * radius * (1.0 - t) + Vector3.UP * (0.32 - t * 0.42)
 		else:
-			var spread := radius * 0.42
-			var tail := radius * 0.68
-			if proj_type == "giant_whale":
-				spread = 1.24
-				tail = 2.3
+			if whale:
 				size *= 1.65
-			elif _visual_id == CombatIds.CHAR_CLAUDE:
-				spread = 1.95 if proj_type == "fengjin" else radius * 0.55
+			elif page:
 				col = _primary if i % 3 else _accent
-			elif _visual_id == CombatIds.CHAR_CHATGPT:
+			elif dragon:
 				col = _primary if i % 2 else _accent
-				spread = 0.08
 				size *= 1.1 + t * 1.8
-			elif proj_type.begins_with("gemini_"):
+			elif star:
 				var pink := Color(0.95, 0.26, 0.7)
 				col = _primary.lerp(pink, t * 2.0) if t < 0.5 else pink.lerp(_accent, t * 2.0 - 1.0)
 				size *= 0.74 + 0.35 * sin(age * 27.0 + i)
-			var drift := global_basis * Vector3(cos(angle), sin(angle), 0.0)
+			var drift := source.basis * Vector3(particle.x, particle.y, 0.0) * spread
 			if t * duration <= delta or i >= _previous_count:
-				pose.origin = global_position - direction * (tail + speed * t * duration) + drift * spread * (0.72 + 0.28 * cos(i * 1.7))
-			pose.origin += (drift * spread * 1.7 + Vector3.UP * 0.42) * delta
-		pose.basis = Basis(Vector3.BACK, angle + t * 4.0).scaled(Vector3.ONE * size)
-		if _visual_id == CombatIds.CHAR_CHATGPT:
-			pose.basis = (global_basis * Basis(Vector3.RIGHT, PI * 0.5)).scaled(Vector3.ONE * size)
-		_wake.set_instance_transform(i, pose)
+				origin = source.origin - direction * (tail + speed * t * duration) + drift * particle.w
+			else:
+				origin = _wake_origins[i]
+			origin += (drift * 1.7 + Vector3.UP * 0.42) * delta
+			_wake_origins[i] = origin
+		var axes := ring_basis if dragon else Basis(Vector3.BACK, angle + t * 4.0)
+		_wake.set_instance_transform(i, Transform3D(axes.scaled(Vector3.ONE * size), origin))
 		_wake.set_instance_color(i, Color(col, (1.0 - t) * 0.82))
 	_previous_count = visible_count
 
@@ -627,11 +687,7 @@ void fragment() {
 				visual_root.add_child(ring)
 				whale_rings.append(ring)
 				whale_ring_mats.append(rmat)
-			var light := OmniLight3D.new()
-			light.light_color = Color(0.25, 0.82, 1.0)
-			light.light_energy = 1.15
-			light.omni_range = 10.5
-			visual_root.add_child(light)
+			_add_glow(Color(0.25, 0.82, 1.0), 1.15, 10.5)
 
 		"fengjin":
 			# 招牌大招：与巨鲸同大的 3D 立体黑红钢印「封禁」双字 + 猩红警示光环 + 环绕电弧锁链!
@@ -643,6 +699,9 @@ void fragment() {
 			_build_seal()
 			var halo := MeshInstance3D.new()
 			var hm := TorusMesh.new()
+			if _low_perf:
+				hm.rings = 32
+				hm.ring_segments = 6
 			hm.inner_radius = 2.95
 			hm.outer_radius = 3.16
 			var hmat := StandardMaterial3D.new()
@@ -661,11 +720,8 @@ void fragment() {
 				var arc := _make_arc_band(3.35, 3.62, 62.0, 10, Color(1.0, 0.14, 0.20, 0.9))
 				arc.rotation.z = deg_to_rad(float(i) * 90.0 + 22.0)
 				fengjin_arc_root.add_child(arc)
-			var light := OmniLight3D.new()
-			light.light_color = Color(1.0, 0.12, 0.16)
-			light.light_energy = 1.1
-			light.omni_range = 11.0
-			visual_root.add_child(light)
+				_fengjin_arcs.append(arc)
+			_add_glow(Color(1.0, 0.12, 0.16), 1.1, 11.0)
 
 		"gemini_star", "gemini_super_star":
 			var is_big := proj_type == "gemini_super_star"
@@ -718,11 +774,7 @@ void fragment() {
 			flare.mesh = fpm
 			flare.material_override = star_flare_mat
 			visual_root.add_child(flare)
-			var glow := OmniLight3D.new()
-			glow.light_color = Color(0.75, 0.42, 1.0)
-			glow.light_energy = 1.1 if is_big else 0.55
-			glow.omni_range = 7.0 if is_big else 3.5
-			visual_root.add_child(glow)
+			_add_glow(Color(0.75, 0.42, 1.0), 1.1 if is_big else 0.55, 7.0 if is_big else 3.5)
 
 		"blade", "page", CombatIds.CHAR_CLAUDE:
 			_build_bolt()
@@ -734,7 +786,7 @@ void fragment() {
 			core_blade.position.z = -0.02
 			visual_root.add_child(core_blade)
 			# 渐变拖尾弧片（错位跟随，层层衰减）
-			for i in range(3):
+			for i in range(1 if _low_perf else 3):
 				var fade := 0.5 - float(i) * 0.14
 				var trail := _make_arc_band(0.55, 1.12, 150.0 - float(i) * 22.0, 14, Color(tint_color.r, tint_color.g, tint_color.b, fade))
 				trail.position.z = 0.18 + float(i) * 0.22
@@ -746,6 +798,15 @@ void fragment() {
 			_build_vortex()
 		_:
 			_build_bolt()
+
+func _add_glow(color: Color, energy: float, reach: float) -> void:
+	if _low_perf:
+		return
+	var light := OmniLight3D.new()
+	light.light_color = color
+	light.light_energy = energy
+	light.omni_range = reach
+	visual_root.add_child(light)
 
 func _find_anim_player(node: Node) -> AnimationPlayer:
 	if node is AnimationPlayer:
@@ -778,30 +839,33 @@ func _spawn_impact_rings(pos: Vector3) -> void:
 	StageProps.spawn_ring(parent, pos, Color(outer, 0.86), 0.68, 3.45, 0.28, Vector3(0.32, 0, -0.14), 0.0, end_tint)
 
 func _resolve_clashes() -> void:
-	if is_queued_for_deletion() or not is_inside_tree():
+	if owner_fighter == null:
 		return
-	if not _node_available(owner_fighter) or get_tree().get_node_count_in_group("projectiles") < 2:
+	var tree := get_tree()
+	if tree.get_node_count_in_group(&"projectiles") < 2:
 		return
-	for node in get_tree().get_nodes_in_group("projectiles"):
-		if not _node_available(node) or node == self:
+	var pos := global_position
+	for node in tree.get_nodes_in_group(&"projectiles"):
+		if node == self or not _node_available(node):
 			continue
 		var other := node as Projectile
-		if other == null or other.arena_ref != arena_ref:
+		if other == null or other.arena_ref != arena_ref or other.owner_fighter == owner_fighter:
 			continue
 		if _heavy_bolt and other._heavy_bolt:
 			continue
 		var reach := radius + other.radius
-		if global_position.distance_squared_to(other.global_position) > reach * reach:
+		var other_pos := other.global_position
+		if pos.distance_squared_to(other_pos) > reach * reach:
 			continue
 		var enemy := other.owner_fighter
-		if not _node_available(enemy) or enemy == owner_fighter:
+		if not _node_available(enemy):
 			continue
 		if owner_fighter is FighterController and enemy is FighterController:
 			if GameState.are_allies(owner_fighter.team_id, enemy.team_id, GameState.match_format):
 				continue
-		if not ObstacleSight.blocking_hit(get_world_3d(), global_position, other.global_position).is_empty():
+		if not ObstacleSight.blocking_hit(get_world_3d(), pos, other_pos).is_empty():
 			continue
-		var contact := global_position.lerp(other.global_position, radius / maxf(reach, 0.001))
+		var contact := pos.lerp(other_pos, radius / maxf(reach, 0.001))
 		var second := other._primary if other._primary != _primary else other._accent
 		if _heavy_bolt or other._heavy_bolt:
 			var heavy := self if _heavy_bolt else other
@@ -810,8 +874,8 @@ func _resolve_clashes() -> void:
 			StageProps.spawn_ring(get_parent(), contact, Color(_primary, 0.86), 0.28, 1.85, 0.26)
 			StageProps.spawn_ring(get_parent(), contact, Color(second, 0.86), 0.28, 1.65, 0.24, Vector3(PI / 2.0, 0, 0))
 		if _node_available(arena_ref) and arena_ref.has_method("spawn_fx_burst"):
-			arena_ref.spawn_fx_burst(contact, _primary, 8, 0.34, 0.22)
-			arena_ref.spawn_fx_burst(contact, second.lightened(0.25), 6, 0.24, 0.16)
+			arena_ref.spawn_fx_burst(contact, _primary, 4 if _low_perf else 8, 0.34, 0.22)
+			arena_ref.spawn_fx_burst(contact, second.lightened(0.25), 3 if _low_perf else 6, 0.24, 0.16)
 		if _node_available(AudioManager):
 			AudioManager.play_projectile_clash()
 		var now_ms := Time.get_ticks_msec()
@@ -824,9 +888,9 @@ func _resolve_clashes() -> void:
 			else:
 				arena_ref.spawn_status_text(contact, "弹道对拼!", Color("#9AEBFF"))
 		if not other._heavy_bolt:
-			other.queue_free()
+			other._retire()
 		if not _heavy_bolt:
-			queue_free()
+			_retire()
 			return
 
 func _lost_context() -> bool:
@@ -835,47 +899,82 @@ func _lost_context() -> bool:
 	return not is_same(arena_ref, null) and not _node_available(arena_ref)
 
 func _process(delta: float) -> void:
-	if not _node_available(self) or not is_finite(delta) or delta < 0.0:
+	if is_queued_for_deletion() or not is_inside_tree() or not is_finite(delta) or delta < 0.0:
 		return
 	if _lost_context() or not _node_available(visual_root) or _wake == null:
-		queue_free()
+		_retire()
+		return
+	if delta == 0.0 and life_left > 0.0:
 		return
 	age += delta
 	life_left -= delta
 	if life_left <= 0.0:
 		_spawn_expire_burst()
-		queue_free()
+		_retire()
 		return
 
-	# 防穿模：调用方未提供 grace_rids 时，首帧自动补全一次视线评估（零遗漏）。
+	var prev := global_position
+	var world := get_world_3d()
+	var target_pos := Vector3.INF
+	if not is_same(homing_target, null):
+		if _node_available(homing_target) and homing_target is Node3D:
+			var dead := (homing_target as FighterController).is_dead if homing_target is FighterController else bool(homing_target.get("is_dead"))
+			if not dead:
+				target_pos = (homing_target as Node3D).global_position + Vector3.UP
+		if not target_pos.is_finite():
+			homing_target = null
 	if not _sight_evaluated:
-		_auto_eval_sight()
+		_auto_eval_sight(world, prev, target_pos)
 
-	# 可选软追踪（目标倒地后停止拐弯鞭尸）
-	if not _node_available(homing_target) or bool(homing_target.get("is_dead")) or not homing_target.global_position.is_finite():
-		homing_target = null
-	elif homing_strength > 0.0:
-		var target_pos: Vector3 = homing_target.global_position + Vector3(0, 1.0, 0)
-		var to_t := Feel.safe_hit_dir(global_position, target_pos, direction)
-		direction = Feel.safe_hit_dir(Vector3.ZERO, direction.lerp(to_t, minf(1.0, homing_strength * delta)), to_t)
-		_orient_to_dir()
+	if homing_target != null and homing_strength > 0.0:
+		var to_t := Feel.safe_hit_dir(prev, target_pos, direction)
+		var heading := Feel.safe_hit_dir(Vector3.ZERO, direction.lerp(to_t, minf(1.0, homing_strength * delta)), to_t)
+		if heading != direction:
+			direction = heading
+			_orient_to_dir()
 
-	var prev: Vector3 = global_position
 	var next := prev + direction * speed * delta
 	if not next.is_finite():
-		queue_free()
+		_retire()
 		return
-	var world := get_world_3d()
-	var obstacle := ObstacleSight.blocking_hit(world, prev, next, grace_rids)
-	if not obstacle.is_empty():
-		# 将扫掠裁在墙前，既不能跨墙结算，也不漏掉低帧率下位于墙前的对手。
-		var surface: Vector3 = obstacle.position
-		global_position = surface.move_toward(prev, 0.001)
-		_hit_fighters(world, prev)
-		if _node_available(self) and not _lost_context():
-			_hit_obstacle(obstacle)
+	# 静止弹仍可对撞、命中掩体和角色，只跳过零长度扫掠。
+	if next != prev:
+		var obstacle := ObstacleSight.blocking_hit(world, prev, next, grace_rids)
+		if not obstacle.is_empty():
+			# 裁在墙前，先结算本段上的角色，避免漏掉低帧率下墙前的对手。
+			var surface: Vector3 = obstacle.position
+			global_position = surface.move_toward(prev, 0.001)
+			_hit_fighters(world, prev)
+			if _node_available(self):
+				_hit_obstacle(obstacle)
+			return
+		global_position = next
+
+	var limit := _get_arena_boundary_radius() + 2.5
+	if next.y < -4.0 or next.x * next.x + next.z * next.z > limit * limit:
+		_spawn_expire_burst()
+		_retire()
 		return
-	global_position = next
+
+	if _can_clash:
+		_resolve_clashes()
+		if is_queued_for_deletion():
+			return
+	if _node_available(_prop_builder):
+		var hit_cnt: int = _prop_builder.query_hit_destructibles(next, radius, damage)
+		# 核心爆炸可能同步 KO 并清场。
+		if is_queued_for_deletion():
+			return
+		if hit_cnt > 0:
+			if not _lost_context():
+				_impact(next)
+			_retire()
+			return
+
+	_hit_fighters(world, prev)
+	if is_queued_for_deletion() or not is_inside_tree():
+		return
+	# 只有仍在飞行的弹体才提交本帧的姿态和尾迹。
 	if _ground_ring != null:
 		_sync_ground_ring()
 
@@ -888,8 +987,10 @@ func _process(delta: float) -> void:
 		# 始终让「封禁」正面朝向当前相机 -> 发射者/对手/旁观者永远看到端正清晰的「封禁」二字！
 		var cam := get_viewport().get_camera_3d()
 		if _node_available(cam):
-			var cp := Vector3(cam.global_position.x, visual_root.global_position.y, cam.global_position.z)
-			if cp.distance_squared_to(visual_root.global_position) > 0.2:
+			var cp := cam.global_position
+			var root_pos := visual_root.global_position
+			cp.y = root_pos.y
+			if cp.distance_squared_to(root_pos) > 0.2:
 				visual_root.look_at(cp, Vector3.UP)
 				visual_root.rotate_y(PI)
 		var s := 1.0 + sin(age * 16.0) * 0.035
@@ -899,10 +1000,11 @@ func _process(delta: float) -> void:
 			fengjin_arc_root.rotation.z += delta * 4.2
 			var flick := 0.7 + 0.3 * sin(age * 22.0) * sin(age * 7.3)
 			fengjin_arc_root.scale = Vector3.ONE * (1.0 + 0.06 * sin(age * 12.0))
-			for arc in fengjin_arc_root.get_children():
-				var arc3d := arc as Node3D
-				if _node_available(arc3d):
-					arc3d.visible = flick > 0.45 or int(age * 20.0 + arc3d.rotation.z) % 3 != 0
+			for arc in _fengjin_arcs:
+				if _node_available(arc):
+					var lit := flick > 0.45 or int(age * 20.0 + arc.rotation.z) % 3 != 0
+					if arc.visible != lit:
+						arc.visible = lit
 	elif proj_type == "giant_whale":
 		# 巨鲸优雅上下起伏破浪飞行
 		visual_root.position.y = sin(age * 6.5) * 0.24
@@ -925,67 +1027,44 @@ func _process(delta: float) -> void:
 
 	_update_wake(delta)
 
-	# 边界检测（安全读取当前活动场地半径，并兼容具体舞台的 arena_builder 半径）
-	var stage_r: float = _get_arena_boundary_radius()
-	var flat_r := Vector2(global_position.x, global_position.z).length()
-	if flat_r > stage_r + 2.5 or global_position.y < -4.0:
-		_spawn_expire_burst()
-		queue_free()
-		return
-
-	if is_in_group("projectiles"):
-		_resolve_clashes()
-		if is_queued_for_deletion():
-			return
-
-	# 可破坏掩体 / 散热核心命中判定
-	if _node_available(arena_ref) and _node_available(arena_ref.get("arena_builder")) and arena_ref.arena_builder.has_method("query_hit_destructibles"):
-		var hit_cnt: int = arena_ref.arena_builder.query_hit_destructibles(global_position, radius, damage)
-		# 散热核心爆炸可同步触发 KO，_clear_attacks 已经把正在执行的弹体标记删除。
-		if not _node_available(self) or _lost_context():
-			return
-		if hit_cnt > 0:
-			_impact(global_position)
-			queue_free()
-			return
-
-	_hit_fighters(world, prev)
-
 func _hit_fighters(world: World3D, prev: Vector3) -> void:
-	# 命中判定（支持 2v2 友伤免疫与 4 人混战）
-	if _node_available(arena_ref) and arena_ref.has_method("get_fighters"):
-		for f in arena_ref.get_fighters():
-			if not _node_available(f) or not f is FighterController or f == owner_fighter or f in hit_targets:
-				continue
-			if owner_fighter is FighterController and GameState.are_allies(owner_fighter.team_id, f.team_id, GameState.match_format):
-				continue
-			if f.is_dead or f.hp <= 0.0 or f.invuln_timer > 0.0:
-				continue
-			var f_center: Vector3 = f.global_position + Vector3(0, 0.95, 0)
-			var contact := global_position
-			if prev.distance_squared_to(global_position) > 0.00000001:
-				contact = Geometry3D.get_closest_point_to_segment(f_center, prev, global_position)
-			if contact.distance_squared_to(f_center) <= (radius + 0.72) * (radius + 0.72):
-				# 碰撞半径能先于弹心触及墙后身体，接触点到胸口也必须畅通。
-				if not ObstacleSight.blocking_hit(world, contact, f_center, grace_rids).is_empty():
-					continue
-				hit_targets.append(f)
-				_on_hit(f)
-				if not _node_available(self):
-					return
-				if not pierce or _lost_context():
-					queue_free()
-					return
+	if not _has_fighters or not _node_available(arena_ref) or is_queued_for_deletion():
+		return
+	# 实战直接遍历当前名单并逐个验活，避免 get_fighters() 每弹每帧复制数组。
+	var fighters: Array = (arena_ref as ArenaMain).fighters if arena_ref is ArenaMain else arena_ref.get_fighters()
+	var pos := global_position
+	var moving := prev.distance_squared_to(pos) > 0.00000001
+	var reach_sq := (radius + 0.72) * (radius + 0.72)
+	for f in fighters:
+		if f == owner_fighter or not _node_available(f) or not f is FighterController or f in hit_targets:
+			continue
+		if owner_fighter is FighterController and GameState.are_allies(owner_fighter.team_id, f.team_id, GameState.match_format):
+			continue
+		if f.is_dead or f.hp <= 0.0 or f.invuln_timer > 0.0:
+			continue
+		var f_center: Vector3 = f.global_position + Vector3(0, 0.95, 0)
+		var contact := Geometry3D.get_closest_point_to_segment(f_center, prev, pos) if moving else pos
+		if contact.distance_squared_to(f_center) > reach_sq:
+			continue
+		# 碰撞半径能先于弹心触及墙后身体，接触点到胸口也必须畅通。
+		if not ObstacleSight.blocking_hit(world, contact, f_center, grace_rids).is_empty():
+			continue
+		hit_targets.append(f)
+		_on_hit(f)
+		if not _node_available(self):
+			return
+		if not pierce or _lost_context():
+			_retire()
+			return
 
 # 直射沿实际航向取样，追踪弹只参考仍在场的目标。垂直星雨不借用施法者另一条锁敌线。
-func _auto_eval_sight() -> void:
+func _auto_eval_sight(world: World3D, origin: Vector3, target_pos: Vector3) -> void:
 	_sight_evaluated = true
 	if speed <= 0.0 or direction.y < -0.99:
 		return
-	var target_pos := global_position + direction * speed * life_left
-	if _node_available(homing_target) and not bool(homing_target.get("is_dead")):
-		target_pos = homing_target.global_position + Vector3.UP
-	var sight := ObstacleSight.evaluate_shot(get_world_3d(), global_position, target_pos)
+	if not target_pos.is_finite():
+		target_pos = origin + direction * speed * life_left
+	var sight := ObstacleSight.evaluate_shot(world, origin, target_pos)
 	grace_rids.assign(sight.grace_rids)
 
 
@@ -996,10 +1075,11 @@ func _hit_obstacle(hit: Dictionary) -> void:
 	if _node_available(collider) and collider.has_method("take_prop_damage"):
 		collider.take_prop_damage(damage, contact)
 		# 核心反击可能已经同步结束回合。
-		if not _node_available(self) or _lost_context():
+		if not _node_available(self):
 			return
-	_impact(contact)
-	queue_free()
+	if not _lost_context():
+		_impact(contact)
+	_retire()
 
 
 func _impact(pos: Vector3, victim: FighterController = null, heavy_clash: bool = false) -> void:
@@ -1010,7 +1090,6 @@ func _impact(pos: Vector3, victim: FighterController = null, heavy_clash: bool =
 		kind = _visual_id
 	var p: Dictionary = Feel.get_projectile_profile(kind)
 	var hit_dir: Vector3 = Feel.safe_hit_dir(Vector3.ZERO, direction)
-	var low: bool = _is_low_perf()
 	if _node_available(victim):
 		# 必须读取结算后的类型。近身弹、空中重击、盾挡以及瞬间补血木桩共享这条路径。
 		var resolved: String = victim.last_hit_kind if Feel.HIT_PROFILES.has(victim.last_hit_kind) else hit_kind
@@ -1024,7 +1103,7 @@ func _impact(pos: Vector3, victim: FighterController = null, heavy_clash: bool =
 			return
 		if not (arena_ref is ArenaMain):
 			_spawn_impact_rings(pos)
-		if not low and proj_type == "fengjin":
+		if not _low_perf and proj_type == "fengjin":
 			_spawn_fengjin_cross(pos)
 		return
 	# 对撞、墙面、到期爆散没有受击者，不得触发局部顿帧、命中音或镜头冲击。
@@ -1036,8 +1115,8 @@ func _impact(pos: Vector3, victim: FighterController = null, heavy_clash: bool =
 				1, ceili(float(p.spark_count) * 0.5), false)
 	else:
 		_spawn_impact_rings(pos)
-	if heavy_clash and proj_type in HEAVY_BOLTS:
-		VfxLib.spawn_lightning_strike(arena_ref, pos, 0.72, low)
+	if heavy_clash and _heavy_bolt and not _low_perf:
+		VfxLib.spawn_lightning_strike(arena_ref, pos, 0.72, _low_perf)
 
 
 func _on_hit(target: FighterController) -> void:
@@ -1061,7 +1140,7 @@ func _on_hit(target: FighterController) -> void:
 		return
 	if not _node_available(self) or not _node_available(target) or _lost_context():
 		return
-	var height: float = 1.2 if proj_type in HEAVY_BOLTS else 1.0
+	var height: float = 1.2 if _heavy_bolt else 1.0
 	_impact(hit_pos + Vector3.UP * height, target)
 
 
@@ -1107,7 +1186,7 @@ func _spawn_fengjin_cross(pos: Vector3) -> void:
 func _spawn_expire_burst() -> void:
 	if not is_inside_tree():
 		return
-	if proj_type in HEAVY_BOLTS:
+	if _heavy_bolt:
 		_impact(global_position)
 	else:
 		_spawn_impact_rings(global_position)

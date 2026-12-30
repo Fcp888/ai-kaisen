@@ -57,6 +57,15 @@ var back_btn: Button = null
 var page_badge_label: Label = null
 var page_badge_panel: PanelContainer = null
 var active_panel_tween: Tween = null
+var _sliding_panel: Control
+var _panel_rest_x := 0.0
+var _page_shown := false
+var _styled_stage := ""
+var _styled_format := Vector2i(-1, -1)
+var _displayed_character := ""
+var _touch_layout := -1
+var _lobby_refresh_pending := false
+var _room_snapshot: Array = []
 var keybind_panel: KeybindPanel = null
 var settings_panel: SettingsPanel = null
 var bgm_btn: Button = null
@@ -354,62 +363,93 @@ func _init() -> void:
 	_roster.launch_requested.connect(_launch_arena)
 	_lan.preview_requested.connect(_refresh_preview)
 	_lan.config_changed.connect(_refresh_stage_fmt_btns)
-	_history.reopen_requested.connect(_open_history)
+	_history.reopen_requested.connect(_on_history_reopened)
 	_history.launch_requested.connect(_launch_arena)
 	_showcase.preview_changed.connect(_refresh_character_ui)
 
 func _ready() -> void:
 	AudioManager.play_bgm("menu", 0.6)
-	_build_3d_stage()
-	_build_ui()
+	if not is_instance_valid(ui_root):
+		_build_3d_stage()
+		_build_ui()
+		keybind_panel = KeybindPanel.new()
+		add_child(keybind_panel)
+		settings_panel = SettingsPanel.new()
+		add_child(settings_panel)
+		keybind_panel.visibility_changed.connect(_cancel_stage_drag)
+		settings_panel.visibility_changed.connect(_cancel_stage_drag)
+		settings_panel.glow_changed.connect(_on_glow_changed)
+		settings_panel.bgm_mute_changed.connect(_on_bgm_mute_changed)
+	_scene_change_requested = false
+	_set_external_signals(true)
 	_apply_safe_area()
-	var vp := get_viewport()
-	if vp != null and not vp.size_changed.is_connected(_apply_safe_area):
-		vp.size_changed.connect(_apply_safe_area)
-	keybind_panel = KeybindPanel.new()
-	add_child(keybind_panel)
-	settings_panel = SettingsPanel.new()
-	add_child(settings_panel)
-	keybind_panel.visibility_changed.connect(_cancel_stage_drag)
-	settings_panel.visibility_changed.connect(_cancel_stage_drag)
-	settings_panel.glow_changed.connect(_on_glow_changed)
-	settings_panel.bgm_mute_changed.connect(func(_m): _refresh_bgm_button())
 	_on_glow_changed(settings_panel.glow_enabled)
 	_refresh_bgm_button()
-	KeybindManager.bindings_changed.connect(_refresh_roster_skills)
-	if GameState.has_signal("touch_mode_changed"):
-		var touch_cb := Callable(self, "_on_touch_mode_changed")
-		if not GameState.is_connected("touch_mode_changed", touch_cb):
-			GameState.connect("touch_mode_changed", touch_cb)
 	_on_touch_mode_changed()
 	_refresh_preview(GameState.local_char_id, true)
-	_switch_page(Page.HOME, false)
+	_switch_page(current_page, false)
 
-	NetworkManager.rooms_updated.connect(_on_rooms_updated)
-	NetworkManager.peer_connected_game.connect(_on_peer_connected)
-	NetworkManager.peer_disconnected_game.connect(_on_peer_disconnected)
-	NetworkManager.connection_failed_game.connect(_on_conn_failed)
-	NetworkManager.start_match_signal.connect(_on_start_match_rpc)
-	NetworkManager.remote_char_selected.connect(_on_remote_char_selected)
-	NetworkManager.match_config_changed.connect(_on_match_config_changed)
-	NetworkManager.lobby_updated.connect(_on_lobby_updated)
-	NetworkManager.ping_updated.connect(_on_ping_updated)
+func _set_external_signals(enabled: bool) -> void:
+	var vp := get_viewport()
+	if is_instance_valid(vp):
+		_set_subscription(vp.size_changed, _apply_safe_area, enabled)
+	if is_instance_valid(KeybindManager):
+		_set_subscription(KeybindManager.bindings_changed, _refresh_roster_skills, enabled)
+	if is_instance_valid(GameState) and GameState.has_signal("touch_mode_changed"):
+		_set_subscription(GameState.touch_mode_changed, _on_touch_mode_changed, enabled)
+	if not is_instance_valid(NetworkManager):
+		return
+	_set_subscription(NetworkManager.rooms_updated, _on_rooms_updated, enabled)
+	_set_subscription(NetworkManager.peer_connected_game, _on_peer_connected, enabled)
+	_set_subscription(NetworkManager.peer_disconnected_game, _on_peer_disconnected, enabled)
+	_set_subscription(NetworkManager.connection_failed_game, _on_conn_failed, enabled)
+	_set_subscription(NetworkManager.start_match_signal, _on_start_match_rpc, enabled)
+	_set_subscription(NetworkManager.remote_char_selected, _on_remote_char_selected, enabled)
+	_set_subscription(NetworkManager.match_config_changed, _on_match_config_changed, enabled)
+	_set_subscription(NetworkManager.lobby_updated, _on_lobby_updated, enabled)
+	_set_subscription(NetworkManager.ping_updated, _on_ping_updated, enabled)
 	if NetworkManager.has_signal("slot_configs_updated"):
-		NetworkManager.slot_configs_updated.connect(_on_slot_configs_updated)
+		_set_subscription(NetworkManager.slot_configs_updated, _on_slot_configs_updated, enabled)
+
+func _set_subscription(source: Signal, callback: Callable, enabled: bool) -> void:
+	if not enabled:
+		_disconnect_if_connected(source, callback)
+	elif not source.is_connected(callback):
+		source.connect(callback)
+
+func _on_bgm_mute_changed(_muted: bool) -> void:
+	_refresh_bgm_button()
+
+# 房主改赛制通常连续发 config、lobby 和 slot 通知。帧末只读取一次最新名单。
+func _queue_lobby_refresh() -> void:
+	if current_page == Page.LAN and not _lobby_refresh_pending and not _scene_change_requested:
+		_lobby_refresh_pending = true
+		call_deferred("_flush_lobby_refresh")
+
+func _flush_lobby_refresh() -> void:
+	if not _lobby_refresh_pending:
+		return
+	_lobby_refresh_pending = false
+	if is_inside_tree() and current_page == Page.LAN and not _scene_change_requested:
+		_refresh_lan_lobby()
 
 func _on_slot_configs_updated() -> void:
-	_options.refresh_domain_scale_btns()
-	_refresh_lan_lobby()
+	if current_page == Page.LAN:
+		_queue_lobby_refresh()
+	elif current_page == Page.ROSTER:
+		_options.refresh_domain_scale_btns()
 
 func _on_ping_updated(_ms: int) -> void:
 	if current_page == Page.LAN:
-		_refresh_lan_lobby()
+		# 房主每位玩家的延迟各自变化，同步刷新槽位，不动房间、赛制和搜索控件。
+		_lan._refresh_slots(int(GameState.match_format), NetworkManager.lobby_peers)
 
 func _on_match_config_changed(_stage_id: String, _fmt: int) -> void:
-	_refresh_stage_fmt_btns()
+	_sync_match_options()
+	_queue_lobby_refresh()
 
 func _on_lobby_updated(_peers: Dictionary, _stage_id: String, _fmt: int) -> void:
-	_refresh_lan_lobby()
+	_queue_lobby_refresh()
 
 func _disconnect_if_connected(source: Signal, callback: Callable) -> void:
 	if source.is_connected(callback):
@@ -427,8 +467,14 @@ func _launch_arena() -> void:
 	var err: Error = get_tree().change_scene_to_file("res://scenes/Arena.tscn")
 	if err != OK:
 		_scene_change_requested = false
+		_resume_lan_discovery_if_idle()
 
 func _exit_tree() -> void:
+	_set_external_signals(false)
+	_lobby_refresh_pending = false
+	_page_shown = false
+	_displayed_character = ""
+	_finish_panel_transition()
 	_cancel_stage_drag()
 	_clear_preview()
 	# 已装到角色上的动画是独立副本，清理源片段不会中断战斗播放器。
@@ -436,28 +482,10 @@ func _exit_tree() -> void:
 	if accent_tween != null and accent_tween.is_valid():
 		accent_tween.kill()
 	accent_tween = null
-	if active_panel_tween != null and active_panel_tween.is_valid():
-		active_panel_tween.kill()
-	active_panel_tween = null
-
-	var vp := get_viewport()
-	if vp != null:
-		_disconnect_if_connected(vp.size_changed, _apply_safe_area)
-	_disconnect_if_connected(KeybindManager.bindings_changed, _refresh_roster_skills)
-	_disconnect_if_connected(GameState.touch_mode_changed, _on_touch_mode_changed)
-	_disconnect_if_connected(NetworkManager.rooms_updated, _on_rooms_updated)
-	_disconnect_if_connected(NetworkManager.peer_connected_game, _on_peer_connected)
-	_disconnect_if_connected(NetworkManager.peer_disconnected_game, _on_peer_disconnected)
-	_disconnect_if_connected(NetworkManager.connection_failed_game, _on_conn_failed)
-	_disconnect_if_connected(NetworkManager.start_match_signal, _on_start_match_rpc)
-	_disconnect_if_connected(NetworkManager.remote_char_selected, _on_remote_char_selected)
-	_disconnect_if_connected(NetworkManager.match_config_changed, _on_match_config_changed)
-	_disconnect_if_connected(NetworkManager.lobby_updated, _on_lobby_updated)
-	_disconnect_if_connected(NetworkManager.ping_updated, _on_ping_updated)
-	if NetworkManager.has_signal("slot_configs_updated"):
-		_disconnect_if_connected(NetworkManager.slot_configs_updated, _on_slot_configs_updated)
-	if NetworkManager.has_method("set_lan_discovery_active"):
+	if is_instance_valid(NetworkManager) and NetworkManager.has_method("set_lan_discovery_active"):
 		NetworkManager.set_lan_discovery_active(false)
+	# 同一实例重新挂树时复用页面，等子节点入树后再恢复预览和外部订阅。
+	request_ready()
 
 func _on_start_match_rpc(_p1: String, _p2: String) -> void:
 	if current_page == Page.LAN and NetworkManager.is_lan_active():
@@ -477,8 +505,9 @@ func show_page(page_name: String) -> void:
 			_switch_page(Page.HOME, false)
 
 func _open_roster(mode: GameState.GameMode, animate: bool = true) -> void:
-	roster_mode = mode
-	_refresh_roster_mode_ui()
+	if roster_mode != mode:
+		roster_mode = mode
+		_refresh_roster_mode_ui()
 	_switch_page(Page.ROSTER, animate)
 
 func _quick_match() -> void:
@@ -490,33 +519,49 @@ func _open_keybinds() -> void:
 		keybind_panel.open_panel()
 
 # ====================== 页面切换与状态刷新 ======================
+func _finish_panel_transition() -> void:
+	if active_panel_tween != null and active_panel_tween.is_valid():
+		active_panel_tween.kill()
+	if is_instance_valid(_sliding_panel):
+		_sliding_panel.modulate.a = 1.0
+		_sliding_panel.position.x = _panel_rest_x
+		# 滑动中若父控件已重算 offset_right，恢复 x 后按新的安全区重新定宽。
+		if _sliding_panel == page_roster or _sliding_panel == page_lan:
+			MenuRosterPage.fit_setup_page(_sliding_panel)
+	_on_panel_transition_finished()
+
+func _on_panel_transition_finished() -> void:
+	active_panel_tween = null
+	_sliding_panel = null
+
 func _switch_page(target: Page, animate: bool = true) -> void:
-	if not is_inside_tree():
+	if not is_inside_tree() or _scene_change_requested:
+		return
+	if _page_shown and current_page == target:
+		if not animate:
+			_finish_panel_transition()
+		_sync_match_options()
 		return
 	_cancel_stage_drag()
-	# 快速返回或无动画切页时先归位，避免累积 24px 偏移或残留半透明。
-	if active_panel_tween != null and active_panel_tween.is_valid():
-		active_panel_tween.custom_step(1.0)
-	active_panel_tween = null
-	if current_page == Page.LAN and target != Page.LAN:
+	_finish_panel_transition()
+	var leaving_lan := current_page == Page.LAN and target != Page.LAN
+	current_page = target
+	_page_shown = true
+	if leaving_lan:
+		_lobby_refresh_pending = false
 		if NetworkManager.has_method("set_lan_discovery_active"):
 			NetworkManager.set_lan_discovery_active(false)
 		if NetworkManager.peer != null or GameState.mode in [GameState.GameMode.LAN_CLIENT, GameState.GameMode.LAN_HOST]:
 			NetworkManager.close_connection()
 		_set_lan_status("准备就绪：建房或加入房间后即可开战。")
-	current_page = target
 	var is_home := target == Page.HOME
 	var is_roster := target == Page.ROSTER
 	var is_lan := target == Page.LAN
 
 	back_btn.visible = not is_home
 	page_badge_panel.visible = not is_home
-	if is_roster:
-		page_badge_label.text = _roster.title_text()
-		cam_target_pos = Vector3(-0.42, 1.38, 3.60)
-		cam_target_look = Vector3(0.32, 0.94, 0.0)
-	elif is_lan:
-		page_badge_label.text = "局域网联机 · ENet"
+	if not is_home:
+		page_badge_label.text = _roster.title_text() if is_roster else "局域网联机 · ENet"
 		cam_target_pos = Vector3(-0.42, 1.38, 3.60)
 		cam_target_look = Vector3(0.32, 0.94, 0.0)
 	else:
@@ -535,12 +580,14 @@ func _switch_page(target: Page, animate: bool = true) -> void:
 			NetworkManager.refresh_discovery()
 	if animate:
 		var active_ctrl: Control = page_home if is_home else (page_roster if is_roster else page_lan)
+		_sliding_panel = active_ctrl
+		_panel_rest_x = active_ctrl.position.x
 		active_ctrl.modulate.a = 0.0
-		var end_x := active_ctrl.position.x
-		active_ctrl.position.x = end_x - 24.0
-		active_panel_tween = create_tween().set_parallel(true)
-		active_panel_tween.tween_property(active_ctrl, "modulate:a", 1.0, 0.22).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
-		active_panel_tween.tween_property(active_ctrl, "position:x", end_x, 0.24).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+		active_ctrl.position.x = _panel_rest_x - 24.0
+		active_panel_tween = create_tween().set_parallel().set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+		active_panel_tween.tween_property(active_ctrl, "modulate:a", 1.0, 0.22)
+		active_panel_tween.tween_property(active_ctrl, "position:x", _panel_rest_x, 0.24)
+		active_panel_tween.finished.connect(_on_panel_transition_finished, CONNECT_ONE_SHOT)
 
 func _refresh_roster_mode_ui() -> void:
 	_roster.refresh_roster_mode_ui()
@@ -548,10 +595,25 @@ func _refresh_roster_mode_ui() -> void:
 		page_badge_label.text = _roster.title_text()
 
 func _refresh_stage_fmt_btns() -> void:
-	_options.refresh_stage_buttons()
+	var restyled := _sync_match_options()
+	if current_page == Page.LAN:
+		_refresh_lan_lobby()
+	elif current_page == Page.ROSTER and not restyled:
+		_options.refresh_domain_scale_btns()
+
+func _sync_match_options() -> bool:
+	var stage_changed := _styled_stage != GameState.selected_stage_id
+	var format_key := Vector2i(int(GameState.match_format), GameState.match_rounds_to_win)
+	if not stage_changed and format_key == _styled_format:
+		return false
+	if stage_changed:
+		_styled_stage = GameState.selected_stage_id
+		_options.refresh_stage_buttons()
+	_styled_format = format_key
 	_refresh_bo_visibility()
+	# 此方法也写场地说明和领域提示，单独切换场地时仍需刷新。
 	_options.refresh_format_buttons()
-	_refresh_lan_lobby()
+	return true
 
 func _lan_config_locked() -> bool:
 	return current_page == Page.LAN and NetworkManager.peer != null and not NetworkManager.is_hosting
@@ -563,16 +625,22 @@ func _refresh_preview(char_id: String, quiet_idle: bool = false) -> void:
 	_showcase.refresh_preview(char_id, quiet_idle)
 
 func _refresh_character_ui() -> void:
+	# 重复选中当前角色仍播放致意动作，跳过战绩读盘和全部卡片的重复着色。
+	if _displayed_character == GameState.local_char_id:
+		return
+	_displayed_character = GameState.local_char_id
 	_refresh_home_badge()
 	_refresh_roster_cards()
 	_refresh_roster_info()
 	_refresh_roster_skills()
 	_refresh_lan_cards()
-	_refresh_lan_matchup()
+	if current_page == Page.LAN:
+		_refresh_lan_matchup()
 
 func _process(delta: float) -> void:
 	_showcase.advance_clock(delta)
-	_update_lan_scan_dots()
+	if current_page == Page.LAN:
+		_update_lan_scan_dots()
 	_showcase.update_camera(delta)
 	_update_showcase(delta)
 	_update_turntable(delta)
@@ -586,6 +654,8 @@ func _update_showcase(delta: float) -> void:
 
 # ---- 键盘、鼠标和触控 ----
 func _input(event: InputEvent) -> void:
+	if _scene_change_requested:
+		return
 	var escape: bool = event is InputEventKey and event.pressed and not event.echo and (event.keycode == KEY_ESCAPE or event.physical_keycode == KEY_ESCAPE)
 	if (is_instance_valid(keybind_panel) and keybind_panel.visible) or (is_instance_valid(settings_panel) and settings_panel.visible):
 		_cancel_stage_drag()
@@ -709,7 +779,6 @@ func _build_ui() -> void:
 	_build_page_roster(root)
 	_build_page_lan(root)
 	_build_guide(root)
-	_refresh_stage_fmt_btns()
 
 func _build_page_home(root: Control) -> void:
 	_home.build(root, _make_input_mode_capsule("HomeInputModeCapsule"))
@@ -717,7 +786,6 @@ func _build_page_home(root: Control) -> void:
 func _build_page_roster(root: Control) -> void:
 	_roster.build(root, _make_input_mode_capsule("RosterInputModeCapsule"))
 	_refresh_roster_mode_ui()
-	_refresh_stage_fmt_btns()
 
 func _build_page_lan(root: Control) -> void:
 	_lan.build(root)
@@ -731,6 +799,10 @@ func _open_history() -> void:
 	_cancel_stage_drag()
 	_history.open_history(ui_root, _fit_modal)
 
+func _on_history_reopened() -> void:
+	_refresh_roster_info()
+	_open_history()
+
 func _toggle_guide() -> void:
 	if is_instance_valid(history_overlay) or keybind_panel.visible or settings_panel.visible:
 		return
@@ -742,6 +814,7 @@ func _toggle_guide() -> void:
 func _apply_safe_area() -> void:
 	if ui_root == null:
 		return
+	_finish_panel_transition()
 	_cancel_stage_drag()
 	var window_size := DisplayServer.window_get_size()
 	var safe_area := DisplayServer.get_display_safe_area()
@@ -796,20 +869,21 @@ func _make_input_mode_capsule(node_name: String) -> Button:
 			sb.content_margin_right = 14
 	btn.pressed.connect(_open_input_mode_settings)
 	input_mode_buttons.append(btn)
-	_refresh_input_mode_capsules()
 	return btn
 
 func _open_input_mode_settings() -> void:
 	AudioManager.play("ui_click", -1.5)
 	_cancel_stage_drag()
-	_refresh_input_mode_capsules()
 	if settings_panel != null and settings_panel.has_method("open_panel"):
 		settings_panel.open_panel()
 
 func _on_touch_mode_changed(_active: bool = false) -> void:
+	var touch := _is_touch_input_active()
+	if _touch_layout == int(touch):
+		return
+	_touch_layout = int(touch)
 	_refresh_input_mode_capsules()
 	# 两页已有纵向滚动区，触控时扩展热区，切回键鼠时恢复原高度。
-	var touch := _is_touch_input_active()
 	for page in [page_roster, page_lan]:
 		if not is_instance_valid(page):
 			continue
@@ -818,7 +892,9 @@ func _on_touch_mode_changed(_active: bool = false) -> void:
 			if not btn.has_meta("desktop_height"):
 				btn.set_meta("desktop_height", btn.custom_minimum_size.y)
 			var height := float(btn.get_meta("desktop_height"))
-			btn.custom_minimum_size.y = maxf(40.0, height) if touch else height
+			var desired := maxf(40.0, height) if touch else height
+			if btn.custom_minimum_size.y != desired:
+				btn.custom_minimum_size.y = desired
 	if is_instance_valid(guide_close):
 		guide_close.custom_minimum_size.y = 44 if touch else 0
 		guide_close.text = _modal_close_text()
@@ -910,8 +986,12 @@ func _refresh_bgm_button() -> void:
 	if bgm_btn == null:
 		return
 	var muted := AudioManager.bgm_muted
-	bgm_btn.text = "♪ 静音" if muted else "♪ BGM 开"
-	bgm_btn.add_theme_color_override("font_color", Color(0.72, 0.78, 0.88) if muted else Color(1.0, 0.90, 0.56))
+	var caption := "♪ 静音" if muted else "♪ BGM 开"
+	var ink := Color(0.72, 0.78, 0.88) if muted else Color(1.0, 0.90, 0.56)
+	if bgm_btn.text != caption:
+		bgm_btn.text = caption
+	if bgm_btn.get_theme_color("font_color") != ink:
+		bgm_btn.add_theme_color_override("font_color", ink)
 
 #region 兼容方法
 # 3D 展示与动作预览
@@ -1030,6 +1110,19 @@ func _update_domain_scale_hint() -> void:
 
 # 局域网。NetworkManager 始终连接到主菜单上的同一组 Callable。
 func _on_rooms_updated(rooms: Array) -> void:
+	if current_page != Page.LAN or not is_instance_valid(lan_rooms_box):
+		return
+	# 探活时间不影响房间按钮。保留顺序与端口等信息，刷新同一列表不打断按压和焦点。
+	var snapshot: Array = []
+	for room in rooms:
+		if room is Dictionary:
+			var entry: Dictionary = room.duplicate()
+			entry.erase("time")
+			snapshot.append(entry)
+	if snapshot == _room_snapshot and lan_rooms_box.get_child_count() > 0:
+		_update_lan_scan_dots()
+		return
+	_room_snapshot = snapshot
 	_lan.on_rooms_updated(rooms, menu_time)
 
 func _update_lan_scan_dots() -> void:
@@ -1054,6 +1147,7 @@ func _set_lan_config(stage_id: String, fmt: int) -> void:
 	_lan.set_lan_config(stage_id, fmt)
 
 func _refresh_lan_lobby() -> void:
+	_lobby_refresh_pending = false
 	_lan.refresh_lan_lobby()
 
 func _set_lan_status(text: String, is_error: bool = false) -> void:

@@ -68,6 +68,8 @@ static func _ring(inner: float, outer: float) -> TorusMesh:
 static func spawn_ring(parent: Node3D, pos: Vector3, tint: Color, start: float, finish: float, duration: float, tilt := Vector3.ZERO, rise := 0.0, end_tint := Color.TRANSPARENT) -> MeshInstance3D:
 	if not is_instance_valid(parent) or not parent.is_inside_tree() or parent.is_queued_for_deletion():
 		return null
+	if not pos.is_finite() or not tilt.is_finite() or not is_finite(duration) or duration <= 0.0:
+		return null
 	var mesh := _ring(0.95, 1.0)
 	mesh.rings = 32
 	mesh.ring_segments = 5
@@ -75,6 +77,9 @@ static func spawn_ring(parent: Node3D, pos: Vector3, tint: Color, start: float, 
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	var ring := _part(parent, mesh, mat, parent.to_local(pos))
+	if not ring.is_inside_tree():
+		ring.free()
+		return null
 	ring.rotation = tilt
 	ring.scale = Vector3.ONE * start
 	var tw := ring.create_tween().set_parallel()
@@ -107,6 +112,7 @@ class UpdraftPad extends Area3D:
 	var pad_radius: float = 1.65
 	var pad_color: Color = Color(0.32, 0.88, 1.0)
 	var _cooldowns: Dictionary = {}
+	var _retry_overlap := false
 	var _wind: MultiMesh
 	var _wind_index: int
 	var _domain_dim := 0.0
@@ -156,6 +162,8 @@ class UpdraftPad extends Area3D:
 		base.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(base)
 		body_entered.connect(_on_body_entered)
+		set_process(false)
+		set_physics_process(false)
 
 	# 静止台位只上传一次。领域压暗和起跳增亮按实例独立更新。
 	func bind_wind(batch: MultiMesh, index: int) -> void:
@@ -181,37 +189,50 @@ class UpdraftPad extends Area3D:
 			_wind.set_instance_custom_data(_wind_index, Color(pad_radius, factor, boost, 0.0))
 
 	func _process(delta: float) -> void:
-		if _surge_left > 0.0:
-			_surge_left = maxf(0.0, _surge_left - delta)
-			_update_rings()
+		_surge_left = maxf(0.0, _surge_left - delta)
+		_update_rings()
+		if _surge_left <= 0.0:
+			set_process(false)
 
 	func reset_pad() -> void:
 		_cooldowns.clear()
 		_surge_left = 0.0
 		_update_rings()
+		set_process(false)
+		# 重置时已站在台上的角色不会再次触发 body_entered。
+		_retry_overlap = true
+		set_physics_process(true)
 
 	func _exit_tree() -> void:
 		_cooldowns.clear()
+		_retry_overlap = false
 		_surge_left = 0.0
 		_wind = null
 
 	func _physics_process(delta: float) -> void:
 		if is_queued_for_deletion() or not monitoring:
 			return
-		var bodies := get_overlapping_bodies()
 		# 同一角色必须既离开风柱又过冷却才能再次触发，低顶下持续重叠只弹一次。
 		for k in _cooldowns.keys():
 			if not is_instance_id_valid(k):
 				_cooldowns.erase(k)
 				continue
-			_cooldowns[k] = maxf(0.0, float(_cooldowns[k]) - delta)
-			if _cooldowns[k] <= 0.0 and not bodies.has(instance_from_id(k)):
+			if _cooldowns[k] > 0.0:
+				_cooldowns[k] = maxf(0.0, float(_cooldowns[k]) - delta)
+			if _cooldowns[k] <= 0.0 and not overlaps_body(instance_from_id(k) as Node3D):
 				_cooldowns.erase(k)
-		for body in bodies:
-			try_launch(body)
+		if _retry_overlap:
+			_retry_overlap = false
+			for body in get_overlapping_bodies():
+				_on_body_entered(body)
+		if _cooldowns.is_empty() and not _retry_overlap:
+			set_physics_process(false)
 
 	func _on_body_entered(body: Node3D) -> void:
-		try_launch(body)
+		# mask 3 也能探到地板，只有暂时不能起跳的角色才需要重试。
+		if body is CharacterBody3D and not _cooldowns.has(body.get_instance_id()) and not try_launch(body):
+			_retry_overlap = true
+			set_physics_process(true)
 
 	func try_launch(body: Node3D) -> bool:
 		if is_queued_for_deletion() or not is_inside_tree() or not monitoring or not StageProps._live_character(body):
@@ -219,9 +240,13 @@ class UpdraftPad extends Area3D:
 		var bid := body.get_instance_id()
 		if _cooldowns.has(bid):
 			return false
-		_cooldowns[bid] = LAUNCH_COOLDOWN
 		var cb := body as CharacterBody3D
 		var parkour := cb.get("parkour") as ParkourController
+		# 登台已锁定安全落点，先让胶囊越过台沿。落地仍在风柱内才弹起。
+		if is_instance_valid(parkour) and (parkour.is_mantling or parkour.is_edge_assist):
+			return false
+		_cooldowns[bid] = LAUNCH_COOLDOWN
+		set_physics_process(true)
 		if is_instance_valid(parkour) and parkour.is_busy():
 			parkour.cancel_traversal()
 			if not StageProps._live_character(body):
@@ -231,6 +256,7 @@ class UpdraftPad extends Area3D:
 		ParkourController.refresh_air_charges(cb)
 		AudioManager.play("jump_pad", -1.5)
 		_surge_left = SURGE_TIME
+		set_process(true)
 		_update_rings()
 		var tint := Color(pad_color, 0.82 * lerpf(1.0, 0.12, _domain_dim)).clamp(Color.TRANSPARENT, Color(0.92, 0.92, 0.92))
 		StageProps.spawn_ring(get_parent(), global_position + Vector3.UP * 0.15, tint, pad_radius, pad_radius * 1.65, 0.26, Vector3.ZERO, 2.25)
@@ -258,6 +284,7 @@ class EnergyPickup extends Area3D:
 	var _pickup_ring: Node3D = null
 	var _pickup_ring_mat: StandardMaterial3D = null
 	var _dim_factor := 1.0
+	var _low_perf := false
 
 	func _is_low_perf() -> bool:
 		if OS.has_feature("mobile"):
@@ -273,9 +300,9 @@ class EnergyPickup extends Area3D:
 		kind = pickup_kind if pickup_kind in ["hp", "ult", "mp"] else "mp"
 		position = Vector3(pos.x, maxf(0.95, pos.y), pos.z)
 		_release_offset = release_offset
-		var low_perf := _is_low_perf()
-		if not low_perf and is_inside_tree():
-			_loot_beam = VfxLib.spawn_loot_beam(self, global_position, 0.72, low_perf)
+		_low_perf = _is_low_perf()
+		if not _low_perf and is_inside_tree():
+			_loot_beam = VfxLib.spawn_loot_beam(self, global_position, 0.72, _low_perf)
 		add_to_group("pickup")
 		monitoring = true
 		monitorable = true
@@ -315,10 +342,10 @@ class EnergyPickup extends Area3D:
 		marker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		_halo = StageProps._material(Color(col, 0.62), 0.1, 0.22, 0.95)
 		var orbit := StageProps._ring(0.57, 0.60)
-		orbit.rings = 20 if low_perf else 32
+		orbit.rings = 20 if _low_perf else 32
 		orbit.ring_segments = 4
 		StageProps._part(_float_root, orbit, _halo, Vector3.ZERO).rotation = Vector3(-0.52, 0, 0.29)
-		if not low_perf:
+		if not _low_perf:
 			StageProps._part(_float_root, orbit, _halo, Vector3.ZERO).rotation = Vector3(0.52, 0, 0.29)
 			_shaft = StageProps._material(Color(col, 0.24), 0.0, 0.6, 0.85)
 			_shaft.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
@@ -329,10 +356,11 @@ class EnergyPickup extends Area3D:
 		_pickup_ring_mat = StageProps._material(ring_col, 0.0, 1.0)
 		_pickup_ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		_pickup_ring_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-		_pickup_ring = StageProps._part(self, _ground_halo(low_perf), _pickup_ring_mat, Vector3.UP * ground_local_y)
+		_pickup_ring = StageProps._part(self, _ground_halo(_low_perf), _pickup_ring_mat, Vector3.UP * ground_local_y)
 		_pickup_ring.name = "PickupHalo"
 		_update_float()
 		body_entered.connect(_on_body_entered)
+		set_physics_process(false)
 
 	func _ground_halo(low_perf: bool) -> ArrayMesh:
 		var st := SurfaceTool.new()
@@ -357,9 +385,14 @@ class EnergyPickup extends Area3D:
 		return st.commit()
 
 	func _process(delta: float) -> void:
+		if is_queued_for_deletion() or delta <= 0.0 or not is_finite(delta):
+			return
+		var previous_age := _age
 		_age += delta
 		if _age >= LIFETIME:
 			queue_free()
+			return
+		if _low_perf and previous_age >= RELEASE_TIME and floori(previous_age * 30.0) == floori(_age * 30.0):
 			return
 		if _orb:
 			_update_float()
@@ -399,12 +432,19 @@ class EnergyPickup extends Area3D:
 	func _physics_process(_delta: float) -> void:
 		if is_queued_for_deletion() or not monitoring:
 			return
+		# 只为仍在范围内、入场时未能拾取的角色补判（如原地复活）。
+		var retry := false
 		for body in get_overlapping_bodies():
-			if try_collect(body):
-				return
+			if body is CharacterBody3D:
+				if try_collect(body):
+					return
+				retry = true
+		if not retry:
+			set_physics_process(false)
 
 	func _on_body_entered(body: Node3D) -> void:
-		try_collect(body)
+		if body is CharacterBody3D and not is_queued_for_deletion() and not try_collect(body):
+			set_physics_process(true)
 
 	func try_collect(body: Node3D) -> bool:
 		if is_queued_for_deletion() or not is_inside_tree() or not monitoring or not StageProps._live_character(body):
@@ -453,6 +493,7 @@ class DestructibleProp extends StaticBody3D:
 	var _accent: StandardMaterial3D
 	var _domain_dim := 0.0
 	var _pulse := 0.0
+	var _pulse_speed := 3.2
 	var _frost := false
 	var _bamboo := false
 	var _base_color: Color
@@ -528,10 +569,9 @@ class DestructibleProp extends StaticBody3D:
 		_ground_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		# 独立于受击摇摆和破碎时立即隐藏的主体。
 		_ground_ring = StageProps._part(self, rim, _ground_mat, Vector3.UP * 0.04)
-		_update_glow()
+		_refresh_damage_state()
 		_base_color = _mat.albedo_color
 		_accent_color = _accent.albedo_color
-		_build_health_bar()
 
 	func _clear_break_effects() -> void:
 		if is_instance_valid(_drop) and not _drop.is_queued_for_deletion():
@@ -554,20 +594,18 @@ class DestructibleProp extends StaticBody3D:
 		_shake = 0.0
 		_pulse = 0.0
 		_reset_health_bar_state()
-		_build_health_bar()
 		position = _base_pos
 		_visual.rotation = Vector3.ZERO
 		_visual.show()
 		if _ground_fade and _ground_fade.is_valid():
 			_ground_fade.kill()
 		_ground_fade = null
-		_ground_opacity = 1.0
+		_set_ground_opacity(1.0)
 		_ground_ring.show()
 		_mat.albedo_color = _base_color
 		_accent.albedo_color = _accent_color
-		_update_glow()
+		_refresh_damage_state()
 		_col_shape.set_deferred("disabled", false)
-		set_process(true)
 
 	func _build_crystal(radius: float, height: float) -> void:
 		var stone := StageProps._material(Color(0.09, 0.12, 0.18), 0.18, 0.72)
@@ -593,24 +631,34 @@ class DestructibleProp extends StaticBody3D:
 			var center := Vector3(0, height * 0.15 + length * 0.5, radius * 0.67).rotated(Vector3.UP, angle)
 			StageProps._part(_visual, shard, _accent if _frost and index % 2 else _mat, center).rotation = Vector3(atan2(radius * 0.46, length), angle, 0)
 
+	# 同材质的环形装饰只提交一批。局部变换随 _visual 受击摆动，碰撞柱始终静止。
+	func _radial_parts(mesh: Mesh, mat: StandardMaterial3D, count: int, offset: Vector3, phase := 0.0, axes := Basis.IDENTITY) -> void:
+		var batch := MultiMesh.new()
+		batch.transform_format = MultiMesh.TRANSFORM_3D
+		batch.mesh = mesh
+		batch.instance_count = count
+		var pose := Transform3D(axes, offset)
+		for i in count:
+			batch.set_instance_transform(i, pose.rotated(Vector3.UP, phase + TAU * i / count))
+		var parts := MultiMeshInstance3D.new()
+		parts.multimesh = batch
+		parts.material_override = mat
+		_visual.add_child(parts)
+
 	func _build_core(radius: float, height: float) -> void:
 		var armor := StageProps._material(Color(0.09, 0.11, 0.15), 0.78, 0.38)
 		var steel := StageProps._material(Color(0.43, 0.49, 0.55), 0.88, 0.42)
 		var amber := StageProps._material(Color(1.0, 0.65, 0.06), 0.32, 0.38)
 		StageProps._part(_visual, StageProps._cylinder(radius * 0.88, radius, height * 0.19, 8), armor, Vector3.UP * height * 0.095)
 		var stripe := StageProps._box(Vector3(radius * 0.238, height * 0.078, radius * 0.1))
-		for index in range(24):
-			var angle := index * TAU / 24.0
-			var offset := Vector3(0, height * 0.14, radius * 0.905).rotated(Vector3.UP, angle)
-			StageProps._part(_visual, stripe, amber if index % 2 else armor, offset).rotation.y = angle
+		var stripe_pos := Vector3(0, height * 0.14, radius * 0.905)
+		_radial_parts(stripe, armor, 12, stripe_pos)
+		_radial_parts(stripe, amber, 12, stripe_pos, TAU / 24.0)
 		_mat = StageProps._material(Color(0.15, 0.055, 0.045), 0.42, 0.21, 0.42)
 		var plasma := StageProps._cylinder(radius * 0.68, radius * 0.68, height * 0.68, 24)
 		StageProps._part(_visual, plasma, _mat, Vector3.UP * height * 0.52)
 		var rib := StageProps._box(Vector3(radius * 0.19, height * 0.68, radius * 0.21))
-		for index in range(4):
-			var angle := index * TAU / 4.0 + PI / 4.0
-			var offset := Vector3(0, height * 0.52, radius * 0.79).rotated(Vector3.UP, angle)
-			StageProps._part(_visual, rib, steel, offset).rotation.y = angle
+		_radial_parts(rib, steel, 4, Vector3(0, height * 0.52, radius * 0.79), PI / 4.0)
 		var fin := StageProps._ring(radius * 0.65, radius * 0.95)
 		for index in range(3):
 			StageProps._part(_visual, fin, armor, Vector3.UP * height * (0.32 + index * 0.19)).scale.y = 0.32
@@ -633,11 +681,8 @@ class DestructibleProp extends StaticBody3D:
 		StageProps._part(_visual, collar, dark_metal, Vector3.UP * 0.07).scale.y = 1.15
 		var cleat_mesh := StageProps._box(Vector3(radius * 0.13, 0.13, radius * 0.14))
 		var stud_mesh := StageProps._box(Vector3(radius * 0.065, 0.025, radius * 0.085))
-		for i in range(8):
-			var ang := TAU * float(i) / 8.0 + PI / 8.0
-			var base_pos := Vector3(0, 0.075, radius * 1.21).rotated(Vector3.UP, ang)
-			StageProps._part(_visual, cleat_mesh, trim_metal, base_pos).rotation.y = ang
-			StageProps._part(_visual, stud_mesh, warn_mat, Vector3(0, 0.148, radius * 1.21).rotated(Vector3.UP, ang)).rotation.y = ang
+		_radial_parts(cleat_mesh, trim_metal, 8, Vector3(0, 0.075, radius * 1.21), PI / 8.0)
+		_radial_parts(stud_mesh, warn_mat, 8, Vector3(0, 0.148, radius * 1.21), PI / 8.0)
 
 		var y_lo: float = height * (0.32 if is_core else 0.34)
 		var y_hi: float = height * (0.68 if is_core else 0.70)
@@ -656,20 +701,13 @@ class DestructibleProp extends StaticBody3D:
 		var strap_d: float = radius * 0.085
 		var crack_d: float = strap_d * 0.5 + 0.012
 		var crack_offset := Vector3(0, 0, crack_d)
-		for side in range(4):
-			var holder := Node3D.new()
-			holder.rotation.y = side * TAU / 4.0
-			_visual.add_child(holder)
-			var a1 := Vector3(-radius * 0.32, y_lo, rb)
-			var b1 := Vector3(radius * 0.22, y_hi, rt)
-			var a2 := Vector3(radius * 0.32, y_lo, rb)
-			var b2 := Vector3(-radius * 0.22, y_hi, rt)
-			_strap_between(holder, a1, b1, strap_w, strap_d, trim_metal)
-			_strap_between(holder, a2, b2, strap_w, strap_d, dark_metal)
-			_strap_between(holder, a1 + crack_offset, b1 + crack_offset, strap_w * 0.26, 0.018, _accent)
-			_strap_between(holder, a2 + crack_offset, b2 + crack_offset, strap_w * 0.26, 0.018, _accent)
+		for side: float in [-1.0, 1.0]:
+			var a := Vector3(side * radius * 0.32, y_lo, rb)
+			var b := Vector3(-side * radius * 0.22, y_hi, rt)
+			_strap_between(a, b, strap_w, strap_d, trim_metal if side < 0.0 else dark_metal)
+			_strap_between(a + crack_offset, b + crack_offset, strap_w * 0.26, 0.018, _accent)
 
-	func _strap_between(parent: Node3D, a: Vector3, b: Vector3, width: float, depth: float, mat: Material) -> void:
+	func _strap_between(a: Vector3, b: Vector3, width: float, depth: float, mat: StandardMaterial3D) -> void:
 		var dir := b - a
 		var length := dir.length()
 		if length < 0.01:
@@ -678,17 +716,16 @@ class DestructibleProp extends StaticBody3D:
 		var ref := Vector3.FORWARD if absf(y_axis.dot(Vector3.FORWARD)) < 0.95 else Vector3.RIGHT
 		var x_axis := ref.cross(y_axis).normalized()
 		var z_axis := x_axis.cross(y_axis).normalized()
-		var part := MeshInstance3D.new()
-		part.mesh = StageProps._box(Vector3(width, length, depth))
-		part.material_override = mat
-		if mat is StandardMaterial3D and (mat as StandardMaterial3D).transparency != BaseMaterial3D.TRANSPARENCY_DISABLED:
-			part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		parent.add_child(part)
-		part.basis = Basis(x_axis, y_axis, z_axis)
-		part.position = (a + b) * 0.5
+		var mesh := StageProps._box(Vector3(width, length, depth))
+		_radial_parts(mesh, mat, 4, (a + b) * 0.5, 0.0, Basis(x_axis, y_axis, z_axis))
 
 	func set_domain_dim(b: float) -> void:
-		_domain_dim = clampf(b, 0.0, 1.0)
+		var dim := clampf(b, 0.0, 1.0)
+		if not is_finite(dim) or dim == _domain_dim:
+			return
+		_domain_dim = dim
+		if _ground_mat:
+			_set_ground_opacity(_ground_opacity)
 		_update_glow()
 		# 破碎后仍由场地广播，掉落物无需逐帧查询祖先节点。
 		if is_instance_valid(_drop) and not _drop.is_queued_for_deletion():
@@ -698,13 +735,10 @@ class DestructibleProp extends StaticBody3D:
 		_ground_opacity = value
 		_ground_mat.albedo_color.a = 0.46 * value * lerpf(1.0, 0.12, _domain_dim)
 
-	func _update_glow() -> void:
-		if not _mat:
-			return
-		_set_ground_opacity(_ground_opacity)
-		var factor := lerpf(1.0, 0.12, _domain_dim)
-		var wave := 0.5 + 0.5 * sin(_pulse)
-		var damaged := hp < max_hp
+	# 色阶和频率只随血量改变，满血的普通晶柱与竹晶无需接收空闲帧。
+	func _refresh_damage_state() -> void:
+		_pulse_speed = _pulse_rate(hp / maxf(max_hp, 0.001))
+		set_process(hp > 0.0 and (hp < max_hp or _frost or prop_kind == "cooling_core"))
 		if hp < max_hp * 0.6:
 			var critical := hp < max_hp * 0.3
 			var warning := Color("#ff093a") if critical else Color("#ffac16")
@@ -713,7 +747,25 @@ class DestructibleProp extends StaticBody3D:
 			_mat.emission = warning
 			_accent.albedo_color = edge
 			_accent.emission = edge
-			if critical:
+		elif prop_kind == "cooling_core":
+			_mat.emission = Color(0.95, 0.36, 0.1)
+		else:
+			if _frost:
+				_mat.albedo_color = Color(0.34, 0.89, 0.94, 0.72)
+			_mat.emission = Color(0.54, 1.0, 0.98) if _frost else Color(0.34, 0.8, 1.0)
+			if _bamboo:
+				_mat.emission = Color(0.25, 0.84, 0.44)
+			_accent.emission = _accent.albedo_color
+		_update_glow()
+
+	func _update_glow() -> void:
+		if not _mat:
+			return
+		var factor := lerpf(1.0, 0.12, _domain_dim)
+		var wave := 0.5 + 0.5 * sin(_pulse)
+		var damaged := hp < max_hp
+		if hp < max_hp * 0.6:
+			if hp < max_hp * 0.3:
 				_mat.emission_energy_multiplier = lerpf(0.55, 1.65, wave) * factor
 				_accent.emission_energy_multiplier = lerpf(0.5, 2.1, wave) * factor
 			else:
@@ -722,18 +774,11 @@ class DestructibleProp extends StaticBody3D:
 				_mat.emission_energy_multiplier = lerpf(0.76, lerpf(0.5, 1.5, wave), urgency) * factor
 				_accent.emission_energy_multiplier = lerpf(0.94, lerpf(0.45, 1.9, wave), urgency) * factor
 		elif prop_kind == "cooling_core":
-			_mat.emission = Color(0.95, 0.36, 0.1)
 			_mat.emission_energy_multiplier = (0.4 + ((0.26 * wave) if damaged else 0.0)) * factor
 			_accent.emission = Color(1.0, 0.16, 0.09).lerp(Color(1.0, 0.61, 0.04), wave)
 			_accent.emission_energy_multiplier = lerpf(0.15, 0.55, wave) * factor
 		else:
-			if _frost:
-				_mat.albedo_color = Color(0.34, 0.89, 0.94, 0.72)
-			_mat.emission = Color(0.54, 1.0, 0.98) if _frost else Color(0.34, 0.8, 1.0)
-			if _bamboo:
-				_mat.emission = Color(0.25, 0.84, 0.44)
 			_mat.emission_energy_multiplier = (0.32 + ((0.28 * wave) if damaged else 0.0)) * factor
-			_accent.emission = _accent.albedo_color
 			var accent_amp := 0.32 if _frost else 0.0
 			if damaged:
 				accent_amp = maxf(accent_amp, 0.42)
@@ -882,15 +927,14 @@ class DestructibleProp extends StaticBody3D:
 			_bar_ghost.visible = _ghost_active
 			if _ghost_active:
 				_set_bar_span(_bar_ghost_mesh, _bar_ghost, _ghost_from)
-		_apply_health_bar_visuals()
+		_apply_health_bar_visuals(true)
 
-	func _apply_health_bar_visuals() -> void:
+	func _apply_health_bar_visuals(on_hit := false) -> void:
 		if not is_instance_valid(_bar_root):
 			return
 		var a := clampf(_bar_fade, 0.0, 1.0)
-		if _bar_rim_mat:
+		if on_hit or _bar_fading:
 			_bar_rim_mat.albedo_color = Color(0.74, 0.82, 0.92, 0.38 * a)
-		if _bar_trough_mat:
 			_bar_trough_mat.albedo_color = Color(0.028, 0.038, 0.062, 0.90 * a)
 		if _bar_fill_mat:
 			var ratio := clampf(hp / maxf(max_hp, 0.001), 0.0, 1.0)
@@ -898,9 +942,9 @@ class DestructibleProp extends StaticBody3D:
 			var wave := 0.5 + 0.5 * sin(_pulse)
 			var lift := (0.14 * wave) if ratio < 0.6 else (0.04 * wave)
 			_bar_fill_mat.albedo_color = Color(tint.lerp(Color.WHITE, lift), a)
-		if _bar_ghost_mat:
+		if _ghost_active and (on_hit or _ghost_delay <= 0.0):
 			var ga := 0.95 * a
-			if _ghost_active and _ghost_delay <= 0.0:
+			if _ghost_delay <= 0.0:
 				var k := clampf(_ghost_time / GHOST_DRAIN_TIME, 0.0, 1.0)
 				ga *= 1.0 - 0.8 * k
 			_bar_ghost_mat.albedo_color = Color(1.0, 1.0, 1.0, maxf(0.0, ga))
@@ -931,19 +975,16 @@ class DestructibleProp extends StaticBody3D:
 		_apply_health_bar_visuals()
 
 	func _process(delta: float) -> void:
-		var ratio := clampf(hp / maxf(max_hp, 0.001), 0.0, 1.0)
-		var damaged := hp < max_hp
-		if damaged or _frost or prop_kind == "cooling_core":
-			_pulse += delta * _pulse_rate(ratio)
-			_update_glow()
-		_update_health_bar(delta)
+		if is_broken or is_queued_for_deletion() or delta <= 0.0 or not is_finite(delta):
+			return
+		_pulse += delta * _pulse_speed
 		if _shake > 0.0:
-			var flashing := _shake > RECOIL_TIME - FLASH_TIME
 			_shake = maxf(0.0, _shake - delta)
-			if flashing and _shake <= RECOIL_TIME - FLASH_TIME:
-				_update_glow()
 			var remaining := _shake / RECOIL_TIME
 			_visual.rotation.z = 0.065 * remaining * sin(TAU * (1.0 - remaining))
+		_update_glow()
+		if _bar_hold > 0.0 or _bar_fading:
+			_update_health_bar(delta)
 
 	func _scatter_crystal(parent: Node, origin: Vector3) -> void:
 		var shard := StageProps._cylinder(0.0, 0.095, 0.54, 4)
@@ -964,7 +1005,7 @@ class DestructibleProp extends StaticBody3D:
 		var prev_hp := hp
 		hp = maxf(0.0, hp - dmg)
 		_shake = RECOIL_TIME
-		_update_glow()
+		_refresh_damage_state()
 		if hp <= 0.0:
 			is_broken = true
 			# 形状延迟禁用，先同步切断双向碰撞，破碎回调里的射线和移动立即放行。
@@ -996,7 +1037,6 @@ class DestructibleProp extends StaticBody3D:
 				orb.set_domain_dim(_domain_dim)
 				if _frost or _bamboo:
 					_scatter_crystal(parent, origin)
-			set_process(false)
 			prop_broken.emit(self, global_position, prop_kind, drop_kind)
 			return true
 		AudioManager.play_prop_hit(hp / maxf(max_hp, 0.001), prop_kind == "cooling_core")
@@ -1035,7 +1075,16 @@ static func climb_lip(theme: String) -> float:
 
 
 static func tag_climbable(body: StaticBody3D, visual_parent: Node3D, size: Vector3, mat: StandardMaterial3D, theme: String) -> void:
+	# StagePlatforms 在入树前调用。只标记平台原有的盒体，挑檐、导轨和抓点均不参与碰撞。
+	if not is_instance_valid(body) or body.is_queued_for_deletion() or body.is_in_group("destructible"):
+		return
+	if not size.is_finite() or size.x <= 0.0 or size.y <= 0.0 or size.z <= 0.0:
+		return
 	body.add_to_group("climbable")
+	if not is_instance_valid(visual_parent) or visual_parent.is_queued_for_deletion() or mat == null:
+		return
+	if visual_parent.has_node(^"ClimbRails"):
+		return
 	# 灯带贴在各主题挑檐的外侧，避免被玉石或大理石檐口遮住。
 	var lip := climb_lip(theme)
 	var lip_y := size.y * 0.5 - 0.13

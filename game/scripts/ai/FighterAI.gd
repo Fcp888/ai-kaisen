@@ -185,6 +185,7 @@ var _was_stunned: bool = false
 var _clock: float = 0.0
 var _pickup_target: StageProps.EnergyPickup
 var _pickup_scan_at := 0.0
+var _standard_scan_at := 0.0
 var _domain_dodge_at := 0.0
 var _escape_pad: Node3D
 var _pad_ready_at := 0.0
@@ -203,6 +204,10 @@ var _obstacle_strafe_timer: float = 0.0   # 剩余侧移绕掩体时间（秒）
 var _obstacle_strafe_side: float = 1.0    # 侧移方向符号（+1 = _side 正向）
 var _sight_cache_frame: int = -1          # 视线缓存所属物理帧号
 var _sight_cache: Dictionary = {}         # 同一物理帧内复用的 evaluate_shot 结果
+var _sight_from := Vector3.ZERO
+var _sight_to := Vector3.ZERO
+var _sight_target_id := 0
+var _sight_excludes: Array[RID] = []
 
 # —— 领域对抗 ——
 var _domain_kite_timer := 0.0
@@ -212,6 +217,9 @@ var _domain_roll_pass: bool = false   # 掷骰结果：是否对顶
 # —— 每帧几何缓存 ——
 var _op: FighterController = null
 var _target_scan_at := 0.0
+var _no_enemy_retry := 0.0
+var _tick_radius := 0.0
+var _tick_no_domain := false
 var _dist: float = 99.0               # 三维距离（体术判定用）
 var _dist_flat: float = 99.0          # 水平距离（走位用）
 var _dir: Vector3 = Vector3.FORWARD   # 我 → 对手
@@ -265,10 +273,13 @@ func _clear_target_intent() -> void:
 	_pursuit_until = 0.0
 	_pickup_target = null
 	_pickup_scan_at = 0.0
+	_standard_scan_at = 0.0
 	_stuck_timer = 0.0
 	_want_moving = false
 	_obstacle_strafe_timer = 0.0
 	_sight_cache_frame = -1
+	_sight_target_id = 0
+	_sight_excludes.clear()
 	_sight_cache.clear()
 
 func reset_timers() -> void:
@@ -277,6 +288,7 @@ func reset_timers() -> void:
 	_round_running = false
 	_clear_target_intent()
 	_target_scan_at = 0.0
+	_no_enemy_retry = 0.0
 	think_timer = randf_range(0.0, THINK_INTERVAL[difficulty] * 2.0) if difficulty >= 3 else randf_range(0.15, 0.35)
 	strafe_dir = 1.0 if randf() < 0.5 else -1.0
 	strafe_timer = randf_range(0.9, 1.8)
@@ -331,23 +343,44 @@ func _physics_process(delta: float) -> void:
 		return
 	if not fighter.velocity.is_finite():
 		fighter.velocity = Vector3.ZERO
+	# 只在本次同步决策内复用场地状态。换场、训练重置和同帧直接查询仍读实时值。
+	var arena := fighter.arena_ref as ArenaMain
+	if arena != null:
+		_tick_radius = arena.get_arena_radius()
+		_tick_no_domain = not arena.is_domain_active() and not arena.is_clash_active()
+	_tick_decision(delta)
+	_tick_radius = 0.0
+	_tick_no_domain = false
+
+func _tick_decision(delta: float) -> void:
 	var op: FighterController = fighter.opponent
-	var rescore := GameState.get_expected_fighter_count() > 2 and _clock >= _target_scan_at \
-			and fighter.state_name not in [STATE_CAST, STATE_ATTACK, STATE_DODGE]
-	if not is_instance_valid(op) or not _valid_enemy(op) or rescore:
+	var st := fighter.state_name
+	var busy := st == STATE_DODGE or st == STATE_ATTACK or st == STATE_CAST
+	var rescore := not busy and fighter.hitstun_timer <= 0.0 and GameState.match_format != GameState.MatchFormat.DUEL_1V1 \
+			and (_clock >= _target_scan_at or (_was_stunned and difficulty >= 3))
+	# 已锁定目标死亡、换队或离树立即重选。只有确认全场无敌人后才限频空扫描。
+	if op == null and _no_enemy_retry > 0.0:
+		_no_enemy_retry = maxf(0.0, _no_enemy_retry - delta)
+	elif rescore or not is_instance_valid(op) or not _valid_enemy(op):
 		op = _pick_best_enemy()
 		fighter.opponent = op
-		_target_scan_at = _clock + maxf(0.22, THINK_INTERVAL[difficulty])
+		var interval := 0.32 if _round_running and _dist_flat > 14.0 and not _peeling and _breakaway.is_zero_approx() else 0.22
+		_target_scan_at = _clock + maxf(interval, THINK_INTERVAL[difficulty])
+		if op == null:
+			if _round_running:
+				reset_timers()
+			_no_enemy_retry = maxf(0.1, THINK_INTERVAL[difficulty])
 	if op == null:
-		if _round_running:
-			reset_timers()
 		fighter.wish_dir = Vector3.ZERO
 		if fighter.state_name in [STATE_IDLE, STATE_RUN, STATE_JUMP]:
 			fighter.velocity.x = 0.0
 			fighter.velocity.z = 0.0
 		return
+	_no_enemy_retry = 0.0
 	if _round_running and _op != op:
 		_clear_target_intent()
+		if difficulty < 2:
+			think_timer = REACTION[difficulty]
 
 	var mode := -1
 	if GameState.mode == GameState.GameMode.TRAINING and not fighter.is_local_player:
@@ -394,18 +427,20 @@ func _physics_process(delta: float) -> void:
 		_was_stunned = false
 		_on_recovered_from_hit()
 
-	var st: String = fighter.state_name
-	var busy: bool = st == STATE_DODGE or st == STATE_ATTACK or st == STATE_CAST
 	if busy:
 		fighter.wish_dir = Vector3.ZERO
 
-	if difficulty >= 2 and AiDomain.try_counter(self):
+	if difficulty >= 2 and (not _tick_no_domain or _domain_roll_done) and AiDomain.try_counter(self):
 		return
-	if AiParkour.try_dodge_jump(self):
+	# 跳取消会提前回收无敌。先刷新逼近中的第二发，再决定是否交跳。
+	if scan_timer <= 0.0:
+		scan_timer = SCAN_INTERVAL
+		_scan_threats()
+	elif _threat_id != 0:
+		_threat_tti = maxf(0.0, _threat_tti - delta)
+	if _dodge_jump_after >= 0.0 and AiParkour.try_dodge_jump(self):
 		return
 	_tick_stuck_and_jump(delta, busy)
-	if not busy and AiDomain.try_evacuate(self, delta):
-		return
 
 	# —— 2. 体术命中确认（困难及以上：第三拳命中后取消成技能）——
 	_combo_landed = fighter.combo_count > _combo_seen
@@ -416,10 +451,9 @@ func _physics_process(delta: float) -> void:
 		return
 
 	# —— 3. 威胁感知与闪避（最高优先级）——
-	if scan_timer <= 0.0:
-		scan_timer = SCAN_INTERVAL
-		_scan_threats()
 	if _try_evade(busy):
+		return
+	if not busy and not _tick_no_domain and difficulty >= 2 and _try_domain_exit(delta):
 		return
 
 	if difficulty >= 2 and not busy and not _peeling and _try_pad_escape(delta, recovered):
@@ -428,10 +462,15 @@ func _physics_process(delta: float) -> void:
 	# —— 3.5 宗师及以上：抓对手闪避无敌尾帧，提前甩 Q/E 抓落地 ——
 	if _try_punish_dodge_end():
 		return
+	if difficulty >= 3 and st == STATE_JUMP and _try_jump_dodge():
+		return
 
 	# —— 4. 不受思考间隔限制的连携：闪避反击 / 连段续打 ——
-	if not busy and _breakaway.is_zero_approx():
-		if _counter_window > 0.0 and _dist_flat < 4.2:
+	# 命中后仍按控制器的取消窗口和连段间隔出拳，不缩短前摇，不给低档抢帧。
+	var chain := difficulty >= 3 and st == STATE_ATTACK and combo_left > 0 and fighter.attack_hit_done \
+			and _op.hitstun_timer > 0.0 and fighter._can_cancel_into(STATE_ATTACK)
+	if (not busy or chain) and _breakaway.is_zero_approx():
+		if not busy and _counter_window > 0.0 and _dist_flat < 4.2:
 			_counter_window = 0.0
 			_start_combo(randi_range(2, 3))
 		if _continue_combo(delta):
@@ -449,7 +488,7 @@ func _physics_process(delta: float) -> void:
 		busy = st == STATE_DODGE or st == STATE_ATTACK or st == STATE_CAST
 
 	# —— 6. 贴脸过久强制拉开（残血斩杀阶段不后撤）——
-	if not busy and not _opponent_execute() and combo_left <= 0 and pause_timer <= 0.0 and _dist_flat < 2.1:
+	if not busy and combo_left <= 0 and pause_timer <= 0.0 and _dist_flat < 2.1 and not _opponent_execute():
 		_close_time += delta
 		if _close_time > CLOSE_LIMIT[difficulty]:
 			_close_time = 0.0
@@ -522,10 +561,9 @@ func _tick_timers(delta: float) -> void:
 			strafe_dir = 1.0 if _side.dot(_center_dir()) > 0.0 else -1.0
 
 func _update_geometry() -> void:
-	var me_pos: Vector3 = fighter.global_position
-	var to_op: Vector3 = _op.global_position - me_pos
-	_dist = to_op.length()
-	_dist_flat = Vector2(to_op.x, to_op.z).length()
+	var to_op := _op.global_position - fighter.global_position
+	_dist_flat = sqrt(to_op.x * to_op.x + to_op.z * to_op.z)
+	_dist = _dist_flat if to_op.y == 0.0 else to_op.length()
 	if _dist_flat > 0.05:
 		_dir = Vector3(to_op.x, 0.0, to_op.z) / _dist_flat
 	else:
@@ -533,7 +571,7 @@ func _update_geometry() -> void:
 		_dir = Vector3(fwd.x, 0.0, fwd.z).normalized()
 		if _dir.length_squared() < 0.01:
 			_dir = Vector3.FORWARD
-	_side = _dir.cross(Vector3.UP).normalized()
+	_side = Vector3(-_dir.z, 0.0, _dir.x)
 
 # ═══════════════════════ 掩体视线感知 ═══════════════════════
 ## 与 FighterController 的真实判定共用 ObstacleSight。近战 / 瞬发 R 与弹道的高度不同，
@@ -541,22 +579,29 @@ func _update_geometry() -> void:
 func _query_shot_sight(melee: bool = false) -> Dictionary:
 	if not is_instance_valid(fighter) or not fighter.is_inside_tree() or not is_instance_valid(_op) or not _valid_enemy(_op):
 		return {"blocked": true}
-	var from := fighter.global_position + Vector3.UP * (1.05 if melee else 1.25)
-	var to := _op.global_position + Vector3.UP * (1.05 if melee else 1.0)
-	if not from.is_finite() or not to.is_finite():
+	var origin := fighter.global_position
+	var target := _op.global_position
+	if not origin.is_finite():
 		return {"blocked": true}
 	var frame := Engine.get_physics_frames()
-	if frame != _sight_cache_frame:
+	var target_id := _op.get_instance_id()
+	if frame != _sight_cache_frame or target_id != _sight_target_id or origin != _sight_from or target != _sight_to:
 		_sight_cache_frame = frame
+		_sight_from = origin
+		_sight_to = target
 		_sight_cache.clear()
-	var cached: Dictionary = _sight_cache.get(melee, {})
-	if not cached.is_empty() and cached.id == _op.get_instance_id() and cached.start == from and cached.end == to:
-		return cached.result
+		if target_id != _sight_target_id:
+			_sight_target_id = target_id
+			_sight_excludes.assign([fighter.get_rid(), _op.get_rid()])
+	elif _sight_cache.has(melee):
+		return _sight_cache[melee]
 	var world := fighter.get_world_3d()
 	if world == null or world.direct_space_state == null:
 		return {"blocked": true}
-	var result: Dictionary = ObstacleSight.evaluate_shot(world, from, to, [fighter.get_rid(), _op.get_rid()])
-	_sight_cache[melee] = {"id": _op.get_instance_id(), "start": from, "end": to, "result": result}
+	var from := origin + Vector3.UP * (1.05 if melee else 1.25)
+	var to := target + Vector3.UP * (1.05 if melee else 1.0)
+	var result := ObstacleSight.evaluate_shot(world, from, to, _sight_excludes)
+	_sight_cache[melee] = result
 	return result
 
 func _slot_needs_sight(slot: String) -> bool:
@@ -597,6 +642,8 @@ func _match_running() -> bool:
 	return true
 
 func _arena_radius() -> float:
+	if _tick_radius > 0.0:
+		return _tick_radius
 	# 优先取场景的实际半径，再回退到建场参数与当前场地模式。
 	if fighter != null and is_instance_valid(fighter) and is_instance_valid(fighter.arena_ref):
 		var arena: Node = fighter.arena_ref
@@ -613,7 +660,8 @@ func _arena_radius() -> float:
 
 func _cornered() -> bool:
 	var p: Vector3 = fighter.global_position
-	return Vector2(p.x, p.z).length() > _arena_radius() - 3.4
+	var limit := _arena_radius() - 3.4
+	return limit < 0.0 or p.x * p.x + p.z * p.z > limit * limit
 
 func _center_dir() -> Vector3:
 	# 朝当前所在场地中心（原点）的方向；超大场与标准场通用。
@@ -649,6 +697,34 @@ func _domain_center_world() -> Vector3:
 func _open_domain_evac_dir() -> Vector3:
 	return AiDomain.open_domain_evac_dir(self)
 
+func _try_domain_exit(delta: float) -> bool:
+	if not _opponent_domain_active() or _clash_active():
+		return false
+	if not AiDomain.active_closed(fighter):
+		return AiDomain.try_evacuate(self, delta)
+	# 封闭结界只在展开瞬间捕获。后来被推入圈内的人可就近退回圈外，囚禁者仍在圈内反打。
+	if difficulty < 3 or _enemy_closed_barrier_active() or _can_cast(CombatIds.SLOT_F):
+		return false
+	var outward := fighter.global_position - _domain_center_world()
+	outward.y = 0.0
+	var dist := outward.length()
+	var gap := _enemy_domain_radius() - dist
+	if gap < 0.0 or gap > 3.5 or dist < 0.01:
+		return false
+	outward /= dist
+	var travel := outward * (gap + 0.35)
+	var end := fighter.global_position + travel
+	var limit := _arena_radius() - GameState.CHAR_FOOTPRINT * 0.5
+	if end.x * end.x + end.z * end.z > limit * limit or fighter.test_move(fighter.global_transform, travel):
+		return false
+	combo_left = 0
+	slide_timer = 0.0
+	pause_timer = 0.0
+	_counter_window = 0.0
+	_after_combo_timer = 0.0
+	_apply_movement(delta, false, outward)
+	return true
+
 func _holding_open_edge() -> bool:
 	return AiDomain.holding_open_edge(self)
 
@@ -659,7 +735,7 @@ func _ray_exit_circle_t(rel: Vector2, u: Vector2, target_r: float) -> float:
 	return AiDomain.ray_exit_circle_t(rel, u, target_r)
 
 func _enemy_closed_barrier_active() -> bool:
-	return AiDomain.enemy_closed_barrier_active(fighter)
+	return not _tick_no_domain and AiDomain.enemy_closed_barrier_active(fighter)
 
 func _dist_to_domain_center() -> float:
 	return AiDomain.dist_to_domain_center(fighter)
@@ -668,16 +744,16 @@ func _domain_affects_me(arena: Node) -> bool:
 	return AiDomain.domain_affects_me(fighter, arena)
 
 func _avoid_closed_wall(dir: Vector3) -> Vector3:
-	return AiDomain.avoid_closed_wall(self, dir)
+	return dir if _tick_no_domain else AiDomain.avoid_closed_wall(self, dir)
 
 func _opponent_domain_active() -> bool:
-	return AiDomain.opponent_domain_active(fighter)
+	return not _tick_no_domain and AiDomain.opponent_domain_active(fighter)
 
 func _enemy_domain_id() -> String:
-	return AiDomain.enemy_domain_id(fighter)
+	return "" if _tick_no_domain else AiDomain.enemy_domain_id(fighter)
 
 func _clash_active() -> bool:
-	return AiDomain.clash_active(fighter)
+	return not _tick_no_domain and AiDomain.clash_active(fighter)
 
 # ═══════════════════════ 技能可用性与释放 ═══════════════════════
 func _skill_ready(slot: String) -> bool:
@@ -729,7 +805,7 @@ func _cast(slot: String, aim: Vector3 = Vector3.ZERO, prop: StaticBody3D = null)
 			var start := fighter.global_position + Vector3.UP * 1.25
 			var target := _op.global_position + Vector3.UP
 			var predicted := start + aim.normalized() * start.distance_to(target)
-			if predicted.distance_to(target) > ObstacleSight.BODY_WIDTH \
+			if predicted.distance_squared_to(target) > ObstacleSight.BODY_WIDTH * ObstacleSight.BODY_WIDTH \
 					and ObstacleSight.evaluate_shot(fighter.get_world_3d(), start, predicted).blocked:
 				aim = (target - start).normalized()
 	elif slot == CombatIds.SLOT_E and _mobility_e:
@@ -748,7 +824,16 @@ func _dash_path_clear(direction: Vector3) -> bool:
 	var flat := Vector3(direction.x, 0.0, direction.z)
 	if not flat.is_finite() or flat.is_zero_approx():
 		return false
-	return not fighter.test_move(fighter.global_transform, flat.normalized() * minf(_dist_flat, fighter.move_speed * 0.55))
+	var travel := flat.normalized() * (fighter.move_speed * 0.55)
+	if difficulty >= 2 and _enemy_closed_barrier_active():
+		var end := fighter.global_position + travel - _domain_center_world()
+		var wall := _enemy_domain_radius() - 0.8
+		if end.x * end.x + end.z * end.z >= wall * wall:
+			return false
+	# 退闪与对手距离无关。进攻时允许在贴到目标后停下。
+	if travel.dot(_dir) > 0.0:
+		travel = travel.limit_length(_dist_flat)
+	return not fighter.test_move(fighter.global_transform, travel)
 
 ## 按弹体速度预判对手走位并带一点人类误差
 func _aim_at_opponent(proj_speed: float) -> Vector3:
@@ -762,6 +847,10 @@ func _aim_at_opponent(proj_speed: float) -> Vector3:
 			# 只外推可见的低重力滞空段，窗口结束后不再猜下落轨迹。
 			var hang: float = minf(_op.hitstun_timer, t + 0.18)
 			to.y += clampf((_op.velocity.y - 0.5 * _op.gravity * 0.42 * hang) * hang, -1.6, 2.0) * lead
+		elif difficulty >= 3 and _op.state_name == STATE_JUMP and not _op.is_on_floor():
+			# 闪转跳后只外推眼前的短弧线，不猜下一次二段跳或空闪。
+			var arc := minf(t, 0.18)
+			to.y += clampf((_op.velocity.y - 0.5 * _op.gravity * arc) * arc, -0.8, 1.25)
 	if _mirroring_player() and (_dist_flat < 6.0 or _opponent_locked() or _op.dodge_recovery_timer > 0.0):
 		# 对手面向我方时，其左侧是我方的右侧。后闪沿射线向远处偏移。
 		var anticipation := clampf(_dist_flat / maxf(proj_speed, 1.0) * 5.0, 0.0, 1.0)
@@ -804,7 +893,30 @@ func _scan_threats() -> void:
 	AiThreatEval.scan_threats(self)
 
 func _try_evade(busy: bool) -> bool:
+	# 同一段前摇只掷一次。已放弃或仍在反应延迟内时不重复打视线射线；弹体有独立优先级。
+	if _threat_id == 0 and (not _opp_dodge_go or _clock < _opp_react_at):
+		if _op.state_name == STATE_ATTACK and not _op.attack_hit_done and _opp_step_seen == _op.attack_step:
+			return false
+		if _op.state_name == STATE_CAST and _op.cast_slot == CombatIds.SLOT_R and not _op.cast_fired \
+				and _opp_step_seen == AiThreatEval.AREA_WINDUP:
+			return false
 	return AiThreatEval.try_evade(self, busy)
+
+func _try_jump_dodge() -> bool:
+	# 防御地闪跳起后，只有对手仍在收招、落点能进体术距离时才花一次空闪追击。
+	if _counter_window <= 0.0 or _dodge_lock > 0.0 or fighter.air_dashes_left <= 0 or fighter.is_on_floor() \
+			or fighter.overload_timer > 0.0 or fighter.takeoff_timer > 0.0 or not _breakaway.is_zero_approx():
+		return false
+	if _dist_flat < 4.5 or _dist_flat > fighter.move_speed * 0.54 + REACH_LIGHT \
+			or absf(_op.global_position.y - fighter.global_position.y) > 1.8 or not _opponent_recovering():
+		return false
+	if (_threat_id != 0 and _threat_tti < 0.4) or _cornered() or AiDomain.holding_enemy_edge(self) \
+			or not _dash_path_clear(_dir) or not fighter.try_dodge(_dir):
+		return false
+	_dodge_lock = DODGE_LOCK[difficulty]
+	_counter_window = fighter.dodge_duration + 0.16
+	fighter.wish_dir = Vector3.ZERO
+	return true
 
 func _pick_dodge_dir(lat: Vector3) -> Vector3:
 	return AiThreatEval.pick_dodge_dir(self, lat)
@@ -964,7 +1076,7 @@ func _think_gemini() -> void:
 
 ## 超大场（arena_r > 40m）远距（>24m）判定
 func _giant_far_engage() -> bool:
-	return GameState.is_giant_radius(_arena_radius()) and _dist_flat > 24.0
+	return _dist_flat > 24.0 and GameState.is_giant_radius(_arena_radius())
 
 func _think_giant_far() -> void:
 	AiTactics.think_giant_far(self)
@@ -996,6 +1108,16 @@ func _seek_giant_far_pickup() -> Node3D:
 	return AiPickups.seek_giant_far_pickup(self)
 
 func _find_needed_pickup() -> Node3D:
+	if difficulty <= 0:
+		return null
+	# 困难和超大场已有目标缓存。标准档只缓存空结果，拾取或隐藏后立即丢弃旧目标。
+	if difficulty == 1 and not _giant_far_engage():
+		if _clock < _standard_scan_at:
+			return null
+		var pickup := AiPickups.find_needed_pickup(self)
+		if pickup == null:
+			_standard_scan_at = _clock + 0.20
+		return pickup
 	return AiPickups.find_needed_pickup(self)
 
 func _finish_slide() -> void:
@@ -1004,23 +1126,26 @@ func _finish_slide() -> void:
 # ═══════════════════════ 魔王光环 / 镜影习惯反制 ═══════════════════════
 ## 重复 setup 和训练切档都按原始值恢复，保留当前血量比例，不回血也不叠属性。
 func _sync_boss_stats() -> void:
-	if not is_instance_valid(fighter) or not fighter.is_ai or fighter.max_hp <= 0.0:
+	_set_boss_stats(fighter, difficulty == DIFF_BOSS)
+
+# 联机镜像也需要相同的血量上限，否则客机收到的权威血量会被基础上限截断。
+static func _set_boss_stats(actor: FighterController, enabled: bool) -> void:
+	if not is_instance_valid(actor) or not actor.is_ai or actor.max_hp <= 0.0:
 		return
-	var enabled := difficulty == DIFF_BOSS
-	if fighter.has_meta(BOSS_META) == enabled:
+	if actor.has_meta(BOSS_META) == enabled:
 		return
-	var fraction := clampf(fighter.hp / fighter.max_hp, 0.0, 1.0)
+	var fraction := clampf(actor.hp / actor.max_hp, 0.0, 1.0)
 	if enabled:
-		fighter.set_meta(BOSS_META, Vector2(fighter.max_hp, fighter.move_speed))
-		fighter.max_hp *= 1.22
-		fighter.move_speed *= 1.12
+		actor.set_meta(BOSS_META, Vector2(actor.max_hp, actor.move_speed))
+		actor.max_hp *= 1.22
+		actor.move_speed *= 1.12
 	else:
-		var base: Vector2 = fighter.get_meta(BOSS_META)
-		fighter.remove_meta(BOSS_META)
-		fighter.max_hp = base.x
-		fighter.move_speed = base.y
-	fighter.hp = fraction * fighter.max_hp
-	fighter.hp_changed.emit(fighter.hp, fighter.max_hp)
+		var base: Vector2 = actor.get_meta(BOSS_META)
+		actor.remove_meta(BOSS_META)
+		actor.max_hp = base.x
+		actor.move_speed = base.y
+	actor.hp = fraction * actor.max_hp
+	actor.hp_changed.emit(actor.hp, actor.max_hp)
 
 ## 魔王 Boss 光环：冷却时长缩短 15%（等价恢复速率 1/0.85），非训练模式回蓝 +20%
 func _apply_boss_aura(dt: float) -> void:
@@ -1032,8 +1157,7 @@ func _apply_boss_aura(dt: float) -> void:
 	if fighter.domain_buff_id == CombatIds.CHAR_GEMINI:
 		cd_rate *= 1.60
 	var extra_tick: float = dt * (1.0 / BOSS_CD_TIME_MUL - 1.0) * cd_rate
-	for k in fighter.cooldowns.keys():
-		var key: String = str(k)
+	for key: String in fighter.cooldowns:
 		fighter.cooldowns[key] = maxf(0.0, float(fighter.cooldowns[key]) - extra_tick)
 	if GameState.mode != GameState.GameMode.TRAINING:
 		var mp_regen: float = 26.0 if fighter.domain_buff_id == CombatIds.CHAR_WHALE else 11.5

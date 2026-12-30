@@ -51,6 +51,9 @@ var _probe_recent_ip: String = ""
 var _broadcast_timer: float = 0.0
 var _ping_timer: float = 0.0
 var _match_started: bool = false
+var _match_interrupted := false
+var _match_barriers: Array[int] = []
+var _starting_match := false
 var _room_barrier: int = -1
 var _room_scale: int = -1
 var _first_remote_char: String = ""
@@ -72,7 +75,7 @@ func _ready() -> void:
 	multiplayer.connected_to_server.connect(_on_connected_to_server)
 	multiplayer.connection_failed.connect(_on_connection_failed)
 	multiplayer.server_disconnected.connect(_on_server_disconnected)
-	_setup_udp_listener()
+	# 只有开房或搜房时才绑定发现端口，单机、已连接的客机和比赛中都不占用。
 
 func _get_lan_interfaces() -> Dictionary:
 	var addresses: PackedStringArray = IP.get_local_addresses()
@@ -155,6 +158,8 @@ static func _valid_room_stamp(room: Variant) -> bool:
 	return stamp is int or (stamp is float and is_finite(stamp))
 
 func _prune_rooms() -> bool:
+	if discovered_rooms.is_empty():
+		return false
 	var now := Time.get_ticks_msec()
 	var before := discovered_rooms.size()
 	for ip in discovered_rooms.keys():
@@ -177,10 +182,10 @@ func get_discovered_rooms_sorted() -> Array:
 	return rooms
 
 func set_lan_discovery_active(active: bool) -> void:
-	_lan_discovery_active = active
-	if active:
+	_lan_discovery_active = active and not _match_started
+	if _lan_discovery_active:
 		refresh_discovery()
-	elif not is_hosting:
+	elif not is_hosting or _match_started:
 		_discovery_until_ms = 0
 		_probe_timer = 0.0
 		_close_udp_sockets()
@@ -203,6 +208,8 @@ func _exit_tree() -> void:
 		_disconnect_if_connected(api.server_disconnected, _on_server_disconnected)
 	_close_peer(api)
 	_close_udp_sockets()
+	_choice_deadlines.clear()
+	_match_barriers.clear()
 	discovered_rooms.clear()
 	lobby_peers.clear()
 	peer_pings.clear()
@@ -215,10 +222,11 @@ func _disconnect_if_connected(event: Signal, callback: Callable) -> void:
 func _close_peer(api: MultiplayerAPI) -> void:
 	var closing := peer
 	peer = null
-	if is_instance_valid(api):
+	if closing == null:
+		return
+	if is_instance_valid(api) and api.multiplayer_peer == closing:
 		api.multiplayer_peer = null
-	if is_instance_valid(closing):
-		closing.close()
+	closing.close()
 
 # Godot 4.4 只列出地址。Windows 只在创建发送套接字时读取掩码。
 func _read_netmasks() -> Dictionary:
@@ -478,6 +486,8 @@ func close_connection() -> void:
 	_probe_timer = 0.0
 	var had_ping := not peer_pings.is_empty() or current_ping_ms != 0
 	var had_lobby: bool = not lobby_peers.is_empty()
+	var had_config := had_lobby or _room_barrier >= 0 or _match_started
+	var local_choice := GameState.local_char_id
 	_join_deadline_ms = 0
 	_choice_deadlines.clear()
 	_close_peer(multiplayer)
@@ -488,6 +498,9 @@ func close_connection() -> void:
 	current_ping_ms = 0
 	_first_remote_char = ""
 	_match_started = false
+	_match_interrupted = false
+	_match_barriers.clear()
+	_starting_match = false
 	_room_barrier = -1
 	_room_scale = -1
 	_ping_timer = 0.0
@@ -499,10 +512,14 @@ func close_connection() -> void:
 	# 否则断线回大厅后 mode 残留会让依赖 mode == VS_AI 的单机逻辑被静默跳过。
 	if GameState.mode == GameState.GameMode.LAN_HOST or GameState.mode == GameState.GameMode.LAN_CLIENT:
 		GameState.mode = GameState.GameMode.VS_AI
-	if had_lobby:
+	# 配置 RPC 可能先于首份大厅快照抵达。中途退出也要清空房间槽位，并保留本机选角。
+	if had_config:
 		GameState.reset_slot_customizations()
 		GameState.sync_lan_peers(lobby_peers, 1)
+		GameState.local_char_id = local_choice
+	if had_lobby:
 		_emit_lobby()
+	if had_config and peer == null:
 		slot_configs_updated.emit()
 	if had_ping and peer == null:
 		ping_updated.emit(0)
@@ -597,8 +614,12 @@ func _check_handshakes(now: int) -> void:
 		return
 	if not is_hosting or peer == null or _choice_deadlines.is_empty():
 		return
+	var session := peer
 	for id: int in _choice_deadlines.keys():
-		if now >= _choice_deadlines[id]:
+		# 离房信号可同步关闭房间或令另一名玩家完成选角。
+		if peer != session or _match_started:
+			return
+		if _choice_deadlines.has(id) and now >= _choice_deadlines[id]:
 			_choice_deadlines.erase(id)
 			# force 断开没有 peer_disconnected 信号，走同一条清理路径。
 			if multiplayer.get_peers().has(id):
@@ -680,13 +701,20 @@ func _poll_discovery() -> void:
 		rooms_updated.emit(discovered_rooms.values())
 
 func _process(delta: float) -> void:
-	_check_handshakes(Time.get_ticks_msec())
-	_sync_room_modes()
-	_process_discovery(delta)
-	_poll_discovery()
+	if not _match_started:
+		if _join_deadline_ms > 0 or not _choice_deadlines.is_empty():
+			_check_handshakes(Time.get_ticks_msec())
+		if peer != null:
+			_sync_room_modes()
+		if is_hosting or _lan_discovery_active or _discovery_until_ms > 0:
+			if not _lan_discovery_active and not is_hosting and Time.get_ticks_msec() >= _discovery_until_ms:
+				set_lan_discovery_active(false)
+			else:
+				_process_discovery(delta)
+				_poll_discovery()
 
 	# 实时 Ping 测量
-	if is_lan_active() and remote_peer_id != 0:
+	if remote_peer_id != 0 and is_lan_active():
 		_ping_timer += delta
 		if _ping_timer >= 1.0:
 			_ping_timer = 0.0
@@ -735,7 +763,8 @@ func _publish_slot_configs() -> void:
 
 @rpc("authority", "call_local", "reliable")
 func _rpc_sync_slot_configs(chars: Array, barriers: Array, diffs: Array, b_custom: Array = [], d_custom: Array = [], c_custom: Array = []) -> void:
-	if chars.size() < MAX_FIGHTERS or barriers.size() < MAX_FIGHTERS or diffs.size() < MAX_FIGHTERS:
+	# 开赛快照包含每个槽位的最终值。大厅回包不能再覆盖比赛中的形态或 AI 难度。
+	if _match_started or chars.size() < MAX_FIGHTERS or barriers.size() < MAX_FIGHTERS or diffs.size() < MAX_FIGHTERS:
 		return
 	for s in range(MAX_FIGHTERS):
 		var cid := str(chars[s])
@@ -801,15 +830,21 @@ func host_set_ai_slot_barrier(slot: int, mode_val: int) -> void:
 	_publish_slot_configs()
 
 func _on_peer_connected(id: int) -> void:
+	if peer == null or id <= 0:
+		return
 	if is_hosting:
-		if _match_started or lobby_peers.size() >= GameState.get_expected_fighter_count():
-			if peer != null and is_instance_valid(peer):
-				peer.disconnect_peer(id)
+		if id == 1 or lobby_peers.has(id):
 			return
+		if _match_started or lobby_peers.size() >= GameState.get_expected_fighter_count():
+			peer.disconnect_peer(id)
+			return
+		var session := peer
 		_choice_deadlines[id] = Time.get_ticks_msec() + HANDSHAKE_TIMEOUT_MS
 		lobby_peers[id] = {"char": "", "slot": lobby_peers.size()}
 		rpc_id(id, "_rpc_sync_match_config", GameState.selected_stage_id, GameState.match_format, GameState.domain_barrier_mode, GameState.arena_scale_mode)
 		_publish_lobby()
+		if peer != session or not lobby_peers.has(id) or _match_started:
+			return
 		var cfg := _build_slot_config_payload()
 		rpc_id(id, "_rpc_sync_slot_configs", cfg["chars"], cfg["barriers"], cfg["diffs"], cfg["b_custom"], cfg["d_custom"], cfg["c_custom"])
 	elif id == 1:
@@ -823,42 +858,48 @@ func _on_peer_disconnected(id: int) -> void:
 	peer_pings.erase(id)
 	_ping_sent.erase(id)
 	# 客户端从房主快照确认离房，避免 ENet 通知早于快照、误报被拒绝的连接。
-	if not is_hosting or not lobby_peers.has(id):
+	if not is_hosting or peer == null or id == 1 or not lobby_peers.has(id):
 		return
+	var session := peer
 	var vacated: int = lobby_peers[id]["slot"]
 	lobby_peers.erase(id)
 	# 开赛后槽位决定角色和队伍，不能把其他玩家移到离线者的位置。
-	if not _match_started:
+	if _match_started:
+		_match_interrupted = true
+	else:
 		for entry: Dictionary in lobby_peers.values():
 			if entry["slot"] > vacated:
 				entry["slot"] -= 1
-		if vacated >= 0 and vacated < MAX_FIGHTERS - 1:
-			# 六组槽位数组必须整体平移，否则 AI 自定义角色/难度/领域会与槽位错位。
-			for s in range(vacated, MAX_FIGHTERS - 1):
-				GameState.slot_domain_barriers[s] = GameState.slot_domain_barriers[s + 1]
-				GameState._slot_barrier_custom[s] = GameState._slot_barrier_custom[s + 1]
-				GameState.slot_chars[s] = GameState.slot_chars[s + 1]
-				GameState._slot_char_custom[s] = GameState._slot_char_custom[s + 1]
-				GameState.slot_ai_difficulties[s] = GameState.slot_ai_difficulties[s + 1]
-				GameState._slot_diff_custom[s] = GameState._slot_diff_custom[s + 1]
-			GameState.slot_domain_barriers[MAX_FIGHTERS - 1] = GameState.domain_barrier_mode
-			GameState._slot_barrier_custom[MAX_FIGHTERS - 1] = false
-			GameState.slot_chars[MAX_FIGHTERS - 1] = GameState.DEFAULT_SLOT_CHARS[MAX_FIGHTERS - 1]
-			GameState._slot_char_custom[MAX_FIGHTERS - 1] = false
-			GameState.slot_ai_difficulties[MAX_FIGHTERS - 1] = GameState.ai_difficulty
-			GameState._slot_diff_custom[MAX_FIGHTERS - 1] = false
+		_compact_lobby_slots(vacated)
 	_publish_lobby()
+	if peer != session:
+		return
 	if not _match_started:
 		_publish_slot_configs()
-	peer_disconnected_game.emit(id)
+	if peer == session:
+		peer_disconnected_game.emit(id)
+
+func _compact_lobby_slots(vacated: int) -> void:
+	const LAST := MAX_FIGHTERS - 1
+	if vacated <= 0 or vacated > LAST:
+		return
+	# 连同三个自定义标记一起平移。离开者本来就在末位时也必须恢复默认值。
+	for s in range(vacated, LAST):
+		GameState.set_slot_char(s, GameState._slot_char(s + 1), GameState.is_slot_char_customized(s + 1))
+		GameState.set_slot_domain_barrier(s, GameState.get_slot_domain_barrier(s + 1), GameState.is_slot_barrier_customized(s + 1))
+		GameState.set_slot_ai_difficulty(s, GameState.get_slot_ai_difficulty(s + 1), GameState._slot_diff_custom[s + 1])
+	GameState.set_slot_char(LAST, GameState.DEFAULT_SLOT_CHARS[LAST], false)
+	GameState.set_slot_domain_barrier(LAST, GameState.domain_barrier_mode, false)
+	GameState.set_slot_ai_difficulty(LAST, GameState.ai_difficulty, false)
 
 func _on_connected_to_server() -> void:
 	if is_client_connected or is_hosting or peer == null:
 		return
 	is_client_connected = true
 	remote_peer_id = 1
-	rpc_id(1, "_rpc_sync_char", GameState.local_char_id)
+	# 同一可靠通道先送形态，选角最后解锁房主的开赛按钮。
 	rpc_id(1, "_rpc_sync_player_barrier", GameState.get_local_domain_barrier())
+	rpc_id(1, "_rpc_sync_char", GameState.local_char_id)
 	peer_connected_game.emit(1)
 
 func _on_connection_failed() -> void:
@@ -866,14 +907,19 @@ func _on_connection_failed() -> void:
 		return
 	last_error_msg = "连接房主 %s:%d 超时或被拒绝。请确认房间未满、双方在同一 WiFi / 热点，且防火墙已放行该 UDP 端口。" % [last_join_ip, _last_join_port]
 	close_connection()
-	connection_failed_game.emit()
+	if peer == null:
+		connection_failed_game.emit()
 
 func _on_server_disconnected() -> void:
 	if is_hosting or peer == null:
 		return
 	last_error_msg = "与房主 %s:%d 的连接已断开。房间可能已关闭或网络中断，请确认后重新加入。" % [last_join_ip, _last_join_port]
+	var was_playing := _match_started
 	close_connection()
-	peer_disconnected_game.emit(1)
+	if peer == null:
+		# 兼顾菜单已离树而竞技场尚未 ready 的短窗口。
+		_match_interrupted = was_playing
+		peer_disconnected_game.emit(1)
 
 func send_char_choice(char_id: String) -> void:
 	if not GameState.CHARACTERS.has(char_id) or _match_started:
@@ -964,6 +1010,10 @@ func _valid_lobby(peers: Dictionary, local_id: int, capacity: int) -> bool:
 			return false
 		if not _match_started and slot >= peers.size():
 			return false
+		if _match_started and not lobby_peers.is_empty():
+			# 局内快照只允许离房；选角和槽位只能在下一份开赛快照里改变。
+			if not lobby_peers.has(id) or lobby_peers[id]["slot"] != slot or lobby_peers[id]["char"] != choice:
+				return false
 		if not choice is String or not (GameState.CHARACTERS.has(choice) or (choice == "" and id != 1 and not _match_started)):
 			return false
 		used[slot] = true
@@ -974,12 +1024,17 @@ func _rpc_sync_lobby(peers: Dictionary) -> void:
 	if not _valid_lobby(peers, multiplayer.get_unique_id(), GameState.get_expected_fighter_count()):
 		return
 	_join_deadline_ms = 0
+	var session := peer
 	var previous := lobby_peers
 	lobby_peers = {}
 	for id: int in peers:
 		lobby_peers[id] = {"slot": peers[id]["slot"], "char": peers[id]["char"]}
+	if _match_started and peers.size() < previous.size():
+		_match_interrupted = true
 	_refresh_lobby()
 	for id: int in previous:
+		if peer != session:
+			return
 		if not peers.has(id):
 			peer_disconnected_game.emit(id)
 
@@ -1024,16 +1079,26 @@ func _emit_lobby() -> void:
 	lobby_updated.emit(lobby_peers.duplicate(true), GameState.selected_stage_id, GameState.match_format)
 
 func host_start_match() -> void:
-	if not is_hosting:
+	if not is_hosting or not is_lan_active() or _match_interrupted or _starting_match:
 		return
+	_starting_match = true
+	_publish_start()
+	_starting_match = false
+
+func _publish_start() -> void:
+	var session := peer
 	_sync_room_modes()  # 同一帧改设置并开赛时，先发大厅配置。
+	if peer != session or _match_interrupted or not _choice_deadlines.is_empty():
+		return
 	var count: int = GameState.get_expected_fighter_count()
-	if lobby_peers.size() > count or (count == 2 and remote_peer_id == 0):
+	if not _valid_lobby(lobby_peers, 1, count) or (count == 2 and remote_peer_id == 0):
 		return
 	lobby_peers[1]["char"] = GameState.local_char_id
 	var remaining: Array = GameState.CHAR_ORDER.duplicate()
-	for entry: Dictionary in lobby_peers.values():
-		if entry["char"] == "":
+	var connected := multiplayer.get_peers()
+	for id: int in lobby_peers:
+		var entry: Dictionary = lobby_peers[id]
+		if entry["char"] == "" or (id != 1 and not connected.has(id)):
 			return
 		remaining.erase(entry["char"])
 	GameState.sync_lan_peers(lobby_peers, 1)
@@ -1043,13 +1108,14 @@ func host_start_match() -> void:
 		if fighter["is_ai"] and GameState.is_slot_char_customized(int(fighter["slot"])):
 			remaining.erase(fighter["char_id"])
 	for fighter: Dictionary in slots:
+		var s_idx: int = fighter["slot"]
+		if _match_started and s_idx < _match_barriers.size():
+			fighter["barrier_mode"] = _match_barriers[s_idx]
 		if fighter["is_ai"]:
-			var s_idx: int = int(fighter["slot"])
 			if not GameState.is_slot_char_customized(s_idx):
 				if not remaining.has(fighter["char_id"]) and not remaining.is_empty():
 					fighter["char_id"] = remaining[0]
 				remaining.erase(fighter["char_id"])
-			GameState.slot_chars[s_idx] = fighter["char_id"]
 	rpc("_rpc_start_match_v2", slots, GameState.selected_stage_id, GameState.match_format, GameState.domain_barrier_mode, GameState.arena_scale_mode)
 
 # 原子验收完整快照。失败时不清大厅、不改 AI 选角，也不发开赛信号。
@@ -1072,38 +1138,61 @@ func _validated_start_peers(slots: Array, stage_id: String, fmt: int, local_id: 
 			humans[id] = {"char": cid, "slot": i}
 	return humans if humans.has(local_id) else {}
 
+func _begin_match() -> void:
+	_join_deadline_ms = 0
+	_choice_deadlines.clear()
+	_match_started = true
+	_match_interrupted = false
+	_match_barriers.clear()
+	if is_hosting and peer != null:
+		peer.refuse_new_connections = true
+	set_lan_discovery_active(false)
+
+func _match_barrier_for(slot: int) -> int:
+	if _match_started and slot >= 0 and slot < _match_barriers.size():
+		return _match_barriers[slot]
+	return GameState.get_slot_domain_barrier(slot)
+
 @rpc("authority", "call_local", "reliable")
 func _rpc_start_match_v2(slots: Array, stage_id: String, fmt: int, barrier_mode: int = 0, scale_mode: int = 0) -> void:
 	var humans := _validated_start_peers(slots, stage_id, fmt, multiplayer.get_unique_id())
 	if humans.is_empty():
 		return
-	_join_deadline_ms = 0
-	_match_started = true
+	var session := peer
+	_begin_match()
 	lobby_peers = humans
 	var next_barrier := _normalize_barrier_mode(barrier_mode)
 	var next_scale := _normalize_arena_scale_mode(scale_mode)
 	if stage_id != GameState.selected_stage_id or fmt != GameState.match_format or next_barrier != GameState.domain_barrier_mode or next_scale != GameState.arena_scale_mode:
 		_apply_match_config(stage_id, fmt, next_barrier, next_scale)
+		if peer != session or not _match_started:
+			return
 	for fighter: Dictionary in slots:
 		var s_idx: int = int(fighter["slot"])
 		if fighter["peer_id"] == 0:
-			GameState.slot_chars[s_idx] = fighter["char_id"]
-		if fighter.has("barrier_mode"):
-			GameState.set_slot_domain_barrier(s_idx, _normalize_barrier_mode(fighter["barrier_mode"]), true)
+			GameState.set_slot_char(s_idx, fighter["char_id"], GameState.is_slot_char_customized(s_idx))
+		var barrier := _normalize_barrier_mode(fighter.get("barrier_mode", next_barrier))
+		_match_barriers.append(barrier)
+		GameState.set_slot_domain_barrier(s_idx, barrier, true)
 		if fighter.has("ai_difficulty"):
 			GameState.set_slot_ai_difficulty(s_idx, clampi(_to_int_safe(fighter["ai_difficulty"]), 0, GameState.AI_DIFFICULTY_MAX), true)
 	_refresh_lobby()
-	slot_configs_updated.emit()
-	start_match_signal.emit(slots[0]["char_id"], slots[1]["char_id"])
+	if peer == session and _match_started:
+		slot_configs_updated.emit()
+	if peer == session and _match_started:
+		start_match_signal.emit(slots[0]["char_id"], slots[1]["char_id"])
 
 @rpc("authority", "call_local", "reliable")
 func _rpc_start_match(p1_char: String, p2_char: String, barrier_mode: int = 0, scale_mode: int = 0) -> void:
 	if not GameState.CHARACTERS.has(p1_char) or not GameState.CHARACTERS.has(p2_char):
 		return
-	_join_deadline_ms = 0
-	_match_started = true
+	_begin_match()
 	GameState.domain_barrier_mode = _normalize_barrier_mode(barrier_mode)
 	GameState.arena_scale_mode = _normalize_arena_scale_mode(scale_mode)
+	# 旧版双人包只有房间默认形态，不能继承上一个大厅的自定义槽位。
+	for slot in range(2):
+		_match_barriers.append(GameState.domain_barrier_mode)
+		GameState.set_slot_domain_barrier(slot, GameState.domain_barrier_mode, false)
 	if is_hosting:
 		GameState.local_char_id = p1_char
 		GameState.remote_char_id = p2_char

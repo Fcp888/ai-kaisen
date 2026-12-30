@@ -43,6 +43,23 @@ signal touch_move_changed(vec: Vector2)
 signal touch_action_triggered(action: String)
 signal touch_camera_dragged(delta: Vector2)
 
+## 只存显示状态。角色换位时重新采样，复活、护盾和结界切换仍由当前帧决定。
+class _HeaderState:
+	var ko := -1
+	var status := Vector3i.ZERO
+	var domain_text := ""
+	var domain_tag := ""
+	var domain_color := Color.WHITE
+	var domain_tenths := -1
+	var domain_urgent := false
+
+var _left_state := _HeaderState.new()
+var _right_state := _HeaderState.new()
+var _clock_second := -1
+var _caption_ping := -1
+var _touch_sync_pending := false
+var _touch_mode_applied := false
+
 var _combat: Control
 var _safe_root: Control
 var _fan_layer: Control
@@ -67,7 +84,7 @@ const TRAINING_SPOTS := ["中场", "边墙", "高台"]
 var _spot_button: Button
 var _spot_index := 0
 var _meter: TrainingMeter
-var _lab: PanelContainer
+var _lab: HudTrainingPanel
 var _lab_body: VBoxContainer = null
 var _lab_toggle_btn: Button = null
 var _training_reset_btn: Button = null
@@ -78,6 +95,9 @@ var _lab_collapsed: bool = false
 var _last_hit_damage := 0.0
 var _lab_values: Array[Label] = []
 var _training_peak_dps: float = 0.0
+var _training_display := Vector4i(-1, -1, -1, -1)
+var _hit_kind := ""
+var _hit_display := Vector3i(-1, -1, -1)
 var _dps_heading: Label
 var _dummy_mode := 0
 const DUMMY_NAMES := ["站立", "闪避", "切磋"]
@@ -222,6 +242,12 @@ var _melee_prev_step: int = 0
 var _bound_char_id: String = ""
 var _touch_ult_fighter: FighterController = null
 var _touch_ult_char_id: String = ""
+var _movement_readout: HudSkillFan.MovementReadout
+var _skill_costs: Dictionary = {}
+var _pending_skills: Dictionary = {}
+var _fan_dirty := true
+var _last_charge := -1.0
+var _skills_cleared := false
 
 # 领域对顶拉锯条与当前生效领域徽章
 var domain_clash_bar: DomainClashBar = null
@@ -245,6 +271,8 @@ var fx_mode: int = 0            # 0=无 1=封禁 2=算力过载 3=大招闪光 4
 var fx_intensity: float = 0.0
 var fx_time: float = 0.0
 var fx_flash_left: float = 0.0  # ult_flash 0.2s 自动衰减
+var _fx_sent_mode := -1
+var _fx_sent_intensity := -1.0
 
 var ui_time: float = 0.0
 
@@ -257,7 +285,6 @@ func _ready() -> void:
 	add_child(camera_settings_panel)
 	camera_settings_panel.visibility_changed.connect(_refresh_touch_active)
 	KeybindManager.bindings_changed.connect(_refresh_keybind_labels)
-	_refresh_keybind_labels()
 	_apply_safe_area()
 	var vp := get_viewport()
 	if vp != null and not vp.size_changed.is_connected(_on_viewport_size_changed):
@@ -269,7 +296,6 @@ func _ready() -> void:
 	if GameState.has_method("is_touch_controls_active"):
 		touch_init = bool(GameState.call("is_touch_controls_active"))
 	_apply_touch_mode(touch_init)
-	call_deferred("_sync_touch_skill_rects")
 
 func _disconnect_fighters() -> void:
 	if is_instance_valid(_local_fighter) and _local_fighter.combo_changed.is_connected(_on_combo_changed):
@@ -320,7 +346,7 @@ func _apply_safe_area() -> void:
 		target.offset_bottom = -insets.w
 	_fit_hud_modals()
 	_layout_fan()
-	call_deferred("_sync_touch_skill_rects")
+	_queue_touch_skill_sync()
 
 func _fit_hud_modals() -> void:
 	HudLayout.fit_modals(_modal_root, _help_card, result_panel)
@@ -344,6 +370,9 @@ func _on_touch_mode_changed(enabled: Variant = true) -> void:
 	_apply_touch_mode(bool(enabled))
 
 func _apply_touch_mode(enabled: bool) -> void:
+	if _touch_mode_applied and _touch_mode_enabled == enabled:
+		return
+	_touch_mode_applied = true
 	_touch_mode_enabled = enabled
 	if stamina_bar != null:
 		stamina_bar.offset_top = -54.0 if enabled else -36.0
@@ -362,7 +391,7 @@ func _apply_touch_mode(enabled: bool) -> void:
 	_refresh_minimap_visibility()
 	_refresh_touch_active()
 	if enabled and touch_controls != null:
-		call_deferred("_sync_touch_skill_rects")
+		_queue_touch_skill_sync()
 	# 右上按钮文案 + 右下技能盘微标在 PC 键名 / 手游微标间即时切换
 	_refresh_keybind_labels()
 
@@ -428,8 +457,14 @@ func _reset_touch_ult_ready() -> void:
 	if touch_controls != null and is_instance_valid(touch_controls) and touch_controls.has_method("set_ult_ready_state"):
 		touch_controls.set_ult_ready_state(false, false)
 
+func _queue_touch_skill_sync() -> void:
+	if not _touch_sync_pending:
+		_touch_sync_pending = true
+		call_deferred("_sync_touch_skill_rects")
+
 ## 把右下 5 个 SkillDisc 的圆形热区同步给触控层（右手多指直接点按技能轮盘）
 func _sync_touch_skill_rects() -> void:
+	_touch_sync_pending = false
 	if touch_controls == null or not is_instance_valid(touch_controls) or not touch_controls.is_inside_tree():
 		return
 	_layout_fan()
@@ -618,6 +653,8 @@ func _build_touch_controls() -> void:
 	touch_controls.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_combat.add_child(touch_controls)
 	touch_controls.training_panel = _lab
+	_movement_readout = skill_cards["Q"]["movement"]
+	_movement_readout.touch = touch_controls
 	touch_controls.move_vector_changed.connect(_on_touch_move_changed)
 	touch_controls.action_triggered.connect(_on_touch_action_triggered)
 	touch_controls.camera_dragged.connect(_on_touch_camera_dragged)
@@ -728,6 +765,10 @@ func bind_all_fighters(roster: Array[FighterController]) -> void:
 
 func _reset_match_ui() -> void:
 	# 撤销上一局持有的输入与动画，外部设置面板仍然拥有 _modal_blocked。
+	_left_state = _HeaderState.new()
+	_right_state = _HeaderState.new()
+	_clock_second = -1
+	_pending_skills.clear()
 	touch_controls.reset_touches()
 	for tween: Tween in [_result_tween, _result_rank_tween, _banner_tween]:
 		if tween != null and tween.is_valid():
@@ -815,7 +856,6 @@ func _process(delta: float) -> void:
 	_update_bars(delta)
 	_update_combo_damage()
 	_update_skills(delta)
-	_sync_touch_movement_state()
 	_sync_combo_decay()
 	_update_training_telemetry()
 	if banner_timer > 0.0:
@@ -827,18 +867,50 @@ func _process(delta: float) -> void:
 func _valid_local_fighter() -> FighterController:
 	return _local_fighter if is_instance_valid(_local_fighter) else null
 
+## 复用 Range 实际显示值作缓存。先改上限再比较当前值，避免上限缩小时重复钳制。
+func _sync_meter(bar: ProgressBar, amount: float, limit: float) -> bool:
+	if bar.value == amount and bar.max_value == limit:
+		return false
+	var maximum := HudMeters.meter_max(limit)
+	var changed := bar.max_value != maximum
+	if changed:
+		bar.max_value = maximum
+	var next := HudMeters.meter_value(amount, limit)
+	if bar.step > 0.0:
+		next = clampf(snappedf(next, bar.step), 0.0, maximum)
+	if bar.value != next:
+		bar.value = next
+		changed = true
+	return changed
+
+func _sync_resource_bar(bar: ProgressBar, amount: float, limit: float) -> void:
+	var changed := _sync_meter(bar, amount, limit)
+	var meter := bar as SlantedMeterBar
+	if meter == null:
+		return
+	# 静止的斜槽保留绘制命令，只有满能扫光需要子控件逐帧重绘。
+	var sweeping := meter.sweep_enabled and meter.value >= 100.0
+	if meter.is_processing() != sweeping:
+		meter.set_process(sweeping)
+	if changed and not sweeping:
+		meter.queue_redraw()
+
 func _update_bars(delta: float) -> void:
-	if p1 and is_instance_valid(p1):
-		HudMeters.set_meter(p1_hp, p1.hp, p1.max_hp)
-		HudMeters.set_meter(p1_mp, p1.mp, p1.max_mp)
-		HudMeters.set_meter(p1_ult, p1.ult, p1.max_ult)
+	if is_instance_valid(p1):
+		_sync_resource_bar(p1_mp, p1.mp, p1.max_mp)
+		_sync_resource_bar(p1_ult, p1.ult, p1.max_ult)
 		_sync_hp_visual_state(p1, p1_hp, p1_hp_ghost, true)
-		HudRoster.sync_top_bar_ko(p1_name.get_parent() as Control, p1_name, [p1_hp, p1_mp, p1_ult], p1, _p1_base_title)
-	if p2 and is_instance_valid(p2):
-		HudMeters.set_meter(p2_hp, p2.hp, p2.max_hp)
-		HudMeters.set_meter(p2_ult, p2.ult, p2.max_ult)
+		var ko := int(p1.is_dead or p1.hp <= 0.0)
+		if _left_state.ko != ko:
+			_left_state.ko = ko
+			HudRoster.sync_top_bar_ko(p1_name.get_parent() as Control, p1_name, [p1_hp, p1_mp, p1_ult], p1, _p1_base_title)
+	if is_instance_valid(p2):
+		_sync_resource_bar(p2_ult, p2.ult, p2.max_ult)
 		_sync_hp_visual_state(p2, p2_hp, p2_hp_ghost, false)
-		HudRoster.sync_top_bar_ko(p2_name.get_parent() as Control, p2_name, [p2_hp, p2_ult], p2, _p2_base_title)
+		var ko := int(p2.is_dead or p2.hp <= 0.0)
+		if _right_state.ko != ko:
+			_right_state.ko = ko
+			HudRoster.sync_top_bar_ko(p2_name.get_parent() as Control, p2_name, [p2_hp, p2_ult], p2, _p2_base_title)
 
 	var me := _valid_local_fighter()
 	if not _plates.is_empty():
@@ -847,45 +919,85 @@ func _update_bars(delta: float) -> void:
 		_layout_spectator_hint()
 	if stamina_bar != null:
 		var has_stamina: bool = me != null and is_instance_valid(me.parkour)
-		HudMeters.update_stamina(stamina_bar, _stamina_fill, me.parkour.stamina if has_stamina else 100.0)
-	HudRoster.update_extra_bars(extra_bars, me, _is_locked_ui, delta)
+		var stamina := me.parkour.stamina if has_stamina else 100.0
+		if stamina_bar.visible != (stamina < 99.0) or (stamina_bar.visible and stamina_bar.value != stamina):
+			HudMeters.update_stamina(stamina_bar, _stamina_fill, stamina)
+	if not extra_bars.is_empty():
+		HudRoster.update_extra_bars(extra_bars, me, _is_locked_ui, delta)
 
 ## 格斗血条状态同步：护盾青白细框 / 濒死满能量「反杀领域!」徽标，并同步兼容字段残影值（真实残影在血条内部绘制）
 func _sync_hp_visual_state(f: FighterController, hp_bar: ProgressBar, ghost_bar: ProgressBar, is_p1: bool) -> void:
+	var changed := _sync_meter(hp_bar, f.hp, f.max_hp)
 	var cb := hp_bar as CombatHealthBar
 	if cb == null:
 		return
-	cb.shield_active = f.shield_timer > 0.0
-	cb.critical_ult_ready = f.hp > 0.0 and f.hp < f.max_hp * 0.28 and f.ult >= 100.0
+	var shield := f.shield_timer > 0.0
+	var critical := f.hp > 0.0 and f.hp < f.max_hp * 0.28 and f.ult >= 100.0
+	if cb.shield_active != shield or cb.critical_ult_ready != critical:
+		cb.shield_active = shield
+		cb.critical_ult_ready = critical
+		changed = true
+	# 掉血、复活、重绑先让子控件采样一帧。残影悬停和回血高光都要跑到收尾。
+	var animating := changed or shield or cb.value < cb.max_value * CombatHealthBar.NEAR_DEATH_RATIO \
+		or cb.ghost_value < 0.0 or cb.ghost_value > cb.value + 0.01 or cb.heal_flash > 0.0 \
+		or cb.hit_flash > 0.0 or cb.burst_display_left > 0.0 or cb.shake_offset != Vector2.ZERO
+	if cb.is_processing() != animating:
+		cb.set_process(animating)
 	if is_p1:
 		p1_ghost_val = cb.ghost_value
-		p1_ghost_delay = 0.0
 	else:
 		p2_ghost_val = cb.ghost_value
-		p2_ghost_delay = 0.0
-	if ghost_bar != null and is_instance_valid(ghost_bar):
-		ghost_bar.max_value = hp_bar.max_value
-		ghost_bar.value = maxf(cb.ghost_value, 0.0)
-		ghost_bar.visible = false
+	if is_instance_valid(ghost_bar):
+		_sync_meter(ghost_bar, maxf(cb.ghost_value, 0.0), cb.max_value)
+		if ghost_bar.visible:
+			ghost_bar.hide()
 
 func _update_combo_damage() -> void:
-	var me := _local_fighter
-	if me != null and is_instance_valid(me):
-		var prop_count := int(me.combo_count)
-		if prop_count != _combo_dmg_prop_count:
-			_combo_dmg_prop_count = prop_count
-			_sync_combo_damage(prop_count)
-		else:
-			_sync_combo_damage(_combo_dmg_count)
-	else:
+	var me := _valid_local_fighter()
+	if me == null:
 		_combo_dmg_prop_count = 0
-		_sync_combo_damage(0)
+		if _combo_dmg_count != 0 or _combo_dmg_label.visible:
+			_sync_combo_damage(0)
+		return
+	# 信号和属性可能分两帧到达。保留信号给出的段数，持续伤害另按累计值采样。
+	if me.combo_count != _combo_dmg_prop_count:
+		_combo_dmg_prop_count = me.combo_count
+		_sync_combo_damage(me.combo_count)
+	elif _combo_dmg_count == 0:
+		_combo_damage_base = me.total_damage_dealt
+	elif _combo_dmg_count >= 2 and _combo_damage != maxf(0.0, me.total_damage_dealt - _combo_damage_base):
+		_sync_combo_damage(_combo_dmg_count)
+
+## 扇面的冷却、就绪闪光、领域呼吸仍逐帧更新。静止的盘保留已有绘制命令。
+func _update_skill_discs(me: FighterController, delta: float, can_show_ready: bool) -> bool:
+	var live := can_show_ready and not me.is_dead and me.hp > 0.0
+	var silenced := me.silence_timer > 0.0
+	var charge := HudMeters.meter_value(me.ult, me.max_ult)
+	_pending_skills.clear()
+	for slot: String in SLOT_ACTIONS:
+		var card: Dictionary = skill_cards[slot]
+		var disc: SkillDisc = card["disc"]
+		var cd := float(me.cooldowns.get(slot, 0.0))
+		var enough := me.mp >= float(_skill_costs[slot])
+		if _fan_dirty or disc.cd_value != cd or disc.ready_left > 0.0 \
+				or disc.silenced != silenced or disc.mp_enough != enough or disc.ready_enabled != live \
+				or (disc.is_ult and (disc.ult_full or charge != _last_charge)):
+			_pending_skills[slot] = card
+	_last_charge = charge
+	_fan_dirty = false
+	# HudSkillFan 在处理 Q 时已同步移动资源。未刷新 Q 时也要响应每一帧的跳闪取消窗口。
+	if not _pending_skills.has("Q"):
+		_sync_touch_movement_state()
+	if _pending_skills.is_empty():
+		return false
+	return HudSkillFan.update_skills(_pending_skills, me, delta, ui_time, _touch_mode_enabled, can_show_ready)
 
 func _update_skills(delta: float) -> void:
-	var me := _local_fighter
+	var me := _valid_local_fighter()
 	var ult_ready: bool = false
 	var is_critical_ult: bool = false
-	if me and is_instance_valid(me):
+	if me != null:
+		_skills_cleared = false
 		var ult_char_switched := (not _touch_ult_char_id.is_empty() and me.char_id != _touch_ult_char_id) or (_touch_ult_fighter != null and me != _touch_ult_fighter) or me.char_id != _bound_char_id
 		_touch_ult_fighter = me
 		_touch_ult_char_id = me.char_id
@@ -894,23 +1006,28 @@ func _update_skills(delta: float) -> void:
 
 		# 普攻出招 / 连击高亮反馈：每次新一段起手与连击命中触发金青闪光与扩散锐环
 		var in_atk: bool = me.state_name == "attack"
-		if (in_atk and _melee_prev_state != "attack") or (in_atk and me.attack_step != _melee_prev_step):
+		if in_atk and (_melee_prev_state != "attack" or me.attack_step != _melee_prev_step):
 			_melee_flash = 1.0
 		_melee_prev_state = me.state_name
 		_melee_prev_step = me.attack_step
 		_melee_flash = maxf(0.0, _melee_flash - delta * 3.6)
 		if melee_disc != null:
-			melee_disc.attack_flash = maxf(_melee_flash, 0.45 if in_atk else 0.0)
-			melee_disc.melee_active = in_atk or me.attack_combo_window > 0.0
-			melee_disc.melee_step = me.attack_step
-			melee_disc.anim_time = ui_time
-			if _touch_mode_enabled and melee_disc.key_text != "连击":
-				melee_disc.key_text = "连击"
-			melee_disc.tick_visuals()
+			var flash := maxf(_melee_flash, 0.45 if in_atk else 0.0)
+			var active := in_atk or me.attack_combo_window > 0.0
+			if _fan_dirty or melee_disc.attack_flash != flash or melee_disc.melee_active != active or melee_disc.melee_step != me.attack_step:
+				melee_disc.attack_flash = flash
+				melee_disc.melee_active = active
+				melee_disc.melee_step = me.attack_step
+				melee_disc.anim_time = ui_time
+				melee_disc.tick_visuals()
 		var can_show_ready: bool = not ult_char_switched and not _cinematic and (result_panel == null or not result_panel.visible)
-		ult_ready = HudSkillFan.update_skills(skill_cards, me, delta, ui_time, _touch_mode_enabled, can_show_ready)
+		ult_ready = _update_skill_discs(me, delta, can_show_ready)
 		is_critical_ult = ult_ready and me.hp > 0.0 and me.hp < me.max_hp * 0.28
 	else:
+		if _skills_cleared:
+			return
+		_skills_cleared = true
+		_fan_dirty = true
 		_touch_ult_fighter = null
 		_touch_ult_char_id = ""
 		_melee_flash = 0.0
@@ -923,23 +1040,19 @@ func _update_skills(delta: float) -> void:
 			melee_disc.tick_visuals()
 		HudSkillFan.clear_visuals(skill_cards, delta, ui_time)
 
-	if touch_controls != null and is_instance_valid(touch_controls) and touch_controls.has_method("set_ult_ready_state"):
+	if is_instance_valid(touch_controls):
 		touch_controls.set_ult_ready_state(ult_ready, is_critical_ult)
 
 ## 每帧把本机角色的跳/闪资源与可用态同步给手机触控层（豆点与「空闪」字样只读真实状态）。
 ## 角色无效时回落安全默认：豆点归零、跳闪灰置、非滞空。
 func _sync_touch_movement_state() -> void:
-	if touch_controls == null or not is_instance_valid(touch_controls) or not touch_controls.has_method("set_movement_state"):
+	if not is_instance_valid(_movement_readout) or not is_instance_valid(touch_controls):
 		return
-	var me := _valid_local_fighter()
-	if me == null:
-		touch_controls.set_movement_state(0, 0, false, false, false)
-		return
-	# 与 try_dodge 同一滞空判定：起跳瞬间起跳后仍按空中闪避显示空闪与豆点。
-	var airborne := not me.is_on_floor() or (me.takeoff_timer > 0.0 and me.velocity.y > 0.0)
-	var jump_ok: bool = me._can_jump()
-	var dodge_ok: bool = me._can_cancel_into("dodge") and (not airborne or me.air_dashes_left > 0)
-	touch_controls.set_movement_state(me.jumps_left, me.air_dashes_left, jump_ok, dodge_ok, airborne)
+	_movement_readout.sync(_valid_local_fighter(), _touch_mode_enabled)
+	if _movement_readout.visible:
+		# 桌面预览也复用同一次判定。触控和阵亡清零已经由 MovementReadout 直接转发。
+		touch_controls.set_movement_state(_movement_readout.jumps, _movement_readout.dashes,
+			_movement_readout.can_jump, _movement_readout.can_dodge, _movement_readout.airborne)
 
 ## 连击衰减条每帧平滑走表：跟随 FighterVitals 的 combo_decay 倒计时；
 ## 角色无效或连击已断（<2）时归零隐藏，由 show_count/show_damage 在起手时重启窗口。
@@ -948,25 +1061,37 @@ func _sync_combo_decay() -> void:
 		return
 	var me := _valid_local_fighter()
 	var decay := me.combo_decay if me != null and me.combo_count >= 2 else 0.0
-	_combo_view.sync_decay(decay, false)
+	if decay > 0.0 or _combo_view.decay_bar.visible:
+		_combo_view.sync_decay(decay, false)
 
 ## 训练场可见时把木桩最近一次受击类型/单次伤害/硬直浮空状态喂给面板；重置训练场与开新局时清空。
 func _update_training_telemetry() -> void:
-	if _lab == null or not is_instance_valid(_lab) or not _lab.visible or not _lab.has_method("update_hit_telemetry"):
+	if not is_instance_valid(_lab) or not _lab.visible:
 		return
-	var dummy := p2 if is_instance_valid(p2) else null
-	if dummy == null:
+	if not is_instance_valid(p2):
+		if not _hit_kind.is_empty():
+			clear_training_hit_telemetry()
 		return
-	_lab.update_hit_telemetry(dummy.last_hit_kind, _last_hit_damage,
-		dummy.hitstun_timer > 0.0 or dummy.state_name == "hit", not dummy.is_on_floor())
+	var stunned := p2.hitstun_timer > 0.0 or p2.state_name == "hit"
+	var airborne := not p2.is_on_floor()
+	var display := Vector3i(maxi(0, roundi(_last_hit_damage)), int(stunned), int(airborne))
+	if _hit_kind == p2.last_hit_kind and _hit_display == display:
+		return
+	_hit_kind = p2.last_hit_kind
+	_hit_display = display
+	_lab.update_hit_telemetry(_hit_kind, _last_hit_damage, stunned, airborne)
 
 func clear_training_hit_telemetry() -> void:
 	_last_hit_damage = 0.0
-	if _lab != null and is_instance_valid(_lab) and _lab.has_method("clear_hit_telemetry"):
+	_hit_kind = ""
+	_hit_display = Vector3i(-1, -1, -1)
+	if is_instance_valid(_lab):
 		_lab.clear_hit_telemetry()
 
 func set_round_score(p1_w: int, p2_w: int, to_win: int) -> void:
 	var next := Vector2i(maxi(0, p1_w), maxi(0, p2_w))
+	if next == _wins and to_win == _goal:
+		return
 	for side in 2:
 		if next[side] != _wins[side] or _goal != to_win:
 			_pop[side] = 0.26 if next[side] > _wins[side] else 0.0
@@ -1037,33 +1162,60 @@ func set_cinematic_ko(active: bool) -> void:
 		_ko_fade.tween_callback(_combat.hide)
 
 func _update_status_badges() -> void:
-	HudTopBar.update_status_badge(p1_status_badge, p1)
-	HudTopBar.update_status_badge(p2_status_badge, p2)
+	_sync_status(p1_status_badge, p1, _left_state)
+	_sync_status(p2_status_badge, p2, _right_state)
+
+func _sync_status(badge: PanelContainer, fighter: FighterController, state: _HeaderState) -> void:
+	var ticks := Vector3i.ZERO
+	if is_instance_valid(fighter) and not fighter.is_dead and fighter.hp > 0.0:
+		ticks = Vector3i(
+			roundi(fighter.silence_timer * 10.0) if fighter.silence_timer > 0.05 else 0,
+			roundi(fighter.overload_timer * 10.0) if fighter.overload_timer > 0.05 else 0,
+			roundi(fighter.shield_timer * 10.0) if fighter.shield_timer > 0.05 else 0)
+	if state.status == ticks and badge.visible == (ticks != Vector3i.ZERO):
+		return
+	state.status = ticks
+	HudTopBar.update_status_badge(badge, fighter)
 
 ## 阵法对顶拉锯条：
 ##   active=false 时隐藏；balance 范围 -1.0..+1.0（+1 为 P1 拉满，-1 为 P2 拉满，0 五五开）
 func update_domain_clash(active: bool, p1_name_txt: String, p2_name_txt: String, p1_col: Color, p2_col: Color, balance: float, time_left: float) -> void:
 	if domain_clash_bar == null:
 		return
-	domain_clash_bar.visible = active
+	if domain_clash_bar.visible != active:
+		domain_clash_bar.visible = active
 	if active:
 		domain_clash_bar.set_state(p1_name_txt, p2_name_txt, p1_col, p2_col, balance, time_left)
 
 func clear_domain_badges() -> void:
-	if is_instance_valid(p1_domain_badge):
+	if is_instance_valid(p1_domain_badge) and p1_domain_badge.visible:
 		p1_domain_badge.hide()
-	if is_instance_valid(p2_domain_badge):
+	if is_instance_valid(p2_domain_badge) and p2_domain_badge.visible:
 		p2_domain_badge.hide()
 
 ## 按真实槽位匹配顶部两名角色，兼容联机视角和重新排序的 HUD。
 func set_domain_badge(slot: int, text: String, col: Color, time_left: float = -1.0, barrier_tag: String = "") -> void:
 	var badge: PanelContainer
+	var state: _HeaderState
 	if is_instance_valid(p1) and p1.fighter_slot == slot:
 		badge = p1_domain_badge
+		state = _left_state
 	elif is_instance_valid(p2) and p2.fighter_slot == slot:
 		badge = p2_domain_badge
+		state = _right_state
 	else:
 		return
+	# 1.25 秒的预警配色与 0.1 秒文本各自判断。清空后同一帧重开也要恢复可见性。
+	var tenths := roundi(time_left * 10.0) if time_left >= 0.0 else -1
+	var urgent := time_left > 0.0 and time_left <= 1.25
+	if state.domain_text == text and state.domain_tag == barrier_tag and state.domain_color == col \
+			and state.domain_tenths == tenths and state.domain_urgent == urgent and badge.visible == (not text.is_empty()):
+		return
+	state.domain_text = text
+	state.domain_tag = barrier_tag
+	state.domain_color = col
+	state.domain_tenths = tenths
+	state.domain_urgent = urgent
 	HudTopBar.update_domain_badge(badge, text, col, time_left, barrier_tag)
 
 func set_lock_mode(is_locked: bool, target_name: String = "") -> void:
@@ -1118,13 +1270,19 @@ func _intro_barrier_text() -> String:
 	return "封闭结界" if GameState.domain_barrier_mode == GameState.DomainBarrierMode.CLOSED else "开放领域"
 
 func set_stage_label(stage_name: String, fmt_label: String) -> void:
-	_stage_caption = "%s · %s" % [stage_name, fmt_label]
+	var caption := "%s · %s" % [stage_name, fmt_label]
+	if _stage_caption == caption:
+		return
+	_stage_caption = caption
 	_refresh_stage_caption()
 
 func set_lan_status_badge(text: String, accent: Color = Color(0.75, 0.88, 1.0)) -> void:
-	_lan_status = text.strip_edges()
-	if not _lan_status.is_empty():
+	var status := text.strip_edges()
+	if not status.is_empty() and ping_label.get_theme_color("font_color") != accent:
 		ping_label.add_theme_color_override("font_color", accent)
+	if _lan_status == status:
+		return
+	_lan_status = status
 	_update_alive_caption(true)
 
 static func get_ping_quality_color(ping_ms: int) -> Color:
@@ -1142,6 +1300,7 @@ func _update_alive_caption(force_refresh: bool = false) -> void:
 
 func _refresh_stage_caption() -> void:
 	_caption_lan_active = NetworkManager.is_lan_active()
+	_caption_ping = NetworkManager.current_ping_ms
 	_caption_scale = HudStageInfo.arena_scale_mode()
 	HudStageInfo.refresh_caption(ping_label, _stage_caption, _alive_caption_sig, _lan_status, _caption_scale, _caption_lan_active)
 
@@ -1174,11 +1333,15 @@ func update_timer(sec: float) -> void:
 		if fired and not _domain_fired:
 			_domain_count += 1
 		_domain_fired = fired
-	if NetworkManager.is_lan_active() or _caption_lan_active or _caption_scale != HudStageInfo.arena_scale_mode():
+	var lan := NetworkManager.is_lan_active()
+	if lan != _caption_lan_active or _caption_scale != HudStageInfo.arena_scale_mode() \
+			or (lan and _lan_status.is_empty() and NetworkManager.current_ping_ms != _caption_ping):
 		_refresh_stage_caption()
-	var m := int(sec) / 60
-	var s := int(sec) % 60
-	timer_label.text = "%02d:%02d" % [m, s]
+	# 同秒内仍统计领域释放边沿、同步网络状态，只有时钟文字按秒更新。
+	var whole := int(sec)
+	if _clock_second != whole:
+		_clock_second = whole
+		timer_label.text = "%02d:%02d" % [whole / 60, whole % 60]
 
 func push_training_frame(p1_state: int, p2_state: int, p1_label: String = "") -> void:
 	if not _lab.visible:
@@ -1200,6 +1363,8 @@ func push_training_frame(p1_state: int, p2_state: int, p1_label: String = "") ->
 	_previous_p2_stun = stun
 
 func set_training_frame_advantage(adv_frames: int) -> void:
+	if last_frame_advantage == adv_frames and _frame_adv_label.text != "帧差 --":
+		return
 	last_frame_advantage = adv_frames
 	HudTrainingPanel.show_advantage(_frame_adv_label, adv_frames)
 
@@ -1259,16 +1424,24 @@ func update_training_stats(dps: float, combo_dmg: float, max_combo_dmg: float) -
 		_reset_frame_advantage()
 	else:
 		_training_peak_dps = maxf(_training_peak_dps, dps)
-	_dps_heading.text = "DPS  峰值 %.1f" % _training_peak_dps
-	_lab_values[0].text = "%.1f" % dps
-	_lab_values[1].text = str(roundi(combo_dmg))
-	_lab_values[2].text = str(roundi(max_combo_dmg))
+	var next := Vector4i(roundi(_training_peak_dps * 10.0), roundi(dps * 10.0), roundi(combo_dmg), roundi(max_combo_dmg))
+	if _training_display.x != next.x:
+		_dps_heading.text = "DPS  峰值 %.1f" % _training_peak_dps
+	if _training_display.y != next.y:
+		_lab_values[0].text = "%.1f" % dps
+	if _training_display.z != next.z:
+		_lab_values[1].text = str(next.z)
+	if _training_display.w != next.w:
+		_lab_values[2].text = str(next.w)
+	_training_display = next
 
 ## 小键位胶囊紧凑文本：动态读取 KeybindManager，如 [小4/左]、小5、小7、小6
 func _format_disc_keys(action: String, max_items: int = 1) -> String:
 	return HudSkillFan.format_disc_keys(action, max_items)
 
 func _refresh_keybind_labels() -> void:
+	_fan_dirty = true
+	_skills_cleared = false
 	# 触控模式下技能盘底部胶囊改用手游战斗微标（普攻=连击），退出触控立即还原 KeybindManager 键名
 	var atk_key_txt := "连击" if _touch_mode_enabled else "[%s]" % _format_disc_keys("attack", 2)
 	if melee_title_label:
@@ -1282,6 +1455,9 @@ func _refresh_keybind_labels() -> void:
 	if me and is_instance_valid(me):
 		char_info = GameState.get_char(me.char_id)
 		_bound_char_id = me.char_id
+	var skills: Dictionary = char_info.get("skills", {})
+	for slot: String in SLOT_ACTIONS:
+		_skill_costs[slot] = float(skills.get(slot, {}).get("cost", 0.0))
 	HudSkillFan.refresh_labels(skill_cards, char_info, _bound_char_id, _touch_mode_enabled)
 	HudHints.refresh_key_labels(hint_line1, hint_line2)
 	_refresh_lock_badge_text()
@@ -1318,11 +1494,13 @@ func _unhandled_input(event: InputEvent) -> void:
 
 func _update_hover() -> void:
 	if result_panel.visible or KeybindManager.is_rebind_open:
-		_help_card.hide()
-		_tip_card.hide()
+		if _help_card.visible:
+			_help_card.hide()
+		if _tip_card.visible:
+			_tip_card.hide()
 		return
 	# 圆盘保持鼠标穿透，按实际圆形判定悬停。
-	if not _help_card.visible and Input.mouse_mode == Input.MOUSE_MODE_VISIBLE:
+	if not _touch_mode_enabled and not _help_card.visible and Input.mouse_mode == Input.MOUSE_MODE_VISIBLE:
 		for slot in _skill_rows:
 			var disc: SkillDisc = melee_disc if slot == "attack" else skill_cards[slot].disc
 			var center := disc.size * 0.5
@@ -1332,10 +1510,14 @@ func _update_hover() -> void:
 					_tip_title.text = _skill_rows[slot][0].text
 					_tip_body.text = _skill_rows[slot][1].text
 					_tip_card.reset_size()
-				_tip_card.show()
-				_tip_card.position = _edges.size - Vector2(278, 236) - _tip_card.size
+				if not _tip_card.visible:
+					_tip_card.show()
+				var pos := _edges.size - Vector2(278, 236) - _tip_card.size
+				if _tip_card.position != pos:
+					_tip_card.position = pos
 				return
-	_tip_card.hide()
+	if _tip_card.visible:
+		_tip_card.hide()
 
 func _track_duel_hp(current: float, _maximum: float) -> void:
 	var damage := maxf(0.0, _last_hp - current)
@@ -1380,12 +1562,17 @@ func _sync_combo_damage(count: int) -> void:
 			_combo_damage_base = cur_total
 		_combo_damage = 0.0
 		_combo_dmg_bounce_count = count
-		_combo_view.hide_damage(_combo_dmg_tween)
-		_combo_dmg_tween = null
+		if _combo_dmg_tween != null or _combo_dmg_label.visible:
+			_combo_view.hide_damage(_combo_dmg_tween)
+			_combo_dmg_tween = null
 		return
 
-	_combo_damage = maxf(0.0, cur_total - _combo_damage_base)
+	var damage := maxf(0.0, cur_total - _combo_damage_base)
 	var bounce: bool = count > _combo_dmg_bounce_count
+	var refresh := bounce or not _combo_dmg_label.visible or roundi(_combo_damage) != roundi(damage)
+	_combo_damage = damage
+	if not refresh:
+		return
 	if bounce:
 		_combo_dmg_bounce_count = count
 	_combo_dmg_tween = _combo_view.show_damage(self, _combo_damage, bounce, _combo_dmg_tween)
@@ -1509,11 +1696,17 @@ func _animate_rank_stamp() -> void:
 ##   "audit"     合规审查：暗红金双层细框边缘脉动
 ##   "none"      关闭
 func set_screen_fx(fx_type: String, intensity: float = 1.0) -> void:
-	fx_mode = HudScreenEffects.mode_for(fx_type)
-	fx_intensity = clampf(intensity, 0.0, 1.0) if fx_mode != 0 else 0.0
+	var mode := HudScreenEffects.mode_for(fx_type)
+	var strength := clampf(intensity, 0.0, 1.0) if mode != 0 else 0.0
+	if mode == fx_mode and mode != 3 and strength == fx_intensity:
+		return
+	fx_mode = mode
+	fx_intensity = strength
 	if fx_mode == 3:
 		fx_flash_left = 0.2
-	fx_rect.visible = fx_mode != 0 and fx_intensity > 0.001
+	var show_fx := fx_mode != 0 and fx_intensity > 0.001
+	if fx_rect.visible != show_fx:
+		fx_rect.visible = show_fx
 
 func _update_screen_fx(delta: float) -> void:
 	# 全屏氛围暗角驱动
@@ -1526,12 +1719,16 @@ func _update_screen_fx(delta: float) -> void:
 			if fx_flash_left <= 0.0:
 				fx_mode = 0
 				fx_intensity = 0.0
-		fx_mat.set_shader_parameter("u_mode", fx_mode)
-		fx_mat.set_shader_parameter("u_intensity", fx_intensity)
+		if _fx_sent_mode != fx_mode:
+			_fx_sent_mode = fx_mode
+			fx_mat.set_shader_parameter("u_mode", fx_mode)
+		if _fx_sent_intensity != fx_intensity:
+			_fx_sent_intensity = fx_intensity
+			fx_mat.set_shader_parameter("u_intensity", fx_intensity)
 		fx_mat.set_shader_parameter("u_time", fx_time)
-		fx_rect.visible = fx_mode != 0 and fx_intensity > 0.001
-	else:
-		fx_rect.visible = false
+		var show_fx := fx_mode != 0 and fx_intensity > 0.001
+		if fx_rect.visible != show_fx:
+			fx_rect.visible = show_fx
 
 func _update_edges(delta: float) -> void:
 	var me := _local_fighter
@@ -1584,6 +1781,10 @@ func _refresh_minimap_visibility() -> void:
 	if _minimap == null:
 		return
 	var blocked: bool = _cutin_dimmed or (result_panel != null and result_panel.visible)
-	_minimap.visible = _minimap_should_show and not blocked
+	var show_radar := _minimap_should_show and not blocked
+	if _minimap.visible != show_radar:
+		_minimap.visible = show_radar
 	if is_instance_valid(_lab):
-		_lab.position.x = 44.0 + MinimapRadar.DIAMETER if _touch_mode_enabled and _minimap_should_show else 36.0
+		var lab_x := 44.0 + MinimapRadar.DIAMETER if _touch_mode_enabled and _minimap_should_show else 36.0
+		if _lab.position.x != lab_x:
+			_lab.position.x = lab_x

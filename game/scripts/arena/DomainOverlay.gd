@@ -37,6 +37,13 @@ var _shatter := -1.0
 var _accent: Color
 var _ink: Color
 var _materials: Array[ShaderMaterial] = []
+var _timed_materials: Array[ShaderMaterial] = []
+var _last_expand := -1.0
+var _last_split := INF
+var _last_blend := -1.0
+var _last_radius := -1.0
+var _low_perf := false
+var _next_quality_check := 0.0
 var _floor_mat: ShaderMaterial
 var _mote_mat: ShaderMaterial
 var _floor_mesh: PlaneMesh
@@ -44,6 +51,7 @@ var _curtain: MeshInstance3D
 var _curtain_mesh: QuadMesh
 var _canopy: Node3D
 var _expiry_ring: MeshInstance3D
+var _expiry_mat: StandardMaterial3D
 var _sparks: MultiMeshInstance3D
 var _motes: MultiMeshInstance3D
 var _pillars: MultiMeshInstance3D
@@ -84,6 +92,7 @@ uniform float u_expand;
 uniform float u_clash;
 uniform float u_split_x;
 uniform float u_radius = 25.5;
+uniform float u_curtain_cells = 192.0;
 uniform bool u_closed_barrier = true;
 uniform vec4 u_primary_a : source_color;
 uniform vec4 u_secondary_a : source_color;
@@ -99,7 +108,7 @@ float safe_angle(vec2 p) {
 
 float ripple(float z) {
 	// Match the curtain mesh pitch.
-	float cell = z*(192.0/(2.0*max(u_radius, 0.01)));
+	float cell = z*(u_curtain_cells/(2.0*max(u_radius, 0.01)));
 	float tooth = 4.0*abs(fract(cell*0.5)-0.5)-1.0;
 	float bend = 4.0*abs(fract(cell/6.0)-0.5)-1.0;
 	return 0.17*bend + tooth*(0.085+0.035*sin(3.8*u_time+z));
@@ -490,10 +499,11 @@ void fragment() {
 }
 """
 
-# Paired lanes keep 24 flecks on each side even at maximum pressure.
+# 成对分布，低配减半后仍覆盖分界线至两侧外沿。
 const MOTES := """
 uniform int u_mode_a;
 uniform int u_mode_b;
+uniform float u_lanes = 24.0;
 varying flat int motif;
 varying vec3 tint;
 varying float visibility_gain;
@@ -507,7 +517,7 @@ void vertex() {
 	float split = u_clash > 0.5 ? u_split_x : 0.0;
 	// Leave clearance for ripple(), the lateral drift and the billboard.
 	float span = u_radius - 0.5;
-	float t = (floor(id * 0.5) + 0.5) / 24.0;
+	float t = (floor(id * 0.5) + 0.5) / u_lanes;
 	float x = mix(split + lane * 0.65, lane * span, t) + 0.14 * sway;
 	float z = sqrt(max(0.0, span * span - x * x)) * (fract(id * 0.37744 + 0.31) * 1.94 - 0.97);
 	bool b = side_b(vec2(x, z));
@@ -598,10 +608,7 @@ func _build_motes() -> void:
 	batch.instance_count = 48
 	for i in range(batch.instance_count):
 		batch.set_instance_transform(i, Transform3D.IDENTITY)
-	# Positions are generated in the vertex shader, outside the source quad.
-	batch.custom_aabb = AABB(Vector3(-active_radius, 0.0, -active_radius), Vector3(active_radius * 2.0, 10.0, active_radius * 2.0))
 	_mote_mat = _material(_shader(MOTES, true))
-	_mote_mat.set_shader_parameter("u_radius", active_radius)
 	_motes = MultiMeshInstance3D.new()
 	_motes.name = "RisingMotes"
 	_motes.multimesh = batch
@@ -650,6 +657,9 @@ func _shader(body: String, double_sided: bool = false) -> Shader:
 func _material(shader: Shader) -> ShaderMaterial:
 	var mat := ShaderMaterial.new()
 	mat.shader = shader
+	if OS.has_feature("mobile"):
+		# 移动端幕墙只有 96 段，所有图层必须按相同节距采样接缝。
+		mat.set_shader_parameter("u_curtain_cells", 96.0)
 	_materials.append(mat)
 	return mat
 
@@ -669,7 +679,6 @@ func _disc(label: String, diameter: float, height: float, mat: ShaderMaterial, p
 
 func _halo(shader: Shader, radius: float, height: float, sides: int, speed: float) -> void:
 	var mat := _material(shader)
-	mat.set_shader_parameter("u_radius", radius)
 	mat.set_shader_parameter("u_sides", float(sides))
 	mat.set_shader_parameter("u_speed", speed)
 	var disc := _disc("Halo%d" % sides, radius * 2.0, height, mat, _canopy)
@@ -711,10 +720,11 @@ func _build_cage() -> void:
 	_expiry_ring.mesh = arc
 	_expiry_ring.position.y = 1.6
 	_expiry_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	var rim := StandardMaterial3D.new()
-	rim.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	rim.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	_expiry_ring.material_override = rim
+	_expiry_mat = StandardMaterial3D.new()
+	_expiry_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_expiry_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_expiry_ring.material_override = _expiry_mat
+	_expiry_ring.visible = false
 	_canopy.add_child(_expiry_ring)
 	# 一次批绘阵柱、经线与封闭结界纬线环；开放式领域仅隐藏这组笼壁。
 	_pillars = _wire_batch(lance, MERIDIANS, shader, true, "Pillars")
@@ -756,10 +766,21 @@ func _update_cage_transforms() -> void:
 
 
 func _apply_radius() -> void:
+	# 破碎会隐藏各层，同半径重开也要恢复显隐和已收缩的倒计时环。
+	_expiry_ring.scale = Vector3.ONE * (active_radius / NODE_RADIUS)
+	_pillars.visible = is_closed_barrier
+	_meridians.visible = is_closed_barrier
+	_lat_rings.visible = is_closed_barrier
+	_open_beam.visible = not is_closed_barrier
+	_floor_mat.set_shader_parameter("u_closed_barrier", is_closed_barrier)
+	if _shield != null:
+		_shield.visible = is_closed_barrier and is_active
+	if active_radius == _last_radius:
+		return
+	_last_radius = active_radius
 	var factor := active_radius / BASE_RADIUS
 	for mat in _materials:
 		mat.set_shader_parameter("u_radius", active_radius)
-		mat.set_shader_parameter("u_closed_barrier", is_closed_barrier)
 	if _floor_mesh != null:
 		_floor_mesh.size = Vector2.ONE * (active_radius + 1.0) * 2.0
 	for i in range(_halo_nodes.size()):
@@ -772,31 +793,17 @@ func _apply_radius() -> void:
 		var mat := node.material_override as ShaderMaterial
 		if mat != null:
 			mat.set_shader_parameter("u_radius", hr)
-	if _expiry_ring != null:
-		_expiry_ring.scale = Vector3.ONE * (active_radius / NODE_RADIUS)
 	_update_cage_transforms()
 	if _curtain_mesh != null:
 		_curtain_mesh.size = Vector2(active_radius * 2.0, 14.0)
-	if _mote_mat != null:
-		_mote_mat.set_shader_parameter("u_radius", active_radius)
 	if _motes != null:
+		# 位置由顶点着色器生成，剔除范围须覆盖整个阵盘。
 		_motes.multimesh.custom_aabb = AABB(Vector3(-active_radius, 0.0, -active_radius), Vector3(active_radius * 2.0, 10.0, active_radius * 2.0))
-	# 封闭式结界：显示圆柱阵柱 + 半球经纬线阵壁；开放式领域：隐藏笼壁，仅留地面刻度环与中心光柱。
-	var show_cage := is_closed_barrier
-	if _pillars != null:
-		_pillars.visible = show_cage
-	if _meridians != null:
-		_meridians.visible = show_cage
-	if _lat_rings != null:
-		_lat_rings.visible = show_cage
-	if _open_beam != null:
-		_open_beam.visible = not is_closed_barrier
 	if _barrier_sheen != null:
 		var sphere := _barrier_sheen.mesh as SphereMesh
 		if sphere != null:
 			sphere.radius = active_radius
 			sphere.height = active_radius * 2.0
-		_barrier_sheen.visible = is_closed_barrier and not _is_low_perf_mode()
 	# batch3 叠层尺寸同步：法阵 / 结界球 / 冲击环随 active_radius 缩放。
 	if _magic_mesh != null:
 		_magic_mesh.size = Vector2.ONE * active_radius * 2.0
@@ -805,10 +812,45 @@ func _apply_radius() -> void:
 		_shield_mesh.height = active_radius * 2.0
 	if _shield_mat != null:
 		_shield_mat.set_shader_parameter("mesh_radius", active_radius)
-	if _shield != null:
-		_shield.visible = is_closed_barrier and is_active
 	if _sw_mesh != null:
 		_sw_mesh.size = Vector2.ONE * active_radius * 2.05
+
+
+func _apply_detail(low: bool) -> void:
+	_low_perf = low
+	_timed_materials.clear()
+	_timed_materials.append(_floor_mat)
+	_timed_materials.append(_mote_mat)
+	_motes.visible = true
+	var count := _motes.multimesh.instance_count
+	_motes.multimesh.visible_instance_count = count >> 1 if low else -1
+	_mote_mat.set_shader_parameter("u_lanes", count * (0.25 if low else 0.5))
+	_sparks.multimesh.visible_instance_count = _sparks.multimesh.instance_count >> 1 if low else -1
+	# 保留主阵图、外侧天盘、笼壁或阵眼。低配省掉第二层天盘和全屏叠绘的符文。
+	for i in _halo_nodes.size():
+		var halo := _halo_nodes[i]
+		halo.visible = not low or i == 0
+		if halo.visible:
+			_timed_materials.append(halo.material_override as ShaderMaterial)
+	_barrier_sheen.visible = is_closed_barrier and not low
+	if _magic_circle != null:
+		_magic_circle.visible = not low
+		_magic_draw_t = -1.0
+		if not low:
+			var progress := 1.0 if clash_active else minf(1.0, _elapsed / MAGIC_DRAW_SECONDS)
+			_magic_mat.set_shader_parameter("progress", progress)
+			if progress < 1.0:
+				_magic_draw_t = _elapsed
+	if not is_closed_barrier:
+		_timed_materials.append(_open_beam.material_override as ShaderMaterial)
+	# 单人封闭领域的阵柱、经纬线和球壳只有对顶接缝用到时间。
+	if clash_active:
+		for layer in [_pillars, _meridians, _lat_rings, _curtain, _barrier_sheen]:
+			if layer.visible:
+				_timed_materials.append(layer.material_override as ShaderMaterial)
+	if low:
+		for arc in _arcs:
+			arc.visible = false
 
 
 func _build_sparks() -> void:
@@ -853,15 +895,13 @@ func _update_sparks() -> void:
 	mat.set_shader_parameter("opacity", 1.0 - smoothstep(0.12, 1.0, t))
 	var batch := _sparks.multimesh
 	var travel := t * (2.0 - t)
-	var count := batch.instance_count
-	if _is_low_perf_mode():
-		count = maxi(1, count >> 1)
-	if batch.visible_instance_count != count:
-		batch.visible_instance_count = count
+	var count := batch.visible_instance_count if _low_perf else batch.instance_count
+	var center := _expiry_ring.position
+	var radius := NODE_RADIUS * _expiry_ring.scale.x
 	for i in count:
 		var radial := Vector3.RIGHT.rotated(Vector3.UP, TAU * i / count)
 		var bias := float((i * 7) % 16) / 15.0
-		var pos := _expiry_ring.position + radial * (NODE_RADIUS * _expiry_ring.scale.x + travel * (3.2 + bias * 2.0))
+		var pos := center + radial * (radius + travel * (3.2 + bias * 2.0))
 		pos.y += lerpf(-0.65, 0.45, bias) + 0.4 * travel
 		var width := Vector3.UP.rotated(radial, 0.68 if i % 2 else -0.68)
 		var length := (1.65 + bias) * (1.0 - 0.6 * t)
@@ -1042,7 +1082,7 @@ func trigger_barrier_ripple(world_pos: Vector3) -> void:
 		return
 	if _shield == null or _shield_mat == null or not _shield.is_visible_in_tree():
 		return
-	if _headless or _is_low_perf_mode():
+	if _headless or _low_perf:
 		return
 	if not world_pos.is_finite():
 		return
@@ -1077,58 +1117,54 @@ func _advance_sw_ring(delta: float) -> void:
 
 
 func _update_batch3(delta: float) -> void:
-	if _magic_circle != null and _magic_mat != null and _magic_draw_t >= 0.0:
-		_magic_draw_t += delta
+	if _magic_draw_t >= 0.0:
+		_magic_draw_t = _elapsed
 		var p := clampf(_magic_draw_t / MAGIC_DRAW_SECONDS, 0.0, 1.0)
 		_magic_mat.set_shader_parameter("progress", p)
 		if p >= 1.0:
 			_magic_draw_t = -1.0
-	if _shield_mat != null and is_closed_barrier:
-		_shield_mat.set_shader_parameter("appear", expand)
-		if _ripple_t >= 0.0:
-			_ripple_t += delta
-			var hp := clampf(_ripple_t / RIPPLE_SECONDS, 0.0, 1.0)
-			_shield_mat.set_shader_parameter("hit_progress", hp)
-			if hp >= 1.0:
-				_ripple_t = -1.0
-	_advance_sw_ring(delta)
-	_update_arcs()
+	if _ripple_t >= 0.0:
+		_ripple_t += delta
+		var hp := clampf(_ripple_t / RIPPLE_SECONDS, 0.0, 1.0)
+		_shield_mat.set_shader_parameter("hit_progress", hp)
+		if hp >= 1.0:
+			_ripple_t = -1.0
+	if _sw_t >= 0.0:
+		_advance_sw_ring(delta)
+	if clash_active and not _low_perf and not _headless and not _arcs.is_empty():
+		_update_arcs()
 
 
 ## 对顶双电弧：局部 X 轴从 a 指向 b、缩放 X 为距离、位置放中点（着色器文档约定）。
 func _update_arcs() -> void:
-	var show_arcs := clash_active and not _headless and not _is_low_perf_mode()
+	# 两道电弧只差高度，共用一次端点读取和正交基计算。
+	var a := owner_fighter as Node3D
+	var b := challenger_fighter as Node3D
+	var start := center_pos - Vector3.RIGHT * active_radius * 0.25
+	var end := center_pos + Vector3.RIGHT * active_radius * 0.25
+	if is_instance_valid(a) and a.is_inside_tree() and is_instance_valid(b) and b.is_inside_tree():
+		start = a.global_position
+		end = b.global_position
+	var d := end - start
+	var dist_sq := d.length_squared()
+	if not is_finite(dist_sq) or dist_sq < 0.05 * 0.05:
+		for arc in _arcs:
+			arc.visible = false
+		return
+	var x := d.normalized()
+	# 近竖直时改用 RIGHT 做正交化，避免弧面退化。
+	var ref := Vector3.UP if absf(x.y) < 0.99 else Vector3.RIGHT
+	var y := (ref - x * x.dot(ref)).normalized()
+	var axes := Basis(d, y, x.cross(y))
+	var midpoint := start * 0.5 + end * 0.5
 	for i in range(_arcs.size()):
 		var arc := _arcs[i]
-		arc.visible = show_arcs
-		if not show_arcs:
-			continue
 		var lift := 1.4 if i == 0 else 2.2
-		var a_world: Vector3
-		var b_world: Vector3
-		# 双方均须有效且在树内：刚离树的角色 global_position 已不可信，回退阵心对称点。
-		if is_instance_valid(owner_fighter) and owner_fighter is Node3D and (owner_fighter as Node3D).is_inside_tree() \
-			and is_instance_valid(challenger_fighter) and challenger_fighter is Node3D and (challenger_fighter as Node3D).is_inside_tree():
-			a_world = (owner_fighter as Node3D).global_position + Vector3.UP * lift
-			b_world = (challenger_fighter as Node3D).global_position + Vector3.UP * lift
-		else:
-			a_world = center_pos + Vector3(-active_radius * 0.25, lift, 0.0)
-			b_world = center_pos + Vector3(active_radius * 0.25, lift, 0.0)
-		var d := b_world - a_world
-		if not d.is_finite():
-			arc.visible = false
-			continue
-		var dist := d.length()
-		if not is_finite(dist) or dist < 0.05:
-			arc.visible = false
-			continue
-		var x := d / dist
-		# Gram-Schmidt 正交化：参考轴取与 x 夹角最大者，减去 x 方向投影后归一，
-		# 保证 y 恒为单位向量且与 x 正交（x 近竖直时旧写法直接取 RIGHT 会产生剪切退化）。
-		var ref := Vector3.UP if absf(x.dot(Vector3.UP)) < 0.99 else Vector3.RIGHT
-		var y := (ref - x * x.dot(ref)).normalized()
-		var z := x.cross(y)
-		arc.global_transform = Transform3D(Basis(x * dist, y, z), a_world * 0.5 + b_world * 0.5)
+		var pose := Transform3D(axes, midpoint + Vector3.UP * lift)
+		if arc.global_transform != pose:
+			arc.global_transform = pose
+		if not arc.visible:
+			arc.visible = true
 
 
 func _reset_batch3() -> void:
@@ -1176,25 +1212,16 @@ func activate(caster: Node, center: Vector3, duration: float = 6.0, char_id: Str
 	if not center_pos.is_finite():
 		center_pos = _fighter_ground_position(caster)
 	clash_active = false
-	# 混合局：释放者槽位独立选择封闭/开放。显式 closed_barrier 优先（调用方已知每槽形态），
-	# 未传槽位时从 caster.fighter_slot 反推，最后才回退全局默认，避免全局模式覆盖槽位独立选择。
-	var slot := caster_slot
-	if slot < 0 and caster != null and is_instance_valid(caster) and "fighter_slot" in caster:
-		slot = int(caster.get("fighter_slot"))
 	if is_finite(radius_override) and radius_override > 0.0:
 		active_radius = clampf(radius_override, 4.0, GameState.ARENA_RADIUS_GIANT)
 		is_closed_barrier = closed_barrier
 	else:
-		var closed := closed_barrier
-		var radius_mode: int = -1
-		if slot >= 0 and GameState.has_method("get_slot_domain_barrier"):
-			radius_mode = int(GameState.get_slot_domain_barrier(slot))
-			if GameState.has_method("is_closed_domain"):
-				closed = closed_barrier and bool(GameState.is_closed_domain(slot))
-		elif GameState.has_method("is_closed_domain"):
-			closed = closed_barrier and bool(GameState.is_closed_domain())
-		active_radius = GameState.get_domain_radius(radius_mode)
-		is_closed_barrier = closed
+		# 槽位缺省时沿用全局模式，显式开放时也按最终形态取半径。
+		var slot := caster_slot
+		if slot < 0 and is_instance_valid(caster) and "fighter_slot" in caster:
+			slot = int(caster.get("fighter_slot"))
+		is_closed_barrier = closed_barrier and GameState.is_closed_domain(slot)
+		active_radius = GameState.get_domain_radius(is_closed_barrier)
 	expand = 0.0
 	_begin(duration)
 
@@ -1226,6 +1253,9 @@ func _begin(duration: float) -> void:
 	_activation_id += 1
 	_elapsed = 0.0
 	var arena_radius := GameState.get_active_arena_radius()
+	# 各舞台的实建半径不同，不能把外圈合法施法点拉回默认场地边缘。
+	if is_instance_valid(arena_ref) and is_finite(arena_ref.arena_radius) and arena_ref.arena_radius > 0.0:
+		arena_radius = arena_ref.arena_radius
 	center_pos = center_pos.limit_length(arena_radius) if center_pos.is_finite() else Vector3.ZERO
 	if is_inside_tree():
 		global_position = center_pos
@@ -1245,7 +1275,10 @@ func _begin(duration: float) -> void:
 	_reset_batch3()
 	if _floor_mat == null:
 		return
-	_expiry_ring.scale = Vector3.ONE * (active_radius / NODE_RADIUS)
+	_last_expand = -1.0
+	_last_split = INF
+	_last_blend = -1.0
+	_next_quality_check = 0.25
 	var a := GameState.get_domain(active_char_id)
 	var b := GameState.get_domain(challenger_char_id) if clash_active else a
 	domain_title = a["title"]
@@ -1270,30 +1303,19 @@ func _begin(duration: float) -> void:
 	_floor_mat.set_shader_parameter("u_origin", Vector2.ZERO)
 	_floor_mat.set_shader_parameter("u_shatter", -1.0)
 	# batch3：法阵逐笔绘制（对顶立即成阵）、结界球配色、冲击环复位、电弧辉光色。
-	for node in _halo_nodes:
-		node.visible = true
-	if _motes != null:
-		_motes.visible = true
-		_motes.multimesh.visible_instance_count = 24 if _is_low_perf_mode() else -1
 	if _magic_mat != null:
 		_magic_mat.set_shader_parameter("color", a["primary"])
 		_magic_mat.set_shader_parameter("lit_color", a["secondary"])
-		_magic_mat.set_shader_parameter("fade_out", 0.0)
-		_magic_mat.set_shader_parameter("progress", 1.0 if clash_active else 0.0)
-	_magic_draw_t = -1.0 if clash_active or _magic_mat == null else 0.0
-	if _magic_circle != null:
-		_magic_circle.visible = true
-	if _shield_mat != null:
+	if _shield_mat != null and is_closed_barrier:
 		_shield_mat.set_shader_parameter("shield_color", a["primary"])
 		_shield_mat.set_shader_parameter("hit_color", a["secondary"])
-		_shield_mat.set_shader_parameter("appear", expand)
-		_shield_mat.set_shader_parameter("hit_progress", 1.0)
-	_ripple_t = -1.0
-	for mat in _arc_mats:
-		mat.set_shader_parameter("glow_color", _accent)
+	if clash_active:
+		for mat in _arc_mats:
+			mat.set_shader_parameter("glow_color", _accent)
 	_trigger_sw_ring()
 	_apply_radius()
 	_curtain.visible = clash_active
+	_apply_detail(_is_low_perf_mode())
 	_canopy.visible = true
 	visible = true
 	set_process(true)
@@ -1341,8 +1363,7 @@ func cancel_all() -> void:
 	position = Vector3.ZERO
 	center_pos = Vector3.ZERO
 	set_process(false)
-	if is_instance_valid(arena_ref) and arena_ref.is_inside_tree() and not arena_ref.is_queued_for_deletion():
-		arena_ref.set_domain_blend(0.0)
+	_sync_blend(0.0)
 
 
 func _exit_tree() -> void:
@@ -1350,28 +1371,45 @@ func _exit_tree() -> void:
 	arena_ref = null
 
 
+func _sync_blend(blend: float) -> void:
+	# 一次广播会改写全场灯光、环境和道具。每轮首帧强制同步新配色。
+	if blend == _last_blend or not is_instance_valid(arena_ref) or not arena_ref.is_inside_tree() or arena_ref.is_queued_for_deletion():
+		return
+	_last_blend = blend
+	arena_ref.set_domain_blend(blend, _accent, _ink)
+
+
 func _update_visuals() -> void:
-	var split_limit := 20.0 * (active_radius / BASE_RADIUS)
-	var split_x := lerpf(-split_limit, split_limit, clampf(clash_balance * 0.5 + 0.5, 0.0, 1.0))
-	_curtain.position.x = split_x
-	var pulse := 0.0
-	_expiry_ring.visible = not clash_active and duration_left > 0.0 and duration_left <= EXPIRY_SECONDS
-	var closing := EXPIRY_SECONDS - duration_left
+	for mat in _timed_materials:
+		mat.set_shader_parameter(&"u_time", _elapsed)
+	if expand != _last_expand:
+		_last_expand = expand
+		for mat in _materials:
+			mat.set_shader_parameter(&"u_expand", expand)
+		if _shield_mat != null and is_closed_barrier:
+			_shield_mat.set_shader_parameter(&"appear", expand)
+		_sync_blend(smoothstep(0.0, 0.85, expand))
+	if clash_balance != _last_split:
+		_last_split = clash_balance
+		var split_limit := 20.0 * (active_radius / BASE_RADIUS)
+		var split_x := lerpf(-split_limit, split_limit, clampf(clash_balance * 0.5 + 0.5, 0.0, 1.0))
+		_curtain.position.x = split_x
+		for mat in _materials:
+			mat.set_shader_parameter(&"u_split_x", split_x)
 	if not clash_active and duration_left <= EXPIRY_SECONDS:
+		var closing := EXPIRY_SECONDS - duration_left
 		var radius_scale := lerpf(1.0, 0.91, smoothstep(0.0, EXPIRY_SECONDS, closing))
 		_expiry_ring.scale = Vector3.ONE * (active_radius / NODE_RADIUS) * radius_scale
+		if duration_left > 0.0:
+			if not _expiry_ring.visible:
+				_expiry_ring.visible = true
+			var pulse := (0.55 + 0.25 * sin(_elapsed * 18.0)) * smoothstep(0.0, 0.12, closing)
+			_expiry_mat.albedo_color = Color(0.95, 0.85, 0.58, pulse)
+			_floor_mat.set_shader_parameter(&"u_expiry", pulse)
+			return
 	if _expiry_ring.visible:
-		pulse = (0.55 + 0.25 * sin(_elapsed * 18.0)) * smoothstep(0.0, 0.12, closing)
-		var rim := _expiry_ring.material_override as StandardMaterial3D
-		rim.albedo_color = Color(0.95, 0.85, 0.58, pulse)
-	if _floor_mat != null:
-		_floor_mat.set_shader_parameter("u_expiry", pulse)
-	for mat in _materials:
-		mat.set_shader_parameter("u_time", _elapsed)
-		mat.set_shader_parameter("u_expand", expand)
-		mat.set_shader_parameter("u_split_x", split_x)
-	if is_instance_valid(arena_ref):
-		arena_ref.set_domain_blend(smoothstep(0.0, 0.85, expand), _accent, _ink)
+		_expiry_ring.visible = false
+		_floor_mat.set_shader_parameter(&"u_expiry", 0.0)
 
 
 func _participants_valid() -> bool:
@@ -1384,7 +1422,7 @@ func _process(delta: float) -> void:
 	if not is_inside_tree() or is_queued_for_deletion() or not is_finite(delta) or delta < 0.0:
 		return
 	if not is_active:
-		if _shatter >= 0.0:
+		if _shatter >= 0.0 and delta > 0.0:
 			_shatter += delta / SHATTER_SECONDS
 			if _shatter >= 1.0:
 				cancel_all()
@@ -1393,15 +1431,16 @@ func _process(delta: float) -> void:
 					_floor_mat.set_shader_parameter("u_shatter", _shatter)
 				_update_sparks()
 				# 碎裂阶段：法阵从边缘向内燃尽，冲击环继续扩散。
-				if _magic_mat != null:
+				if _magic_mat != null and not _low_perf:
 					_magic_mat.set_shader_parameter("fade_out", clampf(_shatter, 0.0, 1.0))
 				_advance_sw_ring(delta)
-				if is_instance_valid(arena_ref):
-					var fade := 1.0 - smoothstep(0.0, 0.82, _shatter)
-					arena_ref.set_domain_blend(smoothstep(0.0, 0.85, expand) * fade, _accent, _ink)
+				var fade := 1.0 - smoothstep(0.0, 0.82, _shatter)
+				_sync_blend(smoothstep(0.0, 0.85, expand) * fade)
 		return
 	if not _participants_valid():
 		cancel_all()
+		return
+	if delta == 0.0 and duration_left > 0.000001:
 		return
 
 	_elapsed += delta
@@ -1412,10 +1451,10 @@ func _process(delta: float) -> void:
 		expand = minf(1.0, _elapsed / EXPAND_SECONDS)
 		_tick_time += minf(delta, maxf(duration_left, 0.0))
 		duration_left = maxf(0.0, duration_left - delta)
-		var arena := get_parent()
 		var activation := _activation_id
 		while _tick_time + 0.000001 >= TICK_SECONDS:
 			_tick_time -= TICK_SECONDS
+			var arena := get_parent()
 			if arena and arena.has_method("apply_domain_tick"):
 				arena.apply_domain_tick(owner_fighter, active_char_id)
 				# 伤害回调中可能直接重开另一轮单人领域，旧帧不能继续推进新领域的特效。
@@ -1424,8 +1463,14 @@ func _process(delta: float) -> void:
 				if not _participants_valid():
 					cancel_all()
 					return
+	if _elapsed >= _next_quality_check:
+		_next_quality_check = _elapsed + 0.25
+		var low := _is_low_perf_mode()
+		if low != _low_perf:
+			_apply_detail(low)
 	_update_visuals()
-	_update_batch3(delta)
+	if _magic_draw_t >= 0.0 or _ripple_t >= 0.0 or _sw_t >= 0.0 or clash_active:
+		_update_batch3(delta)
 	if duration_left <= 0.000001:
 		duration_left = 0.0
 		clash_duration_left = 0.0
@@ -1452,14 +1497,10 @@ func _finish() -> void:
 		_canopy.visible = true
 		for child: Node in _canopy.get_children():
 			if child is Node3D:
-				(child as Node3D).visible = (child == _magic_circle or child == _sw_ring)
+				(child as Node3D).visible = (child == _magic_circle and not _low_perf) or child == _sw_ring
 	else:
 		_canopy.visible = false
-	if _magic_mat != null:
-		_magic_mat.set_shader_parameter("fade_out", 0.0)
 	_trigger_sw_ring()
-	for arc in _arcs:
-		arc.visible = false
 	_shatter = 0.0
 	if _sparks != null and _sparks.material_override is ShaderMaterial:
 		(_sparks.material_override as ShaderMaterial).set_shader_parameter("pigment", _accent)
