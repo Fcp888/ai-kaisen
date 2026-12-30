@@ -178,6 +178,7 @@ var takeoff_timer: float = 0.0
 var landing_timer: float = 0.0
 var _step_elapsed: float = 0.0
 var _hit_light: OmniLight3D
+var _is_mobile_platform: bool = false
 var landing_impact: float = 0.0
 var start_dust_cooldown: float = 0.0
 var dodge_recovery_timer: float = 0.0
@@ -232,6 +233,7 @@ func _ready() -> void:
 	col.position.y = 0.86
 	add_child(col)
 	_body_collider = col
+	_is_mobile_platform = OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")
 	prev_yaw = rotation.y
 	net_target_pos = global_position
 	net_target_yaw = rotation.y
@@ -239,6 +241,19 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	clear_local_hitstop()
 	_skeleton_rig.dispose()
+	input_buffer.clear()
+	_pending_cast_refund.clear()
+	for orb in orbit_orbs:
+		if is_instance_valid(orb) and orb.get_parent() == null:
+			orb.free()
+	orbit_orbs.clear()
+	for ghost in _ghosts:
+		if is_instance_valid(ghost) and ghost.get_parent() == null:
+			ghost.free()
+	_ghosts.clear()
+	_ghost_next = 0
+	arena_ref = null
+	opponent = null
 
 func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) -> void:
 	clear_local_hitstop()
@@ -261,6 +276,12 @@ func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) ->
 	_domain_ready_guard = 0.0
 	move_speed = float(char_info["move_speed"])
 
+	_clear_orbit_orbs()
+	for old_ghost in _ghosts:
+		if is_instance_valid(old_ghost):
+			old_ghost.queue_free()
+	_ghosts.clear()
+	_ghost_next = 0
 	for old_node in [model_root, _fighter_ring, shield_mesh, think_ring, silence_label]:
 		if is_instance_valid(old_node):
 			old_node.queue_free()
@@ -301,7 +322,8 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	_perfect_dodge_cd = 0.0
 	_perfect_trail = 0.0
 	for ghost in _ghosts:
-		ghost.hide()
+		if is_instance_valid(ghost):
+			ghost.hide()
 	dodge_elapsed = 0.0
 	dodge_dir = Vector3.ZERO
 	_surge_pending = false
@@ -319,6 +341,7 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	deep_think_timer = 0.0
 	domain_buff_id = ""
 	domain_debuff_id = ""
+	domain_status_text = ""
 	domain_billing_acc = 0.0
 	last_cast_slot = ""
 	cast_slot = ""
@@ -334,8 +357,11 @@ func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
 	attack_step = 0
 	attack_combo_window = 0.0
 	attack_elapsed = 0.0
+	attack_duration = 0.0
 	attack_active_started = false
 	attack_hit_done = false
+	net_sync_timer = 0.0
+	FighterVisuals.clear_cast_glow(self)
 	combo_count = 0
 	combo_decay = 0.0
 	_clear_orbit_orbs()
@@ -380,6 +406,12 @@ func _reset_feel_state() -> void:
 	brake_speed = 0.0
 	brake_dir = Vector3.ZERO
 	brake_dust_done = false
+	takeoff_timer = 0.0
+	landing_timer = 0.0
+	landing_impact = 0.0
+	dodge_recovery_timer = 0.0
+	_coast_left = 0.0
+	_coast_velocity = Vector3.ZERO
 	_step_elapsed = 0.0
 	flash_timer = 0.0
 	_flash_until_usec = 0
@@ -436,19 +468,20 @@ func _physics_process(delta: float) -> void:
 	_virtual_jump_pending = false
 	if is_local_player and not is_ai and state_name != "victory":
 		_handle_player_input(dt)
-	_consume_input_buffer()
+	var action_started_pre: bool = _consume_input_buffer()
 	if is_dead:
 		return
 
 	var parkour_active: bool = false
-	if parkour != null and hitstun_timer <= 0.0 and state_name not in ["attack", "cast", "dodge", "victory"]:
+	if parkour != null and hitstun_timer <= 0.0 and state_name != "attack" and state_name != "cast" and state_name != "dodge" and state_name != "victory":
 		parkour_active = parkour.step_traversal(wish_dir, _parkour_jump_edge and overload_timer <= 0.0, dt)
 		if parkour_active:
 			var p_anim := parkour.get_recommended_anim()
 			if p_anim != "":
 				_play_anim(p_anim, 0.06, 1.15)
 			state_name = "climb" if parkour.is_climbing else ("mantle" if parkour.is_mantling else "jump")
-			_consume_input_buffer()
+			if not action_started_pre:
+				_consume_input_buffer()
 
 	if not parkour_active:
 		if hitstun_timer > 0.0:
@@ -466,8 +499,9 @@ func _physics_process(delta: float) -> void:
 		else:
 			_update_locomotion(dt)
 
-		# 状态尾帧立即消费缓冲，下一物理帧即可进入新动作，无空窗吃键。
-		if not is_dead and hitstun_timer <= 0.0 and state_name != "victory":
+		# 状态尾帧立即消费缓冲，下一物理帧即可进入新动作，无空窗吃键；
+		# 若本帧开头已启动新动作则不再二次消费，避免同帧 dodge <-> jump 互吞。
+		if not action_started_pre and not is_dead and hitstun_timer <= 0.0 and state_name != "victory":
 			_consume_input_buffer()
 
 		var gravity_scale: float = _current_gravity_scale(dt)
@@ -485,7 +519,7 @@ func _physics_process(delta: float) -> void:
 	# 跳跃 / 空中 Shift 闪现撞上建筑上沿或 90° 边角：在物理移动后立即尝试顺滑登台。
 	# 包括 dodge 状态（parkour.step_traversal 平时被 dodge 排除），避免闪现死卡在角上。
 	var edge_assist_ok: bool = (not mantling and parkour != null and not is_on_floor() and hitstun_timer <= 0.0
-		and state_name in ["jump", "dodge", "climb"] and not parkour.is_climbing)
+		and (state_name == "jump" or state_name == "dodge" or state_name == "climb") and not parkour.is_climbing)
 	if edge_assist_ok:
 		var move_hint := wish_dir if wish_dir.length_squared() > 0.04 else Vector3(velocity.x, 0.0, velocity.z)
 		if move_hint.length_squared() > 0.04 and parkour.try_edge_assist(move_hint, dt):
@@ -524,7 +558,8 @@ func _process(delta: float) -> void:
 			clear_local_hitstop()
 		if flash_timer > 0.0:
 			FighterVisuals.fade_flash(self, now)
-	FighterVisuals.fade_ghosts(self, delta)
+	if not _ghosts.is_empty():
+		FighterVisuals.fade_ghosts(self, delta)
 
 func is_local_hitstop_active() -> bool:
 	return _local_hitstop_until_usec > 0
@@ -549,8 +584,11 @@ func get_training_frame_state() -> int:
 func _is_domain_debuff_live(cid: String) -> bool:
 	if domain_debuff_id != cid or is_dead:
 		return false
-	if is_instance_valid(arena_ref) and arena_ref.has_method("is_domain_debuff_active_on"):
-		return bool(arena_ref.call("is_domain_debuff_active_on", self))
+	if is_instance_valid(arena_ref):
+		if arena_ref is ArenaMain:
+			return (arena_ref as ArenaMain).is_domain_debuff_active_on(self)
+		if arena_ref.has_method("is_domain_debuff_active_on"):
+			return bool(arena_ref.call("is_domain_debuff_active_on", self))
 	return true
 #endregion
 
@@ -571,9 +609,9 @@ func set_virtual_move(vec: Vector2) -> void:
 # cast：cast_fired 且 cast_elapsed >= cast_release_at + 0.14 后可取消后摇接 dodge/jump/attack/skill。
 # climb：attack/skill/dodge 一律先脱离墙面（由调用方执行 parkour.cancel_traversal(0.18)）。
 func _can_cancel_into(action: String) -> bool:
-	if is_dead or hp <= 0.0 or is_queued_for_deletion() or state_name in ["ko", "victory"]:
+	if is_dead or hp <= 0.0 or is_queued_for_deletion() or state_name == "ko" or state_name == "victory":
 		return false
-	if is_instance_valid(arena_ref) and arena_ref is ArenaMain and arena_ref.match_state in ["ko", "over"]:
+	if is_instance_valid(arena_ref) and arena_ref is ArenaMain and (arena_ref.match_state == "ko" or arena_ref.match_state == "over"):
 		return false
 	if hitstun_timer > 0.0:
 		return false
@@ -610,7 +648,7 @@ func _can_cancel_into(action: String) -> bool:
 				return false
 			return cast_elapsed >= cast_release_at + 0.14
 		"climb", "mantle":
-			return action in ["attack", "skill", "dodge", "jump"]
+			return action == "attack" or action == "skill" or action == "dodge" or action == "jump"
 		_:
 			return false
 	return false
@@ -681,7 +719,7 @@ func _combat_targets() -> Array:
 	return [opponent] if is_instance_valid(opponent) else []
 
 func _is_live_enemy(foe: FighterController) -> bool:
-	return (is_instance_valid(foe) and foe != self and not foe.is_queued_for_deletion()
+	return (is_instance_valid(foe) and foe != self and foe.is_inside_tree() and not foe.is_queued_for_deletion()
 		and not foe.is_dead and foe.hp > 0.0 and not GameState.are_allies(team_id, foe.team_id, GameState.match_format))
 
 func _resolve_living_enemy() -> FighterController:
@@ -689,7 +727,8 @@ func _resolve_living_enemy() -> FighterController:
 		return opponent
 	var best: FighterController = null
 	var best_d := INF
-	for cand in _combat_targets():
+	var candidates: Array = (arena_ref as ArenaMain).fighters if (is_instance_valid(arena_ref) and arena_ref is ArenaMain) else _combat_targets()
+	for cand in candidates:
 		var foe := cand as FighterController
 		if not _is_live_enemy(foe):
 			continue
@@ -757,6 +796,11 @@ func _prepare_action() -> void:
 		parkour.cancel_traversal(0.18)
 	if state_name == "attack" and attack_hit_done:
 		attack_combo_window = 0.72
+	elif state_name == "dodge":
+		dodge_elapsed = 0.0
+		dodge_recovery_timer = 0.0
+	elif state_name == "cast":
+		cast_fired = false
 	_surge_pending = false
 	cast_slot = ""
 
@@ -915,7 +959,7 @@ func _apply_skill_resource_cost(slot: String) -> void:
 func _has_cast_context() -> bool:
 	return (not is_dead and hp > 0.0 and is_inside_tree() and not is_queued_for_deletion()
 		and is_instance_valid(arena_ref) and arena_ref.is_inside_tree() and not arena_ref.is_queued_for_deletion()
-		and (not arena_ref is ArenaMain or arena_ref.match_state not in ["ko", "over"]))
+		and (not arena_ref is ArenaMain or (arena_ref.match_state != "ko" and arena_ref.match_state != "over")))
 
 func _execute_skill(slot: String, aim: Vector3) -> bool:
 	if not _has_cast_context() or not aim.is_finite() or not global_position.is_finite():
@@ -940,20 +984,25 @@ func _play_sfx(sound: String, pitch: float, volume_db: float) -> void:
 func _vibrate_mobile(ms: int) -> void:
 	if not GameState.is_haptics_enabled():
 		return
-	if is_local_player and not is_ai and (OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")):
+	if is_local_player and not is_ai and _is_mobile_platform:
 		Input.vibrate_handheld(ms)
 
 # KO、胜者定格、断线都可能在前摇内关闭物理帧，不能等下帧清理。
 func stop_round_actions() -> void:
 	if state_name == "cast" and not cast_fired:
 		_abort_cast(false)
+	else:
+		FighterVisuals.clear_cast_glow(self)
 	clear_local_hitstop()
 	_surge_pending = false
 	remote_action_only = false
 	_dodge_invulnerable = false
 	_virtual_jump_pending = false
+	_parkour_jump_edge = false
+	wish_dir = Vector3.ZERO
+	virtual_move_vec = Vector2.ZERO
 	input_buffer.clear()
-	if is_instance_valid(parkour) and (parkour.is_climbing or parkour.is_mantling):
+	if is_instance_valid(parkour) and (parkour.is_climbing or parkour.is_mantling or parkour.is_edge_assist):
 		parkour.cancel_traversal()
 
 func _finish_ko(emit_signal: bool = true) -> void:
@@ -962,10 +1011,29 @@ func _finish_ko(emit_signal: bool = true) -> void:
 	is_dead = true
 	stop_round_actions()
 	hitstun_timer = 0.0
+	silence_timer = 0.0
+	overload_timer = 0.0
+	shield_timer = 0.0
+	deep_think_timer = 0.0
+	domain_buff_id = ""
+	domain_debuff_id = ""
+	domain_status_text = ""
+	domain_billing_acc = 0.0
+	_perfect_trail = 0.0
+	_clear_orbit_orbs()
+	orbit_timer = 0.0
+	orbit_fire_timer = 0.0
 	state_name = "ko"
 	state_timer = 0.0
 	_reset_visual_pose()
 	_skeleton_rig.reset_for_round()
+	if is_instance_valid(shield_mesh):
+		shield_mesh.visible = false
+	if is_instance_valid(think_ring):
+		think_ring.visible = false
+	if is_instance_valid(silence_label):
+		silence_label.text = ""
+	_update_visual_status(0.0)
 	_play_anim("KO_Death", 0.08, 1.0)
 	AudioManager.play("ko", 3.0)
 	if emit_signal:
@@ -1178,6 +1246,7 @@ func _rpc_skill_event(slot: String, pos: Vector3, yaw: float, aim: Vector3, barr
 	var sender := multiplayer.get_remote_sender_id()
 	if not _valid_net_sender(sender):
 		return
+	slot = slot.to_upper()
 	if not _has_cast_context() or not cooldowns.has(slot) or not pos.is_finite() or not is_finite(yaw) or not aim.is_finite():
 		return
 	if barrier_mode == GameState.DomainBarrierMode.CLOSED or barrier_mode == GameState.DomainBarrierMode.OPEN:

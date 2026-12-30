@@ -50,6 +50,13 @@ var touch_scale_btn: Button = null
 var touch_stick_mode_btn: Button = null
 var _output_device_btn: Button = null
 var _previous_focus: Control
+var _is_mobile: bool = false
+var _is_headless: bool = false
+var _last_safe_inset: Vector4 = Vector4(INF, INF, INF, INF)
+var _applied_perf_mode: int = -1
+var _last_saved_snapshot: Dictionary = {}
+var _dragging_bgm: bool = false
+var _dragging_sfx: bool = false
 const OUTPUT_DEVICE_TIP := "点击循环切换：自动(耳机优先) → 跟随系统默认 → 各输出设备"
 
 func _enter_tree() -> void:
@@ -61,9 +68,12 @@ func _enter_tree() -> void:
 func _ready() -> void:
 	if is_instance_valid(backdrop):
 		return # request_ready() 重新入树时已由 _enter_tree 同步，复用原控件。
+	_is_mobile = OS.has_feature("mobile")
+	_is_headless = DisplayServer.get_name() == "headless"
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	layer = 30
 	visible = false
+	set_process(false)
 	_build_ui()
 	load_settings()
 	_bind_settings_signals()
@@ -83,6 +93,9 @@ func _bind_settings_signals() -> void:
 		GameState.connect("touch_prefs_changed", _on_touch_prefs_changed)
 
 func _exit_tree() -> void:
+	set_process(false)
+	_dragging_bgm = false
+	_dragging_sfx = false
 	_release_modal_focus(false)
 	# 离树时收起内嵌镜头设置，重新挂树不得带着旧的打开状态重入。
 	if _camera_panel != null and is_instance_valid(_camera_panel):
@@ -146,9 +159,12 @@ func _build_ui() -> void:
 
 	bgm_toggle = _make_toggle(vb, "背景音乐开关", "BgmToggle", _on_bgm_toggled)
 	volume_slider = _make_slider(vb, "背景音乐音量", "BgmVolumeSlider", MAX_VOLUME_DB, _on_volume_changed)
+	volume_slider.drag_started.connect(_on_bgm_drag_started)
+	volume_slider.drag_ended.connect(_on_bgm_drag_ended)
 	volume_value_label = _make_readout(volume_slider)
 	sfx_toggle = _make_toggle(vb, "音效开关", "SfxToggle", _on_sfx_toggled)
 	sfx_slider = _make_slider(vb, "音效音量", "SfxVolumeSlider", 6.0, _on_sfx_volume_changed)
+	sfx_slider.drag_started.connect(_on_sfx_drag_started)
 	sfx_slider.drag_ended.connect(_on_sfx_drag_ended)
 	sfx_value_label = _make_readout(sfx_slider)
 	_output_device_btn = _make_output_device_button(vb)
@@ -182,7 +198,7 @@ func _apply_safe_area() -> void:
 	# 屏幕安全区是物理屏幕坐标。桌面窗口、无头和独立 SubViewport 不继承手机内缩。
 	var inset := Vector4.ZERO
 	var viewport := get_viewport()
-	if OS.has_feature("mobile") and DisplayServer.get_name() != "headless" and viewport == get_tree().root:
+	if _is_mobile and not _is_headless and viewport == get_tree().root:
 		var window_rect := Rect2i(DisplayServer.window_get_position(), DisplayServer.window_get_size())
 		var safe := window_rect.intersection(DisplayServer.get_display_safe_area())
 		if safe.has_area():
@@ -190,6 +206,9 @@ func _apply_safe_area() -> void:
 			var start := Vector2(safe.position - window_rect.position) * ratio
 			var end := Vector2(safe.end - window_rect.end) * ratio
 			inset = Vector4(start.x, start.y, end.x, end.y)
+	if inset == _last_safe_inset:
+		return
+	_last_safe_inset = inset
 	_safe_center.offset_left = inset.x
 	_safe_center.offset_top = inset.y
 	_safe_center.offset_right = inset.z
@@ -249,6 +268,7 @@ func open_panel() -> void:
 		var viewport := get_viewport()
 		_previous_focus = viewport.gui_get_focus_owner()
 		visible = true
+		set_process(true)
 		if viewport != null and not viewport.gui_focus_changed.is_connected(_guard_modal_focus):
 			viewport.gui_focus_changed.connect(_guard_modal_focus)
 		bgm_toggle.grab_focus()
@@ -263,9 +283,12 @@ func _close_with_sound(kind: String) -> void:
 	# 先收起叠在上层的镜头设置，避免父层隐藏后子 CanvasLayer 残留为孤儿模态。
 	if _camera_panel_open():
 		_camera_panel.close_panel()
+	_dragging_bgm = false
+	_dragging_sfx = false
 	_play_ui(kind)
 	save_settings()
 	visible = false
+	set_process(false)
 	_release_modal_focus(true)
 	closed.emit()
 
@@ -312,9 +335,39 @@ func load_settings() -> void:
 		GameState.set_touch_prefs(touch_opacity_lvl, touch_floating, touch_scale_lvl)
 	_apply_perf_mode()
 	_sync_controls()
+	if cfg != null:
+		_last_saved_snapshot = _settings_snapshot()
+
+func _settings_snapshot() -> Dictionary:
+	return {
+		"haptics_enabled": GameState.is_haptics_enabled(),
+		"bgm_muted": AudioManager.bgm_muted,
+		"bgm_volume_db": snappedf(clampf(AudioManager.bgm_volume_db, MIN_VOLUME_DB, MAX_VOLUME_DB), 0.01),
+		"glow_enabled": glow_enabled,
+		"perf_mode_enabled": perf_mode_enabled,
+		"touch_control_mode": int(GameState.touch_control_mode),
+		"touch_opacity_level": int(GameState.touch_opacity_level),
+		"touch_scale_level": int(GameState.touch_scale_level),
+		"touch_floating_stick": bool(GameState.touch_floating_stick),
+		"sfx_muted": AudioManager.sfx_muted,
+		"sfx_volume_db": snappedf(AudioManager.sfx_volume_db, 0.01),
+		"camera_shake_enabled": AudioManager.camera_shake_enabled,
+		"camera_view_mode": int(GameState.camera_view_mode),
+		"camera_height_level": int(GameState.camera_height_level),
+		"camera_distance_level": int(GameState.camera_distance_level),
+		"camera_sensitivity": snappedf(GameState.camera_sensitivity, 0.001),
+		"camera_invert_y": bool(GameState.camera_invert_y),
+		"output_device": str(AudioManager.output_device_pref),
+	}
 
 func save_settings() -> void:
+	_save_settings_impl(false)
+
+func _save_settings_impl(force: bool = false) -> void:
 	bgm_enabled = not AudioManager.bgm_muted
+	var snap := _settings_snapshot()
+	if not force and not _last_saved_snapshot.is_empty() and snap == _last_saved_snapshot and FileAccess.file_exists(SAVE_PATH):
+		return
 	var cfg := GameState.load_settings_config()
 	if cfg == null:
 		return
@@ -334,6 +387,8 @@ func save_settings() -> void:
 	cfg.set_value(AudioManager.AUDIO_SETTINGS_SECTION, "output_device", AudioManager.output_device_pref)
 	if cfg.save(SAVE_PATH) != OK:
 		push_warning("设置保存失败")
+	else:
+		_last_saved_snapshot = snap
 
 func restore_defaults() -> void:
 	GameState.apply_haptics_enabled(true)
@@ -369,8 +424,11 @@ func sync_bgm_from_audio(persist: bool = false) -> void:
 		save_settings()
 
 func _sync_toggle(toggle: CheckButton, enabled: bool) -> void:
-	toggle.set_pressed_no_signal(enabled)
-	toggle.text = "开启" if enabled else "关闭"
+	if toggle.button_pressed != enabled:
+		toggle.set_pressed_no_signal(enabled)
+	var want_text := "开启" if enabled else "关闭"
+	if toggle.text != want_text:
+		toggle.text = want_text
 
 func _sync_controls() -> void:
 	sync_bgm_from_audio()
@@ -391,28 +449,44 @@ func _update_volume_label(slider: HSlider, readout: Label) -> void:
 	readout.text = "%d%% · %.1f dB" % [pct, slider.value]
 
 func _on_sfx_toggled(enabled: bool) -> void:
+	if (not AudioManager.sfx_muted) == enabled:
+		_sync_toggle(sfx_toggle, enabled)
+		return
 	AudioManager.set_sfx_muted(not enabled)
 	_sync_toggle(sfx_toggle, enabled)
 	_play_ui("confirm")
 	save_settings()
 	sfx_mute_changed.emit(not enabled)
 
+func _on_sfx_drag_started() -> void:
+	_dragging_sfx = true
+
 func _on_sfx_volume_changed(value: float) -> void:
 	AudioManager.set_sfx_volume_db(value)
 	_update_volume_label(sfx_slider, sfx_value_label)
-	save_settings()
+	if not _dragging_sfx:
+		save_settings()
 
 func _on_sfx_drag_ended(value_changed: bool) -> void:
-	if value_changed and not AudioManager.sfx_muted:
-		_play_ui("confirm")
+	_dragging_sfx = false
+	if value_changed:
+		save_settings()
+		if not AudioManager.sfx_muted:
+			_play_ui("confirm")
 
 func _on_shake_toggled(enabled: bool) -> void:
+	if AudioManager.camera_shake_enabled == enabled:
+		_sync_toggle(shake_toggle, enabled)
+		return
 	AudioManager.camera_shake_enabled = enabled
 	_sync_toggle(shake_toggle, enabled)
 	_play_ui("confirm")
 	save_settings()
 
 func _on_perf_mode_toggled(enabled: bool) -> void:
+	if perf_mode_enabled == enabled:
+		_sync_toggle(perf_mode_toggle, enabled)
+		return
 	perf_mode_enabled = enabled
 	_apply_perf_mode()
 	_sync_toggle(perf_mode_toggle, enabled)
@@ -483,8 +557,12 @@ func _sync_touch_mode_btn() -> void:
 		touch_stick_mode_btn.tooltip_text = "当前：随手浮现（左下半屏按哪儿底盘落哪儿，抬手回位）；点击切换固定" if GameState.touch_floating_stick else "当前：固定底盘（肌肉记忆稳）；点击切换随手浮现"
 
 func _apply_perf_mode() -> void:
-	if DisplayServer.get_name() == "headless" or not is_inside_tree():
+	if _is_headless or not is_inside_tree():
 		return
+	var target_state := 1 if perf_mode_enabled else 0
+	if _applied_perf_mode == target_state:
+		return
+	_applied_perf_mode = target_state
 	var viewport := get_viewport()
 	viewport.scaling_3d_scale = 0.78 if perf_mode_enabled else 1.0
 	# 主菜单和对战共用根视口，切换场景后仍按项目原画质恢复。
@@ -498,6 +576,9 @@ func _apply_perf_mode() -> void:
 		RenderingServer.directional_soft_shadow_filter_set_quality(quality as RenderingServer.ShadowQuality)
 
 func _on_bgm_toggled(button_pressed: bool) -> void:
+	if bgm_enabled == button_pressed and (not AudioManager.bgm_muted) == button_pressed:
+		_sync_toggle(bgm_toggle, button_pressed)
+		return
 	bgm_enabled = button_pressed
 	AudioManager.set_bgm_muted(not button_pressed)
 	_play_ui("confirm")
@@ -505,13 +586,25 @@ func _on_bgm_toggled(button_pressed: bool) -> void:
 	save_settings()
 	bgm_mute_changed.emit(not button_pressed)
 
+func _on_bgm_drag_started() -> void:
+	_dragging_bgm = true
+
+func _on_bgm_drag_ended(value_changed: bool) -> void:
+	_dragging_bgm = false
+	if value_changed:
+		save_settings()
+
 func _on_volume_changed(value: float) -> void:
 	var db := clampf(value, MIN_VOLUME_DB, MAX_VOLUME_DB)
 	AudioManager.set_bgm_volume_db(db)
 	_update_volume_label(volume_slider, volume_value_label)
-	save_settings()
+	if not _dragging_bgm:
+		save_settings()
 
 func _on_glow_toggled(button_pressed: bool) -> void:
+	if glow_enabled == button_pressed:
+		_sync_toggle(glow_toggle, button_pressed)
+		return
 	glow_enabled = button_pressed
 	_play_ui("confirm")
 	glow_toggle.text = "开启" if button_pressed else "关闭"
@@ -587,10 +680,9 @@ func _sync_output_device_btn() -> void:
 	if _output_device_btn == null:
 		return
 	# 与 AudioManager 的设备监听条件一致，保留原行高和键位，避免无效切换写进配置。
-	var mobile := OS.has_feature("mobile")
-	_output_device_btn.disabled = mobile or DisplayServer.get_name() == "headless" or AudioServer.get_driver_name() == "Dummy"
+	_output_device_btn.disabled = _is_mobile or _is_headless or AudioServer.get_driver_name() == "Dummy"
 	if _output_device_btn.disabled:
-		_output_device_btn.text = "跟随系统，请在系统设置中切换" if mobile else "当前环境不支持切换输出设备"
+		_output_device_btn.text = "跟随系统，请在系统设置中切换" if _is_mobile else "当前环境不支持切换输出设备"
 		_output_device_btn.tooltip_text = _output_device_btn.text
 		return
 	var label := AudioManager.get_output_device_label()

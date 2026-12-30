@@ -26,6 +26,9 @@ var screen_fx: ScreenFxLayer = null
 var _stage_fireflies: Node3D
 var _firefly_stage := ""
 var _exiting := false
+var _is_headless := false
+var _is_mobile := false
+var _local_fighter: FighterController = null
 
 var arena_builder: ArenaBuilder = null
 var domain_overlay: DomainOverlay = null
@@ -164,6 +167,8 @@ func _arena_live() -> bool:
 	return not _exiting and is_inside_tree() and not is_queued_for_deletion()
 
 func _ready() -> void:
+	_is_headless = DisplayServer.get_name() == "headless"
+	_is_mobile = OS.has_feature("mobile")
 	# 断开连接时 NetworkManager 会先重置 mode，离场清理仍须遵守本局的联机限制。
 	_lan_match = GameState.mode in [GameState.GameMode.LAN_HOST, GameState.GameMode.LAN_CLIENT]
 	# 在角色（priority=0）物理步进之后执行结界壁钳制与训练帧采样，保证本帧位置不被二次推出。
@@ -248,7 +253,7 @@ func _ready() -> void:
 	settings_panel.shake_toggle.toggled.connect(_on_shake_changed)
 	_on_glow_changed(settings_panel.glow_enabled)
 	_sync_stage_fireflies()
-	if DisplayServer.get_name() != "headless" and not _is_low_perf():
+	if not _is_headless and not _is_low_perf():
 		VfxLib.preload_combat_core()
 	# 常规非训练局与训练首次进入：亮青 READY（0.65s）弹性横幅 -> intro 结束时金辉 FIGHT!。
 	# 训练中途重置位置不再弹 READY/FIGHT!；QA 手动切 fighting 并清空 banner_label 后无任何回调重弹。
@@ -262,7 +267,7 @@ func _ready() -> void:
 
 func _setup_entry_fade() -> void:
 	# 入场黑金淡入：0.26s 丝滑淡出后自毁；无头模式直接跳过，不影响任何无头 QA / 截图帧。
-	if DisplayServer.get_name() == "headless":
+	if _is_headless:
 		return
 	var layer := CanvasLayer.new()
 	layer.name = "EntryBlackGoldFade"
@@ -301,6 +306,7 @@ func _setup_entry_fade() -> void:
 func _spawn_fighters() -> void:
 	fighters.clear()
 	ai_controllers.clear()
+	_local_fighter = null
 	var is_lan := NetworkManager.is_lan_active()
 	var spawns := arena_builder.get_spawn_points()
 	var roster := GameState.get_match_roster()
@@ -343,6 +349,8 @@ func _spawn_fighters() -> void:
 					break
 		_hp_watch_prev[f.get_instance_id()] = f.hp
 		fighters.append(f)
+		if is_local:
+			_local_fighter = f
 
 		# 联机局内仅房主创建并驱动 AI，客机只同步房主的 AI 状态与招式；每个 AI 槽位采用独立难度。
 		if is_ai_slot and (not is_lan or NetworkManager.is_hosting):
@@ -400,9 +408,13 @@ func _on_fighter_hp_changed_direction(hp: float, max_hp: float, victim: FighterC
 	HitFeedback.on_fighter_hp_changed_direction(self, hp, max_hp, victim)
 
 func get_local_fighter() -> FighterController:
+	if _live(_local_fighter) and _local_fighter.is_local_player:
+		return _local_fighter
 	for f in fighters:
 		if _live(f) and f.is_local_player:
+			_local_fighter = f
 			return f
+	_local_fighter = null
 	return p1 if _live(p1) else null
 
 func get_fighters() -> Array:
@@ -471,7 +483,7 @@ func _toggle_camera_settings() -> void:
 	if hud.help_card_visible():
 		hud.toggle_help_card()
 	_clear_local_virtual_move()
-	if DisplayServer.get_name() != "headless":
+	if not _is_headless:
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	panel.open_panel()
 
@@ -484,9 +496,9 @@ func _notification(what: int) -> void:
 		_window_focused = true
 
 func _can_capture_mouse_context() -> bool:
-	if not _arena_live() or DisplayServer.get_name() == "headless":
+	if not _arena_live() or _is_headless:
 		return false
-	if OS.has_feature("mobile") or GameState.is_touch_controls_active():
+	if _is_mobile or GameState.is_touch_controls_active():
 		return false
 	if get_tree() == null or get_tree().current_scene != self:
 		return false
@@ -495,7 +507,7 @@ func _can_capture_mouse_context() -> bool:
 	if _touch_settings_or_keybind_open():
 		return false
 	if _live(hud):
-		if hud.has_method("help_card_visible") and bool(hud.call("help_card_visible")):
+		if hud.help_card_visible():
 			return false
 		if hud.result_panel != null and hud.result_panel.visible:
 			return false
@@ -504,11 +516,11 @@ func _can_capture_mouse_context() -> bool:
 	return true
 
 func _release_mouse_capture() -> void:
-	if DisplayServer.get_name() != "headless" and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+	if not _is_headless and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 
 func _sync_mouse_capture() -> void:
-	if DisplayServer.get_name() == "headless" or not _arena_live():
+	if _is_headless or not _arena_live():
 		return
 	if get_tree() == null or get_tree().current_scene != self:
 		return
@@ -540,11 +552,9 @@ func _touch_settings_or_keybind_open() -> bool:
 	if settings_panel != null and is_instance_valid(settings_panel) and settings_panel.visible:
 		return true
 	if hud != null and is_instance_valid(hud):
-		var kb_panel: Variant = hud.get("keybind_panel")
-		if _live(kb_panel) and kb_panel.visible:
+		if _live(hud.keybind_panel) and hud.keybind_panel.visible:
 			return true
-		var cam_panel: Variant = hud.get("camera_settings_panel")
-		if _live(cam_panel) and cam_panel.visible:
+		if _live(hud.camera_settings_panel) and hud.camera_settings_panel.visible:
 			return true
 	return false
 
@@ -552,16 +562,15 @@ func _touch_move_blocked() -> bool:
 	if match_state != "fighting" or _touch_settings_or_keybind_open():
 		return true
 	if hud != null and is_instance_valid(hud):
-		if hud.has_method("help_card_visible") and bool(hud.call("help_card_visible")):
+		if hud.help_card_visible():
 			return true
-		var result_panel_v: Variant = hud.get("result_panel")
-		if result_panel_v is Control and (result_panel_v as Control).visible:
+		if hud.result_panel != null and hud.result_panel.visible:
 			return true
 	return false
 
 func _clear_local_virtual_move() -> void:
 	var me := get_local_fighter()
-	if me != null and is_instance_valid(me) and me.has_method("set_virtual_move"):
+	if me != null and is_instance_valid(me) and me.virtual_move_vec != Vector2.ZERO:
 		me.set_virtual_move(Vector2.ZERO)
 
 func _on_touch_move_changed(vec: Vector2) -> void:
@@ -688,7 +697,7 @@ func _sync_stage_fireflies() -> void:
 	if not _arena_live() or not _live(arena_builder):
 		return
 	var stage_id := arena_builder.current_stage_id
-	var has_fireflies: bool = stage_id in [CombatIds.STAGE_BAMBOO_VALLEY, CombatIds.STAGE_STAR_TEMPLE]
+	var has_fireflies: bool = stage_id == CombatIds.STAGE_BAMBOO_VALLEY or stage_id == CombatIds.STAGE_STAR_TEMPLE
 	var target: String = stage_id if has_fireflies and not _is_low_perf() else ""
 	if target == _firefly_stage:
 		return
@@ -743,14 +752,15 @@ func _process(delta: float) -> void:
 func _physics_process(_delta: float) -> void:
 	if not _arena_live() or match_state != "fighting":
 		return
-	if is_domain_active() and not domain_overlay.clash_active:
+	# 仅封闭结界需要每物理帧钳制圈内敌人；开放领域不应调用以免 _clear_domain_trap_state 立即清掉 ChatGPT 过载减速。
+	if is_domain_active() and not domain_overlay.clash_active and is_domain_closed_barrier():
 		_enforce_closed_domain_barrier()
 	if GameState.mode == GameState.GameMode.TRAINING and _live(hud) and _live(p1) and _live(p2):
 		hud.push_training_frame(p1.get_training_frame_state(), p2.get_training_frame_state())
 
 func _sync_match_hud() -> void:
+	var now := Time.get_ticks_msec()
 	if NetworkManager.is_hosting or NetworkManager.is_client_connected:
-		var now := Time.get_ticks_msec()
 		if now >= _next_lan_badge_ms:
 			_next_lan_badge_ms = now + 500
 			if hud != null and hud.has_method("set_lan_status_badge"):
@@ -763,24 +773,24 @@ func _sync_match_hud() -> void:
 				if _live(f):
 					f.rpc("_rpc_apply_auth_vitals", f.hp, f.mp, f.ult, f.is_dead, f.silence_timer, f.overload_timer, "", Color.WHITE)
 	# 战术雷达小地图：50ms（0.05s）节流同步；has_method + call 保护，兼容 HUD 并行接口。
-	var now_ms := Time.get_ticks_msec()
-	if now_ms >= _next_minimap_ms:
-		_next_minimap_ms = now_ms + 50
+	if now >= _next_minimap_ms:
+		_next_minimap_ms = now + 50
 		if hud != null and hud.has_method("update_minimap"):
 			var arena_r := get_arena_radius()
 			var has_domain := domain_overlay != null and is_instance_valid(domain_overlay)
+			var dom_active := has_domain and domain_overlay.is_active
 			var dom_col := Color(0.35, 0.88, 1.0)
-			if has_domain:
+			if dom_active:
 				var dom_cid := domain_overlay.active_char_id
 				if dom_cid == "" and domain_overlay.owner_fighter != null and is_instance_valid(domain_overlay.owner_fighter):
 					dom_cid = str(domain_overlay.owner_fighter.get("char_id"))
 				if dom_cid != "":
 					dom_col = GameState.get_domain(dom_cid).get("primary", dom_col)
 			var domain_info := {
-				"active": has_domain and domain_overlay.is_active,
-				"center": get_active_domain_center(),
-				"radius": float(domain_overlay.active_radius) if has_domain else GameState.DOMAIN_RADIUS_OPEN,
-				"closed": bool(domain_overlay.is_closed_barrier) if has_domain else true,
+				"active": dom_active,
+				"center": get_active_domain_center() if dom_active else Vector3.ZERO,
+				"radius": float(domain_overlay.active_radius) if dom_active else GameState.DOMAIN_RADIUS_OPEN,
+				"closed": bool(domain_overlay.is_closed_barrier) if dom_active else true,
 				"color": dom_col,
 			}
 			hud.call("update_minimap", arena_r, fighters, get_local_fighter(), domain_info, get_tree().get_nodes_in_group("pickup"))
@@ -1105,7 +1115,7 @@ func on_fighter_perfect_dodge(f: FighterController) -> void:
 	HitFeedback.on_fighter_perfect_dodge(self, f)
 
 func _allows_global_slowmo() -> bool:
-	return (not _lan_match and GameState.mode not in [GameState.GameMode.LAN_HOST, GameState.GameMode.LAN_CLIENT]
+	return (not _lan_match and GameState.mode != GameState.GameMode.LAN_HOST and GameState.mode != GameState.GameMode.LAN_CLIENT
 		and fighters.size() == 2 and GameState.match_format == GameState.MatchFormat.DUEL_1V1)
 
 func trigger_hitstop(dur: float) -> void:
@@ -1197,6 +1207,8 @@ static func _save_match(entry: Dictionary) -> void:
 func _show_match_result(title: String, sub: String, result: String = "") -> void:
 	_clear_spectate()
 	_clear_local_virtual_move()
+	_mouse_capture_armed = false
+	_release_mouse_capture()
 	var me := get_local_fighter()
 	var stats := {"match_time": match_time}
 	if is_instance_valid(me):
@@ -1214,11 +1226,23 @@ func _on_peer_left(_id: int) -> void:
 		return
 	match_state = "over"
 	_clear_attacks()
+	_clear_domain_trap_state()
+	_clear_popups()
+	if is_instance_valid(screen_fx):
+		screen_fx.clear_all()
 	for f in get_fighters():
+		f._clear_orbit_orbs()
 		f.stop_round_actions()
 		f.set_physics_process(false)
 	_clear_spectate()
 	_clear_local_virtual_move()
+	_sync_first_person_model(null, false)
+	Targeting.reset_targeting(self)
+	if _live(lock_reticle):
+		lock_reticle.hide()
+	hud.clear_domain_badges()
+	if hud.has_method("update_domain_clash"):
+		hud.update_domain_clash(false, "", "", Color.WHITE, Color.WHITE, 0.0, 0.0)
 	_winner = null
 	_ko_loser = null
 	_restore_normal_speed()
@@ -1242,7 +1266,12 @@ func _rpc_match_defeated(loser_slot: int, finished: bool, winner_slot: int, wins
 func _on_lan_rematch_started(_p1_char: String, _p2_char: String) -> void:
 	if not _arena_live() or not NetworkManager.is_lan_active() or NetworkManager.is_hosting:
 		return
+	_exiting = true
+	_clear_attacks()
 	_clear_spectate()
+	_clear_local_virtual_move()
+	_mouse_capture_armed = false
+	_release_mouse_capture()
 	get_tree().paused = false
 	_restore_normal_speed()
 	get_tree().reload_current_scene()
@@ -1289,8 +1318,9 @@ func _exit_tree() -> void:
 	if _fp_hidden_fighter != null and is_instance_valid(_fp_hidden_fighter) and is_instance_valid(_fp_hidden_fighter.model_root):
 		_fp_hidden_fighter.model_root.visible = true
 	_fp_hidden_fighter = null
-	if DisplayServer.get_name() != "headless":
+	if not _is_headless:
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	_camera_probe.exclude = []
 	# 只兜底回收本场创建、已失去父节点的对象，已被重新挂载的节点归新父节点管理。
 	var owned := [arena_builder, domain_overlay, domain_cutin, screen_fx, camera, lock_reticle,
 		_reticle_diamond, _reticle_ring, _stage_fireflies, settings_panel, hud]
@@ -1304,6 +1334,7 @@ func _exit_tree() -> void:
 			node.free()
 	fighters.clear()
 	ai_controllers.clear()
+	_local_fighter = null
 	p1 = null
 	p2 = null
 	p2_ai = null
@@ -1326,7 +1357,12 @@ func _exit_tree() -> void:
 func _restart_match() -> void:
 	if not _arena_live():
 		return
+	_exiting = true
+	_clear_attacks()
 	_clear_spectate()
+	_clear_local_virtual_move()
+	_mouse_capture_armed = false
+	_release_mouse_capture()
 	get_tree().paused = false
 	_restore_normal_speed()
 	if NetworkManager.is_lan_active() and NetworkManager.is_hosting:
@@ -1336,6 +1372,12 @@ func _restart_match() -> void:
 func _return_to_menu() -> void:
 	if not _arena_live():
 		return
+	_exiting = true
+	_clear_attacks()
+	_clear_spectate()
+	_clear_local_virtual_move()
+	_mouse_capture_armed = false
+	_release_mouse_capture()
 	get_tree().paused = false
 	NetworkManager.close_connection()
 	_restore_normal_speed()

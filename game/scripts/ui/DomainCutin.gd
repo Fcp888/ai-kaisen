@@ -52,10 +52,17 @@ var _active: bool = false
 var _banner_active: bool = false
 var _active_char: String = ""
 var _elapsed: float = 0.0
+var _badge_style: StyleBoxFlat = null
+var _is_headless: bool = false
+var _is_mobile: bool = false
+var _last_portrait_key: String = ""
 ## 桌面 QA 模拟刘海/挖孔安全区（left/top/right/bottom 逻辑像素）；x < 0 时走真实 DisplayServer 换算。
 var debug_safe_insets: Vector4 = Vector4(-1.0, -1.0, -1.0, -1.0)
 
 func _ready() -> void:
+	_is_headless = DisplayServer.get_name() == "headless"
+	_is_mobile = OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")
+	set_process(false)
 	layer = 40
 	visible = false
 	_backdrop = ColorRect.new()
@@ -176,6 +183,14 @@ func _ready() -> void:
 	_banner_mode_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_banner_mode_badge.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	_banner_mode_badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_badge_style = StyleBoxFlat.new()
+	_badge_style.set_border_width_all(1)
+	_badge_style.set_corner_radius_all(3)
+	_badge_style.content_margin_left = 9.0
+	_badge_style.content_margin_right = 9.0
+	_badge_style.content_margin_top = 1.0
+	_badge_style.content_margin_bottom = 1.0
+	_banner_mode_badge.add_theme_stylebox_override("panel", _badge_style)
 	_banner_rule_row.add_child(_banner_mode_badge)
 
 	_banner_mode_tag = Label.new()
@@ -222,6 +237,7 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	_active = false
 	_active_char = ""
+	set_process(false)
 	_stop_banner_only()
 	if is_instance_valid(_player):
 		_player.stop()
@@ -240,9 +256,9 @@ func _on_viewport_size_changed() -> void:
 func _compute_safe_insets() -> Vector4:
 	if debug_safe_insets.is_finite() and debug_safe_insets.x >= 0.0:
 		return debug_safe_insets.max(Vector4.ZERO)
-	if get_viewport() != get_tree().root or DisplayServer.get_name() == "headless":
+	if get_viewport() != get_tree().root or _is_headless:
 		return Vector4.ZERO
-	if not (OS.has_feature("mobile") or OS.has_feature("android") or OS.has_feature("ios")):
+	if not _is_mobile:
 		return Vector4.ZERO
 	var win_size := DisplayServer.window_get_size()
 	if win_size.x <= 0 or win_size.y <= 0:
@@ -343,6 +359,7 @@ func _layout_banner() -> void:
 
 func _load_portrait(c_info: Dictionary) -> void:
 	_portrait_tex = null
+	_last_portrait_key = ""
 	var path := str(c_info.get("portrait", ""))
 	if not path.is_empty() and ResourceLoader.exists(path):
 		_portrait_tex = load(path) as Texture2D
@@ -364,7 +381,14 @@ func _layout_portrait(w: float, h: float, content_right: float, safe_r: float, c
 	var panel_w := minf(avail_w, max_h * tex_aspect)
 	if panel_w < 200.0:
 		_portrait_root.visible = false
+		_last_portrait_key = ""
 		return
+	var pkey := "%d:%d:%d:%d:%d:%d:%d:%d" % [
+		_portrait_tex.get_rid().get_id(), roundi(w), roundi(h), roundi(content_right),
+		roundi(safe_r), roundi(cy), _portrait_pri.to_rgba32(), _portrait_sec.to_rgba32()]
+	if _portrait_root.visible and pkey == _last_portrait_key:
+		return
+	_last_portrait_key = pkey
 	_portrait_root.visible = true
 	var panel_h := panel_w / tex_aspect
 	var shear := clampf(panel_w * 0.075, 14.0, 34.0)
@@ -489,6 +513,7 @@ func try_play(char_id: String, clash_counter: bool = false, caster_slot: int = -
 	_active = true
 	_active_char = char_id
 	_elapsed = 0.0
+	set_process(true)
 	visible = true
 	_player.play()
 	return true
@@ -555,7 +580,7 @@ func _active_barrier_closed(arena: Node) -> Variant:
 		return null
 	return overlay.get("is_closed_barrier")
 
-func _apply_domain_mode_badge(clash_counter: bool = false, caster_slot: int = -1) -> void:
+func _apply_domain_mode_badge(clash_counter: bool = false, caster_slot: int = -1) -> bool:
 	var closed := _is_closed_domain_mode(caster_slot)
 	if clash_counter:
 		_banner_mode_tag.text = "【阵法对顶 · 争夺主权】"
@@ -563,20 +588,22 @@ func _apply_domain_mode_badge(clash_counter: bool = false, caster_slot: int = -1
 	else:
 		_banner_mode_tag.text = "【封闭结界 · 困敌】" if closed else "【开放领域 · 无壁】"
 		_banner_mode_tag.add_theme_color_override("font_color", Color("#ffc466") if closed else Color("#64d8ff"))
-	var box := StyleBoxFlat.new()
+	if _badge_style == null:
+		_badge_style = StyleBoxFlat.new()
+		_badge_style.set_border_width_all(1)
+		_badge_style.set_corner_radius_all(3)
+		_badge_style.content_margin_left = 9.0
+		_badge_style.content_margin_right = 9.0
+		_badge_style.content_margin_top = 1.0
+		_badge_style.content_margin_bottom = 1.0
+		_banner_mode_badge.add_theme_stylebox_override("panel", _badge_style)
 	if clash_counter:
-		box.bg_color = Color(0.24, 0.15, 0.03, 0.78)
-		box.border_color = Color(1.0, 0.82, 0.32, 0.88)
+		_badge_style.bg_color = Color(0.24, 0.15, 0.03, 0.80)
+		_badge_style.border_color = Color(1.0, 0.82, 0.32, 0.90)
 	else:
-		box.bg_color = Color(0.20, 0.08, 0.03, 0.68) if closed else Color(0.03, 0.12, 0.21, 0.68)
-		box.border_color = Color(1.0, 0.55, 0.24, 0.78) if closed else Color(0.32, 0.82, 1.0, 0.78)
-	box.set_border_width_all(1)
-	box.set_corner_radius_all(3)
-	box.content_margin_left = 9.0
-	box.content_margin_right = 9.0
-	box.content_margin_top = 1.0
-	box.content_margin_bottom = 1.0
-	_banner_mode_badge.add_theme_stylebox_override("panel", box)
+		_badge_style.bg_color = Color(0.22, 0.08, 0.03, 0.72) if closed else Color(0.03, 0.14, 0.24, 0.72)
+		_badge_style.border_color = Color(1.0, 0.56, 0.24, 0.84) if closed else Color(0.32, 0.84, 1.0, 0.84)
+	return closed
 
 func _play_banner_cutin(char_id: String, clash_counter: bool = false, caster_slot: int = -1) -> void:
 	if not is_inside_tree() or not is_instance_valid(_banner_wrap) or is_queued_for_deletion():
@@ -589,7 +616,7 @@ func _play_banner_cutin(char_id: String, clash_counter: bool = false, caster_slo
 	var palette: Array = _cutin_palette(char_id, d_info)
 	var pri: Color = palette[0]
 	var sec: Color = palette[1]
-	_apply_domain_mode_badge(clash_counter, caster_slot)
+	var closed_mode := _apply_domain_mode_badge(clash_counter, caster_slot)
 	_banner_rule.text = _cutin_rule(char_id, d_info)
 	_banner_rule.visible = not _banner_rule.text.is_empty()
 	_banner_rule.add_theme_color_override("font_color", sec.lerp(Color("#e4eafa"), 0.70))
@@ -604,6 +631,11 @@ func _play_banner_cutin(char_id: String, clash_counter: bool = false, caster_slo
 	_banner_title.add_theme_color_override("font_color", Color("#f1dfc3"))
 	_banner_bar.pri = pri
 	_banner_bar.sec = sec
+	_banner_bar.is_closed_mode = closed_mode
+	_banner_bar.is_clash_mode = clash_counter
+	_seal.is_closed_mode = closed_mode
+	_seal.is_clash_mode = clash_counter
+	_seal.accent = sec if clash_counter else (pri.lerp(Color(1.0, 0.62, 0.24), 0.35) if closed_mode else pri.lerp(Color(0.35, 0.88, 1.0), 0.45))
 	for i in _speedlines.size():
 		_speedlines[i].color = Color(pri if i % 2 == 0 else sec, 0.18 if i % 3 == 0 else 0.28)
 	# 立绘与全屏布局（按当前视口比例 + SafeArea 实时换算，不写死 16:9 像素）。
@@ -626,19 +658,19 @@ func _play_banner_cutin(char_id: String, clash_counter: bool = false, caster_slo
 	_portrait_root.position = Vector2(36.0, 0.0)
 	_banner_tween = create_tween().set_ignore_time_scale(true)
 	_banner_tween.set_parallel(true)
-	_banner_tween.tween_property(_banner_wrap, "modulate:a", 1.0, 0.10).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
-	_banner_tween.tween_property(_banner_bar, "scale:y", 1.0, 0.16).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	_banner_tween.tween_property(_seal, "scale", Vector2.ONE, 0.20).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	_banner_tween.tween_property(_portrait_root, "position", Vector2.ZERO, 0.18).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	_banner_tween.tween_property(_banner_wrap, "modulate:a", 1.0, 0.08).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	_banner_tween.tween_property(_banner_bar, "scale:y", 1.0, 0.15).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	_banner_tween.tween_property(_seal, "scale", Vector2.ONE, 0.19).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	_banner_tween.tween_property(_portrait_root, "position", Vector2.ZERO, 0.17).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
 	for bar in _brackets:
-		_banner_tween.tween_property(bar, "scale:x", 1.0, 0.21).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	# 与角标展开并行，保留原来的 0.21 秒展开和 0.50 秒停留；
+		_banner_tween.tween_property(bar, "scale:x", 1.0, 0.20).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	# 与角标展开并行，保留约 0.20 秒展开和 0.50 秒停留；
 	# Godot 4 中 chain() 后不可再调 set_parallel(true)（否则会把淡出并回首组并行，瞬间压暗），
 	# 应先 chain() 再对同组后续属性单独用 parallel()！
-	_banner_tween.tween_method(_move_speedlines, 0.0, 1.0, 0.71)
+	_banner_tween.tween_method(_move_speedlines, 0.0, 1.0, 0.70)
 	_banner_tween.set_parallel(false)
-	_banner_tween.tween_property(_banner_wrap, "modulate:a", 0.0, 0.24).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
-	_banner_tween.parallel().tween_property(_banner_bar, "scale:y", 0.08, 0.24).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
+	_banner_tween.tween_property(_banner_wrap, "modulate:a", 0.0, 0.22).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	_banner_tween.parallel().tween_property(_banner_bar, "scale:y", 0.08, 0.22).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
 	_banner_tween.finished.connect(_stop_banner_only, CONNECT_ONE_SHOT)
 
 func _stop_banner_only() -> void:
@@ -647,11 +679,21 @@ func _stop_banner_only() -> void:
 	_banner_tween = null
 	_banner_active = false
 	_portrait_tex = null
+	_last_portrait_key = ""
 	if is_instance_valid(_portrait_poly):
 		_portrait_poly.texture = null
 	if is_instance_valid(_portrait_root):
+		_portrait_root.position = Vector2.ZERO
 		_portrait_root.hide()
+	if is_instance_valid(_banner_bar):
+		_banner_bar.scale = Vector2.ONE
+	if is_instance_valid(_seal):
+		_seal.scale = Vector2.ONE
+	for bar in _brackets:
+		if is_instance_valid(bar):
+			bar.scale = Vector2.ONE
 	if is_instance_valid(_banner_wrap):
+		_banner_wrap.modulate.a = 1.0
 		_banner_wrap.visible = false
 	if not _active:
 		visible = false
@@ -665,6 +707,7 @@ func stop_cutin() -> void:
 	_active = false
 	_active_char = ""
 	_elapsed = 0.0
+	set_process(false)
 	_backdrop.hide()
 	_skip_label.hide()
 	if is_instance_valid(_player):
@@ -734,6 +777,8 @@ class _SlantRibbon extends Control:
 	var slope: float = 0.04
 	var ribbon_h: float = 220.0
 	var bleed: float = 96.0
+	var is_closed_mode: bool = true
+	var is_clash_mode: bool = false
 
 	func _edge_y(x: float, offset: float) -> float:
 		return size.y * 0.5 + offset + (x - size.x * 0.5) * slope
@@ -754,31 +799,46 @@ class _SlantRibbon extends Control:
 		var x0 := -bleed
 		var x1 := w + bleed
 		var half := ribbon_h * 0.5
+		# 封闭结界厚重压场，开放领域外扩透光，对顶切入双金加亮。
+		var aura_extra := 54.0 if (is_closed_mode or is_clash_mode) else 72.0
+		var aura_col := pri if (is_closed_mode or is_clash_mode) else pri.lerp(Color(0.30, 0.86, 1.0), 0.24)
 		# 1) 主色氛围斜切宽带（左右渐隐）
-		var p_mid := Color(pri, 0.22)
-		var p_bot_mid := Color(pri.darkened(0.30), 0.17)
-		_strip(x0, cx, half + 54.0, Color(pri, 0.0), p_mid, Color(pri.darkened(0.30), 0.0), p_bot_mid)
-		_strip(cx, x1, half + 54.0, p_mid, Color(pri, 0.0), p_bot_mid, Color(pri.darkened(0.30), 0.0))
+		var p_mid := Color(aura_col, 0.22 if is_closed_mode else 0.26)
+		var p_bot_mid := Color(aura_col.darkened(0.30), 0.17 if is_closed_mode else 0.20)
+		_strip(x0, cx, half + aura_extra, Color(aura_col, 0.0), p_mid, Color(aura_col.darkened(0.30), 0.0), p_bot_mid)
+		_strip(cx, x1, half + aura_extra, p_mid, Color(aura_col, 0.0), p_bot_mid, Color(aura_col.darkened(0.30), 0.0))
 		# 2) 次色细长衬带（更宽更淡）
-		var s_mid := Color(sec, 0.12)
-		var s_bot_mid := Color(sec, 0.10)
+		var s_mid := Color(sec, 0.12 if is_closed_mode else 0.15)
+		var s_bot_mid := Color(sec, 0.10 if is_closed_mode else 0.12)
 		_strip(x0, cx, half + 26.0, Color(sec, 0.0), s_mid, Color(sec, 0.0), s_bot_mid)
 		_strip(cx, x1, half + 26.0, s_mid, Color(sec, 0.0), s_bot_mid, Color(sec, 0.0))
-		# 3) 深墨斜切主底板（约 90% 压场，上下微渐变）
-		var ink_top := Color(0.012, 0.016, 0.042, 0.89)
-		var ink_bot := Color(0.008, 0.010, 0.028, 0.93)
+		# 3) 深墨斜切主底板（封闭更深沉压场，开放略透亮无壁感）
+		var ink_top := Color(0.012, 0.016, 0.042, 0.91 if is_closed_mode else 0.84)
+		var ink_bot := Color(0.008, 0.010, 0.028, 0.95 if is_closed_mode else 0.88)
 		_strip(x0, x1, half, ink_top, ink_top, ink_bot, ink_bot)
 		# 4) 上下双色斜切斩线 + 外侧细副线（抗锯齿）
-		draw_line(Vector2(x0, _edge_y(x0, -half)), Vector2(x1, _edge_y(x1, -half)), Color(pri.lightened(0.12), 0.96), 2.8, true)
-		draw_line(Vector2(x0, _edge_y(x0, half)), Vector2(x1, _edge_y(x1, half)), Color(sec.lightened(0.08), 0.96), 2.8, true)
-		draw_line(Vector2(x0, _edge_y(x0, -half - 9.0)), Vector2(x1, _edge_y(x1, -half - 9.0)), Color(sec, 0.66), 1.4, true)
-		draw_line(Vector2(x0, _edge_y(x0, half + 9.0)), Vector2(x1, _edge_y(x1, half + 9.0)), Color(pri, 0.66), 1.4, true)
+		var top_line := Color(pri.lightened(0.14), 0.96)
+		var bot_line := Color(sec.lightened(0.10), 0.96)
+		var sub_top := Color("#ffe07a", 0.82) if is_clash_mode else (Color(sec, 0.72) if is_closed_mode else Color(0.42, 0.88, 1.0, 0.72))
+		var sub_bot := Color("#ffe07a", 0.82) if is_clash_mode else (Color(pri, 0.72) if is_closed_mode else Color(sec, 0.68))
+		draw_line(Vector2(x0, _edge_y(x0, -half)), Vector2(x1, _edge_y(x1, -half)), top_line, 3.0 if is_closed_mode else 2.4, true)
+		draw_line(Vector2(x0, _edge_y(x0, half)), Vector2(x1, _edge_y(x1, half)), bot_line, 3.0 if is_closed_mode else 2.4, true)
+		draw_line(Vector2(x0, _edge_y(x0, -half - 9.0)), Vector2(x1, _edge_y(x1, -half - 9.0)), sub_top, 1.5, true)
+		draw_line(Vector2(x0, _edge_y(x0, half + 9.0)), Vector2(x1, _edge_y(x1, half + 9.0)), sub_bot, 1.5, true)
+		if is_closed_mode and not is_clash_mode:
+			# 封闭结界内侧收束细线，强化「有壁困敌」边界感。
+			var inner_col := Color(pri.lerp(Color(1.0, 0.72, 0.36), 0.45), 0.38)
+			draw_line(Vector2(x0, _edge_y(x0, -half + 6.0)), Vector2(x1, _edge_y(x1, -half + 6.0)), inner_col, 1.1, true)
+			draw_line(Vector2(x0, _edge_y(x0, half - 6.0)), Vector2(x1, _edge_y(x1, half - 6.0)), inner_col, 1.1, true)
 
 ## 极简几何双环暗金篆印：外环 + 内环 + 八方刻度 + 菱形阵眼 + 方印回纹。
 ## 纯 _draw() 抗锯齿矢量线条：无外发光、无模糊阴影、无着色器。
 class _SealEmblem extends Control:
 	var gold: Color = Color(0.85, 0.67, 0.34, 0.96)
 	var gold_dim: Color = Color(0.66, 0.50, 0.24, 0.90)
+	var accent: Color = Color(0.85, 0.67, 0.34, 0.96)
+	var is_closed_mode: bool = true
+	var is_clash_mode: bool = false
 
 	func _draw() -> void:
 		var c := size * 0.5
@@ -787,8 +847,15 @@ class _SealEmblem extends Control:
 			return
 		var r_in := r_out - 5.6
 		var r_dia := r_in - 9.0
-		# 双环
-		draw_arc(c, r_out, 0.0, TAU, 72, gold, 2.4, true)
+		var ring_col := Color("#ffe07a", 0.96) if is_clash_mode else gold.lerp(accent, 0.24)
+		# 双环：封闭结界为闭合整环，开放领域外环为八段虚弧呼应「无壁」。
+		if is_closed_mode or is_clash_mode:
+			draw_arc(c, r_out, 0.0, TAU, 72, ring_col, 2.4, true)
+		else:
+			for seg in 8:
+				var a0 := TAU * float(seg) / 8.0 + 0.09
+				var a1 := TAU * float(seg + 1) / 8.0 - 0.09
+				draw_arc(c, r_out, a0, a1, 10, ring_col, 2.2, true)
 		draw_arc(c, r_in, 0.0, TAU, 72, gold_dim, 1.3, true)
 		# 八方刻度：四正长刻线、四隅圆点
 		for i in 8:

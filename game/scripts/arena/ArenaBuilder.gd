@@ -23,6 +23,14 @@ var destructibles: Array[StageProps.DestructibleProp] = []
 var platform_bodies: Array[StaticBody3D] = []
 var _floor_col_shape: CylinderShape3D = null
 var _boundary_col_shapes: Array[CollisionShape3D] = []
+var _boundary_box_shape: BoxShape3D = null
+var _last_boundary_radius: float = -1.0
+var _last_stadium_scale: float = -1.0
+var _giant_halo_mat: StandardMaterial3D = null
+var _updraft_base_mesh: Mesh = null
+var _is_mobile: bool = false
+var _arena_parent: Node = null
+var _arena_has_low_perf: bool = false
 var _ambient_dust: GPUParticles3D = null
 var _ambient_dust_pm: ParticleProcessMaterial = null
 var _audience_mm: MultiMesh = null
@@ -89,6 +97,9 @@ const VOID_FOG := Color(0.015, 0.012, 0.05)
 
 
 func _ready() -> void:
+	_is_mobile = OS.has_feature("mobile")
+	_arena_parent = get_parent()
+	_arena_has_low_perf = _arena_parent != null and _arena_parent.has_method("_is_low_perf")
 	_init_shared_assets()
 	_build_environment()
 	_build_floor()
@@ -225,7 +236,7 @@ func _expand_stage_layout(k: float) -> void:
 		})
 	stage_info["destructibles"] = ds
 
-# 外墙碰撞环：48 段切向盒体碰撞，随 arena_radius 同步外扩（位于限位半径之外，不影响角色原有限位手感）。
+# 外墙碰撞环：48 段切向盒体碰撞，共享同一 BoxShape3D 随 arena_radius 同步外扩（位于限位半径之外，不影响角色原有限位手感）。
 func _update_boundary_collision(radius: float) -> void:
 	if _boundary_col_shapes.is_empty():
 		var body := StaticBody3D.new()
@@ -233,19 +244,23 @@ func _update_boundary_collision(radius: float) -> void:
 		body.collision_layer = CombatIds.LAYER_WORLD
 		body.collision_mask = 0
 		add_child(body)
+		_boundary_box_shape = BoxShape3D.new()
 		for i in range(48):
 			var cs := CollisionShape3D.new()
-			cs.shape = BoxShape3D.new()
+			cs.shape = _boundary_box_shape
 			body.add_child(cs)
 			_boundary_col_shapes.append(cs)
+	elif is_equal_approx(radius, _last_boundary_radius):
+		return
+	_last_boundary_radius = radius
 	var ring_r: float = radius + 0.6
 	var segs := float(_boundary_col_shapes.size())
 	var seg_len: float = 2.0 * ring_r * tan(PI / segs) + 0.35
+	if _boundary_box_shape != null:
+		_boundary_box_shape.size = Vector3(seg_len, 6.0, 0.8)
 	for i in range(_boundary_col_shapes.size()):
 		var cs := _boundary_col_shapes[i]
 		var ang: float = TAU * float(i) / segs
-		var box := cs.shape as BoxShape3D
-		box.size = Vector3(seg_len, 6.0, 0.8)
 		cs.position = Vector3(cos(ang) * ring_r, 3.0, sin(ang) * ring_r)
 		cs.rotation = Vector3(0.0, -ang + PI * 0.5, 0.0)
 
@@ -265,7 +280,9 @@ func _adapt_stadium_layout(s: float) -> void:
 					var tm := mi.mesh as TorusMesh
 					c.set_meta("base_inner", tm.inner_radius)
 					c.set_meta("base_outer", tm.outer_radius)
-	if _audience_mm != null:
+	var scale_unchanged := _last_stadium_scale >= 0.0 and is_equal_approx(s, _last_stadium_scale)
+	var giant_star_ring := current_stage_id == CombatIds.STAGE_STAR_TEMPLE and s > 1.001
+	if not scale_unchanged and _audience_mm != null:
 		var count := mini(_audience_mm.instance_count, _audience_base_pos.size())
 		for i in range(count):
 			var bp: Vector3 = _audience_base_pos[i]
@@ -273,18 +290,27 @@ func _adapt_stadium_layout(s: float) -> void:
 	for c in _stadium.get_children():
 		if c is MeshInstance3D and c.has_meta("base_pos"):
 			var mi := c as MeshInstance3D
+			var is_first_ring := not ring_ornaments.is_empty() and mi == ring_ornaments[0]
+			if scale_unchanged and not is_first_ring:
+				continue
 			var bp: Vector3 = c.get_meta("base_pos")
 			var bs: Vector3 = c.get_meta("base_scale")
 			if mi.mesh is TorusMesh:
 				var tm := mi.mesh as TorusMesh
-				if mi == ring_ornaments[0] and current_stage_id == CombatIds.STAGE_STAR_TEMPLE and s > 1.001:
+				if is_first_ring and giant_star_ring:
 					# 超大场灯带对齐场界，管径固定，避免俯视时把管径也放大 2.12 倍。
 					tm.inner_radius = arena_radius - 0.13
 					tm.outer_radius = arena_radius + 0.13
-					var halo := StageProps._material(Color(_ring_mats[0].albedo_color, 0.46), 0.0, 0.82, 0.38)
-					halo.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
-					mi.material_override = halo
-					_register_dim_mat(halo)
+					var halo_col := Color(_ring_mats[0].albedo_color, 0.46)
+					if _giant_halo_mat == null:
+						_giant_halo_mat = StageProps._material(halo_col, 0.0, 0.82, 0.38)
+						_giant_halo_mat.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
+					else:
+						_giant_halo_mat.albedo_color = halo_col
+						_giant_halo_mat.emission = halo_col
+						_giant_halo_mat.emission_energy_multiplier = 0.38
+					mi.material_override = _giant_halo_mat
+					_register_dim_mat(_giant_halo_mat)
 				else:
 					tm.inner_radius = float(c.get_meta("base_inner")) * s
 					tm.outer_radius = float(c.get_meta("base_outer")) * s
@@ -293,18 +319,20 @@ func _adapt_stadium_layout(s: float) -> void:
 			else:
 				mi.position = Vector3(bp.x * s, bp.y, bp.z * s)
 				mi.scale = Vector3(bs.x * s, bs.y, bs.z) if mi.mesh is BoxMesh else bs
-	if _cyber_skyline != null:
-		for h in _cyber_skyline.get_children():
-			if h is Node3D:
-				var n3 := h as Node3D
-				if not n3.has_meta("base_pos"):
-					n3.set_meta("base_pos", n3.position)
-				var hp: Vector3 = n3.get_meta("base_pos")
-				n3.position = Vector3(hp.x * s, hp.y, hp.z * s)
-	if _ambient_dust_pm != null:
-		_ambient_dust_pm.emission_box_extents = Vector3(30.0 * s, 2.0, 30.0 * s)
-	if _ambient_dust != null:
-		_ambient_dust.visibility_aabb = AABB(Vector3(-36.0 * s, -10.0, -36.0 * s), Vector3(72.0 * s, 24.0, 72.0 * s))
+	if not scale_unchanged:
+		_last_stadium_scale = s
+		if _cyber_skyline != null:
+			for h in _cyber_skyline.get_children():
+				if h is Node3D:
+					var n3 := h as Node3D
+					if not n3.has_meta("base_pos"):
+						n3.set_meta("base_pos", n3.position)
+					var hp: Vector3 = n3.get_meta("base_pos")
+					n3.position = Vector3(hp.x * s, hp.y, hp.z * s)
+		if _ambient_dust_pm != null:
+			_ambient_dust_pm.emission_box_extents = Vector3(30.0 * s, 2.0, 30.0 * s)
+		if _ambient_dust != null:
+			_ambient_dust.visibility_aabb = AABB(Vector3(-36.0 * s, -10.0, -36.0 * s), Vector3(72.0 * s, 24.0, 72.0 * s))
 
 func _ensure_cyber_skyline() -> void:
 	if _cyber_skyline != null:
@@ -407,9 +435,11 @@ func _apply_stage_palette(stage_mode: int, accent: Color) -> void:
 		world_env.environment.fog_light_color = _stage_fog_color
 		world_env.environment.fog_density = StageThemes.fog_density(stage_mode)
 	_ensure_cyber_skyline()
-	_cyber_skyline.visible = (stage_mode == StageThemes.CYBER_TOWER)
-	for sm in _skyline_dim_mats:
-		_register_dim_mat(sm)
+	var show_skyline := (stage_mode == StageThemes.CYBER_TOWER)
+	_cyber_skyline.visible = show_skyline
+	if show_skyline:
+		for sm in _skyline_dim_mats:
+			_register_dim_mat(sm)
 
 func build_stage(stage_id: String) -> void:
 	current_stage_id = stage_id
@@ -533,11 +563,12 @@ func _build_stage_decor() -> void:
 
 func _build_jump_pads(accent: Color) -> void:
 	var pads: Array = stage_info.get("jump_pads", [])
-	var pad_base := StageProps.UpdraftPad.make_base_mesh()
+	if _updraft_base_mesh == null:
+		_updraft_base_mesh = StageProps.UpdraftPad.make_base_mesh()
 	for jp in pads:
 		var pad := StageProps.UpdraftPad.new()
 		stage_root.add_child(pad)
-		pad.setup(jp["pos"], float(jp.get("radius", 1.65)), float(jp.get("launch_velocity", 16.5)), jp.get("color", accent), pad_base)
+		pad.setup(jp["pos"], float(jp.get("radius", 1.65)), float(jp.get("launch_velocity", 16.5)), jp.get("color", accent), _updraft_base_mesh)
 		jump_pads.append(pad)
 	StageGuides.build_updraft_guides(self)
 
@@ -692,6 +723,7 @@ uniform float u_ring_scale = 1.0;
 uniform float u_time = 0.0;
 uniform float u_domain = 0.0;
 uniform int u_stage_mode = 0;
+uniform bool u_low_perf = false;
 varying vec3 wpos;
 
 void vertex() {
@@ -707,7 +739,8 @@ float noise(vec2 p) {
 }
 float fbm(vec2 p) {
 	float v = 0.0; float a = 0.5;
-	for (int i = 0; i < 4; i++) { v += a * noise(p); p = p * 2.03 + 13.1; a *= 0.5; }
+	int octaves = u_low_perf ? 2 : 4;
+	for (int i = 0; i < octaves; i++) { v += a * noise(p); p = p * 2.03 + 13.1; a *= 0.5; }
 	return v;
 }
 
@@ -847,11 +880,13 @@ void fragment() {
 		emission = mix(emission, void_em, u_domain);
 	}
 
-	float e = 0.06;
-	float nx = noise(p * 2.6 + vec2(e, 0.0)) - noise(p * 2.6 - vec2(e, 0.0));
-	float nz = noise(p * 2.6 + vec2(0.0, e)) - noise(p * 2.6 - vec2(0.0, e));
-	vec3 wn = normalize(vec3(nx * 1.6, 1.0, nz * 1.6));
-	NORMAL = normalize((VIEW_MATRIX * vec4(wn, 0.0)).xyz);
+	if (!u_low_perf) {
+		float e = 0.06;
+		float nx = noise(p * 2.6 + vec2(e, 0.0)) - noise(p * 2.6 - vec2(e, 0.0));
+		float nz = noise(p * 2.6 + vec2(0.0, e)) - noise(p * 2.6 - vec2(0.0, e));
+		vec3 wn = normalize(vec3(nx * 1.6, 1.0, nz * 1.6));
+		NORMAL = normalize((VIEW_MATRIX * vec4(wn, 0.0)).xyz);
+	}
 
 	ALBEDO = min(albedo, vec3(0.90));
 	METALLIC = metal;
@@ -862,6 +897,7 @@ void fragment() {
 	floor_mat = ShaderMaterial.new()
 	floor_mat.shader = shader
 	floor_mat.set_shader_parameter("arena_radius", arena_radius)
+	floor_mat.set_shader_parameter("u_low_perf", _decor_lightweight())
 
 	var disc := MeshInstance3D.new()
 	var mesh := CylinderMesh.new()
@@ -974,11 +1010,14 @@ func _process(delta: float) -> void:
 	if _wind_mat:
 		_wind_mat.set_shader_parameter("u_time", time_acc)
 		# ArenaMain 在建场后才加载画质设置，对战中也可切换。
-		var arena: Node = get_parent()
-		if OS.has_feature("mobile"):
+		if _is_mobile:
 			set_low_perf(true)
-		elif arena != null and arena.has_method("_is_low_perf"):
-			set_low_perf(bool(arena.call("_is_low_perf")))
+		else:
+			if _arena_parent == null:
+				_arena_parent = get_parent()
+				_arena_has_low_perf = _arena_parent != null and _arena_parent.has_method("_is_low_perf")
+			if _arena_has_low_perf:
+				set_low_perf(bool(_arena_parent.call("_is_low_perf")))
 	if floor_mat:
 		floor_mat.set_shader_parameter("u_time", time_acc)
 	if sky_mat:
@@ -1009,15 +1048,18 @@ func set_low_perf(enabled: bool) -> void:
 	if enabled == _low_perf:
 		return
 	_low_perf = enabled
+	var lw := _decor_lightweight()
 	if _wind_mat != null:
 		_wind_mat.set_shader_parameter("low_perf", enabled)
+	if floor_mat != null:
+		floor_mat.set_shader_parameter("u_low_perf", lw)
 	if _bamboo_decor != null:
 		_bamboo_decor.set_low_perf(enabled)
 	_refresh_decor_shadow_policy()
 
 
 func _decor_lightweight() -> bool:
-	return OS.has_feature("mobile") or _low_perf
+	return _is_mobile or _low_perf
 
 
 ## 注册纯远景装饰根节点，并按当前画质立即应用阴影策略。

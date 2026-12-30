@@ -102,6 +102,7 @@ func _run() -> void:
 		await _ffa_targeting_and_mouse_camera()
 		await _camera_prefs_and_panel()
 		await _claude_portal_tint()
+		await _wave4_core_regressions()
 	_cutin_touch_and_teardown()
 	_ai_tactics()
 	arena.queue_free()
@@ -2630,3 +2631,82 @@ func _ai_reactions(brain: FighterAI) -> void:
 	brain.reset_timers()
 	_check(brain._breakaway.is_zero_approx() and not brain._peeling and brain._dodge_jump_after < 0.0 \
 			and brain._threat_seen.is_empty(), "AI round reset clears pressure and dodge follow-up state")
+
+## Wave 4 Batch 1 三项核心缺陷确定性回归：
+## 1) ChatGPT 开放领域过载减速跨物理帧保留，不被封闭结界清理逻辑误抹除；
+## 2) 同帧缓冲 dodge + jump 不在第 0 帧吞掉闪避，且下一帧仍可正常跳取消；
+## 3) 战中 KO 彻底清空领域/护盾/深度思考/环绕光球与状态可视节点。
+func _wave4_core_regressions() -> void:
+	# 1. ChatGPT 开放领域 overload_timer 跨物理帧存活
+	var dummy_slot := dummy.fighter_slot
+	var old_barrier := GameState.slot_domain_barriers[dummy_slot]
+	var old_custom := GameState.is_slot_barrier_customized(dummy_slot)
+	GameState.set_slot_domain_barrier(dummy_slot, GameState.DomainBarrierMode.OPEN)
+	player.reset_for_new_round(Vector3.LEFT * 4.0, Vector3.RIGHT * 4.0)
+	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)
+	arena.match_state = "fighting"
+	arena.domain_overlay.cancel_all()
+	arena.domain_cutin.stop_cutin()
+	arena.activate_domain(dummy, Vector3.ZERO)
+	arena.domain_cutin.stop_cutin()
+	arena.apply_domain_tick(dummy, "chatgpt")
+	var open_ok := arena.is_domain_active() and not arena.is_domain_closed_barrier() and player.overload_timer > 0.0
+	for _i in range(2):
+		arena._physics_process(STEP)
+		player._physics_process(STEP)
+	_check(open_ok and player.overload_timer > 0.0,
+		"ChatGPT OPEN domain overload_timer survives subsequent physics ticks")
+	arena.domain_overlay.cancel_all()
+	arena.domain_cutin.stop_cutin()
+	GameState.set_slot_domain_barrier(dummy_slot, old_barrier, old_custom)
+
+	# 2. 同帧 dodge + jump 缓冲不于第 0 帧吞掉闪避，下一帧仍可顺滑跳取消
+	player.reset_for_new_round(Vector3.LEFT * 4.0, Vector3.RIGHT * 4.0)
+	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)
+	player.dodge_recovery_timer = 0.0
+	player.invuln_timer = 0.0
+	player.input_buffer.clear()
+	player._buffer_action("dodge", Vector3.RIGHT)
+	player._buffer_action("jump", Vector3.ZERO)
+	player._physics_process(STEP)
+	var dodge_kept := player.state_name == "dodge" and player.invuln_timer > 0.0
+	_check(dodge_kept, "same-frame dodge+jump buffer does not swallow dodge on frame 0")
+	player._physics_process(STEP)
+	var jump_launched: bool = player.state_name != "dodge" and player.velocity.y > 0.0 \
+		and player.takeoff_timer > 0.0 and player.invuln_timer == 0.0
+	player._physics_process(STEP)
+	_check(jump_launched and player.state_name == "jump",
+		"buffered jump still cancels dodge cleanly on the following tick")
+	player.input_buffer.clear()
+
+	# 3. 战中 KO 彻底清理领域状态、护盾、深度思考与环绕光球
+	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)
+	dummy.silence_timer = 2.0
+	dummy.overload_timer = 2.0
+	dummy.shield_timer = 3.0
+	dummy.deep_think_timer = 3.0
+	dummy.domain_buff_id = "chatgpt"
+	dummy.domain_debuff_id = "whale"
+	dummy.domain_status_text = "测试状态"
+	dummy.domain_billing_acc = 18.0
+	dummy._perfect_trail = 0.4
+	dummy._spawn_orbit_orbs()
+	dummy._update_visual_status(0.0)
+	var had_orbs := not dummy.orbit_orbs.is_empty() and dummy.orbit_timer > 0.0
+	dummy._finish_ko(false)
+	await get_tree().process_frame
+	var timers_clean := dummy.is_dead and dummy.state_name == "ko" \
+		and dummy.silence_timer == 0.0 and dummy.overload_timer == 0.0 \
+		and dummy.shield_timer == 0.0 and dummy.deep_think_timer == 0.0 \
+		and dummy.domain_buff_id.is_empty() and dummy.domain_debuff_id.is_empty() \
+		and dummy.domain_status_text.is_empty() and dummy.domain_billing_acc == 0.0 \
+		and dummy._perfect_trail == 0.0
+	var orbs_clean := had_orbs and dummy.orbit_orbs.is_empty() \
+		and dummy.orbit_timer == 0.0 and dummy.orbit_fire_timer == 0.0
+	var visuals_clean: bool = (dummy.shield_mesh == null or not dummy.shield_mesh.visible) \
+		and (dummy.think_ring == null or not dummy.think_ring.visible) \
+		and (dummy.silence_label == null or dummy.silence_label.text.is_empty())
+	_check(timers_clean and orbs_clean and visuals_clean,
+		"mid-match KO clears domain/shield/deep_think/orbit orbs and status visuals (timers=%s orbs=%s visuals=%s)" % [timers_clean, orbs_clean, visuals_clean])
+	player.reset_for_new_round(Vector3.LEFT * 4.0, Vector3.RIGHT * 4.0)
+	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)
