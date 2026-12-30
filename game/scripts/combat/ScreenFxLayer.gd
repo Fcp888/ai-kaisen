@@ -1,7 +1,7 @@
 extends CanvasLayer
 class_name ScreenFxLayer
 ## 全屏脉冲层：冲击波 / 径向模糊 / 故障抖动（batch3 MIT），边缘色散、速度线与对顶光带。
-## layer=35：位于 3D 画面与常规 HUD 之上、DomainCutin(40) 之下；全程 MOUSE_FILTER_IGNORE 不阻挡点击。
+## layer=0：位于 3D 画面之上、常规 HUD(1) 与 DomainCutin(40) 之下；全程 MOUSE_FILTER_IGNORE 不阻挡点击。
 ## 闲时 visible=false 且 _process 关闭 → 0 GPU 开销；无头 / 低配自动跳过渲染，
 ## 但全部公开方法仍可安全调用（逻辑脉冲照常计时衰减，供 QA 断言触发与自然归零）。
 ## 计时统一由 _process(delta) 驱动，绝不创建 Tween；重复触发只重置脉冲，不叠加爆炸。
@@ -78,7 +78,7 @@ var _pulse_wait := 0.0
 var _launch_stamps: Dictionary = {}
 
 func _ready() -> void:
-	layer = 35
+	layer = 0
 	_headless = DisplayServer.get_name() == "headless"
 	_build_nodes()
 	visible = false

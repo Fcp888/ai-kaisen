@@ -23,10 +23,14 @@ const ACCENT_COOLDOWNS: Dictionary = {
 	"low_pulse": 720,
 }
 
+static var _accent_cache: Dictionary = {}
+
 
 static func load_sfx_streams(sfx_list: Array, accent_lengths: Dictionary, streams: Dictionary) -> void:
 	for sfx_item: Variant in sfx_list:
 		var sfx: String = str(sfx_item)
+		if streams.get(sfx) is AudioStreamWAV:
+			continue
 		var path: String = "res://assets/audio/%s.wav" % sfx
 		if ResourceLoader.exists(path):
 			var sound: AudioStreamWAV = load(path) as AudioStreamWAV
@@ -36,19 +40,27 @@ static func load_sfx_streams(sfx_list: Array, accent_lengths: Dictionary, stream
 		streams[key] = make_accent(key, float(accent_lengths[key]))
 
 
-# 仅在启动时生成四条短单声道 PCM，播放复用现有声道池。噪声不消耗战斗或音高随机序列。
+# 仅在首次请求时生成并缓存短单声道 PCM（去 DC 偏移 + 软限幅防削波 + 边缘归零防爆音）。
 static func make_accent(key: String, seconds: float) -> AudioStreamWAV:
 	const RATE: int = 22050
-	var pcm: PackedByteArray = PackedByteArray()
-	var frames: int = roundi(seconds * RATE)
-	pcm.resize(frames * 2)
+	const PEAK_CEILING: float = 0.92
+	const SOFT_KNEE: float = 0.85
+	var safe_seconds: float = clampf(seconds, 0.02, 2.0) if is_finite(seconds) else 0.15
+	var cache_key: String = "%s_%d" % [key, roundi(safe_seconds * 1000.0)]
+	var cached: AudioStreamWAV = _accent_cache.get(cache_key) as AudioStreamWAV
+	if cached != null:
+		return cached
+	var frames: int = maxi(1, roundi(safe_seconds * RATE))
+	var samples: PackedFloat32Array = PackedFloat32Array()
+	samples.resize(frames)
 	var noise: RandomNumberGenerator = RandomNumberGenerator.new()
 	noise.seed = 731
 	var low: float = 0.0
 	var air: float = 0.0
+	var dc_sum: float = 0.0
 	for i: int in range(frames):
-		var t: float = float(i) / RATE
-		var u: float = t / seconds
+		var t: float = float(i) / float(RATE)
+		var u: float = t / safe_seconds
 		var sample: float = 0.0
 		match key:
 			"air_dash":
@@ -68,12 +80,35 @@ static func make_accent(key: String, seconds: float) -> AudioStreamWAV:
 				var env: float = smoothstep(0.0, 0.009, beat) * (1.0 - smoothstep(0.024, 0.155, beat))
 				sample = (sin(phase) + 0.18 * sin(phase * 2.0)) * env * (0.78 if t < 0.16 else 0.46)
 		sample *= smoothstep(0.0, 0.004, t) * (1.0 - smoothstep(0.86, 1.0, u))
-		pcm.encode_s16(i * 2, roundi(clampf(sample, -1.0, 1.0) * 30000.0))
+		samples[i] = sample
+		dc_sum += sample
+	var dc_offset: float = dc_sum / float(frames)
+	var peak: float = 0.0
+	for i: int in range(frames):
+		var t: float = float(i) / float(RATE)
+		var u: float = t / safe_seconds
+		var edge_zero: float = smoothstep(0.0, 0.002, t) * (1.0 - smoothstep(0.985, 1.0, u))
+		var centered: float = (samples[i] - dc_offset) * edge_zero
+		samples[i] = centered
+		var mag: float = absf(centered)
+		if mag > peak:
+			peak = mag
+	var gain: float = PEAK_CEILING / peak if peak > PEAK_CEILING else 1.0
+	var pcm: PackedByteArray = PackedByteArray()
+	pcm.resize(frames * 2)
+	for i: int in range(frames):
+		var v: float = samples[i] * gain
+		var av: float = absf(v)
+		if av > SOFT_KNEE:
+			var span: float = PEAK_CEILING - SOFT_KNEE
+			v = signf(v) * (SOFT_KNEE + span * tanh((av - SOFT_KNEE) / span))
+		pcm.encode_s16(i * 2, roundi(clampf(v, -0.95, 0.95) * 30000.0))
 	var wave: AudioStreamWAV = AudioStreamWAV.new()
 	wave.format = AudioStreamWAV.FORMAT_16_BITS
 	wave.mix_rate = RATE
 	wave.stereo = false
 	wave.data = pcm
+	_accent_cache[cache_key] = wave
 	return wave
 
 

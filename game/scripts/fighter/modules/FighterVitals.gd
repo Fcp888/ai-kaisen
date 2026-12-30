@@ -3,6 +3,7 @@ extends RefCounted
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const HitRules = preload("res://scripts/combat/HitReactionRules.gd")
 
 static func _remaining(value: float, dt: float) -> float:
 	return value - dt if value > dt and is_finite(value) else 0.0
@@ -12,7 +13,10 @@ static func _bounded(value: float, maximum: float) -> float:
 	return minf(value, maximum) if value > 0.0 and is_finite(value) else 0.0
 
 static func tick_timers(fighter: FighterController, dt: float) -> void:
-	if fighter.is_dead or dt <= 0.0 or not is_finite(dt):
+	if fighter.is_dead:
+		HitRules.clear_state(fighter, true)
+		return
+	if dt <= 0.0 or not is_finite(dt):
 		return
 	# 权威命中包可先把客机从 cast 切到 hit，不能再依赖 update_cast 收回预扣冷却。
 	if not fighter._pending_cast_refund.is_empty() and not fighter.cast_fired and fighter.state_name != "cast":
@@ -101,6 +105,7 @@ static func tick_timers(fighter: FighterController, dt: float) -> void:
 		fighter.dodge_recovery_timer = _remaining(fighter.dodge_recovery_timer, dt)
 	if fighter._dodge_invulnerable and fighter.invuln_timer <= 0.0:
 		fighter._dodge_invulnerable = false
+	HitRules.tick_reaction(fighter, dt)
 
 	if fighter.attack_step > 0:
 		if fighter.hitstun_timer > 0.0 or fighter.state_name == "hit":
@@ -253,6 +258,8 @@ static func take_hit(fighter: FighterController, amount: float, impulse: Vector3
 			Vector2(impulse.x, impulse.z).length(), fighter.shield_timer > 0.0, fighter.is_on_floor(),
 			lethal_hint, attacker_dist)
 	var prof: Dictionary = Feel.get_hit_kind_profile(hit_kind)
+	var reaction: Dictionary = HitRules.resolve_reaction(hit_kind, heavy, amount, impulse,
+			attacker, fighter, attacker_dist, fighter.shield_timer > 0.0, fighter.is_on_floor(), lethal_hint, melee)
 
 	if fighter.shield_timer > 0.0 and final_dmg > 0.0:
 		fighter._flash_body(0.11, Color(0.56, 0.95, 1.0), 1.55)
@@ -270,6 +277,7 @@ static func take_hit(fighter: FighterController, amount: float, impulse: Vector3
 		fighter.spring_roll_vel = fighter.spring_roll_vel * 0.5 - local_hit.x * float(prof["roll"])
 		if fighter._skeleton_rig != null:
 			fighter._skeleton_rig.note_hit(hit_kind, local_hit, false)
+		HitRules.record_reaction(fighter, reaction)
 	else:
 		var strength: float = float(melee.get("flash_strength", float(prof["flash_strength"])))
 		var duration: float = float(melee.get("flash_duration", float(prof["flash_duration"])))
@@ -287,6 +295,7 @@ static func take_hit(fighter: FighterController, amount: float, impulse: Vector3
 	var will_die: bool = fighter.hp <= 0.0
 	if fighter.state_name == "cast" and not fighter.cast_fired and (fighter.shield_timer <= 0.0 or fighter.silence_timer > 0.0):
 		fighter._abort_cast(fighter.hp > 0.0)
+	var net_impulse: Vector3 = impulse
 	if fighter.shield_timer <= 0.0:
 		if is_instance_valid(fighter.parkour) and (fighter.parkour.is_climbing or fighter.parkour.is_mantling):
 			fighter.parkour.cancel_traversal()
@@ -295,12 +304,18 @@ static func take_hit(fighter: FighterController, amount: float, impulse: Vector3
 			fighter.attack_combo_window = 0.0
 		fighter._surge_pending = false
 		fighter.remote_action_only = false
-		fighter.velocity = impulse
+		var shaped_impulse: Vector3 = HitRules.shape_impulse(impulse, flat_dir, reaction, attacker, fighter)
+		net_impulse = shaped_impulse
+		fighter.velocity = shaped_impulse
 		fighter.hit_direction = flat_dir
-		fighter.hitstun_timer = float(prof["hitstun"])
-		fighter.hitstun_duration = fighter.hitstun_timer
 		fighter.state_name = "hit"
-		fighter.state_timer = fighter.hitstun_timer
+		if bool(reaction["is_knockdown"]) and not will_die:
+			HitRules.apply_knockdown(fighter, reaction, shaped_impulse)
+		else:
+			fighter.hitstun_timer = float(reaction["hitstun"])
+			fighter.hitstun_duration = fighter.hitstun_timer
+			fighter.state_timer = fighter.hitstun_timer
+			HitRules.record_reaction(fighter, reaction)
 		fighter.cast_slot = ""
 		fighter.brake_timer = 0.0
 		var recoil: float = float(melee.get("knockback_feedback", 1.5 if heavy else 1.0))
@@ -311,6 +326,7 @@ static func take_hit(fighter: FighterController, amount: float, impulse: Vector3
 		fighter.spring_y_vel += float(prof["lift"])
 		fighter.spring_stretch = minf(fighter.spring_stretch, float(prof["stretch"]))
 		fighter.spring_stretch_vel = float(prof["stretch_vel"])
+		HitRules.apply_pose_spring(fighter, reaction, local_hit)
 		if float(prof["dust"]) > 0.0:
 			fighter._spawn_dust(fighter.global_position + Vector3(0, 0.06, 0), fighter._character_accent(), float(prof["dust"]))
 		var hit_anim: String = str(prof["anim"])
@@ -338,8 +354,9 @@ static func take_hit(fighter: FighterController, amount: float, impulse: Vector3
 	if NetworkManager.is_lan_active() and NetworkManager.is_hosting and not fighter.multiplayer.get_peers().is_empty():
 		var atk_slot: int = (attacker as FighterController).fighter_slot if attacker is FighterController else -1
 		fighter.rpc("_rpc_apply_auth_hit", fighter.hp, fighter.mp, fighter.ult, int(round(final_dmg)),
-				impulse, heavy, silence_dur, atk_slot, will_die, fighter.shield_timer > 0.0 and final_dmg > 0.0)
+				net_impulse, heavy, silence_dur, atk_slot, will_die, fighter.shield_timer > 0.0 and final_dmg > 0.0)
 	if will_die:
+		HitRules.clear_state(fighter, true)
 		fighter._finish_ko()
 	return damage_dealt > 0.0
 
@@ -367,6 +384,7 @@ static func take_domain_drain(fighter: FighterController, hp_dmg: float, mp_loss
 		fighter.rpc("_rpc_apply_auth_vitals", fighter.hp, fighter.mp, fighter.ult, will_die,
 				fighter.silence_timer, fighter.overload_timer, "-Token!" if hp_dmg > 0.0 else "", Color("#39efff"))
 	if will_die:
+		HitRules.clear_state(fighter, true)
 		fighter._finish_ko()
 
 static func apply_overload(fighter: FighterController, dur: float) -> void:

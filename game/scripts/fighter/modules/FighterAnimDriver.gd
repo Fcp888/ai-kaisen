@@ -4,6 +4,7 @@ extends RefCounted
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const Pose = preload("res://scripts/fighter/modules/FighterVisualPose.gd")
+const HitPose = preload("res://scripts/fighter/modules/HitReactionPose.gd")
 const RISE_FALLBACK := "cc0/cc0_ninja_jump"
 const SPELL_ENTER := "cc0/cc0_spell_enter"
 const SPELL_SHOOT := "cc0/cc0_spell_shoot"
@@ -29,18 +30,28 @@ static func configure_loop_anims(anim_player: AnimationPlayer) -> void:
 			if animation != null:
 				animation.loop_mode = Animation.LOOP_LINEAR
 
-static func anim_blend(anim_cur: String, target: String, requested: float) -> float:
+static func anim_blend(anim_cur: String, target: String, requested: float, logical_target: String = "") -> float:
 	if requested <= 0.0 or anim_cur.is_empty():
 		return 0.0
 	# 取消动作只混合两三帧，收势留长一点。命中、无敌与跳数仍按物理帧计算。
+	var eff_target: String = logical_target if not logical_target.is_empty() else target
 	var from_dash := anim_cur.begins_with("Dodge") or anim_cur == DODGE_FALLBACK
 	var from_wall := anim_cur == "Wall_Climb" or anim_cur == "Ledge_Mantle" or anim_cur == "Wall_Jump"
 	var from_air := anim_cur in ["Jump_Rise", RISE_FALLBACK, "Jump_Air", "Wall_Jump"]
 	var from_land := anim_cur in ["Jump_Land", LAND_FALLBACK]
-	if target == "Wall_Climb" or target == "Ledge_Mantle":
-		return minf(requested, 0.055)
-	if target == "Wall_Jump":
+	var from_down := anim_cur in ["Knockdown", "Hit_Knockdown", "Ground_Lie", "Downed", "Getup", "Get_Up", "Wakeup"]
+	if eff_target == "Wall_Climb":
+		return minf(requested, 0.065 if from_air or from_wall else 0.055)
+	if eff_target == "Ledge_Mantle":
+		return minf(requested, 0.065 if from_wall else 0.055)
+	if eff_target == "Wall_Jump":
 		return minf(requested, 0.045)
+	if eff_target in ["Knockdown", "Hit_Knockdown"]:
+		return minf(requested, 0.055)
+	if eff_target in ["Ground_Lie", "Downed"]:
+		return minf(requested, 0.12)
+	if eff_target in ["Getup", "Get_Up", "Wakeup"]:
+		return minf(requested, 0.10)
 	if target in ["Jump_Rise", RISE_FALLBACK]:
 		return minf(requested, 0.045 if from_dash or from_air or from_land or from_wall else 0.065)
 	if target.begins_with("Dodge") or target == DODGE_FALLBACK:
@@ -54,16 +65,20 @@ static func anim_blend(anim_cur: String, target: String, requested: float) -> fl
 	if target == "Idle" and anim_cur == "Run":
 		return 0.20
 	if target in ["Idle", "Run"]:
+		if from_down:
+			return 0.18
 		if from_dash or from_air or from_land or from_wall:
 			return 0.125 if target == "Idle" else 0.095
 		if anim_cur.begins_with("Hit_"):
 			return 0.14
 		return 0.16 if target == "Idle" else 0.15
 	if target == "Jump_Air":
+		if anim_cur == "Wall_Jump":
+			return 0.10
 		if from_dash or from_wall:
-			return 0.085
-		return 0.12 if anim_cur.begins_with("Hit_") else 0.11
-	if target.begins_with("Hit_"):
+			return 0.09
+		return 0.12 if anim_cur.begins_with("Hit_") or from_down else 0.11
+	if eff_target.begins_with("Hit_") or target.begins_with("Hit_"):
 		return 0.035
 	if target.begins_with("Melee_") or target.begins_with("Punch_") or target.begins_with("Kick_"):
 		if from_dash or from_air or from_land:
@@ -150,13 +165,16 @@ static func play_anim(fighter: FighterController, aname: String, blend: float = 
 	if fighter.is_ai and fighter.landing_timer > 0.0 and aname in ["Idle", "Run"] and blend > 0.0:
 		if should_play_landing(fighter, Vector2(fighter.velocity.x, fighter.velocity.z).length()):
 			return
+	# 蹬墙起跳首帧后 Locomotion 以 restart=false 请求 Jump_Rise；保留 Wall_Jump 直到进入滞空或触发二段跳。
+	if aname == "Jump_Rise" and not restart and fighter.state_name == "jump" and fighter.jumps_left > 0 \
+			and fighter.parkour != null and fighter.parkour.get_recommended_anim() == "Wall_Jump":
+		aname = "Wall_Jump"
 	var target: String = aname
 	if not fighter.anim_player.has_animation(aname):
 		if aname == "Jump_Rise" and fighter.anim_player.has_animation(RISE_FALLBACK):
 			target = RISE_FALLBACK
 		elif aname == "Wall_Climb" and fighter.anim_player.has_animation("Jump_Air"):
 			target = "Jump_Air"
-			speed_s = 0.35
 		elif (aname == "Wall_Jump" or aname == "Ledge_Mantle") and fighter.anim_player.has_animation("Jump_Rise"):
 			target = "Jump_Rise"
 		elif (aname == "Wall_Jump" or aname == "Ledge_Mantle") and fighter.anim_player.has_animation(RISE_FALLBACK):
@@ -165,6 +183,28 @@ static func play_anim(fighter: FighterController, aname: String, blend: float = 
 			target = LAND_FALLBACK
 			# 只有 1.25 秒的 CC0 备用片需要加速，原生落地仅 0.47 秒。
 			speed_s = 2.65
+		elif aname in ["Knockdown", "Hit_Knockdown"] and fighter.anim_player.has_animation("Hit_Heavy"):
+			target = "Hit_Heavy"
+			speed_s = minf(speed_s, 0.72)
+		elif aname in ["Ground_Lie", "Downed"] and fighter.anim_player.has_animation("Hit_Heavy"):
+			target = "Hit_Heavy"
+			speed_s = 0.14
+		elif aname in ["Getup", "Get_Up", "Wakeup"]:
+			if fighter.anim_player.has_animation("Jump_Land"):
+				target = "Jump_Land"
+				speed_s = clampf(speed_s, 0.65, 1.15)
+			elif fighter.anim_player.has_animation(LAND_FALLBACK):
+				target = LAND_FALLBACK
+				speed_s = 1.65
+			elif fighter.anim_player.has_animation("Idle"):
+				target = "Idle"
+		elif aname in ["Hit_Gut", "Hit_Body", "Hit_Shockwave", "Hit_Launch"]:
+			if fighter.anim_player.has_animation("Hit_Heavy"):
+				target = "Hit_Heavy"
+			elif fighter.anim_player.has_animation("Hit_Light"):
+				target = "Hit_Light"
+		elif aname in ["Hit_Pull", "Hit_Vortex"] and fighter.anim_player.has_animation("Hit_Light"):
+			target = "Hit_Light"
 		else:
 			for k in fighter.anim_player.get_animation_list():
 				var key: String = str(k)
@@ -173,22 +213,33 @@ static func play_anim(fighter: FighterController, aname: String, blend: float = 
 					break
 			if not fighter.anim_player.has_animation(target):
 				return
+	if aname == "Wall_Climb":
+		var slide_ratio: float = clampf(
+			(fighter.parkour.wall_slide_speed / ParkourController.WALL_SLIDE_MAX_SPEED) if fighter.parkour != null else 0.5,
+			0.0, 1.0
+		)
+		speed_s = lerpf(0.42, 0.72, slide_ratio) if target == "Wall_Climb" else lerpf(0.28, 0.48, slide_ratio)
+	elif aname == "Ledge_Mantle" and target != "Ledge_Mantle":
+		speed_s = 1.28
 	if target == "Idle":
 		speed_s *= float(Pose.style_for(fighter.char_id).idle_rate)
 	elif target == "Victory":
 		speed_s *= float(Pose.style_for(fighter.char_id).win_rate)
-	elif target in ["Jump_Rise", RISE_FALLBACK] and fighter.takeoff_timer > 0.0:
+	elif aname != "Ledge_Mantle" and target in ["Jump_Rise", RISE_FALLBACK] and fighter.takeoff_timer > 0.0:
 		# _update_locomotion 每帧请求 1.1 倍速，二段跳保留起跳时的快拍再收回。
 		var push := smoothstep(0.0, FighterController.TAKEOFF_TIME, fighter.takeoff_timer)
 		speed_s = lerpf(1.10, 1.25 if fighter.jumps_left == 0 else 1.15, push)
 	var rate: float = clampf(speed_s, 0.05, 4.0) if is_finite(speed_s) else 1.0
 	var same_clip: bool = fighter.anim_cur == target
 	if same_clip and not restart:
-		# play 的片段倍率与全局倍率相乘。只补偿变速差，单次动作播完保持尾姿。
-		if fighter.anim_player.is_playing():
-			set_base_anim_speed(fighter, rate / fighter._clip_start_speed)
-		return
-	var fade: float = anim_blend(fighter.anim_cur, target, blend)
+		if not fighter.anim_player.is_playing() and aname in ["Wall_Jump", "Ledge_Mantle"]:
+			restart = true
+		else:
+			# play 的片段倍率与全局倍率相乘。只补偿变速差，单次动作播完保持尾姿。
+			if fighter.anim_player.is_playing():
+				set_base_anim_speed(fighter, rate / fighter._clip_start_speed)
+			return
+	var fade: float = anim_blend(fighter.anim_cur, target, blend, aname)
 	fighter.anim_cur = target
 	fighter._clip_start_speed = rate
 	set_base_anim_speed(fighter, 1.0)
@@ -312,3 +363,27 @@ static func play_cast_anim(fighter: FighterController) -> void:
 	if fighter.cast_slot == CombatIds.SLOT_Q:
 		rate = minf(rate, 2.30)
 	play_anim(fighter, clip, 0.065, rate, fighter.cast_elapsed == 0.0)
+
+
+static func play_hit_reaction_anim(fighter: FighterController, pose_key: String,
+		speed_scale: float = 1.0, restart: bool = true) -> void:
+	var canonical: String = HitPose.normalize_pose_key(pose_key)
+	match canonical:
+		HitPose.KEY_BEAM, HitPose.KEY_GUARD:
+			return
+		HitPose.KEY_KNOCKDOWN:
+			play_anim(fighter, "Knockdown", 0.055, minf(speed_scale, 0.78), restart)
+		HitPose.KEY_GROUND_LIE:
+			play_anim(fighter, "Ground_Lie", 0.12, 0.16, false)
+		HitPose.KEY_GETUP:
+			play_anim(fighter, "Getup", 0.10, clampf(speed_scale, 0.75, 1.25), restart)
+		HitPose.KEY_GUT_FOLD:
+			play_anim(fighter, "Hit_Gut", 0.035, speed_scale, restart)
+		HitPose.KEY_SHOCKWAVE:
+			play_anim(fighter, "Hit_Shockwave", 0.035, speed_scale, restart)
+		HitPose.KEY_LAUNCH:
+			play_anim(fighter, "Hit_Launch", 0.04, speed_scale, restart)
+		HitPose.KEY_PULL:
+			play_anim(fighter, "Hit_Pull", 0.04, speed_scale, restart)
+		_:
+			play_anim(fighter, "Hit_Light", 0.035, speed_scale, restart)

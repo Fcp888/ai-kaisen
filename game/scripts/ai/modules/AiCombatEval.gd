@@ -6,17 +6,19 @@ const ObstacleSight = preload("res://scripts/combat/ObstacleSight.gd")
 const Habits = preload("res://scripts/ai/PlayerHabitTracker.gd")
 const AiDomain = preload("res://scripts/ai/modules/AiDomain.gd")
 const AiTactics = preload("res://scripts/ai/modules/AiTactics.gd")
+const EMPTY: Dictionary = {}
+const BLOCKED: Dictionary = {"blocked": true}
 
 # ═══════════════════════ 掩体视线感知 ═══════════════════════
 ## 与 FighterController 的真实判定共用 ObstacleSight。近战 / 瞬发 R 与弹道的高度不同，
 ## 尤其是俯射屋顶时不能互借结果。同一物理帧内换目标或瞬移也必须重新检测。
 static func query_shot_sight(ai: FighterAI, melee: bool = false) -> Dictionary:
 	if not is_instance_valid(ai.fighter) or not ai.fighter.is_inside_tree() or not is_instance_valid(ai._op) or not ai._valid_enemy(ai._op):
-		return {"blocked": true}
+		return BLOCKED
 	var origin: Vector3 = ai.fighter.global_position
 	var target: Vector3 = ai._op.global_position
 	if not origin.is_finite():
-		return {"blocked": true}
+		return BLOCKED
 	var frame: int = Engine.get_physics_frames()
 	var target_id: int = ai._op.get_instance_id()
 	if frame != ai._sight_cache_frame or target_id != ai._sight_target_id or origin != ai._sight_from or target != ai._sight_to:
@@ -26,12 +28,14 @@ static func query_shot_sight(ai: FighterAI, melee: bool = false) -> Dictionary:
 		ai._sight_cache.clear()
 		if target_id != ai._sight_target_id:
 			ai._sight_target_id = target_id
-			ai._sight_excludes.assign([ai.fighter.get_rid(), ai._op.get_rid()])
+			ai._sight_excludes.resize(2)
+			ai._sight_excludes[0] = ai.fighter.get_rid()
+			ai._sight_excludes[1] = ai._op.get_rid()
 	elif ai._sight_cache.has(melee):
 		return ai._sight_cache[melee]
 	var world: World3D = ai.fighter.get_world_3d()
 	if world == null or world.direct_space_state == null:
-		return {"blocked": true}
+		return BLOCKED
 	var from: Vector3 = origin + Vector3.UP * (1.05 if melee else 1.25)
 	var to: Vector3 = target + Vector3.UP * (1.05 if melee else 1.0)
 	var result: Dictionary = ObstacleSight.evaluate_shot(world, from, to, ai._sight_excludes)
@@ -41,7 +45,9 @@ static func query_shot_sight(ai: FighterAI, melee: bool = false) -> Dictionary:
 static func has_attack_lane(ai: FighterAI, melee: bool) -> bool:
 	var sight: Dictionary = query_shot_sight(ai, melee)
 	if sight.get("blocked", false):
-		begin_obstacle_strafe(ai, sight)
+		# 脱围中顺手点射被挡，继续走原出口，不用绕射线的横移覆盖撤离方向。
+		if ai._breakaway.is_zero_approx():
+			begin_obstacle_strafe(ai, sight)
 		return false
 	ai._obstacle_strafe_timer = 0.0
 	return true
@@ -89,8 +95,8 @@ static func skill_ready(ai: FighterAI, slot: String) -> bool:
 	var cd: float = float(ai.fighter.cooldowns.get(slot, 0.0))
 	if not is_finite(cd) or cd > 0.0 or not is_finite(ai.fighter.mp) or not is_finite(ai.fighter.ult):
 		return false
-	var skills: Dictionary = ai.fighter.char_info.get("skills", {})
-	var sdata: Dictionary = skills.get(slot, {})
+	var skills: Dictionary = ai.fighter.char_info.get("skills", EMPTY)
+	var sdata: Dictionary = skills.get(slot, EMPTY)
 	if sdata.is_empty():
 		return false
 	if ai.fighter.mp < float(sdata.get("cost", 0.0)):
@@ -116,7 +122,8 @@ static func can_cast(ai: FighterAI, slot: String) -> bool:
 
 ## 控制器在 try_skill 内锁定瞄准。仅本次调用覆盖方向，包括失败路径。
 static func cast(ai: FighterAI, slot: String, aim: Vector3 = Vector3.ZERO, prop: StaticBody3D = null) -> bool:
-	if not aim.is_finite() or not is_instance_valid(ai._op) or not ai._valid_enemy(ai._op) or not can_cast(ai, slot):
+	if not aim.is_finite() or not is_instance_valid(ai._op) or not ai._valid_enemy(ai._op) \
+			or not can_cast(ai, slot) or not ai.fighter._can_cancel_into("skill"):
 		return false
 	if is_instance_valid(prop):
 		# 主动引爆时，第一处命中必须是所选道具，不能借用对手所在方向的视线。
@@ -132,12 +139,14 @@ static func cast(ai: FighterAI, slot: String, aim: Vector3 = Vector3.ZERO, prop:
 			var start: Vector3 = ai.fighter.global_position + Vector3.UP * 1.25
 			var target: Vector3 = ai._op.global_position + Vector3.UP
 			var predicted: Vector3 = start + aim.normalized() * start.distance_to(target)
-			if predicted.distance_squared_to(target) > ObstacleSight.BODY_WIDTH * ObstacleSight.BODY_WIDTH \
-					and ObstacleSight.evaluate_shot(ai.fighter.get_world_3d(), start, predicted).blocked:
-				aim = (target - start).normalized()
+			if predicted.distance_squared_to(target) > ObstacleSight.BODY_WIDTH * ObstacleSight.BODY_WIDTH:
+				# has_attack_lane 已按帧、敌人及双方坐标刷新缓存，预判点另用 Vector3 作键。
+				if not ai._sight_cache.has(predicted):
+					ai._sight_cache[predicted] = ObstacleSight.evaluate_shot(ai.fighter.get_world_3d(), start, predicted, ai._sight_excludes).blocked
+				if bool(ai._sight_cache[predicted]):
+					aim = (target - start).normalized()
 	elif slot == CombatIds.SLOT_E and ai._mobility_e:
-		if AiDomain.holding_enemy_edge(ai) or not dash_path_clear(ai, aim):
-			begin_obstacle_strafe(ai, {})
+		if not _travel_clear(ai, aim, true):
 			return false
 	var previous: Vector3 = ai.fighter.aim_dir_override
 	ai.fighter.aim_dir_override = aim
@@ -148,19 +157,48 @@ static func cast(ai: FighterAI, slot: String, aim: Vector3 = Vector3.ZERO, prop:
 	return ok
 
 static func dash_path_clear(ai: FighterAI, direction: Vector3) -> bool:
+	return _travel_clear(ai, direction, false)
+
+## 普通闪避 0.32s、龙翼 0.36s，按各自的速度曲线积分估算全程，再检查实体掩体。
+static func _travel_clear(ai: FighterAI, direction: Vector3, surge: bool) -> bool:
 	var flat: Vector3 = Vector3(direction.x, 0.0, direction.z)
 	if not flat.is_finite() or flat.is_zero_approx():
 		return false
-	var travel: Vector3 = flat.normalized() * (ai.fighter.move_speed * 0.55)
-	if ai.difficulty >= 2 and ai._enemy_closed_barrier_active():
-		var end: Vector3 = ai.fighter.global_position + travel - ai._domain_center_world()
-		var wall: float = ai._enemy_domain_radius() - 0.8
-		if end.x * end.x + end.z * end.z >= wall * wall:
-			return false
+	var distance_scale: float = 0.61 if surge and ai.difficulty >= 2 else 0.55
+	var travel: Vector3 = flat.normalized() * (ai.fighter.move_speed * distance_scale)
+	if ai.difficulty >= 2 and not ai._tick_no_domain and not _domain_path_clear(ai, travel):
+		return false
 	# 退闪与对手距离无关。进攻时允许在贴到目标后停下。
 	if travel.dot(ai._dir) > 0.0:
 		travel = travel.limit_length(ai._dist_flat)
-	return not ai.fighter.test_move(ai.fighter.global_transform, travel)
+	if not ai.fighter.test_move(ai.fighter.global_transform, travel):
+		return true
+	if surge:
+		begin_obstacle_strafe(ai, EMPTY)
+	return false
+
+## 圈外允许平行绕行和向外突进。检查整段到真实圆心的最近点，不能只看终点（弦会切进圈内）。
+static func _domain_path_clear(ai: FighterAI, travel: Vector3) -> bool:
+	if ai._clash_active():
+		return true
+	var hostile: bool = ai._opponent_domain_active()
+	if not hostile and (not AiDomain.own_open_active(ai) or ai._opponent_execute()):
+		return true
+	var rel: Vector3 = ai.fighter.global_position - ai._domain_center_world()
+	rel.y = 0.0
+	var radius: float = ai._enemy_domain_radius()
+	if not hostile:
+		return (rel + travel).length_squared() <= maxf(radius * radius, rel.length_squared())
+	if ai._enemy_closed_barrier_active():
+		var wall: float = maxf(0.5, radius - 0.8)
+		return (rel + travel).length_squared() < wall * wall
+	var radial: float = rel.dot(travel)
+	var dist_sq: float = rel.length_squared()
+	if dist_sq <= radius * radius or radial >= 0.0:
+		return true
+	var t: float = clampf(-radial / travel.length_squared(), 0.0, 1.0)
+	var safe: float = radius + GameState.CHAR_FOOTPRINT * 0.5
+	return (rel + travel * t).length_squared() >= minf(safe * safe, dist_sq)
 
 ## 按弹体速度预判对手走位并带一点人类误差
 static func aim_at_opponent(ai: FighterAI, proj_speed: float) -> Vector3:
@@ -210,7 +248,7 @@ static func try_jump_dodge(ai: FighterAI) -> bool:
 	if ai._dist_flat < 4.5 or ai._dist_flat > ai.fighter.move_speed * 0.54 + FighterAI.REACH_LIGHT \
 			or absf(ai._op.global_position.y - ai.fighter.global_position.y) > 1.8 or not ai._opponent_recovering():
 		return false
-	if (ai._threat_id != 0 and ai._threat_tti < 0.4) or ai._cornered() or AiDomain.holding_enemy_edge(ai) \
+	if (ai._threat_id != 0 and ai._threat_tti < 0.4) or ai._cornered() \
 			or not dash_path_clear(ai, ai._dir) or not ai.fighter.try_dodge(ai._dir):
 		return false
 	ai._dodge_lock = FighterAI.DODGE_LOCK[ai.difficulty]
@@ -219,7 +257,8 @@ static func try_jump_dodge(ai: FighterAI) -> bool:
 	return true
 
 static func start_combo(ai: FighterAI, hits: int) -> void:
-	if absf(ai._op.global_position.y - ai.fighter.global_position.y) > 1.8 or not has_attack_lane(ai, true):
+	if absf(ai._op.global_position.y - ai.fighter.global_position.y) > 1.8 \
+			or AiTactics.separated_by_domain(ai) or not has_attack_lane(ai, true):
 		ai.combo_left = 0
 		return
 	ai.combo_left = maxi(1, hits)
@@ -238,6 +277,8 @@ static func continue_combo(ai: FighterAI, delta: float) -> bool:
 	if ai.combo_gap > 0.0:
 		return false
 	if ai._dist > ai._next_reach() + FighterAI.ENGAGE_MARGIN:
+		if not ai._tick_no_domain and AiTactics.separated_by_domain(ai):
+			ai.combo_left = 0
 		return false
 	if ai._op.invuln_timer > 0.08:
 		ai.combo_left = 0
@@ -258,7 +299,7 @@ static func continue_combo(ai: FighterAI, delta: float) -> bool:
 
 ## 连段收尾：后撤滑步（急停卸力）或原地停顿一拍
 static func post_combo_rhythm(ai: FighterAI) -> void:
-	if ai._opponent_execute():
+	if ai._peeling or not ai._breakaway.is_zero_approx() or ai._opponent_execute():
 		ai.pause_timer = 0.0
 		return
 	var p: float = FighterAI.SLIDE_AFTER_COMBO[ai.difficulty]
@@ -272,9 +313,9 @@ static func post_combo_rhythm(ai: FighterAI) -> void:
 		ai.pause_timer = randf_range(FighterAI.PAUSE_MIN[ai.difficulty], FighterAI.PAUSE_MAX[ai.difficulty])
 
 static func start_backslide(ai: FighterAI) -> void:
-	if ai._opponent_execute():
+	if ai._peeling or not ai._breakaway.is_zero_approx() or ai._opponent_execute():
 		ai.slide_timer = 0.0
-		ai.move_mode = FighterAI.MOVE_APPROACH
+		ai.move_mode = FighterAI.MOVE_APPROACH if ai._breakaway.is_zero_approx() else FighterAI.MOVE_RETREAT
 		return
 	if ai._enemy_closed_barrier_active():
 		# 封闭结界内无退路：绝不往结界墙后撤撞墙，改为近身反打起手或直接压回战斗距离。

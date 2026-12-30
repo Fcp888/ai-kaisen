@@ -3,6 +3,7 @@ extends RefCounted
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const HitRules = preload("res://scripts/combat/HitReactionRules.gd")
 const ObstacleSight = preload("res://scripts/combat/ObstacleSight.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 const _SURGE_QUERY := &"_fighter_surge_query"
@@ -75,6 +76,7 @@ static func fire_cast(fighter: FighterController) -> bool:
 		return false
 	var pending := fighter._pending_cast_refund
 	fighter.cast_fired = true
+	HitRules.note_attacker_skill(fighter, slot, fighter.char_id + "_" + slot)
 	if not fighter._execute_skill(slot, fighter.cast_aim):
 		if is_same(pending, fighter._pending_cast_refund):
 			fighter.cast_fired = false
@@ -171,6 +173,7 @@ static func activate_domain(fighter: FighterController) -> bool:
 			or not fighter.arena_ref.activate_domain(fighter, fighter.global_position)):
 		return false
 	fighter.domains_cast_count += 1
+	HitRules.note_attacker_skill(fighter, CombatIds.SLOT_F, fighter.char_id + "_F")
 	fighter.state_timer = maxf(fighter.state_timer, 0.72)
 	fighter.cast_duration = maxf(fighter.cast_duration, fighter.cast_elapsed + 0.72)
 	fighter._dodge_invulnerable = false
@@ -199,12 +202,14 @@ static func spawn_proj(fighter: FighterController, type: String, pos: Vector3, d
 	# 散射和自由瞄准时目标视线与真实出生点不共线，必须独立检查枪口段。
 	var spawn_at: Vector3 = ObstacleSight.clamp_spawn(world, caster_chest, pos, excludes)
 	var sight: Dictionary = ObstacleSight.evaluate_shot(world, caster_chest, target_chest, excludes)
+	var resolved_hit_kind: String = HitRules.default_projectile_hit_kind(type, hit_kind)
+	HitRules.note_attacker_skill(fighter, fighter.cast_slot, "", type)
 	var params: Dictionary = {
 		"type": type, "owner": fighter, "arena": arena, "pos": spawn_at, "dir": dir,
 		"speed": spd, "damage": dmg, "radius": rad, "life": life, "knockback": kb,
 		"knockup": ku, "silence": sil, "pierce": pierce, "color": col,
 		"homing_target": foe_live if homing > 0.0 else null, "homing_strength": homing,
-		"grace_rids": sight.grace_rids, "hit_kind": hit_kind,
+		"grace_rids": sight.grace_rids, "hit_kind": resolved_hit_kind,
 	}
 	var projectile: Projectile = arena.spawn_projectile(params)
 	if not is_instance_valid(projectile) or projectile.is_queued_for_deletion():
@@ -251,6 +256,7 @@ static func check_surge_contact(fighter: FighterController) -> void:
 		return
 
 static func clear_orbit_orbs(fighter: FighterController) -> void:
+	HitRules.clear_state(fighter, true)
 	fighter.orbit_timer = 0.0
 	fighter.orbit_fire_timer = 0.0
 	for orb in fighter.orbit_orbs:

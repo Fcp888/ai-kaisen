@@ -4,6 +4,7 @@ extends RefCounted
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const AiDomain = preload("res://scripts/ai/modules/AiDomain.gd")
 const AiParkour = preload("res://scripts/ai/modules/AiParkour.gd")
+const NO_HINT: Dictionary = {}
 
 # 换目标只作废与旧敌人相关的意图。保留本局时间、闪避锁、领域掷骰和在途弹体感知。
 static func clear_target_intent(ai: FighterAI) -> void:
@@ -73,10 +74,44 @@ static func reset_timers(ai: FighterAI) -> void:
 	ai._domain_roll_pass = false
 	ai._op = null
 
+static func _busy(state: String) -> bool:
+	return state == FighterAI.STATE_DODGE or state == FighterAI.STATE_ATTACK or state == FighterAI.STATE_CAST
+
+## 正式场景的发射器统一登记 _arena_proj。无弹时省掉 get_children、临时字典和 keys 数组。
+static func _scan_projectiles(ai: FighterAI) -> void:
+	ai.scan_timer = FighterAI.SCAN_INTERVAL
+	var arena: Node = ai.fighter.arena_ref
+	if arena is ArenaMain and arena.is_inside_tree():
+		var tree: SceneTree = arena.get_tree()
+		if not tree.has_group(&"_arena_proj") and not tree.has_group(&"projectiles"):
+			ai._threat_id = 0
+			ai._threat_tti = 99.0
+			ai._threat_lat = Vector3.ZERO
+			ai._threat_big = false
+			if not ai._threat_seen.is_empty():
+				ai._threat_seen.clear()
+			return
+	ai._scan_threats()
+
+## 原锁定也可能突然转火队友。只清理与救援、脱围冲突的移动和收招意图，保留闪避锁及反应时间。
+static func _prioritize_pressure(ai: FighterAI) -> void:
+	ai._after_combo_timer = 0.0
+	ai._close_time = 0.0
+	ai.slide_timer = 0.0
+	ai.pause_timer = 0.0
+	ai._pickup_target = null
+	if ai._peeling:
+		ai._escape_pad = null
+		ai.move_mode = FighterAI.MOVE_APPROACH
+	else:
+		ai._pursuit_until = 0.0
+		ai._obstacle_strafe_timer = 0.0
+		ai.move_mode = FighterAI.MOVE_RETREAT
+
 static func tick_decision(ai: FighterAI, delta: float) -> void:
 	var op: FighterController = ai.fighter.opponent
 	var st: String = ai.fighter.state_name
-	var busy: bool = st == FighterAI.STATE_DODGE or st == FighterAI.STATE_ATTACK or st == FighterAI.STATE_CAST
+	var busy: bool = _busy(st)
 	var rescore: bool = not busy and ai.fighter.hitstun_timer <= 0.0 and GameState.match_format != GameState.MatchFormat.DUEL_1V1 \
 			and (ai._clock >= ai._target_scan_at or (ai._was_stunned and ai.difficulty >= 3))
 	# 已锁定目标死亡、换队或离树立即重选。只有确认全场无敌人后才限频空扫描。
@@ -93,7 +128,7 @@ static func tick_decision(ai: FighterAI, delta: float) -> void:
 			ai._no_enemy_retry = maxf(0.1, FighterAI.THINK_INTERVAL[ai.difficulty])
 	if op == null:
 		ai.fighter.wish_dir = Vector3.ZERO
-		if ai.fighter.state_name in [FighterAI.STATE_IDLE, FighterAI.STATE_RUN, FighterAI.STATE_JUMP]:
+		if st == FighterAI.STATE_IDLE or st == FighterAI.STATE_RUN or st == FighterAI.STATE_JUMP:
 			ai.fighter.velocity.x = 0.0
 			ai.fighter.velocity.z = 0.0
 		return
@@ -126,6 +161,15 @@ static func tick_decision(ai: FighterAI, delta: float) -> void:
 		ai._tick_dummy(delta, mode == 1)
 		return
 
+	if ai._peeling and (ai.difficulty < 2 or GameState.match_format != GameState.MatchFormat.TEAM_2V2):
+		ai._peeling = false
+	var escaping: bool = not ai._breakaway.is_zero_approx()
+	if escaping and (ai.difficulty < 2 or GameState.match_format != GameState.MatchFormat.FFA_4P or ai._clash_active()):
+		ai._breakaway = Vector3.ZERO
+		escaping = false
+	if rescore and (ai._peeling or escaping):
+		_prioritize_pressure(ai)
+
 	if ai.difficulty == FighterAI.DIFF_BOSS:
 		ai._apply_boss_aura(minf(delta, 0.04))
 	ai._update_geometry()
@@ -134,6 +178,7 @@ static func tick_decision(ai: FighterAI, delta: float) -> void:
 	# —— 1. 硬直中什么都做不了；恢复后决定拉开还是反击 ——
 	if ai.fighter.hitstun_timer > 0.0:
 		ai._was_stunned = true
+		ai._pursuit_until = 0.0
 		ai.fighter.wish_dir = Vector3.ZERO
 		return
 
@@ -146,17 +191,18 @@ static func tick_decision(ai: FighterAI, delta: float) -> void:
 	var recovered: bool = ai._was_stunned
 	if ai._was_stunned:
 		ai._was_stunned = false
-		ai._on_recovered_from_hit()
+		if not escaping:
+			ai._on_recovered_from_hit()
 
 	if busy:
 		ai.fighter.wish_dir = Vector3.ZERO
+		ai._pursuit_until = 0.0
 
 	if ai.difficulty >= 2 and (not ai._tick_no_domain or ai._domain_roll_done) and AiDomain.try_counter(ai):
 		return
 	# 跳取消会提前回收无敌。先刷新逼近中的第二发，再决定是否交跳。
 	if ai.scan_timer <= 0.0:
-		ai.scan_timer = FighterAI.SCAN_INTERVAL
-		ai._scan_threats()
+		_scan_projectiles(ai)
 	elif ai._threat_id != 0:
 		ai._threat_tti = maxf(0.0, ai._threat_tti - delta)
 	if ai._dodge_jump_after >= 0.0 and AiParkour.try_dodge_jump(ai):
@@ -177,11 +223,19 @@ static func tick_decision(ai: FighterAI, delta: float) -> void:
 	if not busy and not ai._tick_no_domain and ai.difficulty >= 2 and ai._try_domain_exit(delta):
 		return
 
-	if ai.difficulty >= 2 and not busy and not ai._peeling and ai._try_pad_escape(delta, recovered):
-		return
+	if not busy and ai.difficulty >= 2:
+		if st == FighterAI.STATE_JUMP and AiParkour.try_wall_return(ai, delta):
+			return
+		if not ai._peeling and ai._try_pad_escape(delta, recovered):
+			return
+		if AiParkour.approaching_wall(ai):
+			ai.combo_left = 0
+			ai._after_combo_timer = 0.0
+			_move(ai, delta)
+			return
 
 	# —— 3.5 宗师及以上：抓对手闪避无敌尾帧，提前甩 Q/E 抓落地 ——
-	if ai._try_punish_dodge_end():
+	if not escaping and ai.difficulty >= FighterAI.DIFF_MASTER and ai._try_punish_dodge_end():
 		return
 	if ai.difficulty >= 3 and st == FighterAI.STATE_JUMP and ai._try_jump_dodge():
 		return
@@ -190,7 +244,7 @@ static func tick_decision(ai: FighterAI, delta: float) -> void:
 	# 命中后仍按控制器的取消窗口和连段间隔出拳，不缩短前摇，不给低档抢帧。
 	var chain: bool = ai.difficulty >= 3 and st == FighterAI.STATE_ATTACK and ai.combo_left > 0 and ai.fighter.attack_hit_done \
 			and ai._op.hitstun_timer > 0.0 and ai.fighter._can_cancel_into(FighterAI.STATE_ATTACK)
-	if (not busy or chain) and ai._breakaway.is_zero_approx():
+	if (not busy or chain) and not escaping:
 		if not busy and ai._counter_window > 0.0 and ai._dist_flat < 4.2:
 			ai._counter_window = 0.0
 			ai._start_combo(randi_range(2, 3))
@@ -206,10 +260,11 @@ static func tick_decision(ai: FighterAI, delta: float) -> void:
 		ai.think_timer = FighterAI.THINK_INTERVAL[ai.difficulty] * randf_range(0.85, 1.2)
 		ai._decide()
 		st = ai.fighter.state_name
-		busy = st == FighterAI.STATE_DODGE or st == FighterAI.STATE_ATTACK or st == FighterAI.STATE_CAST
+		busy = _busy(st)
 
 	# —— 6. 贴脸过久强制拉开（残血斩杀阶段不后撤）——
-	if not busy and ai.combo_left <= 0 and ai.pause_timer <= 0.0 and ai._dist_flat < 2.1 and not ai._opponent_execute():
+	if not busy and ai.combo_left <= 0 and ai.pause_timer <= 0.0 and ai._dist_flat < 2.1 \
+			and not escaping and not ai._peeling and not ai._opponent_execute():
 		ai._close_time += delta
 		if ai._close_time > FighterAI.CLOSE_LIMIT[ai.difficulty]:
 			ai._close_time = 0.0
@@ -229,13 +284,16 @@ static func tick_decision(ai: FighterAI, delta: float) -> void:
 				ai._dodge_lock = FighterAI.DODGE_LOCK[ai.difficulty]
 				return
 	if not busy:
-		if ai._dist_flat > 0.05:
-			ai.fighter.rotation.y = lerp_angle(ai.fighter.rotation.y, atan2(-ai._dir.x, -ai._dir.z), minf(1.0, delta * FighterAI.TURN_SPEED[ai.difficulty]))
-		ai._apply_movement(delta, false)
+		_move(ai, delta)
+
+static func _move(ai: FighterAI, delta: float) -> void:
+	if ai._dist_flat > 0.05:
+		ai.fighter.rotation.y = lerp_angle(ai.fighter.rotation.y, atan2(-ai._dir.x, -ai._dir.z), minf(1.0, delta * FighterAI.TURN_SPEED[ai.difficulty]))
+	ai._apply_movement(delta, false)
 
 static func tick_dummy(ai: FighterAI, delta: float, auto_dodge: bool) -> void:
 	ai.fighter.wish_dir = Vector3.ZERO
-	if ai.fighter.hitstun_timer > 0.0 or ai.fighter.state_name in [FighterAI.STATE_DODGE, FighterAI.STATE_ATTACK, FighterAI.STATE_CAST]:
+	if ai.fighter.hitstun_timer > 0.0 or _busy(ai.fighter.state_name):
 		return
 	ai.fighter.velocity.x = 0.0
 	ai.fighter.velocity.z = 0.0
@@ -244,13 +302,11 @@ static func tick_dummy(ai: FighterAI, delta: float, auto_dodge: bool) -> void:
 	if auto_dodge:
 		ai.scan_timer -= delta
 		if ai.scan_timer <= 0.0:
-			ai.scan_timer = FighterAI.SCAN_INTERVAL
-			ai._scan_threats()
-		var reach: float = FighterAI.REACH_HEAVY if ai._op.attack_step == 4 else FighterAI.REACH_LIGHT
-		var melee: bool = ai._op.state_name == FighterAI.STATE_ATTACK and not ai._op.attack_hit_done and ai._dist <= reach + 0.8 \
-				and not bool(ai._query_shot_sight(true).blocked)
+			_scan_projectiles(ai)
 		var incoming: bool = ai._threat_id != 0 and ai._threat_tti <= 0.22 and is_instance_id_valid(ai._threat_id)
-		if melee or incoming:
+		var reach: float = FighterAI.REACH_HEAVY if ai._op.attack_step == 4 else FighterAI.REACH_LIGHT
+		if incoming or (ai._op.state_name == FighterAI.STATE_ATTACK and not ai._op.attack_hit_done \
+				and ai._dist <= reach + 0.8 and not bool(ai._query_shot_sight(true).blocked)):
 			var side: Vector3 = ai._side * ai.strafe_dir
 			if incoming and side.dot(ai._threat_lat) < 0.0:
 				side = -side
@@ -299,7 +355,7 @@ static func try_domain_exit(ai: FighterAI, delta: float) -> bool:
 	if not AiDomain.active_closed(ai.fighter):
 		return AiDomain.try_evacuate(ai, delta)
 	# 封闭结界只在展开瞬间捕获。后来被推入圈内的人可就近退回圈外，囚禁者仍在圈内反打。
-	if ai.difficulty < 3 or ai._enemy_closed_barrier_active() or ai._can_cast(CombatIds.SLOT_F):
+	if ai.difficulty < 2 or ai._enemy_closed_barrier_active() or ai._obstacle_strafe_timer > 0.0:
 		return false
 	var outward: Vector3 = ai.fighter.global_position - ai._domain_center_world()
 	outward.y = 0.0
@@ -307,11 +363,17 @@ static func try_domain_exit(ai: FighterAI, delta: float) -> bool:
 	var gap: float = ai._enemy_domain_radius() - dist
 	if gap < 0.0 or gap > 3.5 or dist < 0.01:
 		return false
+	# 与开放领域共用本轮对顶意愿。决定保留大招时，满能量也能撤出未捕获的结界。
+	if (not ai._domain_roll_done or ai._domain_roll_pass) and ai._can_cast(CombatIds.SLOT_F):
+		return false
 	outward /= dist
 	var travel: Vector3 = outward * (gap + 0.35)
 	var end: Vector3 = ai.fighter.global_position + travel
 	var limit: float = ai._arena_radius() - GameState.CHAR_FOOTPRINT * 0.5
-	if end.x * end.x + end.z * end.z > limit * limit or ai.fighter.test_move(ai.fighter.global_transform, travel):
+	if end.x * end.x + end.z * end.z > limit * limit:
+		return false
+	if ai.fighter.test_move(ai.fighter.global_transform, travel):
+		ai._begin_obstacle_strafe(NO_HINT)
 		return false
 	ai.combo_left = 0
 	ai.slide_timer = 0.0

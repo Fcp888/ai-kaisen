@@ -1,82 +1,249 @@
 extends RefCounted
-## 管理打击火花、冲击波和斩弧。所有临时节点直接挂在竞技场下。
+## 竞技场拥有池和内部子节点。开场预热，回合清场仍走 ArenaMain._clear_round_fx。
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const SkillKits = preload("res://scripts/fighter/SkillKits.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 
+const POOL := &"_arena_combat_fx_pool"
+const _SKILL_MARK_KINDS := [Feel.HIT_KIND_PROJECTILE, Feel.HIT_KIND_SHOCKWAVE, Feel.HIT_KIND_LAUNCH, Feel.HIT_KIND_HEAVY]
+enum Mode { PULSE, SPARK, WAVE, SLASH, BLADE }
 
-const _SKILL_MARK_KINDS := {
-	Feel.HIT_KIND_PROJECTILE: true,
-	Feel.HIT_KIND_SHOCKWAVE: true,
-	Feel.HIT_KIND_LAUNCH: true,
-	Feel.HIT_KIND_HEAVY: true,
-}
+class Layer extends MeshInstance3D:
+	var entry: Dictionary
+	var paint: StandardMaterial3D
+	var blade: ShaderMaterial
+	var mode: Mode
+	var age: float
+	var life: float
+	var origin: Vector3
+	var heading: Quaternion
+	var velocity: Vector3
+	var size: Vector3
+	var twist: float
+	var tint: Color
+	var lead: bool
+	var cap: Vector2
 
-static var _sphere_mesh: SphereMesh = null
-static var _shockwave_torus: TorusMesh = null
-static var _dust_torus: TorusMesh = null
-static var _slash_torus_heavy: TorusMesh = null
-static var _slash_torus_light: TorusMesh = null
+	# 每帧从原始值求姿态；后来的命中也能压低首击，绝不逐层乘暗。
+	func draw_at(t: float) -> void:
+		var limits: Vector2 = Vector2.ONE if cap == Vector2.ZERO else cap
+		var inv: float = 1.0 - t
+		var alpha: float = inv * tint.a
+		var at: Vector3 = origin
+		var stretch: Vector3 = size
+		match mode:
+			Mode.PULSE:
+				at += velocity * t
+				if twist != 0.0:
+					quaternion = heading * Quaternion(Vector3.BACK, twist * t)
+				stretch *= 1.0 - 0.76 * inv * inv * inv
+				alpha = (1.0 - t * t) * tint.a
+			Mode.SPARK:
+				at += velocity * age + Vector3.DOWN * 7.0 * age * age
+				stretch *= inv
+			Mode.WAVE:
+				var r: float = lerpf(size.z, size.x, 1.0 - inv * inv * inv)
+				stretch = Vector3(r, size.y, r)
+			Mode.SLASH:
+				stretch = Vector3(1.0 + t * 0.85, 0.14, 1.0 + t * 0.85)
+			Mode.BLADE:
+				blade.set_shader_parameter(&"intensity", 1.85 * limits.x)
+				blade.set_shader_parameter(&"progress", 1.0 - 0.98 * inv * inv)
+		if mode != Mode.BLADE:
+			paint.albedo_color = Color(tint, alpha * limits.x)
+		position = at
+		scale = stretch * limits.y
 
+class Bank extends RefCounted:
+	var idle: Array[Layer] = []
+	var available: int = 0
+	var active: Array[Dictionary]
+	var family: Mode
+
+	func _init(list: Array[Dictionary], capacity: int, group: Mode) -> void:
+		active = list
+		family = group
+		idle.resize(capacity)
+
+	func refill(arena: ArenaMain) -> void:
+		# 清场会把正在播的直系子节点 queue_free。只在更新阶段补缺，不拿排队删除的节点。
+		while available + active.size() < idle.size():
+			var layer: Layer = Layer.new()
+			layer.hide()
+			layer.top_level = true
+			layer.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			layer.paint = VfxLib.new_motif_material() if family == Mode.PULSE else StandardMaterial3D.new()
+			layer.paint.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			layer.paint.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			layer.material_override = layer.paint
+			layer.entry = {"node": layer, "mat": layer.paint, "bound": true}
+			if family == Mode.BLADE and not arena._is_low_perf():
+				layer.blade = VfxLib.sword_material(Color.WHITE, true, true)
+			arena.add_child(layer, false, Node.INTERNAL_MODE_BACK)
+			idle[available] = layer
+			available += 1
+
+	func take(mode: Mode, pos: Vector3, life: float, lead: bool = false, cap: Vector2 = Vector2.ZERO) -> Layer:
+		if not pos.is_finite() or not is_finite(life) or life <= 0.0:
+			return null
+		var layer: Layer = null
+		# 满载时提前复用旧层，留出同帧清场后、下次 refill 前的四个主命中位置。
+		while available > 0 and active.size() < idle.size() - (4 if family == Mode.PULSE else 1):
+			available -= 1
+			if ArenaMain._live(idle[available]):
+				layer = idle[available]
+				break
+		if layer == null:
+			if not lead or active.is_empty():
+				return null
+			# 满池优先让旧的装饰层让位，主命中始终可读。
+			for entry: Dictionary in active:
+				if ArenaMain._live(entry.node) and (layer == null or not entry.node.lead):
+					layer = entry.node
+					if not layer.lead:
+						break
+			if layer == null:
+				return null
+			active.erase(layer.entry)
+		if mode == Mode.BLADE and layer.blade == null:
+			available += 1
+			return null
+		layer.mode = mode
+		layer.life = maxf(0.001, life)
+		layer.age = 0.0
+		layer.origin = pos
+		layer.heading = Quaternion.IDENTITY
+		layer.size = Vector3.ONE
+		layer.tint = Color.WHITE
+		layer.lead = lead
+		layer.cap = cap
+		layer.material_override = (layer.blade as Material) if mode == Mode.BLADE else (layer.paint as Material)
+		active.append(layer.entry)
+		return layer
+
+	func advance(arena: ArenaMain, delta: float) -> void:
+		for i: int in range(active.size() - 1, -1, -1):
+			var node: Variant = active[i].node
+			if not ArenaMain._live(node):
+				arena._retire_fx(node)
+				active.remove_at(i)
+				continue
+			var layer: Layer = node
+			layer.age += delta
+			if layer.age >= layer.life:
+				layer.hide()
+				active.remove_at(i)
+				idle[available] = layer
+				available += 1
+			else:
+				layer.draw_at(layer.age / layer.life)
+		refill(arena)
+
+class FxPool extends RefCounted:
+	var particles: Bank
+	var waves: Bank
+	var arcs: Bank
+	var groups: Array[Bank]
+	var ground: RayCast3D = RayCast3D.new()
+	var quad: QuadMesh
+	var dust: TorusMesh
+	var wave: TorusMesh
+	var sphere: SphereMesh
+	var shard: PrismMesh = PrismMesh.new()
+	var palettes: Dictionary = {}
+	var low: bool
 
 static func _shared_sphere_mesh() -> SphereMesh:
-	if _sphere_mesh == null:
-		var sp := SphereMesh.new()
-		sp.radius = 1.0
-		sp.height = 2.0
-		sp.radial_segments = 6
-		sp.rings = 4
-		_sphere_mesh = sp
-	return _sphere_mesh
-
+	return VfxLib.shared_sphere()
 
 static func _shared_shockwave_torus() -> TorusMesh:
-	if _shockwave_torus == null:
-		var tm := TorusMesh.new()
-		tm.inner_radius = 0.72
-		tm.outer_radius = 1.0
-		_shockwave_torus = tm
-	return _shockwave_torus
-
+	return VfxLib.shared_torus(&"wave", 0.72, 1.0, 48)
 
 static func _shared_dust_torus() -> TorusMesh:
-	if _dust_torus == null:
-		var tm := TorusMesh.new()
-		tm.inner_radius = 0.55
-		tm.outer_radius = 0.95
-		tm.rings = 24
-		tm.ring_segments = 6
-		_dust_torus = tm
-	return _dust_torus
-
+	return VfxLib.shared_torus(&"dust", 0.55, 0.95, 24)
 
 static func _shared_slash_torus(heavy: bool) -> TorusMesh:
-	if heavy:
-		if _slash_torus_heavy == null:
-			var tm := TorusMesh.new()
-			tm.inner_radius = 1.15
-			tm.outer_radius = 1.55
-			tm.rings = 32
-			tm.ring_segments = 6
-			_slash_torus_heavy = tm
-		return _slash_torus_heavy
-	if _slash_torus_light == null:
-		var tm := TorusMesh.new()
-		tm.inner_radius = 0.75
-		tm.outer_radius = 0.98
-		tm.rings = 32
-		tm.ring_segments = 6
-		_slash_torus_light = tm
-	return _slash_torus_light
+	return VfxLib.shared_torus(&"heavy", 1.15, 1.55, 32) if heavy else VfxLib.shared_torus(&"light", 0.75, 0.98, 32)
 
+static func _pool(arena: ArenaMain) -> FxPool:
+	if arena.has_meta(POOL):
+		return arena.get_meta(POOL) as FxPool
+	var pool: FxPool = FxPool.new()
+	arena.set_meta(POOL, pool)
+	var compact: bool = arena._is_mobile or arena._is_low_perf()
+	pool.particles = Bank.new(arena.fx_particles, 40 if compact else 64, Mode.PULSE)
+	pool.waves = Bank.new(arena.shockwaves, 14 if compact else 20, Mode.WAVE)
+	pool.arcs = Bank.new(arena.slash_arcs, 6 if compact else 8, Mode.BLADE)
+	pool.groups = [pool.particles, pool.waves, pool.arcs]
+	for bank: Bank in pool.groups:
+		bank.refill(arena)
+	pool.ground.enabled = false
+	pool.ground.top_level = true
+	pool.ground.collision_mask = CombatIds.LAYER_WORLD
+	pool.ground.target_position = Vector3.DOWN * 32.18
+	arena.add_child(pool.ground, false, Node.INTERNAL_MODE_BACK)
+	pool.shard.size = Vector3(0.085, 0.44, 0.065)
+	pool.sphere = _shared_sphere_mesh()
+	pool.dust = _shared_dust_torus()
+	pool.wave = _shared_shockwave_torus()
+	_warm_motifs(pool, arena._is_low_perf())
+	return pool
 
-# 保留场地的回合清场入口；插值、自然寿命交给每层自己的 Tween。
+static func _warm_motifs(pool: FxPool, low: bool) -> void:
+	if not low:
+		pool.quad = VfxLib._get_slash_quad(true, true)
+		for i: int in pool.arcs.available + pool.arcs.active.size():
+			var slot: Layer = pool.arcs.idle[i] if i < pool.arcs.available else pool.arcs.active[i - pool.arcs.available].node
+			if ArenaMain._live(slot) and slot.blade == null:
+				slot.blade = VfxLib.sword_material(Color.WHITE, true, true)
+	pool.low = low
+	for id: String in CombatIds.ALL_CHARS + [""]:
+		pool.palettes[id] = _palette(id, low)
+
+static func _palette(id: String, low: bool) -> Dictionary:
+	var p: Dictionary = VfxLib.combat_colors(id)
+	var a: Color = p.primary
+	var b: Color = p.core
+	p.mark = VfxLib.motif_mesh(id, a, b, low)
+	p.ring = VfxLib.motif_mesh("ring", Color(b, 0.72), b, low)
+	p.heavy_ring = VfxLib.motif_mesh("ring", Color("#ffcf54"), Color("#ffcf54"), low)
+	p.guard_ring = VfxLib.motif_mesh("ring", Color("#acffff"), Color("#acffff"), low)
+	p.ko_ring = VfxLib.motif_mesh("ring", Color("#ffe998"), Color("#ffe998"), low)
+	p[Feel.HIT_KIND_LIGHT] = VfxLib.motif_mesh(Feel.HIT_KIND_LIGHT, a, Color("#fff4cd"), low)
+	p[Feel.HIT_KIND_LAUNCH] = VfxLib.motif_mesh(Feel.HIT_KIND_LAUNCH, a, b.lerp(Color("#fff1ac"), 0.55), low)
+	p[Feel.HIT_KIND_PROJECTILE] = VfxLib.motif_mesh(Feel.HIT_KIND_PROJECTILE, a, b, low)
+	p[Feel.HIT_KIND_BEAM] = VfxLib.motif_mesh(Feel.HIT_KIND_BEAM, Color(a.lightened(0.32), 0.75), Color(b, 0.65), low)
+	p[Feel.HIT_KIND_SHOCKWAVE] = VfxLib.motif_mesh(Feel.HIT_KIND_SHOCKWAVE, a, b.lerp(Color("#e8cfab"), 0.36), low)
+	p[Feel.HIT_KIND_HEAVY] = VfxLib.motif_mesh(Feel.HIT_KIND_HEAVY, Color("#f12a22"), Color("#ffcf54"), low)
+	p[Feel.HIT_KIND_GUARD] = VfxLib.motif_mesh(Feel.HIT_KIND_GUARD, Color("#28bfff"), Color("#acffff"), low)
+	p[Feel.HIT_KIND_KO] = VfxLib.motif_mesh(Feel.HIT_KIND_KO, Color("#fa482d"), Color("#ffe998"), low)
+	return p
+
 static func _track(arena: ArenaMain, layer: Node3D) -> void:
-	if ArenaMain._live(layer):
-		arena.fx_particles.append({"node": layer, "bound": true})
+	if layer is Layer and layer.get_parent() == arena:
+		layer.quaternion = layer.heading
+		layer.draw_at(0.0)
+		layer.show()
 
+static func _pulse(arena: ArenaMain, mesh: Mesh, pos: Vector3, axis: Vector3, radius: float, life: float,
+		twist: float = 0.0, travel: float = 0.0, cap: Vector2 = Vector2.ZERO, lead: bool = false) -> void:
+	if not is_finite(radius) or radius <= 0.0:
+		return
+	var bank: Bank = _pool(arena).particles
+	if not lead and bank.available <= 8:
+		return
+	var layer: Layer = bank.take(Mode.PULSE, pos, life, lead, cap)
+	if layer == null:
+		return
+	var dir: Vector3 = Feel.safe_hit_dir(Vector3.ZERO, axis)
+	layer.mesh = mesh
+	layer.heading = Quaternion(Vector3.BACK, dir)
+	layer.size = Vector3.ONE * radius
+	layer.velocity = dir * travel
+	layer.twist = twist
+	_track(arena, layer)
 
 static func spawn_skill_cast_burst(arena: ArenaMain, caster: Node3D, char_id: String, slot: String) -> void:
 	if not arena._arena_live() or not ArenaMain._live(caster):
@@ -86,9 +253,8 @@ static func spawn_skill_cast_burst(arena: ArenaMain, caster: Node3D, char_id: St
 	if caster is FighterController:
 		dir = Feel.safe_hit_dir(Vector3.ZERO, caster.cast_aim, dir)
 	var low: bool = arena._is_low_perf()
-	var colors: Dictionary = VfxLib.combat_colors(char_id)
+	var colors: Dictionary = _colors(arena, char_id)
 	var pos: Vector3 = caster.global_position + Vector3.UP * 1.15
-	var radius: float = float(p.cast_ring_scale)
 	if slot == CombatIds.SLOT_R:
 		dir = Vector3.UP
 		pos = caster.global_position + Vector3.UP * 0.16
@@ -99,218 +265,130 @@ static func spawn_skill_cast_burst(arena: ArenaMain, caster: Node3D, char_id: St
 		pos += dir * 1.0
 	var twist: float = 2.65 if char_id == CombatIds.CHAR_WHALE else (1.36 if char_id == CombatIds.CHAR_GEMINI else 0.0)
 	var life: float = 0.18 if slot == CombatIds.SLOT_Q else 0.34
-	_track(arena, VfxLib.spawn_pulse(arena, char_id, pos, dir, colors.primary, colors.core,
-			radius, life, twist, 0.75 if slot == CombatIds.SLOT_R else 0.4, low))
+	_pulse(arena, colors.mark, pos, dir, p.cast_ring_scale, life, twist, 0.75 if slot == CombatIds.SLOT_R else 0.4)
 	if not low and slot != CombatIds.SLOT_Q:
-		_track(arena, VfxLib.spawn_pulse(arena, "ring", pos, dir, Color(colors.core, 0.72), colors.core,
-				radius * 1.26, life * 0.68, 0.0, 1.5))
+		_pulse(arena, colors.ring, pos, dir, float(p.cast_ring_scale) * 1.26, life * 0.68, 0.0, 1.5)
 	arena.trigger_camera_punch(dir, p.cast_shake, p.cast_fov_kick)
 
+static func _colors(arena: ArenaMain, id: String) -> Dictionary:
+	var pool: FxPool = _pool(arena)
+	return pool.palettes[id] if pool.palettes.has(id) else _palette(id, pool.low)
 
 static func spawn_dragon_surge_hit(arena: ArenaMain, pos: Vector3, dir: Vector3, p: Dictionary) -> void:
 	if not arena._arena_live():
 		return
-	# 龙翼擦身只留白金音锥，不能触发扣血、格挡或命中逻辑。
-	var colors: Dictionary = VfxLib.combat_colors(CombatIds.CHAR_CHATGPT)
-	_track(arena, VfxLib.spawn_pulse(arena, CombatIds.CHAR_CHATGPT, pos, dir, colors.primary,
-			colors.core, p.hit_ring_scale, 0.24, 0.0, 1.7, arena._is_low_perf()))
+	var colors: Dictionary = _colors(arena, CombatIds.CHAR_CHATGPT)
+	_pulse(arena, colors.mark, pos, dir, p.hit_ring_scale, 0.24, 0.0, 1.7, ArenaMain.HitFeedback.impact_limits(pos, _pool(arena).groups), true)
 	arena.trigger_camera_punch(dir, p.hit_shake, p.cast_fov_kick)
-
 
 static func _ground_contact(victim: FighterController) -> Vector3:
 	var foot: Vector3 = victim.global_position
-	if not victim.is_on_floor():
-		var world: World3D = victim.get_world_3d()
-		if world != null and world.direct_space_state != null:
-			var query: PhysicsRayQueryParameters3D = PhysicsRayQueryParameters3D.create(
-					foot + Vector3.UP * 0.18, foot + Vector3.DOWN * 32.0, CombatIds.LAYER_WORLD)
-			var ground: Dictionary = world.direct_space_state.intersect_ray(query)
-			foot = ground.get("position", foot)
+	if not victim.is_on_floor() and victim.arena_ref is ArenaMain:
+		var ray: RayCast3D = _pool(victim.arena_ref as ArenaMain).ground
+		ray.global_position = foot + Vector3.UP * 0.18
+		ray.force_raycast_update()
+		if ray.is_colliding():
+			foot = ray.get_collision_point()
 	return foot + Vector3.UP * 0.08
 
+static func spawn_black_flash(arena: ArenaMain, pos: Vector3, yaw: float, cap: Vector2 = Vector2.ZERO) -> void:
+	if not arena._arena_live() or arena._is_low_perf():
+		return
+	var layer: Layer = _pool(arena).arcs.take(Mode.BLADE, pos, 0.28, false, cap)
+	if layer == null:
+		return
+	layer.mesh = _pool(arena).quad
+	layer.heading = VfxLib.sword_rotation(yaw, true, layer.blade)
+	_track(arena, layer)
 
 static func spawn_kind_impact(arena: ArenaMain, victim: FighterController, kind: String, axis: Vector3,
 		char_id: String, source: Dictionary = {}) -> void:
 	if not arena._arena_live() or not ArenaMain._live(victim):
 		return
-	var low: bool = arena._is_low_perf()
-	var colors: Dictionary = VfxLib.combat_colors(char_id)
-	var primary: Color = colors.primary
-	var core: Color = colors.core
+	var colors: Dictionary = _colors(arena, char_id)
 	var pos: Vector3 = victim.global_position + Vector3.UP * 1.05
 	var dir: Vector3 = Feel.safe_hit_dir(Vector3.ZERO, axis)
-	var radius: float = 1.0
-	var life: float = 0.2
-	var twist: float = 0.0
-	var travel: float = 0.0
+	var cap: Vector2 = ArenaMain.HitFeedback.impact_limits(pos, _pool(arena).groups)
+	var motion: Vector4 = ArenaMain.HitFeedback.IMPACT_MOTION.get(kind, Vector4(1.0, 0.2, 0.0, 0.0))
 	match kind:
 		Feel.HIT_KIND_LIGHT:
-			radius = clampf(float(source.get("ring_scale", 1.0)), 0.8, 1.28)
-			core = Color("#fff4cd")
-			life = 0.145
-			travel = 0.26
+			motion.x = clampf(float(source.get("ring_scale", 1.0)), 0.8, 1.28)
 		Feel.HIT_KIND_HEAVY:
-			primary = Color("#f12a22")
-			core = Color("#ffcf54")
-			radius = 2.05
-			life = 0.285
-			travel = 0.72
-			_track(arena, arena.spawn_sword_slash_arc(pos, atan2(-dir.x, -dir.z), primary, true, true))
-			_track(arena, VfxLib.spawn_pulse(arena, "ring", pos, dir, core, core, 2.95, 0.21, 0.0, 1.25, low))
+			spawn_black_flash(arena, pos, atan2(-dir.x, -dir.z), cap)
+			_pulse(arena, colors.heavy_ring, pos, dir, 2.95, 0.21, 0.0, 1.25, cap)
 		Feel.HIT_KIND_LAUNCH:
 			pos.y -= 0.7
 			dir = (Vector3.UP + dir * 0.18).normalized()
-			radius = 1.55
-			life = 0.32
-			twist = 2.85
-			travel = 0.76
-			core = core.lerp(Color("#fff1ac"), 0.55)
 		Feel.HIT_KIND_PROJECTILE:
-			radius = clampf(float(source.get("wave_size", 1.7)) * 0.74, 0.95, 1.78)
-			travel = 0.55
-		Feel.HIT_KIND_BEAM:
-			# 只有一层半透明细弧和短火星。高频 tick 不挂预设、不震屏、不再创建光源。
-			primary = Color(primary.lightened(0.32), 0.75)
-			core = Color(core, 0.65)
-			radius = 0.62
-			life = 0.105
-			travel = 0.12
-			twist = 0.62
+			motion.x = clampf(float(source.get("wave_size", 1.7)) * 0.74, 0.95, 1.78)
 		Feel.HIT_KIND_SHOCKWAVE:
 			pos = _ground_contact(victim)
 			dir = Vector3.UP
-			radius = clampf(float(source.get("wave_size", 6.0)) * 0.62, 3.1, 5.6)
-			life = 0.39
-			core = core.lerp(Color("#e8cfab"), 0.36)
+			motion.x = clampf(float(source.get("wave_size", 6.0)) * 0.62, 3.1, 5.6)
 		Feel.HIT_KIND_GUARD:
 			pos -= dir * 0.9
-			primary = Color("#28bfff")
-			core = Color("#acffff")
-			radius = 1.18
-			life = 0.225
-			travel = -0.16
-			if not low:
-				_track(arena, VfxLib.spawn_pulse(arena, "ring", pos, dir, core, core, 1.42, 0.16))
+			if not arena._is_low_perf():
+				_pulse(arena, colors.guard_ring, pos, dir, 1.42, 0.16, 0.0, 0.0, cap)
 		Feel.HIT_KIND_KO:
-			primary = Color("#fa482d")
-			core = Color("#ffe998")
-			radius = 3.1
-			life = 0.42
-			travel = 1.25
-			_track(arena, VfxLib.spawn_pulse(arena, "ring", pos, Vector3.UP, core, core, 4.8, 0.34, 0.0, 0.55, low))
-	_track(arena, VfxLib.spawn_pulse(arena, kind, pos, dir, primary, core, radius, life, twist, travel, low))
-	# 只在真正穿透或冲击时叠加施法者的印记，防御和持续伤害永远不吃这一层。
-	if not low and _SKILL_MARK_KINDS.has(kind) and source.has("skill_origin") and char_id in CombatIds.ALL_CHARS:
-		var mark_pos: Vector3 = victim.global_position + Vector3.UP
-		var spin: float = 2.4 if char_id == CombatIds.CHAR_WHALE else 0.0
-		_track(arena, VfxLib.spawn_pulse(arena, char_id, mark_pos, axis, colors.primary, colors.core,
-				minf(radius * 1.1, 2.1), 0.20, spin, -0.25))
-
-
+			_pulse(arena, colors.ko_ring, pos, Vector3.UP, 4.8, 0.34, 0.0, 0.55, cap)
+	_pulse(arena, colors[kind] if Feel.HIT_PROFILES.has(kind) else colors.ring, pos, dir, motion.x, motion.y, motion.z, motion.w, cap, true)
+	if not arena._is_low_perf() and _SKILL_MARK_KINDS.has(kind) and source.has("skill_origin") and char_id in CombatIds.ALL_CHARS:
+		_pulse(arena, colors.mark, victim.global_position + Vector3.UP, axis, minf(motion.x * 1.1, 2.1), 0.20,
+				2.4 if char_id == CombatIds.CHAR_WHALE else 0.0, -0.25, cap)
 
 static func spawn_combat_burst(arena: ArenaMain, pos: Vector3, dir: Vector3,
 		primary: Color, core: Color, ring_scale: float, ring_count: int,
 		spark_count: int, ground_ripple: bool) -> void:
-	if not arena._arena_live():
+	if not arena._arena_live() or not pos.is_finite() or not is_finite(ring_scale) or ArenaMain.HitFeedback.consume_melee_burst(arena, pos, dir):
 		return
-	if ArenaMain.HitFeedback.consume_melee_burst(arena, pos, dir):
-		return
-	var axis := Feel.safe_hit_dir(Vector3.ZERO, dir)
-	var low := arena._is_low_perf()
-	VfxLib.spawn_hit_spark(arena, pos, ring_count >= 2, "", low)
-	var white := core.lerp(Color.WHITE, 0.85)
-	for i in range(ring_count + 1):
-		var radius := ring_scale * (0.85 if i == 0 else 1.3 + 0.48 * i)
-		arena.spawn_shockwave(pos + axis * (0.16 * i), white if i == 0 else primary.lerp(core, 0.18 * (i - 1)), radius, 0.16 + 0.085 * i)
-		if not arena.shockwaves.is_empty():
-			var ring: MeshInstance3D = arena.shockwaves.back()["node"]
-			ring.quaternion = Quaternion(Vector3.UP, axis)
+	var axis: Vector3 = Feel.safe_hit_dir(Vector3.ZERO, dir)
+	var pool: FxPool = _pool(arena)
+	var cap: Vector2 = ArenaMain.HitFeedback.impact_limits(pos, pool.groups)
+	var white: Color = core.lerp(Color.WHITE, 0.85)
+	for i: int in mini(ring_count + 1, pool.waves.idle.size()):
+		var radius: float = ring_scale * (0.85 if i == 0 else 1.3 + 0.48 * i)
+		var color: Color = white if i == 0 else primary.lerp(core, 0.18 * (i - 1))
+		_wave(arena, pos + axis * (0.16 * i), axis, color, radius, 0.16 + 0.085 * i, false, cap, i == 0)
 	if ground_ripple:
 		arena.spawn_dust_ring(Vector3(pos.x, 0.09, pos.z), primary, ring_scale * 2.65)
-	var shard := PrismMesh.new()
-	shard.size = Vector3(0.085, ring_scale * 0.44, 0.065)
-	var side := axis.cross(Vector3.UP).normalized()
-	if side.is_zero_approx():
-		side = Vector3.RIGHT
-	var up := side.cross(axis)
-	var count := ceili(spark_count * 0.5) if low else spark_count
-	var speed_scale := sqrt(maxf(ring_scale, 0.01))
-	for i in range(count):
-		var angle := i * 2.39996
-		var radial := side * cos(angle) + up * sin(angle)
-		var ray := (axis * (0.35 + (i % 5) * 0.32) + radial).normalized()
-		var m := MeshInstance3D.new()
-		var mat := StandardMaterial3D.new()
-		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		var rem := i % 3
-		mat.albedo_color = white if rem == 0 else (core if rem == 1 else primary)
-		m.mesh = shard
-		m.material_override = mat
-		m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		m.quaternion = Quaternion(Vector3.UP, ray)
-		m.position = pos + ray * 0.42
-		arena.add_child(m)
-		var life := 0.22 + (i % 7) * 0.025
-		arena.fx_particles.append({"node": m, "mat": mat, "vel": ray * (8.0 + i % 9) * speed_scale,
-			"life": life, "max_life": life})
-
+	var side: Vector3 = Feel.safe_hit_dir(Vector3.ZERO, axis.cross(Vector3.UP), Vector3.RIGHT)
+	var up: Vector3 = side.cross(axis)
+	var count: int = ceili(spark_count * 0.5) if pool.low else spark_count
+	var speed_scale: float = sqrt(maxf(ring_scale, 0.01))
+	for i: int in mini(count, pool.particles.available - 12):
+		var radial: Vector3 = side * cos(i * 2.39996) + up * sin(i * 2.39996)
+		var ray: Vector3 = (axis * (0.35 + (i % 5) * 0.32) + radial).normalized()
+		var layer: Layer = pool.particles.take(Mode.SPARK, pos + ray * 0.42, 0.22 + (i % 7) * 0.025, false, cap)
+		if layer == null:
+			break
+		layer.mesh = pool.shard
+		layer.tint = white if i % 3 == 0 else (core if i % 3 == 1 else primary)
+		layer.heading = Quaternion(Vector3.UP, ray)
+		layer.size = Vector3(1.0, ring_scale, 1.0)
+		layer.velocity = ray * (8.0 + i % 9) * speed_scale
+		_track(arena, layer)
 
 static func spawn_fx_burst(arena: ArenaMain, pos: Vector3, color: Color, count: int, size_s: float, life: float) -> void:
-	if not arena._arena_live():
+	if not arena._arena_live() or ArenaMain.HitFeedback.suppresses_legacy_sparks(arena, pos, count, size_s):
 		return
-	# Vitals 与领域旧接口还会在胸口请求两组小球。已由同一次受击接管时只画一批灼烧火星。
-	if (count == 3 or count == 4) and size_s <= 0.18:
-		for target: FighterController in arena.fighters:
-			if ArenaMain._live(target) and target.has_meta(ArenaMain.HitFeedback.PENDING_HIT) \
-					and pos.is_equal_approx(target.global_position + Vector3.UP * 1.2):
-				return
 	# 龙翼突进仅在释放帧发出这次特效，无投射物。
 	if count == 18 and is_equal_approx(size_s, 0.42):
-		for f in arena.fighters:
+		for f: FighterController in arena.fighters:
 			if not ArenaMain._live(f) or f.char_id != CombatIds.CHAR_CHATGPT or f.state_name != "dodge":
 				continue
 			if f.cast_slot == CombatIds.SLOT_E and f.cast_fired and pos.is_equal_approx(f.global_position + Vector3.UP):
 				arena.spawn_skill_cast_burst(f, CombatIds.CHAR_CHATGPT, CombatIds.SLOT_E)
 				return
-	var sp := _shared_sphere_mesh()
-	var safe_life := maxf(life, 0.05)
-	for i in range(count):
-		var m := MeshInstance3D.new()
-		var base_r := maxf(size_s * randf_range(0.5, 1.1), 0.02)
-		var mat := StandardMaterial3D.new()
-		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		mat.albedo_color = color
-		m.mesh = sp
-		m.material_override = mat
-		m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		m.position = pos
-		m.scale = Vector3.ONE * base_r
-		arena.add_child(m)
-		arena.fx_particles.append({
-			"node": m, "mat": mat,
-			"vel": Vector3(randf_range(-7.5, 7.5), randf_range(1.5, 8.5), randf_range(-7.5, 7.5)),
-			"life": safe_life * randf_range(0.7, 1.25), "max_life": safe_life, "base_scale": base_r,
-		})
-
-
-static func spawn_shockwave(arena: ArenaMain, pos: Vector3, color: Color, max_r: float, duration: float) -> void:
-	if not arena._arena_live():
-		return
-	var m := MeshInstance3D.new()
-	var mat := StandardMaterial3D.new()
-	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mat.albedo_color = Color(color.r, color.g, color.b, 0.9)
-	m.mesh = _shared_shockwave_torus()
-	m.material_override = mat
-	m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	m.position = pos
-	m.scale = Vector3(0.4, 0.25, 0.4)
-	arena.add_child(m)
-	arena.shockwaves.append({"node": m, "mat": mat, "age": 0.0, "dur": duration, "max_r": max_r})
-
+	var pool: FxPool = _pool(arena)
+	for i: int in mini(count, pool.particles.available - 12):
+		var layer: Layer = pool.particles.take(Mode.SPARK, pos, maxf(life, 0.05) * randf_range(0.7, 1.25))
+		if layer == null:
+			break
+		layer.mesh = pool.sphere
+		layer.size *= maxf(size_s * randf_range(0.5, 1.1), 0.02)
+		layer.velocity = Vector3(randf_range(-7.5, 7.5), randf_range(1.5, 8.5), randf_range(-7.5, 7.5))
+		layer.tint = color
+		_track(arena, layer)
 
 static func spawn_slash_arc(arena: ArenaMain, pos: Vector3, yaw: float, color: Color, heavy: bool) -> void:
 	if not arena._arena_live():
@@ -318,93 +396,55 @@ static func spawn_slash_arc(arena: ArenaMain, pos: Vector3, yaw: float, color: C
 	VfxLib.spawn_melee_slash(arena, pos, yaw, 4 if heavy else 1, heavy, arena._is_low_perf())
 	if heavy:
 		arena.spawn_sword_slash_arc(pos, yaw, color, true, false)
-	var m := MeshInstance3D.new()
-	var mat := StandardMaterial3D.new()
-	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mat.albedo_color = Color(color.r, color.g, color.b, 0.88)
-	m.mesh = _shared_slash_torus(heavy)
-	m.material_override = mat
-	m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	m.position = pos
-	m.rotation = Vector3(randf_range(-0.3, 0.3), yaw, 0.35 if heavy else -0.25)
-	m.scale = Vector3(1.0, 0.14, 1.0)
-	arena.add_child(m)
-	arena.slash_arcs.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.20})
+	var layer: Layer = _pool(arena).arcs.take(Mode.SLASH, pos, 0.20)
+	if layer != null:
+		layer.mesh = _shared_slash_torus(heavy)
+		layer.tint = Color(color, 0.88)
+		layer.heading = Quaternion.from_euler(Vector3(randf_range(-0.3, 0.3), yaw, 0.35 if heavy else -0.25))
+		_track(arena, layer)
 
+static func spawn_shockwave(arena: ArenaMain, pos: Vector3, color: Color, max_r: float, duration: float) -> void:
+	_wave(arena, pos, Vector3.UP, color, max_r, duration, false)
 
 static func spawn_dust_ring(arena: ArenaMain, pos: Vector3, color: Color, max_r: float) -> void:
-	if not arena._arena_live():
-		return
-	var m := MeshInstance3D.new()
-	var mat := StandardMaterial3D.new()
-	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mat.albedo_color = Color(color.r, color.g, color.b, 0.45)
-	m.mesh = _shared_dust_torus()
-	m.material_override = mat
-	m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	m.position = Vector3(pos.x, maxf(0.08, pos.y), pos.z)
-	m.scale = Vector3(0.35, 0.16, 0.35)
-	arena.add_child(m)
-	arena.shockwaves.append({"node": m, "mat": mat, "age": 0.0, "dur": 0.34, "max_r": max_r,
-			"peak_alpha": 0.45, "thickness": 0.16})
+	spawn_landing_puff(arena, pos, color, max_r)
 
+static func spawn_landing_puff(arena: ArenaMain, pos: Vector3, color: Color = Color(0.80, 0.86, 0.95), max_r: float = 1.6) -> void:
+	pos.y = maxf(0.08, pos.y)
+	_wave(arena, pos, Vector3.UP, color, max_r, 0.34, true)
+
+static func spawn_wall_jump_puff(arena: ArenaMain, pos: Vector3, normal: Vector3) -> void:
+	if normal.is_finite() and not normal.is_zero_approx():
+		_wave(arena, pos, normal.normalized(), Color(0.78, 0.85, 0.88), 0.5, 0.24, true)
+
+static func _wave(arena: ArenaMain, pos: Vector3, axis: Vector3, color: Color, radius: float, life: float,
+		dust: bool, cap: Vector2 = Vector2.ZERO, lead: bool = false) -> void:
+	if not is_instance_valid(arena) or not arena._arena_live() or not is_finite(radius) or radius <= 0.0:
+		return
+	var pool: FxPool = _pool(arena)
+	var layer: Layer = pool.waves.take(Mode.WAVE, pos, life, lead, cap)
+	if layer != null:
+		layer.mesh = pool.dust if dust else pool.wave
+		layer.heading = Quaternion(Vector3.UP, axis)
+		layer.size = Vector3(radius, 0.16, minf(0.35, radius * 0.24)) if dust else Vector3(radius, 0.25, 0.6)
+		layer.tint = Color(color, 0.45 if dust else 0.9)
+		_track(arena, layer)
+	if dust and not pool.low and (axis.y < 0.9 or radius >= 1.5) and pool.particles.available >= 14:
+		var tangent: Vector3 = Vector3.RIGHT if axis.y > 0.9 else axis.cross(Vector3.UP).normalized()
+		for i: int in 2:
+			var puff: Layer = pool.particles.take(Mode.SPARK, pos, 0.19)
+			if puff == null:
+				break
+			puff.mesh = pool.sphere
+			puff.size = Vector3(0.115, 0.08, 0.115)
+			puff.tint = Color(color, 0.28)
+			puff.velocity = axis * 1.5 + tangent * (1.25 if i == 0 else -1.25)
+			_track(arena, puff)
 
 static func update(arena: ArenaMain, delta: float) -> void:
+	var pool: FxPool = _pool(arena)
+	if pool.low != arena._is_low_perf():
+		_warm_motifs(pool, arena._is_low_perf())
 	ArenaMain.HitFeedback.flush_pending_hits(arena)
-	var particles := arena.fx_particles
-	for i in range(particles.size() - 1, -1, -1):
-		var p: Dictionary = particles[i]
-		var node_v: Variant = p["node"]
-		if p.has("bound"):
-			if not ArenaMain._live(node_v):
-				arena._retire_fx(node_v)
-				particles.remove_at(i)
-			continue
-		var life_left := float(p["life"]) - delta
-		p["life"] = life_left
-		if life_left <= 0.0 or not ArenaMain._live(node_v):
-			arena._retire_fx(node_v)
-			particles.remove_at(i)
-			continue
-		var m: MeshInstance3D = node_v
-		var v: Vector3 = p["vel"]
-		v.y -= 14.0 * delta
-		p["vel"] = v
-		m.position += v * delta
-		var t := clampf(life_left / maxf(0.0001, float(p["max_life"])), 0.0, 1.0)
-		var sc := t * float(p.get("base_scale", 1.0))
-		m.scale = Vector3(sc, sc, sc)
-		(p["mat"] as StandardMaterial3D).albedo_color.a = t
-	var waves := arena.shockwaves
-	for i in range(waves.size() - 1, -1, -1):
-		var s: Dictionary = waves[i]
-		var age := float(s["age"]) + delta
-		s["age"] = age
-		var t := age / maxf(0.0001, float(s["dur"]))
-		var node_v: Variant = s["node"]
-		if t >= 1.0 or not ArenaMain._live(node_v):
-			arena._retire_fx(node_v)
-			waves.remove_at(i)
-			continue
-		var m: MeshInstance3D = node_v
-		var inv_t := 1.0 - t
-		var r := lerpf(0.6, float(s["max_r"]), 1.0 - inv_t * inv_t * inv_t)
-		m.scale = Vector3(r, float(s.get("thickness", 0.25)), r)
-		(s["mat"] as StandardMaterial3D).albedo_color.a = inv_t * float(s.get("peak_alpha", 0.9))
-	var arcs := arena.slash_arcs
-	for i in range(arcs.size() - 1, -1, -1):
-		var a: Dictionary = arcs[i]
-		var age := float(a["age"]) + delta
-		a["age"] = age
-		var t := age / maxf(0.0001, float(a["dur"]))
-		var node_v: Variant = a["node"]
-		if t >= 1.0 or not ArenaMain._live(node_v):
-			arena._retire_fx(node_v)
-			arcs.remove_at(i)
-			continue
-		var m: MeshInstance3D = node_v
-		var xy := 1.0 + t * 0.85
-		m.scale = Vector3(xy, 0.14, xy)
-		(a["mat"] as StandardMaterial3D).albedo_color.a = (1.0 - t) * 0.9
+	for bank: Bank in pool.groups:
+		bank.advance(arena, delta)

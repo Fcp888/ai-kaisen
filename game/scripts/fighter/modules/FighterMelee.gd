@@ -3,6 +3,7 @@ extends RefCounted
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const HitRules = preload("res://scripts/combat/HitReactionRules.gd")
 const _ACTIVE_AT := 0.24
 const _HIT_AT := 0.34
 const _LUNGE_END := 0.52
@@ -126,7 +127,6 @@ static func resolve_melee_hit(fighter: FighterController) -> void:
 		if (fighter.is_dead or fighter.is_queued_for_deletion() or fighter.hitstun_timer > 0.0
 				or fighter.state_name != state or fighter.attack_step != step):
 			return
-	var kb := fwd * (4.5 if step < 3 else (7.5 if step == 3 else 13.5)) + Vector3.UP * (5.2 if finisher else 1.0)
 	var my_chest := origin + Vector3.UP * 1.05
 	var hit_any: bool = false
 	var p: Dictionary = _EMPTY_PROFILE
@@ -143,6 +143,10 @@ static func resolve_melee_hit(fighter: FighterController) -> void:
 		if p.is_empty():
 			p = Feel.get_melee_profile(step)
 			p["hit_kind"] = Feel.HIT_KIND_HEAVY if finisher else Feel.HIT_KIND_LIGHT
+			p["attack_step"] = step
+			p["skill_origin"] = "melee_%d" % step
+		var hit_dir: Vector3 = Feel.safe_hit_dir(origin, foe.global_position, fwd)
+		var kb: Vector3 = HitRules.melee_impulse(step, hit_dir, origin.distance_to(foe.global_position), foe.is_on_floor())
 		if not foe.take_hit(dmg, kb, step >= 3, fighter, 0.0, p):
 			continue
 		if is_instance_valid(arena) and is_instance_valid(foe):
@@ -150,7 +154,6 @@ static func resolve_melee_hit(fighter: FighterController) -> void:
 			if palette.is_empty():
 				palette = Feel.get_accent_pair(fighter.char_id)
 			arena.trigger_local_hitstop(fighter, foe, p)
-			var hit_dir: Vector3 = Feel.safe_hit_dir(origin, foe.global_position, fwd)
 			arena.spawn_combat_burst(foe.global_position + Vector3.UP * 1.05, hit_dir,
 				palette.primary, palette.core, p.ring_scale, p.ring_count, p.spark_count, finisher)
 			if not hit_any:

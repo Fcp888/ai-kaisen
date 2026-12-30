@@ -3,6 +3,7 @@ class_name FighterSkeletonRig
 ## 只在 Skeleton3D 的动画后处理阶段叠加姿态，不参与移动、命中或动画播放。
 
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const HitPose = preload("res://scripts/fighter/modules/HitReactionPose.gd")
 const HEAD_WEIGHT := 0.62
 const CHEST_WEIGHT := 0.24
 const HALF_FOV := deg_to_rad(115.0)
@@ -11,8 +12,9 @@ const TELEPORT_DISTANCE := 1.5
 const HIT_IMPULSE_DECAY := 11.0 # 受击骨骼脉冲的指数衰减速率（越大回弹越快）
 
 var _skeleton: Skeleton3D
-var _head_index := -1
-var _chest_index := -1
+var _head_index: int = -1
+var _chest_index: int = -1
+var _hit_bones: PackedInt32Array = PackedInt32Array([-1, -1, -1, -1, -1])
 var _screen: VisibleOnScreenNotifier3D
 var _target: Node3D
 var _head: LookAtModifier3D
@@ -26,15 +28,19 @@ var _last_position := Vector3.ZERO
 var _weight := 0.0
 var _aim := Vector3.ZERO # 角色局部空间的方位角、高度、水平距离
 
-# 叠加式受击骨骼脉冲（脊柱/胸/头）。方向由局部命中方向符号决定，受击结束后平滑衰减归零。
-# pitch：胸椎后仰（前正后负）；roll：侧向偏胸（左正右负）；yaw：头/肩扭转。
-var hit_pitch := 0.0
-var hit_roll := 0.0
-var hit_yaw := 0.0
-var _hit_kind := ""
-var _hit_dir_local := Vector3.ZERO
-var _hit_decay_until := 0.0
-
+# 叠加式受击骨骼脉冲（脊柱/胸/头/肩）。方向由局部命中方向符号决定，受击结束后平滑衰减归零。
+var hit_pitch: float = 0.0
+var hit_roll: float = 0.0
+var hit_yaw: float = 0.0
+var _spine_fold: float = 0.0
+var _shoulder_hunch: float = 0.0
+var _head_snap: float = 1.0
+var _hit_kind: String = ""
+var _hit_pose_key: String = ""
+var _hit_dir_local: Vector3 = Vector3.ZERO
+var _hit_hold_left: float = 0.0
+var _hit_decay_rate: float = HIT_IMPULSE_DECAY
+var _hit_decay_until: float = 0.0
 
 func bind(model: Node3D) -> void:
 	dispose()
@@ -47,52 +53,54 @@ func bind(model: Node3D) -> void:
 			break
 	if _skeleton == null:
 		return
-	for i in _skeleton.get_bone_count():
-		var key := String(_skeleton.get_bone_name(i)).to_lower().replace("_", "")
-		match key:
-			"head", "jbipchead", "mixamorighead", "頭":
-				_head_index = i
-			"chest", "jbipcchest", "mixamorigspine2", "上半身2", "上半身２":
-				_chest_index = i
-			"upperchest", "jbipcupperchest", "spine2", "上半身":
-				if _chest_index < 0:
-					_chest_index = i
+	_hit_bones = HitPose.find_rig_bones(_skeleton)
+	_head_index = _hit_bones[0]
+	_chest_index = _hit_bones[1]
 	_screen = VisibleOnScreenNotifier3D.new()
 	_screen.aabb = AABB(Vector3(-1.5, -0.5, -1.5), Vector3(3.0, 3.0, 3.0))
 	model.add_child(_screen)
 
-
 ## 记录一次受击的叠加骨骼脉冲（只写数据，不要求骨架已绑定；headless 下也可供 QA 校验方向符号）。
-## local_dir 为角色局部空间的命中方向（+Z 向后、+X 向右，与 FighterVisualPose 约定一致）。
 func note_hit(kind: String, local_dir: Vector3, _heavy: bool = false) -> void:
-	var prof: Dictionary = Feel.get_hit_kind_profile(kind)
+	var bp: Dictionary = HitPose.compute_bone_profile(kind, local_dir, Feel.get_hit_kind_profile(kind))
 	_hit_kind = kind
+	_hit_pose_key = str(bp["pose_key"])
 	_hit_dir_local = local_dir
-	# 前后（z）驱动胸椎后仰，左右（x）驱动侧向偏胸与头肩扭转，符号明确可辨。
-	hit_pitch = local_dir.z * float(prof["spine_pitch"])
-	hit_roll = -local_dir.x * float(prof["spine_roll"])
-	hit_yaw = local_dir.x * float(prof["spine_roll"]) * 0.5 + local_dir.x * float(prof["head_roll"]) * 0.5
-	_hit_decay_until = clampf(float(prof["hitstun"]) * 0.9 + 0.08, 0.08, 0.6)
-
+	hit_pitch = float(bp["hit_pitch"])
+	hit_roll = float(bp["hit_roll"])
+	hit_yaw = float(bp["hit_yaw"])
+	_spine_fold = float(bp["spine_fold"])
+	_shoulder_hunch = float(bp["shoulder_hunch"])
+	_head_snap = float(bp["head_snap"])
+	_hit_hold_left = float(bp["hold_time"])
+	_hit_decay_rate = float(bp["decay_rate"])
+	_hit_decay_until = float(bp["decay_until"])
 
 ## 供 QA 与 FighterVisualPose 读取最近一次受击的方向性数据（不含节点引用）。
 func get_last_hit_reaction() -> Dictionary:
-	return {"kind": _hit_kind, "dir": _hit_dir_local, "pitch": hit_pitch, "roll": hit_roll, "yaw": hit_yaw}
+	return {
+		"kind": _hit_kind, "pose_key": _hit_pose_key, "dir": _hit_dir_local,
+		"pitch": hit_pitch, "roll": hit_roll, "yaw": hit_yaw, "spine_fold": _spine_fold,
+	}
 
+func _clear_hit_state() -> void:
+	hit_pitch = 0.0; hit_roll = 0.0; hit_yaw = 0.0
+	_spine_fold = 0.0; _shoulder_hunch = 0.0; _head_snap = 1.0
+	_hit_kind = ""; _hit_pose_key = ""; _hit_dir_local = Vector3.ZERO
+	_hit_hold_left = 0.0; _hit_decay_rate = HIT_IMPULSE_DECAY; _hit_decay_until = 0.0
 
 func _advance_hit_impulse(dt: float) -> void:
 	if _hit_decay_until <= 0.0:
-		if not is_zero_approx(hit_pitch) or not is_zero_approx(hit_roll) or not is_zero_approx(hit_yaw):
-			hit_pitch = 0.0
-			hit_roll = 0.0
-			hit_yaw = 0.0
+		if not (is_zero_approx(hit_pitch) and is_zero_approx(hit_roll) and is_zero_approx(hit_yaw)
+				and is_zero_approx(_spine_fold) and is_zero_approx(_shoulder_hunch)):
+			hit_pitch = 0.0; hit_roll = 0.0; hit_yaw = 0.0; _spine_fold = 0.0; _shoulder_hunch = 0.0
 		return
 	_hit_decay_until = maxf(0.0, _hit_decay_until - dt)
-	# 指数衰减保证单调平滑归零，不出现反向回弹或 NaN。
-	var keep: float = exp(-HIT_IMPULSE_DECAY * dt)
-	hit_pitch *= keep
-	hit_roll *= keep
-	hit_yaw *= keep
+	if _hit_hold_left > 0.0:
+		_hit_hold_left = maxf(0.0, _hit_hold_left - dt)
+		return
+	var keep: float = exp(-_hit_decay_rate * dt)
+	hit_pitch *= keep; hit_roll *= keep; hit_yaw *= keep; _spine_fold *= keep; _shoulder_hunch *= keep
 
 
 func tick(fighter: FighterController, dt: float) -> void:
@@ -135,12 +143,11 @@ func _build(fighter: FighterController) -> void:
 		if _head_index >= 0:
 			_head = _make_look(fighter, _head_index, 55.0, 25.0)
 	_build_springs()
-	# 叠加式受击脉冲修饰器：在视线/弹簧之后叠加上一层胸椎/头部冲击偏移。
-	if _head_index >= 0 or _chest_index >= 0:
+	# 叠加式受击脉冲修饰器：在视线/弹簧之后叠加上一层脊柱/胸椎/肩/头部冲击偏移。
+	if _head_index >= 0 or _chest_index >= 0 or _hit_bones[2] >= 0:
 		_hit_mod = HitImpulseModifier.new()
 		_hit_mod.rig = self
-		_hit_mod.chest = _chest_index
-		_hit_mod.head = _head_index
+		_hit_mod.bones = _hit_bones
 		_hit_mod.active = true
 		_skeleton.add_child(_hit_mod)
 
@@ -197,7 +204,7 @@ func _resolve_gaze_enemy(fighter: FighterController) -> FighterController:
 
 
 func _can_look(fighter: FighterController) -> bool:
-	if fighter.state_name in ["down", "downed", "knockdown"]:
+	if HitPose.is_downed_fighter(fighter):
 		return false
 	if fighter.hitstun_timer > 0.0 and fighter.hitstun_duration > 0.3:
 		return false
@@ -287,32 +294,18 @@ class SpringLimits:
 			skeleton.set_bone_pose_rotation(bones[i], source.slerp(result, blend).normalized())
 
 
-# 在动画后处理阶段把受击脉冲叠加到胸椎与头部。脉冲由 rig 每帧指数衰减，归零后零开销。
+# 在动画后处理阶段把受击脉冲叠加到脊柱、胸椎、肩部与头部。脉冲由 rig 衰减，归零后零开销。
 class HitImpulseModifier:
 	extends SkeletonModifier3D
 
 	var rig: FighterSkeletonRig = null
-	var chest := -1
-	var head := -1
+	var bones: PackedInt32Array = PackedInt32Array([-1, -1, -1, -1, -1])
 
 	func _process_modification() -> void:
-		var sk := get_skeleton()
-		if sk == null or rig == null:
-			return
-		var pitch: float = rig.hit_pitch
-		var roll: float = rig.hit_roll
-		var yaw: float = rig.hit_yaw
-		if is_zero_approx(pitch) and is_zero_approx(roll) and is_zero_approx(yaw):
-			return
-		if chest >= 0 and chest < sk.get_bone_count():
-			sk.set_bone_pose_rotation(chest, _twist(sk.get_bone_pose_rotation(chest), pitch, roll, yaw))
-		if head >= 0 and head < sk.get_bone_count() and head != chest:
-			# 头在已偏转的胸椎上再补一记甩头，读感更脆。
-			sk.set_bone_pose_rotation(head, _twist(sk.get_bone_pose_rotation(head), pitch * 0.5, roll, yaw * 0.6))
-
-	func _twist(base: Quaternion, p: float, r: float, y: float) -> Quaternion:
-		var impulse := Quaternion.from_euler(Vector3(p, y, r))
-		return (base * impulse).normalized()
+		var sk: Skeleton3D = get_skeleton()
+		if sk != null and rig != null:
+			HitPose.apply_hit_bones(sk, bones, rig.hit_pitch, rig.hit_roll, rig.hit_yaw,
+					rig._spine_fold, rig._shoulder_hunch, rig._head_snap)
 
 
 func _spring_kind(bone_name: String) -> String:
@@ -401,12 +394,7 @@ func reset_for_round() -> void:
 	_running = false
 	_aim = Vector3.ZERO
 	_set_weight(0.0)
-	hit_pitch = 0.0
-	hit_roll = 0.0
-	hit_yaw = 0.0
-	_hit_kind = ""
-	_hit_dir_local = Vector3.ZERO
-	_hit_decay_until = 0.0
+	_clear_hit_state()
 	if is_instance_valid(_limits):
 		_limits.active = false
 	if is_instance_valid(_spring):
@@ -419,22 +407,9 @@ func dispose() -> void:
 	for node in [_head, _chest, _limits, _spring, _hit_mod, _target, _screen]:
 		if is_instance_valid(node) and not node.is_queued_for_deletion():
 			node.queue_free()
-	_head = null
-	_chest = null
-	_limits = null
-	_spring = null
-	_hit_mod = null
-	_target = null
-	_screen = null
-	_skeleton = null
-	_head_index = -1
-	_chest_index = -1
-	_built = false
-	_running = false
-	_weight = 0.0
-	hit_pitch = 0.0
-	hit_roll = 0.0
-	hit_yaw = 0.0
-	_hit_kind = ""
-	_hit_dir_local = Vector3.ZERO
-	_hit_decay_until = 0.0
+	_head = null; _chest = null; _limits = null; _spring = null
+	_hit_mod = null; _target = null; _screen = null; _skeleton = null
+	_head_index = -1; _chest_index = -1
+	_hit_bones = PackedInt32Array([-1, -1, -1, -1, -1])
+	_built = false; _running = false; _weight = 0.0
+	_clear_hit_state()

@@ -9,6 +9,7 @@ const SHATTER_SECONDS: float = 0.55
 const SPARK_SECONDS: float = 0.50
 
 const SHADER_SPARKS: Shader = preload("res://shaders/domain_sparks.gdshader")
+const MultiFx = preload("res://scripts/arena/domain/MultiDomainClashFx.gd")
 
 var sparks: MultiMeshInstance3D = null
 var magic_circle: MeshInstance3D = null
@@ -25,6 +26,7 @@ var sw_mesh: PlaneMesh = null
 var sw_t: float = -1.0
 var arcs: Array[MeshInstance3D] = []
 var arc_mats: Array[ShaderMaterial] = []
+var multi_fx: MultiFx = MultiFx.new()
 
 func _load_shader(path: String) -> Shader:
 	if not ResourceLoader.exists(path):
@@ -140,10 +142,12 @@ func build(root: Node3D, canopy: Node3D, initial_radius: float) -> void:
 			canopy.add_child(arc)
 			arcs.append(arc)
 			arc_mats.append(mat)
+	multi_fx.build(canopy, initial_radius)
 
 func apply_radius(active_radius: float, is_closed_barrier: bool, is_active: bool, radius_changed: bool) -> void:
 	if shield != null:
 		shield.visible = is_closed_barrier and is_active
+	multi_fx.apply_radius(active_radius)
 	if not radius_changed:
 		return
 	# batch3 叠层尺寸同步：法阵 / 结界球 / 冲击环随 active_radius 缩放。
@@ -171,6 +175,7 @@ func apply_detail(low: bool, clash_active: bool, elapsed: float) -> void:
 	if low:
 		for arc: MeshInstance3D in arcs:
 			arc.visible = false
+	multi_fx.apply_detail(low)
 
 func apply_palette(domain_a: Dictionary, accent: Color, is_closed_barrier: bool, clash_active: bool) -> void:
 	# batch3：法阵逐笔绘制（对顶立即成阵）、结界球配色、冲击环复位、电弧辉光色。
@@ -244,8 +249,18 @@ func update(delta: float, elapsed: float, clash_active: bool, low_perf: bool, he
 			ripple_t = -1.0
 	if sw_t >= 0.0:
 		advance_sw_ring(delta)
-	if clash_active and not low_perf and not headless and not arcs.is_empty():
+	if clash_active and not low_perf and not headless and not arcs.is_empty() and multi_fx._active_count < 3:
 		_update_arcs(owner_fighter, challenger_fighter, center_pos, active_radius)
+
+func configure_multi_clash(clash_count: int, participants: Array[Dictionary], active_radius: float) -> void:
+	multi_fx.configure(clash_count, participants, active_radius)
+	if clash_count >= 3:
+		for arc: MeshInstance3D in arcs:
+			arc.visible = false
+
+func update_multi(elapsed: float, clash_count: int, instability: float, time_left: float, low_perf: bool, headless: bool, casters: Array[Node], center_pos: Vector3) -> void:
+	if clash_count >= 3:
+		multi_fx.update(elapsed, instability, time_left, low_perf, headless, casters, center_pos)
 
 ## 对顶双电弧：局部 X 轴从 a 指向 b、缩放 X 为距离、位置放中点（着色器文档约定）。
 func _update_arcs(owner_fighter: Node, challenger_fighter: Node, center_pos: Vector3, active_radius: float) -> void:
@@ -307,6 +322,7 @@ func enter_shatter(accent: Color, shatter: float, headless: bool, low_perf: bool
 	if sparks != null and sparks.material_override is ShaderMaterial:
 		(sparks.material_override as ShaderMaterial).set_shader_parameter("pigment", accent)
 	update_sparks(shatter, headless, low_perf, center, radius)
+	multi_fx.enter_shatter()
 
 func update_shatter(delta: float, shatter: float, headless: bool, low_perf: bool, center: Vector3, radius: float) -> void:
 	update_sparks(shatter, headless, low_perf, center, radius)
@@ -314,6 +330,7 @@ func update_shatter(delta: float, shatter: float, headless: bool, low_perf: bool
 	if magic_mat != null and not low_perf:
 		magic_mat.set_shader_parameter("fade_out", clampf(shatter, 0.0, 1.0))
 	advance_sw_ring(delta)
+	multi_fx.update_shatter(shatter)
 
 func reset() -> void:
 	magic_draw_t = -1.0
@@ -335,3 +352,4 @@ func reset() -> void:
 		sw_ring.visible = false
 	for arc: MeshInstance3D in arcs:
 		arc.visible = false
+	multi_fx.reset()

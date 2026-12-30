@@ -4,6 +4,7 @@ extends RefCounted
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
+const FighterRingFx = preload("res://scripts/fighter/modules/FighterRingFx.gd")
 const GHOST_LIFE := 0.24
 const GHOST_LIMIT := 3
 const SKIP_BONE_KEYS := {"pelvis": true, "skirt": true, "tail": true, "clavicle": true}
@@ -24,6 +25,9 @@ class StatusRing extends MeshInstance3D:
 	var aura: MeshInstance3D
 	var charge: MeshInstance3D
 	var dodge_wave: MeshInstance3D
+	var wall_fade: float = 0.0
+	var wall_phase: float = 0.0
+	var wall_rim: MeshInstance3D
 
 
 class DodgeEcho extends MeshInstance3D:
@@ -97,6 +101,7 @@ static func load_model(fighter: FighterController) -> void:
 				fighter._play_anim("Idle", 0.05)
 
 static func build_indicators(fighter: FighterController) -> void:
+	FighterRingFx.cleanup_orphan(fighter)
 	var ring: StatusRing = StatusRing.new()
 	var tm: TorusMesh = TorusMesh.new()
 	tm.inner_radius = 0.72
@@ -181,6 +186,7 @@ static func _clear_combat_status(fighter: FighterController, closed: bool) -> vo
 		_retire(ring.dodge_wave)
 		ring.aura = null
 		ring.dodge_wave = null
+	FighterRingFx.reset_ring(fighter, ring)
 	for ghost: MeshInstance3D in fighter._ghosts:
 		_retire(ghost)
 	fighter._ghosts.clear()
@@ -202,38 +208,6 @@ static func _clear_combat_status(fighter: FighterController, closed: bool) -> vo
 		fighter.silence_label.text = ""
 
 
-static func _update_aura(fighter: FighterController, ring: StatusRing, dt: float) -> void:
-	var target: float = 1.0 if fighter.combo_count >= 10 else (0.48 if fighter.combo_count >= 5 else 0.0)
-	var low_hp: bool = fighter.hp > 0.0 and fighter.hp <= fighter.max_hp * 0.25
-	if not low_hp and not ring.warning and target == 0.0 and ring.combo_glow == 0.0:
-		return
-	ring.phase = fposmod(ring.phase + dt, 20.0)
-	ring.warning = low_hp
-	ring.combo_glow = move_toward(ring.combo_glow, target, dt * 3.8)
-	var glow: float = ring.combo_glow
-	var pulse: float = 0.5 - 0.5 * cos(ring.phase * TAU * 1.8)
-	var tint: Color = ring.base_color.lerp(Color("#ffe183"), glow * 0.65)
-	if low_hp:
-		tint = tint.lerp(Color("#ff493c"), 0.34 + pulse * 0.45)
-		tint.a = 0.72 + 0.2 * pulse
-	ring.scale = Vector3.ONE * (1.0 + 0.045 * pulse if low_hp else 1.0)
-	(ring.material_override as StandardMaterial3D).albedo_color = tint
-	if glow <= 0.0:
-		_retire(ring.aura)
-		ring.aura = null
-		return
-	if not is_instance_valid(ring.aura):
-		ring.aura = VfxLib.attach_motif(ring, "combo", ring.accent, Color("#ffdc73"), _low_perf(fighter))
-		if ring.aura == null:
-			return
-		ring.aura.rotation.x = -PI * 0.5
-	ring.aura.rotate_object_local(Vector3.BACK, dt * (1.1 + glow * 2.1))
-	ring.aura.position.y = 0.09 + glow * 0.15
-	ring.aura.scale = Vector3.ONE * (0.94 + glow * 0.42 + pulse * 0.035)
-	var mat: StandardMaterial3D = ring.aura.material_override as StandardMaterial3D
-	mat.albedo_color = Color(Color.WHITE.lerp(Color("#ffcc68"), smoothstep(0.48, 1.0, glow)), glow * (0.56 + 0.14 * pulse))
-
-
 static func update_visual_status(fighter: FighterController, dt: float) -> void:
 	var ring: StatusRing = fighter._fighter_ring as StatusRing
 	if fighter.is_dead or fighter.state_name == "ko" or fighter.state_name == "victory":
@@ -245,7 +219,7 @@ static func update_visual_status(fighter: FighterController, dt: float) -> void:
 		_clear_combat_status(fighter, false)
 		ArenaMain.HitFeedback.clear_pending(fighter)
 	elif is_instance_valid(ring):
-		_update_aura(fighter, ring, dt)
+		FighterRingFx.update_ring(fighter, ring, dt, _low_perf(fighter))
 	if fighter.shield_mesh != null:
 		var show_shield: bool = fighter.shield_timer > 0.0
 		if fighter.shield_mesh.visible != show_shield:

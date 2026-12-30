@@ -1,7 +1,9 @@
 extends RefCounted
 class_name DynamicQaChoreography
-## Wave D 动态多点位真实 GPU 视觉验收编排器：
-## 驱动真实物理帧（physics_frame）、真实输入/AI/跑酷/空闪/双形态领域，覆盖 5 座舞台偏心动态实战镜头。
+## Wave D + Wave I 动态多点位真实 GPU 视觉验收编排器：
+## 驱动真实物理帧（physics_frame）、真实输入/AI/跑酷/空闪/双形态领域，以及受击分层反应与 3P/4P 多重领域对抗。
+
+const WaveIShots = preload("res://scripts/qa/DynamicQaWaveIShots.gd")
 
 static func run_all(runner: Node) -> bool:
 	var saved: Dictionary = _snapshot_game_state()
@@ -23,9 +25,14 @@ static func run_all(runner: Node) -> bool:
 			ok = false
 			break
 		completed += 1
+	if ok and not _is_failed(runner):
+		var wave_i_done: int = await WaveIShots.run_all(runner)
+		completed += maxi(0, wave_i_done)
+		if wave_i_done != 4 or _is_failed(runner):
+			ok = false
 	_restore_game_state(saved)
 	print("DYNAMIC_QA_SHOTS=%d" % completed)
-	return ok and completed == 5
+	return ok and completed == 9
 
 static func _snapshot_game_state() -> Dictionary:
 	var slot_barriers: Array[int] = []

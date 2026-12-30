@@ -314,13 +314,29 @@ static func update_hover(hud: Variant) -> void:
 	if tip_card.visible:
 		tip_card.hide()
 
+static func _active_clash_count(parent_node: Node) -> int:
+	if parent_node == null:
+		return 0
+	var overlay: Variant = parent_node.get("domain_overlay")
+	if overlay is Object and is_instance_valid(overlay as Object) and bool((overlay as Object).get("clash_active")):
+		return int((overlay as Object).get("clash_count"))
+	return 0
+
 static func show_banner(hud: Variant, txt: String, col: Color, dur: float) -> void:
 	var caption: String = txt.strip_edges().to_upper()
 	var is_round: bool = caption.begins_with("ROUND ") or caption == "FINAL ROUND" or (caption.begins_with("第") and caption.contains("回合"))
 	var parent_node: Node = hud.get_parent()
+	var clash_count: int = _active_clash_count(parent_node)
+	var is_clash_banner: bool = txt.begins_with("阵法对顶") or txt.begins_with("三重领域") or txt.begins_with("四重领域")
+	if is_clash_banner and is_instance_valid(hud._stage_intro):
+		(hud._stage_intro as CanvasItem).visible = false
 	if is_round:
 		hud._clear_events()
 		hud.set_cinematic_ko(false)
+	elif txt.begins_with("四重领域") or (txt.begins_with("阵法对顶") and clash_count >= 4):
+		hud.push_event("四极湮灭！", col)
+	elif txt.begins_with("三重领域") or (txt.begins_with("阵法对顶") and clash_count == 3):
+		hud.push_event("三角共振！", col)
 	elif txt.begins_with("阵法对顶"):
 		hud.push_event("双方领域对顶！", col)
 	elif txt.begins_with("领域展开") and parent_node != null and parent_node.has_method("get_domain_owner"):

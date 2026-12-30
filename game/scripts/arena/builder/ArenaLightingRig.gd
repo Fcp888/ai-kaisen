@@ -72,15 +72,15 @@ static func build_environment(arena: ArenaBuilder) -> void:
 	env.sky = sky
 
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = 0.50
+	env.ambient_light_energy = 0.48
 
 	# ACES + 克制的 bloom + SSAO 接地感 + 柔和远景雾
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.tonemap_exposure = 1.0
 	env.glow_enabled = true
-	env.glow_intensity = 0.48
-	env.glow_strength = 0.80
-	env.glow_bloom = 0.05
+	env.glow_intensity = 0.44
+	env.glow_strength = 0.78
+	env.glow_bloom = 0.04
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_ADDITIVE
 	env.ssao_enabled = true
 	env.ssao_radius = 2.2
@@ -142,50 +142,50 @@ static func get_star_orbit_material(arena: ArenaBuilder) -> ShaderMaterial:
 static func apply_stage_palette(arena: ArenaBuilder, stage_mode: int, accent: Color) -> void:
 	match stage_mode:
 		StageThemes.SKY_ISLANDS:
-			arena._stone_mat.albedo_color = Color(0.24, 0.34, 0.33)
-			arena._stone_mat.roughness = 0.46
-			arena._stone_mat.metallic = 0.16
-			arena._stone_dark_mat.albedo_color = Color(0.11, 0.19, 0.20)
-			arena._gold_mat.albedo_color = Color(0.84, 0.76, 0.52)
-			arena._stage_fog_color = Color(0.24, 0.44, 0.46)
-			arena._sun_base_color = Color(1.0, 0.96, 0.84)
-			arena._rim_base_color = Color(0.38, 0.95, 0.78)
+			arena._stone_mat.albedo_color = Color(0.20, 0.30, 0.29)
+			arena._stone_mat.roughness = 0.50
+			arena._stone_mat.metallic = 0.14
+			arena._stone_dark_mat.albedo_color = Color(0.09, 0.16, 0.17)
+			arena._gold_mat.albedo_color = Color(0.88, 0.78, 0.50)
+			arena._stage_fog_color = Color(0.20, 0.40, 0.44)
+			arena._sun_base_color = Color(1.0, 0.95, 0.82)
+			arena._rim_base_color = Color(0.36, 0.94, 0.80)
 		StageThemes.CYBER_TOWER:
-			arena._stone_mat.albedo_color = Color(0.09, 0.10, 0.16)
-			arena._stone_mat.roughness = 0.30
-			arena._stone_mat.metallic = 0.78
-			arena._stone_dark_mat.albedo_color = Color(0.045, 0.052, 0.092)
-			arena._gold_mat.albedo_color = Color(0.46, 0.48, 0.62)
-			arena._stage_fog_color = Color(0.065, 0.052, 0.14)
-			arena._sun_base_color = Color(0.76, 0.86, 1.0)
-			arena._rim_base_color = Color(0.76, 0.38, 1.0)
+			arena._stone_mat.albedo_color = Color(0.075, 0.085, 0.14)
+			arena._stone_mat.roughness = 0.34
+			arena._stone_mat.metallic = 0.74
+			arena._stone_dark_mat.albedo_color = Color(0.036, 0.042, 0.078)
+			arena._gold_mat.albedo_color = Color(0.42, 0.52, 0.68)
+			arena._stage_fog_color = Color(0.055, 0.045, 0.135)
+			arena._sun_base_color = Color(0.74, 0.86, 1.0)
+			arena._rim_base_color = Color(0.82, 0.36, 1.0)
 		StageThemes.BAMBOO_VALLEY:
-			arena._stone_mat.albedo_color = Color(0.14, 0.21, 0.16)
-			arena._stone_mat.roughness = 0.82
+			arena._stone_mat.albedo_color = Color(0.115, 0.185, 0.14)
+			arena._stone_mat.roughness = 0.80
 			arena._stone_mat.metallic = 0.08
-			arena._stone_dark_mat.albedo_color = Color(0.08, 0.12, 0.09)
-			arena._gold_mat.albedo_color = Color(0.72, 0.53, 0.22)
-			arena._stage_fog_color = Color(0.24, 0.34, 0.25)
-			arena._sun_base_color = Color(0.96, 0.82, 0.56)
-			arena._rim_base_color = Color(0.48, 0.89, 0.68)
+			arena._stone_dark_mat.albedo_color = Color(0.055, 0.095, 0.078)
+			arena._gold_mat.albedo_color = Color(0.78, 0.58, 0.24)
+			arena._stage_fog_color = Color(0.18, 0.30, 0.24)
+			arena._sun_base_color = Color(1.0, 0.84, 0.52)
+			arena._rim_base_color = Color(0.42, 0.86, 0.74)
 		StageThemes.FROST_CITADEL:
-			arena._stone_mat.albedo_color = Color(0.07, 0.15, 0.26)
-			arena._stone_mat.roughness = 0.52
-			arena._stone_mat.metallic = 0.36
-			arena._stone_dark_mat.albedo_color = Color(0.04, 0.08, 0.15)
-			arena._gold_mat.albedo_color = Color(0.58, 0.76, 0.88)
-			arena._stage_fog_color = Color(0.09, 0.16, 0.25)
-			arena._sun_base_color = Color(0.86, 0.94, 1.0)
-			arena._rim_base_color = Color(0.44, 0.82, 1.0)
+			arena._stone_mat.albedo_color = Color(0.065, 0.135, 0.235)
+			arena._stone_mat.roughness = 0.56
+			arena._stone_mat.metallic = 0.30
+			arena._stone_dark_mat.albedo_color = Color(0.032, 0.068, 0.13)
+			arena._gold_mat.albedo_color = Color(0.54, 0.76, 0.90)
+			arena._stage_fog_color = Color(0.08, 0.15, 0.25)
+			arena._sun_base_color = Color(0.84, 0.92, 1.0)
+			arena._rim_base_color = Color(0.38, 0.86, 1.0)
 		_:
-			arena._stone_mat.albedo_color = Color(0.13, 0.15, 0.23)
+			arena._stone_mat.albedo_color = Color(0.11, 0.13, 0.21)
 			arena._stone_mat.roughness = 0.58
-			arena._stone_mat.metallic = 0.28
-			arena._stone_dark_mat.albedo_color = Color(0.085, 0.095, 0.155)
-			arena._gold_mat.albedo_color = Color(0.72, 0.55, 0.26)
+			arena._stone_mat.metallic = 0.26
+			arena._stone_dark_mat.albedo_color = Color(0.065, 0.075, 0.135)
+			arena._gold_mat.albedo_color = Color(0.76, 0.58, 0.26)
 			arena._stage_fog_color = ArenaBuilder.DAY_FOG
 			arena._sun_base_color = ArenaBuilder.WARM_SUN
-			arena._rim_base_color = Color(0.46, 0.74, 1.0)
+			arena._rim_base_color = Color(0.44, 0.78, 1.0)
 
 	if arena.sky_mat != null:
 		arena.sky_mat.set_shader_parameter("u_stage_mode", stage_mode)
@@ -204,15 +204,18 @@ static func apply_stage_palette(arena: ArenaBuilder, stage_mode: int, accent: Co
 		rm.emission = rc
 	if arena.sun_light != null:
 		arena.sun_light.light_color = arena._sun_base_color
-		arena.sun_light.light_specular = 0.35 if stage_mode == StageThemes.FROST_CITADEL else 1.0
+		arena.sun_light.light_specular = StageThemes.sun_specular(stage_mode)
 		arena.sun_light.light_energy = StageThemes.sun_energy(stage_mode)
 	if arena.rim_light != null:
 		arena.rim_light.light_color = arena._rim_base_color
+		arena.rim_light.light_energy = StageThemes.rim_energy(stage_mode)
+		arena.rim_light.light_specular = StageThemes.rim_specular(stage_mode)
 	if arena.fill_light != null:
-		arena.fill_light.light_color = Color(0.60, 0.80, 1.0) if stage_mode == StageThemes.FROST_CITADEL else Color(1.0, 0.78, 0.52)
-		arena.fill_light.light_specular = 0.0 if stage_mode == StageThemes.FROST_CITADEL else 1.0
-		arena.fill_light.light_energy = 0.20 if stage_mode == StageThemes.FROST_CITADEL else 0.42
+		arena.fill_light.light_color = StageThemes.fill_color(stage_mode)
+		arena.fill_light.light_specular = 0.0 if stage_mode == StageThemes.FROST_CITADEL else 0.65
+		arena.fill_light.light_energy = StageThemes.fill_energy(stage_mode)
 	if arena.world_env != null and arena.world_env.environment != null:
+		arena.world_env.environment.ambient_light_energy = StageThemes.ambient_energy(stage_mode)
 		arena.world_env.environment.fog_light_color = arena._stage_fog_color
 		arena.world_env.environment.fog_density = StageThemes.fog_density(stage_mode)
 	arena._ensure_cyber_skyline()
@@ -240,27 +243,32 @@ static func set_domain_blend(arena: ArenaBuilder, blend: float, accent_color: Co
 		arena.sky_mat.set_shader_parameter("u_domain", b)
 	if arena.sun_light != null:
 		var base_e: float = StageThemes.sun_energy(arena._stage_mode)
+		var base_spec: float = StageThemes.sun_specular(arena._stage_mode)
 		arena.sun_light.light_energy = lerpf(base_e, 0.42, b)
-		arena.sun_light.light_specular = lerpf(0.35 if arena._stage_mode == StageThemes.FROST_CITADEL else 1.0, 0.06, b)
+		arena.sun_light.light_specular = lerpf(base_spec, 0.06, b)
 		arena.sun_light.light_color = arena._sun_base_color.lerp(ArenaBuilder.VOID_SUN.lerp(Color.WHITE, 0.65), b)
 	if arena.rim_light != null:
-		arena.rim_light.light_energy = lerpf(0.92, 0.85, b)
-		arena.rim_light.light_specular = lerpf(1.0, 0.045, b)
+		var base_rim_e: float = StageThemes.rim_energy(arena._stage_mode)
+		var base_rim_spec: float = StageThemes.rim_specular(arena._stage_mode)
+		arena.rim_light.light_energy = lerpf(base_rim_e, 0.85, b)
+		arena.rim_light.light_specular = lerpf(base_rim_spec, 0.045, b)
 		var rim_tint: Color = Color(0.80, 0.90, 1.0).lerp(accent_color, 0.30)
 		arena.rim_light.light_color = arena._rim_base_color.lerp(rim_tint, b)
 	if arena.fill_light != null:
-		arena.fill_light.light_energy = lerpf(0.20, 0.10, b) if arena._stage_mode == StageThemes.FROST_CITADEL else lerpf(0.42, 0.22, b)
+		var base_fill_e: float = StageThemes.fill_energy(arena._stage_mode)
+		var void_fill_e: float = 0.10 if arena._stage_mode == StageThemes.FROST_CITADEL else 0.20
+		arena.fill_light.light_energy = lerpf(base_fill_e, void_fill_e, b)
 	if arena.world_env != null and arena.world_env.environment != null:
 		var env: Environment = arena.world_env.environment
 		env.ambient_light_sky_contribution = lerpf(1.0, 0.12, b)
 		env.ambient_light_color = Color.BLACK.lerp(Color(0.84, 0.88, 1.0), b)
-		env.ambient_light_energy = lerpf(0.50, 0.26, b)
+		env.ambient_light_energy = lerpf(StageThemes.ambient_energy(arena._stage_mode), 0.26, b)
 		env.fog_light_color = arena._stage_fog_color.lerp(ArenaBuilder.VOID_FOG.lerp(ink_color, 0.80), b)
 		var base_fog: float = StageThemes.fog_density(arena._stage_mode)
 		env.fog_density = lerpf(base_fog, 0.0048, b)
-		env.glow_intensity = lerpf(0.48, 0.16, b)
-		env.glow_strength = lerpf(0.80, 0.32, b)
-		env.glow_bloom = lerpf(0.05, 0.0, b)
+		env.glow_intensity = lerpf(0.44, 0.16, b)
+		env.glow_strength = lerpf(0.78, 0.32, b)
+		env.glow_bloom = lerpf(0.04, 0.0, b)
 	for entry: Dictionary in arena._stage_dim_mats:
 		var m: StandardMaterial3D = entry.get("mat") as StandardMaterial3D
 		if m == null:

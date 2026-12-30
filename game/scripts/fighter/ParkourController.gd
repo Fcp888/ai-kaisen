@@ -28,8 +28,11 @@ const MANTLE_DURATION: float = 0.26
 const WALL_JUMP_GRACE := 0.12
 const MANTLE_EXTRA_REACH := 0.12
 const WALL_CHECK_DIST: float = 1.08
-# 边角探测：脚踝/胸口双高度 × 0°/±24° 扇形射线，消除直角边漏探。
-const PROBE_FAN_ANGLE: float = 0.42
+const WALL_SLIDE_ENTRY_CATCH: float = 0.42
+const WALL_REGRAB_MIN_FACING: float = 0.20
+const WALL_REGRAB_EXTRA_DIST: float = 0.14
+# 边角探测：脚踝/胸口双高度 × 0°/±29° 扇形射线，消除直角边漏探。
+const PROBE_FAN_ANGLE: float = 0.50
 const PROBE_ANKLE_HEIGHT: float = 0.35
 const PROBE_CHEST_HEIGHT: float = 1.02
 const EDGE_ASSIST_DIST: float = 0.95
@@ -88,31 +91,36 @@ func _interrupted() -> bool:
 func is_wall_gripping() -> bool:
 	return is_wall_sliding or is_climbing
 
-func cancel_traversal(cooldown: float = 0.24) -> void:
-	var was_climbing := is_climbing
-	var was_sliding := is_wall_sliding
+func _end_wall_grip(cooldown: float = 0.0, grace: float = 0.0) -> void:
+	var was_climbing: bool = is_climbing
+	var was_sliding: bool = is_wall_sliding
 	is_climbing = false
 	is_wall_sliding = false
-	is_mantling = false
-	is_edge_assist = false
 	wall_slide_speed = 0.0
 	wall_grip_time = 0.0
+	_wall_grace = grace
+	if cooldown > 0.0:
+		grab_cooldown = cooldown
+	if was_climbing:
+		climb_ended.emit()
+	if was_sliding:
+		wall_slide_ended.emit()
+
+func cancel_traversal(cooldown: float = 0.24) -> void:
+	is_mantling = false
+	is_edge_assist = false
 	wall_jump_steer_timer = 0.0
 	mantle_elapsed = 0.0
 	mantle_duration = MANTLE_DURATION
 	mantle_start = Vector3.ZERO
 	mantle_target = Vector3.ZERO
 	_mantle_support = null
-	_wall_grace = 0.0
 	_wall_contact = Vector3.ZERO
 	_wall_jump_anim_timer = 0.0
 	_step_sfx_timer = 0.0
 	wall_normal = Vector3.FORWARD
 	grab_cooldown = maxf(cooldown, 0.0) if is_finite(cooldown) else 0.0
-	if was_climbing:
-		climb_ended.emit()
-	if was_sliding:
-		wall_slide_ended.emit()
+	_end_wall_grip(0.0, 0.0)
 
 func reset_for_new_round() -> void:
 	cancel_traversal(0.0)
@@ -225,9 +233,8 @@ func _probe_ledge_top_dir(normal: Vector3, wall_hit_pos: Vector3, probe_dir: Vec
 		return top_hit
 	return {}
 
-# 多高度 × 扇形墙面探测：脚踝/膝盖与胸口两个高度，各沿 probe_dir、+24°、-24° 三条射线。
-# 斜角冲向建筑直角或脚尖仅差半米够到屋顶时也能命中台沿，而不是只在胸口单点漏探。
-func _probe_wall(probe_dir: Vector3) -> Dictionary:
+# 多高度 × 扇形墙面探测：脚踝/膝盖与胸口两个高度，各沿 probe_dir、±29° 三条射线。
+func _probe_wall(probe_dir: Vector3, min_facing: float = 0.30) -> Dictionary:
 	if not probe_dir.is_finite() or probe_dir.length_squared() < 0.000001:
 		return {}
 	var base := probe_dir.normalized()
@@ -242,7 +249,7 @@ func _probe_wall(probe_dir: Vector3) -> Dictionary:
 				continue
 			var wn := (hit["normal"] as Vector3).normalized()
 			var facing: float = base.dot(-wn)
-			if facing < 0.35:
+			if facing < min_facing:
 				continue
 			# 同等命中优先胸口高度（更接近真实抓沿），其次优先正前方。
 			var rank: float = facing + (0.30 if float(height) >= PROBE_CHEST_HEIGHT else 0.0) - absf(float(angle)) * 0.25
@@ -274,14 +281,6 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 
 	# 2) 贴墙起跳 / 宽限期内蹬墙跳（可重复连跳攀登高建筑）
 	if jump_just_pressed and (is_climbing or is_wall_sliding or _can_grace_jump(dt)):
-		var was_climbing := is_climbing
-		var was_sliding := is_wall_sliding
-		_wall_grace = 0.0
-		is_climbing = false
-		is_wall_sliding = false
-		wall_slide_speed = 0.0
-		wall_grip_time = 0.0
-		grab_cooldown = WALL_REGRAB_COOLDOWN
 		wall_jump_steer_timer = WALL_JUMP_STEER_WINDOW
 		_wall_jump_anim_timer = 0.34
 		wall_jump_count += 1
@@ -297,10 +296,7 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 			body.set("takeoff_timer", FighterController.TAKEOFF_TIME)
 		refresh_air_charges(body, 1)
 		AudioManager.play("whoosh_light", -2.0)
-		if was_climbing:
-			climb_ended.emit()
-		if was_sliding:
-			wall_slide_ended.emit()
+		_end_wall_grip(WALL_REGRAB_COOLDOWN, 0.0)
 		wall_jumped.emit()
 		_spawn_traversal_fx(true)
 		return true
@@ -310,33 +306,27 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 	# 3) 正在抓墙缓降（Wall-Grip / Wall-Slide）
 	if is_climbing or is_wall_sliding:
 		if body.is_on_floor():
-			is_climbing = false
-			is_wall_sliding = false
-			wall_slide_speed = 0.0
-			wall_grip_time = 0.0
-			_wall_grace = 0.0
 			wall_jump_count = 0
-			climb_ended.emit()
-			wall_slide_ended.emit()
+			_end_wall_grip(0.0, 0.0)
 			return false
 		if body.is_on_ceiling():
 			cancel_traversal()
 			return false
 		var into := Vector3(-wall_normal.x, 0.0, -wall_normal.z).normalized()
 		var check_from := body.global_position + Vector3(0, PROBE_CHEST_HEIGHT, 0)
-		var hit := _raycast(check_from, check_from + into * (WALL_CHECK_DIST + 0.35))
+		var check_len: float = WALL_CHECK_DIST + 0.35
+		var hit := _raycast(check_from, check_from + into * check_len)
+		if not _is_valid_climb_hit(hit):
+			for ang in [PROBE_FAN_ANGLE, -PROBE_FAN_ANGLE]:
+				var fan_hit := _raycast(check_from, check_from + into.rotated(Vector3.UP, float(ang)) * check_len)
+				if _is_valid_climb_hit(fan_hit):
+					hit = fan_hit
+					break
 		wall_grip_time += dt
-		var pushing_away := wish_dir.length_squared() > 0.04 and wish_dir.dot(wall_normal) > 0.45
+		var pushing_away := wish_dir.length_squared() > 0.04 and wish_dir.dot(wall_normal) > 0.55
 		var released_stick := wish_dir.length_squared() < 0.04 and wall_grip_time >= 0.08
 		if hit.is_empty() or not _is_valid_climb_hit(hit) or pushing_away or released_stick or stamina <= 0.5:
-			is_climbing = false
-			is_wall_sliding = false
-			wall_slide_speed = 0.0
-			wall_grip_time = 0.0
-			grab_cooldown = 0.12
-			_wall_grace = WALL_JUMP_GRACE if stamina > 0.5 else 0.0
-			climb_ended.emit()
-			wall_slide_ended.emit()
+			_end_wall_grip(0.12, WALL_JUMP_GRACE if stamina > 0.5 else 0.0)
 			return false
 
 		wall_normal = (hit["normal"] as Vector3).normalized()
@@ -353,15 +343,12 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 		var lateral := wish_dir.dot(tangent) * WALL_SLIDE_LATERAL_SPEED
 		var vy := body.velocity.y
 		if vy < -WALL_SLIDE_MAX_SPEED:
-			vy = move_toward(vy, -WALL_SLIDE_MAX_SPEED, WALL_SLIDE_GRIP_DAMP * dt)
+			vy = lerpf(vy, -WALL_SLIDE_MAX_SPEED, minf(1.0, dt * 11.0))
+			vy = move_toward(vy, -WALL_SLIDE_MAX_SPEED, WALL_SLIDE_GRIP_DAMP * 0.65 * dt)
 		else:
-			vy = maxf(vy - WALL_SLIDE_GRAVITY * dt, -WALL_SLIDE_MAX_SPEED)
+			vy = maxf(vy - WALL_SLIDE_GRAVITY * (2.1 if vy > 0.0 else 1.0) * dt, -WALL_SLIDE_MAX_SPEED)
 		wall_slide_speed = maxf(0.0, -vy)
-		body.velocity = Vector3(
-			tangent.x * lateral + into.x * WALL_SLIDE_STICK_PULL,
-			vy,
-			tangent.z * lateral + into.z * WALL_SLIDE_STICK_PULL
-		)
+		body.velocity = tangent * lateral + into * WALL_SLIDE_STICK_PULL + Vector3.UP * vy
 		body.rotation.y = lerp_angle(body.rotation.y, atan2(-into.x, -into.z), minf(1.0, dt * 16.0))
 		stamina = maxf(0.0, stamina - dt * 5.5)
 		stamina_changed.emit(stamina, MAX_STAMINA)
@@ -380,7 +367,13 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 	if grab_cooldown > 0.0 or stamina < 10.0 or wish_dir.length_squared() < 0.04:
 		return false
 	var probe_dir := wish_dir.normalized()
-	var hit := _probe_wall(probe_dir)
+	var chaining: bool = wall_jump_count > 0
+	var min_facing: float = WALL_REGRAB_MIN_FACING if chaining else 0.30
+	var hit := _probe_wall(probe_dir, min_facing)
+	if not _is_valid_climb_hit(hit) and chaining and wish_dir.dot(wall_normal) <= 0.35:
+		var prev_into := Vector3(-wall_normal.x, 0.0, -wall_normal.z)
+		if prev_into.length_squared() > 0.000001:
+			hit = _probe_wall(prev_into.normalized(), WALL_REGRAB_MIN_FACING)
 	if not _is_valid_climb_hit(hit):
 		return false
 	var wn := (hit["normal"] as Vector3).normalized()
@@ -400,15 +393,16 @@ func step_traversal(wish_dir: Vector3, jump_just_pressed: bool, dt: float) -> bo
 		return false
 	var flat_dx := hit_pos.x - body.global_position.x
 	var flat_dz := hit_pos.z - body.global_position.z
-	if flat_dx * flat_dx + flat_dz * flat_dz > WALL_SLIDE_CHECK_DIST * WALL_SLIDE_CHECK_DIST:
+	var slide_dist: float = WALL_SLIDE_CHECK_DIST + (WALL_REGRAB_EXTRA_DIST if chaining else 0.0)
+	if flat_dx * flat_dx + flat_dz * flat_dz > slide_dist * slide_dist:
 		return false
 	wall_normal = wn
 	_wall_contact = hit_pos
 	is_climbing = true
 	is_wall_sliding = true
 	wall_grip_time = 0.0
-	# 触墙首帧立刻接住下落重量，形成“抓住墙面”的停顿阻尼感。
-	var caught_vy := lerpf(body.velocity.y, -WALL_SLIDE_MAX_SPEED, 0.58) if body.velocity.y < -WALL_SLIDE_MAX_SPEED else minf(body.velocity.y, 2.2)
+	# 触墙首帧柔和卸去下坠冲量，再由贴墙阻尼平滑收束至 WALL_SLIDE_MAX_SPEED。
+	var caught_vy: float = lerpf(body.velocity.y, -WALL_SLIDE_MAX_SPEED, WALL_SLIDE_ENTRY_CATCH) if body.velocity.y < -WALL_SLIDE_MAX_SPEED else lerpf(minf(body.velocity.y, 2.4), 0.0, 0.30)
 	wall_slide_speed = maxf(0.0, -caught_vy)
 	var into := -Vector3(wn.x, 0.0, wn.z).normalized()
 	body.velocity = Vector3(into.x * WALL_SLIDE_STICK_PULL, caught_vy, into.z * WALL_SLIDE_STICK_PULL)

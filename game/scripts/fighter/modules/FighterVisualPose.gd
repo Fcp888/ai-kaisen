@@ -3,6 +3,7 @@ extends RefCounted
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const HitPose = preload("res://scripts/fighter/modules/HitReactionPose.gd")
 const LANDING_SQUASH_TIME := 0.12
 const MIN_STRETCH := -0.055
 const MAX_STRETCH := 0.045
@@ -151,7 +152,7 @@ static func update_procedural_body_lean(fighter: FighterController, dt: float) -
 	var to_local_space: Basis = fighter.global_basis.transposed()
 	var moving: bool = fighter.state_name in ["idle", "run", "guard", "block"]
 	# 远端只同步动作片和位置，未必会把 state_name 置为 jump。
-	var in_air: bool = fighter.state_name == "jump" or (moving and fighter.anim_cur in ["Jump_Rise", "Jump_Air"]
+	var in_air: bool = fighter.state_name == "jump" or (moving and fighter.anim_cur in ["Jump_Rise", "Jump_Air", "Wall_Jump"]
 			and fighter.landing_timer <= 0.0)
 	moving = moving and not in_air
 	var braking: bool = moving and (fighter.brake_timer > 0.0 or fighter._coast_left > 0.0)
@@ -160,6 +161,8 @@ static func update_procedural_body_lean(fighter: FighterController, dt: float) -
 	var target_yaw: float = 0.0
 	var target_y: float = 0.0
 	var target_stretch: float = 0.0
+	var pose_limits: Dictionary = {}
+	var hit_pose_key: String = HitPose.resolve_active_key(fighter)
 	if not is_finite(fighter._breath_phase):
 		fighter._breath_phase = 0.0
 	# 两个 1.6s 的原片循环构成一次深呼吸，重心比肩部晚半拍。
@@ -205,6 +208,17 @@ static func update_procedural_body_lean(fighter: FighterController, dt: float) -
 			target_yaw = air_pose.y * (hang + 0.35 * ascent)
 			target_y = 0.018 * hang
 			target_stretch = 0.014 * ascent - 0.012 * fall
+			if fighter.parkour != null and fighter.parkour.get_recommended_anim() == "Wall_Jump":
+				# 蹬墙起跳：前段利落收膝蓄势偏转，中后段向上舒展切入滞空弧线。
+				var wj_p: float = clampf(1.0 - fighter.parkour._wall_jump_anim_timer / 0.34, 0.0, 1.0)
+				var tuck: float = smoothstep(0.0, 0.16, wj_p) * (1.0 - smoothstep(0.22, 0.58, wj_p))
+				var extend: float = smoothstep(0.18, 0.44, wj_p) * (1.0 - smoothstep(0.64, 1.0, wj_p))
+				var twist_sign: float = 1.0 if (fighter.parkour.wall_jump_count % 2 == 1) else -1.0
+				target_pitch += -0.115 * tuck + 0.062 * extend
+				target_yaw += twist_sign * (0.165 * tuck - 0.045 * extend)
+				target_roll += -twist_sign * (0.085 * tuck + 0.045 * extend)
+				target_y += 0.032 * tuck + 0.022 * extend
+				target_stretch += -0.024 * tuck + 0.028 * extend
 		else:
 			var still := 1.0 - smoothstep(0.02, 0.36, speed)
 			var guard := smoothstep(0.0, 0.16, fighter.shield_timer)
@@ -220,21 +234,31 @@ static func update_procedural_body_lean(fighter: FighterController, dt: float) -
 			target_yaw = stance.y + cos(fighter._breath_phase) * still * poise.y * 0.22
 			target_roll += stance.z + breath * poise.z * 0.24
 	elif fighter.state_name == "climb":
-		# 贴墙抓握滑降：身体微向前倾贴近墙面、屈膝压低重心、单肩略抬做撑墙蓄力姿态。
+		# 贴墙抓握滑降：触墙首瞬压重心卸力，随后自然撑墙前倾并随横移顺势偏肩。
 		var slide_ratio: float = clampf(
 			(fighter.parkour.wall_slide_speed / ParkourController.WALL_SLIDE_MAX_SPEED) if fighter.parkour != null else 0.5,
 			0.0, 1.0
 		)
-		var grip_tension: float = sin(fighter._breath_phase * 2.2) * 0.008
-		target_pitch = -0.14 - 0.04 * slide_ratio
-		target_yaw = 0.085
-		target_roll = -0.055
-		target_y = -0.045 + grip_tension
-		target_stretch = -0.032 - 0.01 * slide_ratio
+		var grip_time: float = fighter.parkour.wall_grip_time if fighter.parkour != null else 0.2
+		var catch_settle: float = 1.0 - smoothstep(0.0, 0.14, grip_time)
+		var local_slide: Vector3 = to_local_space * Vector3(fighter.velocity.x, 0.0, fighter.velocity.z)
+		var lat: float = clampf(local_slide.x / maxf(ParkourController.WALL_SLIDE_LATERAL_SPEED, 1.0), -1.0, 1.0)
+		var grip_tension: float = sin(fighter._breath_phase * 2.2) * 0.007
+		var poise_bias: Vector3 = style.poise
+		target_pitch = -0.155 - 0.045 * slide_ratio - 0.028 * catch_settle + poise_bias.x * 0.35
+		target_yaw = 0.095 - lat * 0.075 + poise_bias.y * 0.25
+		target_roll = -0.062 - lat * 0.058 + poise_bias.z * 0.35
+		target_y = -0.044 - 0.018 * catch_settle + grip_tension
+		target_stretch = -0.030 - 0.010 * slide_ratio - 0.014 * catch_settle
 	elif fighter.state_name == "mantle":
-		target_pitch = -0.18
-		target_y = 0.03
-		target_stretch = 0.018
+		var mp: float = clampf(
+			(fighter.parkour.mantle_elapsed / maxf(fighter.parkour.mantle_duration, 0.01)) if fighter.parkour != null else 0.5,
+			0.0, 1.0
+		)
+		var pull: float = 1.0 - smoothstep(0.35, 0.82, mp)
+		target_pitch = -0.20 * pull - 0.07 * (1.0 - pull)
+		target_y = 0.034 * pull + 0.010 * (1.0 - pull)
+		target_stretch = -0.012 * (1.0 - smoothstep(0.0, 0.35, mp)) + 0.022 * smoothstep(0.25, 0.72, mp)
 	elif fighter.state_name == "dodge":
 		var p: float = clampf(fighter.dodge_elapsed / maxf(fighter.dodge_duration, 0.01), 0.0, 1.0)
 		var dash: Vector3 = to_local_space * fighter.dodge_dir
@@ -290,20 +314,27 @@ static func update_procedural_body_lean(fighter: FighterController, dt: float) -
 			target_y = (0.045 if fighter.cast_slot == CombatIds.SLOT_F else 0.02) * (1.0 - smoothstep(0.0, 1.0, q))
 			target_stretch = 0.018 * follow
 			target_yaw = 0.11 * follow
-	elif fighter.hitstun_timer > 0.0:
+	elif not hit_pose_key.is_empty():
 		var local_hit: Vector3 = to_local_space * fighter.hit_direction
-		var p: float = 1.0 - clampf(fighter.hitstun_timer / maxf(fighter.hitstun_duration, 0.01), 0.0, 1.0)
-		# 受击持续后仰幅度按 hit_kind 差异化：重击/挑空/冲击波更大幅度，弹幕/灼烧轻微。
+		var p: float = HitPose.resolve_progress(fighter, hit_pose_key)
 		var lean_scale: float = 1.0
-		if fighter._skeleton_rig != null:
+		if not fighter.last_hit_kind.is_empty():
+			lean_scale = float(Feel.get_hit_kind_profile(fighter.last_hit_kind).get("lean", 1.0))
+		elif fighter._skeleton_rig != null:
 			var kind: String = str(fighter._skeleton_rig.get("_hit_kind"))
 			if not kind.is_empty():
 				lean_scale = float(Feel.get_hit_kind_profile(kind).get("lean", 1.0))
-		var recoil: float = (0.20 if fighter.hitstun_duration > 0.3 else 0.145) * lean_scale * (1.0 - smoothstep(0.04, 0.85, p))
-		target_pitch = (0.5 if local_hit.is_zero_approx() else local_hit.z) * recoil
-		target_roll = -local_hit.x * recoil
-		target_yaw = local_hit.x * recoil * 0.52
-		target_stretch = -0.045 * lean_scale * (1.0 - p)
+		var single_kd: bool = fighter.state_name == "hit" and not bool(fighter.get_meta(&"is_knockdown", false))
+		var hit_pose: Dictionary = HitPose.compute_body_pose(hit_pose_key, local_hit, p,
+				not fighter.is_on_floor(), fighter._breath_phase, lean_scale, single_kd)
+		var h_angles: Vector3 = hit_pose["angles"]
+		var h_offset: Vector3 = hit_pose["offset"]
+		target_pitch = h_angles.x
+		target_yaw = h_angles.y
+		target_roll = h_angles.z
+		target_y = h_offset.y
+		target_stretch = float(hit_pose["stretch"])
+		pose_limits = hit_pose
 
 	if moving and fighter.landing_timer > 0.0:
 		var absorb: float = fighter.landing_impact * stride.z * smoothstep(0.08, FighterController.LANDING_TIME, fighter.landing_timer)
@@ -322,29 +353,36 @@ static func update_procedural_body_lean(fighter: FighterController, dt: float) -
 			var rel_ang: float = wrapf(atan2(-to_op.x, -to_op.z) - fighter.rotation.y, -PI, PI)
 			target_yaw += clampf(rel_ang * 0.45, -0.28, 0.28)
 
-	var damping: float = 0.62 if braking else (0.86 if in_air or fighter.state_name == "dodge" else 0.76)
-	apply_body_pose(fighter, Vector3(target_pitch, target_yaw, target_roll), target_y, target_stretch, damping, dt)
+	var damping: float = float(pose_limits["damping"]) if pose_limits.has("damping") else (
+			0.62 if braking else (0.86 if in_air or fighter.state_name == "dodge" else (0.82 if fighter.state_name in ["climb", "mantle"] else 0.76)))
+	apply_body_pose(fighter, Vector3(target_pitch, target_yaw, target_roll), target_y, target_stretch, damping, dt, pose_limits)
 
 static func apply_body_pose(fighter: FighterController, angles: Vector3, lift: float,
-		stretch: float, damping: float, dt: float) -> void:
+		stretch: float, damping: float, dt: float, pose_limits: Dictionary = {}) -> void:
 	if not is_instance_valid(fighter.model_root) or fighter.is_dead or fighter.state_name in ["ko", "victory"]:
 		return
-	var frequency: float = 24.0 if fighter.state_name in ["attack", "cast", "hit", "dodge"] else 18.0
-	if fighter.state_name == "climb" or fighter.state_name == "mantle":
-		frequency = 22.0
-	elif fighter.state_name == "jump" or fighter.takeoff_timer > 0.0 and fighter.state_name in ["idle", "run"]:
-		frequency = 23.0
+	var frequency: float = float(pose_limits.get("frequency",
+			24.0 if fighter.state_name in ["attack", "cast", "hit", "dodge"] else 18.0))
+	if not pose_limits.has("frequency"):
+		if fighter.state_name == "climb" or fighter.state_name == "mantle":
+			frequency = 22.0
+		elif fighter.state_name == "jump" or fighter.takeoff_timer > 0.0 and fighter.state_name in ["idle", "run"]:
+			frequency = 23.0
+	var pitch_lim: float = float(pose_limits.get("pitch_limit", 0.45))
+	var roll_lim: float = float(pose_limits.get("roll_limit", 0.34))
+	var y_min: float = float(pose_limits.get("y_min", -0.08))
+	var y_max: float = float(pose_limits.get("y_max", 0.32))
 	var result: Vector2 = spring_step(fighter.spring_pitch, fighter.spring_pitch_vel, angles.x, frequency, damping, dt)
-	fighter.spring_pitch = clampf(result.x, -0.45, 0.45)
+	fighter.spring_pitch = clampf(result.x, -pitch_lim, pitch_lim)
 	fighter.spring_pitch_vel = result.y
 	result = spring_step(fighter.spring_roll, fighter.spring_roll_vel, angles.z, frequency, damping, dt)
-	fighter.spring_roll = clampf(result.x, -0.34, 0.34)
+	fighter.spring_roll = clampf(result.x, -roll_lim, roll_lim)
 	fighter.spring_roll_vel = result.y
 	result = spring_step(fighter.spring_yaw, fighter.spring_yaw_vel, angles.y, frequency, 0.78, dt)
 	fighter.spring_yaw = clampf(result.x, -0.85, 0.85)
 	fighter.spring_yaw_vel = result.y
 	result = spring_step(fighter.spring_y, fighter.spring_y_vel, lift, 22.0, damping, dt)
-	fighter.spring_y = clampf(result.x, -0.08, 0.32)
+	fighter.spring_y = clampf(result.x, y_min, y_max)
 	fighter.spring_y_vel = result.y
 	result = spring_step(fighter.spring_stretch, fighter.spring_stretch_vel, stretch, 27.0, 0.80, dt)
 	fighter.spring_stretch = clampf(result.x, MIN_STRETCH, MAX_STRETCH)
@@ -366,8 +404,17 @@ static func apply_body_pose(fighter: FighterController, angles: Vector3, lift: f
 	shape = clampf(shape, MIN_STRETCH, MAX_STRETCH)
 	var width: float = 1.0 - shape * (2.0 / 3.0)
 	var tilt: Basis = Basis.from_euler(Vector3(fighter.spring_pitch, fighter.spring_yaw, fighter.spring_roll))
+	var cur_origin: Vector3 = fighter.model_root.transform.origin
+	var target_off: Vector3 = pose_limits.get("offset", Vector3.ZERO)
+	var xz_alpha: float = 1.0 - exp(-22.0 * dt)
+	var off_x: float = lerpf(cur_origin.x if is_finite(cur_origin.x) else 0.0, target_off.x, xz_alpha)
+	var off_z: float = lerpf(cur_origin.z if is_finite(cur_origin.z) else 0.0, target_off.z, xz_alpha)
+	if absf(off_x) < 0.0005 and is_zero_approx(target_off.x):
+		off_x = 0.0
+	if absf(off_z) < 0.0005 and is_zero_approx(target_off.z):
+		off_z = 0.0
 	var pose: Transform3D = Transform3D(tilt * Basis.from_scale(Vector3(width, 1.0 + shape, width)),
-			Vector3.UP * fighter.spring_y)
+			Vector3(off_x, fighter.spring_y, off_z))
 	if pose.is_finite():
 		fighter.model_root.transform = pose
 	else:

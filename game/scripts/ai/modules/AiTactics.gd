@@ -5,7 +5,7 @@ const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const AiDomain = preload("res://scripts/ai/modules/AiDomain.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 
-const COOLING_CORE := "cooling_core"
+const COOLING_CORE: String = "cooling_core"
 const RANGED_PUNISH: Array[String] = [CombatIds.SLOT_E, CombatIds.SLOT_Q]
 const CLOSE_PUNISH: Array[String] = [CombatIds.SLOT_Q, CombatIds.SLOT_E]
 
@@ -35,7 +35,7 @@ static func try_punish_dodge_end(ai: FighterAI) -> bool:
 	if ai._op.state_name != FighterAI.STATE_DODGE or ai._op.invuln_timer > 0.14:
 		return false
 	var my_st: String = ai.fighter.state_name
-	if ai.fighter.hitstun_timer > 0.0 or ai.fighter.silence_timer > 0.0 or my_st in [FighterAI.STATE_DODGE, FighterAI.STATE_CAST]:
+	if ai.fighter.hitstun_timer > 0.0 or ai.fighter.silence_timer > 0.0 or my_st == FighterAI.STATE_DODGE or my_st == FighterAI.STATE_CAST:
 		return false
 	if my_st == FighterAI.STATE_ATTACK and not ai.fighter.attack_hit_done:
 		return false
@@ -44,12 +44,12 @@ static func try_punish_dodge_end(ai: FighterAI) -> bool:
 
 	# 闪避剩余位移的平均速度约为当前速度的 0.75 倍，预估落点比瞄当前位置更能抓住收招
 	var remain: float = clampf(minf(ai._op.state_timer, ai._op.invuln_timer), 0.0, 0.32)
-	var flat_vel := Vector3(ai._op.velocity.x, 0.0, ai._op.velocity.z)
+	var flat_vel: Vector3 = Vector3(ai._op.velocity.x, 0.0, ai._op.velocity.z)
 	var landing: Vector3 = ai._op.global_position + flat_vel * remain * 0.75 + Vector3(0.0, 1.0, 0.0)
 	var from: Vector3 = ai.fighter.global_position + Vector3(0.0, 1.1, 0.0)
 
 	var order: Array[String] = RANGED_PUNISH if ai._dist_flat >= 6.0 else CLOSE_PUNISH
-	for slot in order:
+	for slot: String in order:
 		if slot == CombatIds.SLOT_E:
 			if ai._mobility_e or not ai._can_cast(CombatIds.SLOT_E):
 				continue
@@ -88,13 +88,13 @@ static func try_follow_up(ai: FighterAI) -> bool:
 	if ai.difficulty < 2 or foe.invuln_timer > 0.0 or ai._dist > 22.0:
 		return false
 	var delay: float = FighterAI.REACTION[ai.difficulty]
-	var airborne: bool = launched(foe)
 	var stunned: bool = foe.hitstun_timer > 0.0 and foe.hitstun_duration - foe.hitstun_timer >= delay
 	var recovery: bool = (foe.state_name == FighterAI.STATE_ATTACK and foe.attack_hit_done \
 			and foe.attack_elapsed >= foe.attack_duration * FighterAI.MELEE_HIT_PROGRESS + delay) \
 			or (foe.state_name == FighterAI.STATE_CAST and foe.cast_fired and foe.cast_elapsed >= foe.cast_release_at + delay)
 	if not stunned and not recovery:
 		return false
+	var airborne: bool = launched(foe)
 	var rise: float = foe.global_position.y - ai.fighter.global_position.y
 	if airborne and rise > 1.1 and rise < 3.6 and ai._dist_flat < 3.1 and foe.hitstun_timer > 0.16 \
 			and ai.fighter.is_on_floor() and ai._has_attack_lane(true) and ai._request_jump():
@@ -112,6 +112,51 @@ static func try_follow_up(ai: FighterAI) -> bool:
 	return not ai._mobility_e and ai._dist_flat >= ai._e_range.x and ai._dist_flat <= ai._e_range.y \
 			and ai._can_cast(CombatIds.SLOT_E) and ai._cast(CombatIds.SLOT_E, ai._aim_at_opponent(ai._e_speed))
 
+## 复用选敌时的拆火判断。乱斗只抓已向第三人出招的空当，不为抢人头冲进夹击。
+static func _try_intervene(ai: FighterAI) -> bool:
+	var peel: bool = ai._peeling and GameState.match_format == GameState.MatchFormat.TEAM_2V2
+	if not peel and GameState.match_format != GameState.MatchFormat.FFA_4P:
+		return false
+	var foe: FighterController = ai._op
+	if foe.invuln_timer > 0.08 or foe.hitstun_timer > 0.0 or ai._dist > 18.0:
+		return false
+	var delay: float = FighterAI.REACTION[ai.difficulty]
+	var committed: bool = (foe.state_name == FighterAI.STATE_ATTACK and foe.attack_elapsed >= delay) \
+			or (foe.state_name == FighterAI.STATE_CAST and foe.cast_elapsed >= delay)
+	if not committed:
+		return false
+	if not peel and (not is_instance_valid(foe.opponent) or not ai._valid_enemy(foe.opponent)):
+		return false
+	# 救援先找即时击退或封技。乱斗贴身只打一拳，保留下一次脱围的机会。
+	if peel and ai.style == CombatIds.CHAR_CLAUDE and claude_r_in_reach(ai) and ai._can_cast(CombatIds.SLOT_R):
+		if ai._cast(CombatIds.SLOT_R):
+			return true
+	if ai._dist <= ai._next_reach() + FighterAI.ENGAGE_MARGIN and absf(foe.global_position.y - ai.fighter.global_position.y) <= 1.8:
+		if ai.combo_left <= 0:
+			ai._start_combo(mini(2, ai._combo_cap) if peel else 1)
+		return ai.combo_left > 0
+	if ai.fighter.silence_timer > 0.0:
+		return false
+	if peel and (ai.style == CombatIds.CHAR_WHALE or ai.style == CombatIds.CHAR_CLAUDE) \
+			and ai._dist_flat >= ai._e_range.x and ai._dist_flat <= ai._e_range.y and ai._can_cast(CombatIds.SLOT_E):
+		return ai._cast(CombatIds.SLOT_E, ai._aim_at_opponent(ai._e_speed))
+	# 远处的第三方交战只用有机会赶上的快弹，不交位移。
+	if not peel and ai._dist > ai._q_speed * 0.50:
+		return false
+	return ai._can_cast(CombatIds.SLOT_Q) and ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed))
+
+## 可原地够到的敌人仍能打。隔着敌方圈线时，圈外人守边，封闭结界内的囚禁者不追圈外人。
+static func separated_by_domain(ai: FighterAI) -> bool:
+	if ai._tick_no_domain or ai.difficulty < 2 or ai._dist <= ai._next_reach() + FighterAI.ENGAGE_MARGIN:
+		return false
+	var trapped: bool = ai._enemy_closed_barrier_active()
+	if not trapped and not AiDomain.holding_enemy_edge(ai):
+		return false
+	var offset: Vector3 = ai._op.global_position - ai._domain_center_world()
+	var radius: float = ai._enemy_domain_radius()
+	var inside: bool = offset.x * offset.x + offset.z * offset.z <= radius * radius
+	return inside != trapped
+
 static func decide(ai: FighterAI) -> void:
 	# 新手和标准只在原有思考节奏中响应领域。困难以上已在续段和闪避前检查过。
 	if ai.difficulty < 2 and AiDomain.try_counter(ai):
@@ -124,6 +169,15 @@ static func decide(ai: FighterAI) -> void:
 		if ai._dist_flat > 5.0 and ai._opponent_locked() and ai._can_cast(CombatIds.SLOT_Q):
 			ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed))
 		return
+	if ai.difficulty >= 2 and not clashing and _try_intervene(ai):
+		return
+	if not clashing and ai._dist <= 22.0 and separated_by_domain(ai):
+		if ai._can_cast(CombatIds.SLOT_Q):
+			ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed))
+			return
+		if not ai._mobility_e and ai._dist_flat >= ai._e_range.x and ai._dist_flat <= ai._e_range.y and ai._can_cast(CombatIds.SLOT_E):
+			ai._cast(CombatIds.SLOT_E, ai._aim_at_opponent(ai._e_speed))
+			return
 	if AiDomain.approaching_cast(ai) and not ai._giant_far_engage():
 		return
 	if try_follow_up(ai):
@@ -165,23 +219,27 @@ static func try_detonate_cooling_core(ai: FighterAI) -> bool:
 	var builder: ArenaBuilder = arena.get("arena_builder") as ArenaBuilder if is_instance_valid(arena) else null
 	if not is_instance_valid(builder):
 		return false
-	for d in builder.get_destructibles():
+	for d: StageProps.DestructibleProp in builder.destructibles:
 		if not is_instance_valid(d) or d.is_queued_for_deletion() or not d.is_inside_tree() \
 				or d.prop_kind != COOLING_CORE or d.is_broken:
 			continue
 		var cp: Vector3 = d.global_position
-		if not cp.is_finite() or cp.distance_to(ai._op.global_position) >= 6.5 or cp.distance_to(ai.fighter.global_position) <= 7.4:
+		if not cp.is_finite() or cp.distance_squared_to(ai._op.global_position) >= 6.5 * 6.5 \
+				or cp.distance_squared_to(ai.fighter.global_position) <= 7.4 * 7.4:
 			continue
 		# 爆炸有友伤。沿用 ArenaMain 的 3D 爆炸半径，队友在范围内不主动引爆。
-		var ally_at_risk := false
+		var ally_at_risk: bool = false
 		if GameState.match_format == GameState.MatchFormat.TEAM_2V2 and arena.has_method("get_fighters"):
-			for candidate in arena.get_fighters():
+			var roster: Array = arena.fighters if arena is ArenaMain else arena.get_fighters()
+			for candidate: Variant in roster:
+				if not is_instance_valid(candidate):
+					continue
 				var ally: FighterController = candidate as FighterController
 				if ai._live_other(ally) and GameState.are_allies(ally.team_id, ai.fighter.team_id, GameState.match_format) \
-						and cp.distance_to(ally.global_position) <= 7.2:
+						and cp.distance_squared_to(ally.global_position) <= 7.2 * 7.2:
 					ally_at_risk = true
 					break
-		var aim := cp + Vector3.UP * 0.20 - ai.fighter.global_position
+		var aim: Vector3 = cp + Vector3.UP * 0.20 - ai.fighter.global_position
 		if not ally_at_risk and ai._cast(CombatIds.SLOT_Q, aim.normalized(), d):
 			return true
 	return false
@@ -241,11 +299,11 @@ static func think_whale(ai: FighterAI) -> void:
 
 ## R 在 0.20s 前摇后按三维球判定。先排除高台隔层、无敌和正被击退出圈的目标。
 static func claude_r_in_reach(ai: FighterAI) -> bool:
-	const RELEASE := 0.20
-	var radius := float(ai._tactics.get("r_radius", 0.0))
+	const RELEASE: float = 0.20
+	var radius: float = float(ai._tactics.get("r_radius", 0.0))
 	if ai._op.invuln_timer > RELEASE or ai._dist >= radius - 0.7:
 		return false
-	var predicted := ai._op.global_position + ai._op.velocity * RELEASE
+	var predicted: Vector3 = ai._op.global_position + ai._op.velocity * RELEASE
 	return ai.fighter.global_position.distance_squared_to(predicted) < radius * radius
 
 static func think_claude(ai: FighterAI) -> void:
@@ -314,14 +372,14 @@ static func think_gemini(ai: FighterAI) -> void:
 	var active: bool = is_instance_valid(arena) and arena.has_method("is_domain_active") and arena.is_domain_active()
 	var closed: bool = AiDomain.active_closed(ai.fighter) if active else AiDomain.own_closed(ai)
 	var giant_open: bool = GameState.is_giant_radius(ai._arena_radius()) and not closed
-	var e_min := 7.0 if giant_open else ai._e_range.x
-	var e_max := 20.0 if giant_open else ai._e_range.y
+	var e_min: float = 7.0 if giant_open else ai._e_range.x
+	var e_max: float = 20.0 if giant_open else ai._e_range.y
 	if ai._can_cast(CombatIds.SLOT_E) and ai._dist_flat > e_min and ai._dist_flat < e_max:
 		var p: float = (0.88 if ai._opponent_locked() else 0.5) * rate
 		if randf() < p and ai._cast(CombatIds.SLOT_E, ai._aim_at_opponent(ai._e_speed)):
 			return
 	# 2) 紫星连射：越近扇形越集中，命中越多
-	var q_max := 18.5 if giant_open else 13.0
+	var q_max: float = 18.5 if giant_open else 13.0
 	if ai._can_cast(CombatIds.SLOT_Q) and ai._dist_flat > 1.4 and ai._dist_flat < q_max and randf() < 0.82 * rate:
 		ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed))
 		return
