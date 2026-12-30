@@ -2,7 +2,7 @@
 
 基于 **Godot 4.4.1** 与 **Blender 4.5.9 LTS** 制作的 3D 格斗游戏。支持离线对战和最多 4 人的局域网 ENet 联机，可选 1v1、2v2 或 4 人混战。
 
-> **v0.16.0 · 双端正式版（Win64 + 瘦身版 Android APK）**
+> **v0.16.1 · 双端正式版（Win64 + 瘦身版 Android APK）**
 >
 > 已发布安装包见 [GitHub Releases](https://github.com/Fcp888/ai-kaisen/releases)（自动保留最新 3 个版本）。Android APK 已通过签名与 20:9 布局回归，真机长时帧率与手机端蓝牙路由仍待物理手机复测。
 

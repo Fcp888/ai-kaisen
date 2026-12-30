@@ -10,20 +10,8 @@
     "game/scripts/qa/StageParkourTest.gd": "baseline 282 <= default_qa_limit 600 (318 lines headroom already)"
   },
   "ratchet_caps": {
-    "game/scripts/qa/CombatMechanicsQA.gd": 1854,
-    "game/scripts/ui/HUD.gd": 1837,
-    "game/scripts/arena/DomainOverlay.gd": 985,
-    "game/scripts/fighter/FighterController.gd": 1520,
-    "game/scripts/arena/ArenaMain.gd": 1416,
-    "game/scripts/ui/menu/MenuLanPage.gd": 1322,
     "game/scripts/qa/MobileAndHudQA.gd": 1309,
-    "game/scripts/ui/MainMenu.gd": 1294,
-    "game/scripts/arena/StageProps.gd": 1117,
-    "game/scripts/autoload/NetworkManager.gd": 1229,
-    "game/scripts/ai/FighterAI.gd": 1222,
-    "game/scripts/projectiles/Projectile.gd": 1192,
-    "game/scripts/arena/ArenaBuilder.gd": 919,
-    "game/scripts/ui/menu/MenuRosterPage.gd": 1000,
+    "game/scripts/ui/HUD.gd": 927,
     "game/scripts/qa/UiSystemsQA.gd": 920,
     "game/scripts/autoload/AudioManager.gd": 900,
     "game/scripts/ui/DomainCutin.gd": 887,
@@ -36,9 +24,20 @@
     "game/scripts/ui/menu/MenuShowcase3D.gd": 702,
     "game/scripts/ui/KeybindPanel.gd": 683,
     "game/scripts/qa/StageVisualQA.gd": 674,
+    "game/scripts/fighter/FighterController.gd": 651,
     "game/scripts/qa/DomainModesQA.gd": 651,
     "game/scripts/fighter/ParkourController.gd": 617,
+    "game/scripts/ui/MainMenu.gd": 614,
+    "game/scripts/arena/ArenaMain.gd": 611,
+    "game/scripts/arena/StageProps.gd": 595,
+    "game/scripts/ai/FighterAI.gd": 591,
+    "game/scripts/ui/menu/MenuLanPage.gd": 581,
     "game/scripts/combat/VfxLibrary.gd": 571,
-    "game/scripts/fighter/modules/FighterVisuals.gd": 543
+    "game/scripts/fighter/modules/FighterVisuals.gd": 543,
+    "game/scripts/autoload/NetworkManager.gd": 531,
+    "game/scripts/ui/menu/MenuRosterPage.gd": 531
+  },
+  "temporary_headroom_notes": {
+    "note": "Tightened to exact post-Wave-A/B/C v0.16.1 baseline (zero >1K production monoliths!)"
   }
 }

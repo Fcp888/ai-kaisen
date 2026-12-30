@@ -13,6 +13,8 @@ const StadiumDecor = preload("res://scripts/arena/builder/StadiumDecor.gd")
 const RimDecor = preload("res://scripts/arena/builder/RimDecor.gd")
 const StagePlatforms = preload("res://scripts/arena/builder/StagePlatforms.gd")
 const StageGuides = preload("res://scripts/arena/builder/StageGuides.gd")
+const ArenaLayoutBuilder = preload("res://scripts/arena/builder/ArenaLayoutBuilder.gd")
+const ArenaLightingRig = preload("res://scripts/arena/builder/ArenaLightingRig.gd")
 const STAGE_FLOOR_SHADER: Shader = preload("res://shaders/stage_floor.gdshader")
 
 var arena_radius: float = GameState.ARENA_RADIUS
@@ -54,7 +56,7 @@ var _domain_blend: float = 0.0
 var _atmosphere: AtmosphereDecor
 var _frost_decor: FrostDecor
 var _bamboo_decor: BambooDecor
-var _stadium := Node3D.new()
+var _stadium: Node3D = Node3D.new()
 var _disc_mesh: CylinderMesh
 var _wall_mesh: CylinderMesh
 var _rim_mesh: TorusMesh
@@ -63,7 +65,7 @@ var _skyline_dim_mats: Array[StandardMaterial3D] = []
 var _ring_mats: Array[StandardMaterial3D] = []
 var _star_orbit_mat: ShaderMaterial
 var _wind_mat: ShaderMaterial
-var _low_perf := false
+var _low_perf: bool = false
 # 远景装饰阴影策略：注册纯装饰根节点，移动/低配时关闭其阴影投射（主战场高台与角色不受影响），
 # 切回桌面画质时按备份恢复各网面原始阴影模式（粒子/灯条等原本 OFF 的不会被误开）。
 var _far_decor_roots: Array[Node] = []
@@ -91,20 +93,20 @@ var _flame_mat: StandardMaterial3D = null
 var _spark_mesh: SphereMesh = null
 var _spark_draw_mat: StandardMaterial3D = null
 
-const WARM_SUN := Color(1.0, 0.82, 0.60)
-const VOID_SUN := Color(0.52, 0.48, 0.92)
-const DAY_FOG := Color(0.11, 0.10, 0.22)
-const VOID_FOG := Color(0.015, 0.012, 0.05)
+const WARM_SUN: Color = Color(1.0, 0.82, 0.60)
+const VOID_SUN: Color = Color(0.52, 0.48, 0.92)
+const DAY_FOG: Color = Color(0.11, 0.10, 0.22)
+const VOID_FOG: Color = Color(0.015, 0.012, 0.05)
 
 
 func _ready() -> void:
 	_is_mobile = OS.has_feature("mobile")
 	_arena_parent = get_parent()
 	_arena_has_low_perf = _arena_parent != null and _arena_parent.has_method("_is_low_perf")
-	_init_shared_assets()
-	_build_environment()
-	_build_floor()
-	_build_boundary_wall()
+	ArenaLightingRig.init_shared_assets(self)
+	ArenaLightingRig.build_environment(self)
+	ArenaLayoutBuilder.build_floor(self, STAGE_FLOOR_SHADER)
+	ArenaLayoutBuilder.build_boundary_wall(self)
 	add_child(_stadium)
 	StadiumDecor.build(self)
 	_register_far_decor(_stadium)
@@ -114,8 +116,10 @@ func _ready() -> void:
 	var init_stage: String = str(GameState.selected_stage_id) if GameState.get("selected_stage_id") != null else CombatIds.STAGE_STAR_TEMPLE
 	build_stage(init_stage)
 
+
 func get_stage_info() -> Dictionary:
 	return stage_info
+
 
 func get_spawn_points() -> Array[Vector3]:
 	var out: Array[Vector3] = []
@@ -126,29 +130,33 @@ func get_spawn_points() -> Array[Vector3]:
 		out = [Vector3(-6.8, 0.15, 0.0), Vector3(6.8, 0.15, 0.0), Vector3(0.0, 0.15, -7.8), Vector3(0.0, 0.15, 7.8)]
 	return out
 
+
 func get_updraft_pads() -> Array[StageProps.UpdraftPad]:
 	var alive: Array[StageProps.UpdraftPad] = []
-	for p in jump_pads:
+	for p: StageProps.UpdraftPad in jump_pads:
 		if is_instance_valid(p) and not p.is_queued_for_deletion():
 			alive.append(p)
 	return alive
 
+
 func get_destructibles() -> Array[StageProps.DestructibleProp]:
 	var alive: Array[StageProps.DestructibleProp] = []
-	for d in destructibles:
+	for d: StageProps.DestructibleProp in destructibles:
 		if is_instance_valid(d) and not d.is_queued_for_deletion() and not d.is_broken:
 			alive.append(d)
 	return alive
 
+
 func query_hit_destructibles(pos: Vector3, radius: float, dmg: float) -> int:
-	var hits := 0
-	for d in get_destructibles():
-		var center := d.global_position + Vector3(0, d.prop_height * 0.5, 0)
-		var flat_d := Vector2(pos.x - center.x, pos.z - center.z).length()
+	var hits: int = 0
+	for d: StageProps.DestructibleProp in get_destructibles():
+		var center: Vector3 = d.global_position + Vector3(0, d.prop_height * 0.5, 0)
+		var flat_d: float = Vector2(pos.x - center.x, pos.z - center.z).length()
 		if flat_d <= radius + d.prop_radius and pos.y >= d.global_position.y - 0.8 and pos.y <= d.global_position.y + d.prop_height + 1.0:
 			d.take_prop_damage(dmg, pos)
 			hits += 1
 	return hits
+
 
 func _register_dim_mat(mat: StandardMaterial3D) -> void:
 	if mat == null:
@@ -158,6 +166,7 @@ func _register_dim_mat(mat: StandardMaterial3D) -> void:
 		"base_alpha": mat.albedo_color.a,
 		"base_emit": mat.emission_energy_multiplier,
 	})
+
 
 # 冰城和竹谷的映射由项目体检直接核对，需与 StageThemes 和地板着色器同步。
 func _stage_mode_for(stage_id: String) -> int:
@@ -173,167 +182,19 @@ func _stage_mode_for(stage_id: String) -> int:
 		_:
 			return StageThemes.STAR_TEMPLE
 
+
 # 超大场半径换算：比例统一取 GameState.get_giant_scale_ratio()（ARENA_RADIUS_GIANT / ARENA_RADIUS）；标准模式原样返回。
 func _effective_radius(base_r: float) -> float:
-	var big := false
-	var mode_val = GameState.get("arena_scale_mode")
+	var big: bool = false
+	var mode_val: Variant = GameState.get("arena_scale_mode")
 	if mode_val != null and int(mode_val) == 1:
 		big = true
 	elif GameState.has_method("get_active_arena_radius"):
-		var active_r = GameState.call("get_active_arena_radius")
+		var active_r: Variant = GameState.call("get_active_arena_radius")
 		if active_r != null and GameState.is_giant_radius(float(active_r)):
 			big = true
 	return base_r * GameState.get_giant_scale_ratio() if big else base_r
 
-func _scale_xz(v: Vector3, k: float) -> Vector3:
-	return Vector3(v.x * k, v.y, v.z * k)
-
-# 超大场内部布局平面等比外扩（高度不变，保证高台顶面、跳板与掉落点相对关系一致），
-# 并在外环 r≈0.62*R 对称补置 4 座弹跳风柱 + 4 根可破坏晶柱/散热核。
-func _expand_stage_layout(k: float) -> void:
-	var spawns: Array = stage_info.get("spawns", [])
-	for i in range(spawns.size()):
-		spawns[i] = _scale_xz(spawns[i] as Vector3, k)
-	var plats: Array = stage_info.get("platforms", [])
-	for pd in plats:
-		pd["pos"] = _scale_xz(pd["pos"] as Vector3, k)
-		var sz: Vector3 = pd["size"]
-		pd["size"] = Vector3(sz.x * k, sz.y, sz.z * k)
-	var brs: Array = stage_info.get("bridges", [])
-	for bd in brs:
-		bd["from"] = _scale_xz(bd["from"] as Vector3, k)
-		bd["to"] = _scale_xz(bd["to"] as Vector3, k)
-	var pads: Array = stage_info.get("jump_pads", [])
-	for jp in pads:
-		jp["pos"] = _scale_xz(jp["pos"] as Vector3, k)
-	var ds: Array = stage_info.get("destructibles", [])
-	for d in ds:
-		d["pos"] = _scale_xz(d["pos"] as Vector3, k)
-
-	var ring_r: float = arena_radius * 0.62
-	var pad_col: Color = stage_info.get("accent", Color(0.42, 0.78, 1.0))
-	if not pads.is_empty():
-		pad_col = pads[0].get("color", pad_col)
-	for i in range(4):
-		var ang_pad := TAU * float(i) / 4.0 + deg_to_rad(67.5)
-		pads.append({
-			"pos": Vector3(cos(ang_pad) * ring_r, 0.05, sin(ang_pad) * ring_r),
-			"radius": 1.75,
-			"launch_velocity": 18.0,
-			"color": pad_col,
-		})
-	stage_info["jump_pads"] = pads
-	var core_kind := "cooling_core" if current_stage_id == CombatIds.STAGE_CYBER_TOWER else "crystal_pillar"
-	var drops := ["mp", "ult", "hp", "mp"]
-	for i in range(4):
-		var ang_prop := TAU * float(i) / 4.0 + deg_to_rad(22.5)
-		ds.append({
-			"pos": Vector3(cos(ang_prop) * ring_r, 0.0, sin(ang_prop) * ring_r),
-			"radius": 1.05,
-			"height": 3.6,
-			"hp": 110.0,
-			"kind": core_kind,
-			"drop_kind": str(drops[i]),
-		})
-	stage_info["destructibles"] = ds
-
-# 外墙碰撞环：48 段切向盒体碰撞，共享同一 BoxShape3D 随 arena_radius 同步外扩（位于限位半径之外，不影响角色原有限位手感）。
-func _update_boundary_collision(radius: float) -> void:
-	if _boundary_col_shapes.is_empty():
-		var body := StaticBody3D.new()
-		body.name = "BoundaryWallRing"
-		body.collision_layer = CombatIds.LAYER_WORLD
-		body.collision_mask = 0
-		add_child(body)
-		_boundary_box_shape = BoxShape3D.new()
-		for i in range(48):
-			var cs := CollisionShape3D.new()
-			cs.shape = _boundary_box_shape
-			body.add_child(cs)
-			_boundary_col_shapes.append(cs)
-	elif is_equal_approx(radius, _last_boundary_radius):
-		return
-	_last_boundary_radius = radius
-	var ring_r: float = radius + 0.6
-	var segs := float(_boundary_col_shapes.size())
-	var seg_len: float = 2.0 * ring_r * tan(PI / segs) + 0.35
-	if _boundary_box_shape != null:
-		_boundary_box_shape.size = Vector3(seg_len, 6.0, 0.8)
-	for i in range(_boundary_col_shapes.size()):
-		var cs := _boundary_col_shapes[i]
-		var ang: float = TAU * float(i) / segs
-		cs.position = Vector3(cos(ang) * ring_r, 3.0, sin(ang) * ring_r)
-		cs.rotation = Vector3(0.0, -ang + PI * 0.5, 0.0)
-
-# 看台/护栏环/高空星环/浮石/观众灯海/环境光尘/赛博远景天际线按 s 等比外扩；s=1 时精确还原标准布局。
-func _adapt_stadium_layout(s: float) -> void:
-	if _audience_base_pos.is_empty():
-		for c in _stadium.get_children():
-			if c is MultiMeshInstance3D and (c as MultiMeshInstance3D).multimesh != null:
-				_audience_mm = (c as MultiMeshInstance3D).multimesh
-				for i in range(_audience_mm.instance_count):
-					_audience_base_pos.append(_audience_mm.get_instance_transform(i).origin)
-			elif c is MeshInstance3D:
-				c.set_meta("base_pos", c.position)
-				c.set_meta("base_scale", c.scale)
-				var mi := c as MeshInstance3D
-				if mi.mesh is TorusMesh:
-					var tm := mi.mesh as TorusMesh
-					c.set_meta("base_inner", tm.inner_radius)
-					c.set_meta("base_outer", tm.outer_radius)
-	var scale_unchanged := _last_stadium_scale >= 0.0 and is_equal_approx(s, _last_stadium_scale)
-	var giant_star_ring := current_stage_id == CombatIds.STAGE_STAR_TEMPLE and s > 1.001
-	if not scale_unchanged and _audience_mm != null:
-		var count := mini(_audience_mm.instance_count, _audience_base_pos.size())
-		for i in range(count):
-			var bp: Vector3 = _audience_base_pos[i]
-			_audience_mm.set_instance_transform(i, Transform3D(Basis(), Vector3(bp.x * s, bp.y, bp.z * s)))
-	for c in _stadium.get_children():
-		if c is MeshInstance3D and c.has_meta("base_pos"):
-			var mi := c as MeshInstance3D
-			var is_first_ring := not ring_ornaments.is_empty() and mi == ring_ornaments[0]
-			if scale_unchanged and not is_first_ring:
-				continue
-			var bp: Vector3 = c.get_meta("base_pos")
-			var bs: Vector3 = c.get_meta("base_scale")
-			if mi.mesh is TorusMesh:
-				var tm := mi.mesh as TorusMesh
-				if is_first_ring and giant_star_ring:
-					# 超大场灯带对齐场界，管径固定，避免俯视时把管径也放大 2.12 倍。
-					tm.inner_radius = arena_radius - 0.13
-					tm.outer_radius = arena_radius + 0.13
-					var halo_col := Color(_ring_mats[0].albedo_color, 0.46)
-					if _giant_halo_mat == null:
-						_giant_halo_mat = StageProps._material(halo_col, 0.0, 0.82, 0.38)
-						_giant_halo_mat.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
-					else:
-						_giant_halo_mat.albedo_color = halo_col
-						_giant_halo_mat.emission = halo_col
-						_giant_halo_mat.emission_energy_multiplier = 0.38
-					mi.material_override = _giant_halo_mat
-					_register_dim_mat(_giant_halo_mat)
-				else:
-					tm.inner_radius = float(c.get_meta("base_inner")) * s
-					tm.outer_radius = float(c.get_meta("base_outer")) * s
-				mi.position = bp
-				mi.scale = bs
-			else:
-				mi.position = Vector3(bp.x * s, bp.y, bp.z * s)
-				mi.scale = Vector3(bs.x * s, bs.y, bs.z) if mi.mesh is BoxMesh else bs
-	if not scale_unchanged:
-		_last_stadium_scale = s
-		if _cyber_skyline != null:
-			for h in _cyber_skyline.get_children():
-				if h is Node3D:
-					var n3 := h as Node3D
-					if not n3.has_meta("base_pos"):
-						n3.set_meta("base_pos", n3.position)
-					var hp: Vector3 = n3.get_meta("base_pos")
-					n3.position = Vector3(hp.x * s, hp.y, hp.z * s)
-		if _ambient_dust_pm != null:
-			_ambient_dust_pm.emission_box_extents = Vector3(30.0 * s, 2.0, 30.0 * s)
-		if _ambient_dust != null:
-			_ambient_dust.visibility_aabb = AABB(Vector3(-36.0 * s, -10.0, -36.0 * s), Vector3(72.0 * s, 24.0, 72.0 * s))
 
 func _ensure_cyber_skyline() -> void:
 	if _cyber_skyline != null:
@@ -342,105 +203,6 @@ func _ensure_cyber_skyline() -> void:
 	add_child(_cyber_skyline)
 	_register_far_decor(_cyber_skyline)
 
-func _get_star_orbit_material() -> ShaderMaterial:
-	if current_stage_id != CombatIds.STAGE_STAR_TEMPLE:
-		return null
-	if _star_orbit_mat != null:
-		return _star_orbit_mat
-	const STAR_SHADER := "res://assets/vfx_shaders/star_shader.gdshader"
-	const STAR_NOISE := "res://assets/vfx_shaders/face_noise_direction.png"
-	if not ResourceLoader.exists(STAR_SHADER) or not ResourceLoader.exists(STAR_NOISE):
-		return null
-	var shader := load(STAR_SHADER) as Shader
-	var noise := load(STAR_NOISE) as Texture2D
-	if shader == null or noise == null:
-		return null
-	_star_orbit_mat = ShaderMaterial.new()
-	_star_orbit_mat.shader = shader
-	_star_orbit_mat.set_shader_parameter("albedo", Color(0.07, 0.05, 0.14))
-	_star_orbit_mat.set_shader_parameter("noise_direction_sampler", noise)
-	_star_orbit_mat.set_shader_parameter("shimmer_glow_intensity", 1.25)
-	return _star_orbit_mat
-
-
-func _apply_stage_palette(stage_mode: int, accent: Color) -> void:
-	match stage_mode:
-		StageThemes.SKY_ISLANDS:
-			_stone_mat.albedo_color = Color(0.24, 0.34, 0.33)
-			_stone_mat.roughness = 0.46; _stone_mat.metallic = 0.16
-			_stone_dark_mat.albedo_color = Color(0.11, 0.19, 0.20)
-			_gold_mat.albedo_color = Color(0.84, 0.76, 0.52)
-			_stage_fog_color = Color(0.24, 0.44, 0.46)
-			_sun_base_color = Color(1.0, 0.96, 0.84)
-			_rim_base_color = Color(0.38, 0.95, 0.78)
-		StageThemes.CYBER_TOWER:
-			_stone_mat.albedo_color = Color(0.09, 0.10, 0.16)
-			_stone_mat.roughness = 0.30; _stone_mat.metallic = 0.78
-			_stone_dark_mat.albedo_color = Color(0.045, 0.052, 0.092)
-			_gold_mat.albedo_color = Color(0.46, 0.48, 0.62)
-			_stage_fog_color = Color(0.065, 0.052, 0.14)
-			_sun_base_color = Color(0.76, 0.86, 1.0)
-			_rim_base_color = Color(0.76, 0.38, 1.0)
-		StageThemes.BAMBOO_VALLEY:
-			_stone_mat.albedo_color = Color(0.14, 0.21, 0.16)
-			_stone_mat.roughness = 0.82
-			_stone_mat.metallic = 0.08
-			_stone_dark_mat.albedo_color = Color(0.08, 0.12, 0.09)
-			_gold_mat.albedo_color = Color(0.72, 0.53, 0.22)
-			_stage_fog_color = Color(0.24, 0.34, 0.25)
-			_sun_base_color = Color(0.96, 0.82, 0.56)
-			_rim_base_color = Color(0.48, 0.89, 0.68)
-		StageThemes.FROST_CITADEL:
-			_stone_mat.albedo_color = Color(0.07, 0.15, 0.26)
-			_stone_mat.roughness = 0.52; _stone_mat.metallic = 0.36
-			_stone_dark_mat.albedo_color = Color(0.04, 0.08, 0.15)
-			_gold_mat.albedo_color = Color(0.58, 0.76, 0.88)
-			_stage_fog_color = Color(0.09, 0.16, 0.25)
-			_sun_base_color = Color(0.86, 0.94, 1.0)
-			_rim_base_color = Color(0.44, 0.82, 1.0)
-		_:
-			_stone_mat.albedo_color = Color(0.13, 0.15, 0.23)
-			_stone_mat.roughness = 0.58; _stone_mat.metallic = 0.28
-			_stone_dark_mat.albedo_color = Color(0.085, 0.095, 0.155)
-			_gold_mat.albedo_color = Color(0.72, 0.55, 0.26)
-			_stage_fog_color = DAY_FOG
-			_sun_base_color = WARM_SUN
-			_rim_base_color = Color(0.46, 0.74, 1.0)
-
-	if sky_mat != null:
-		sky_mat.set_shader_parameter("u_stage_mode", stage_mode)
-	if floor_mat != null:
-		floor_mat.set_shader_parameter("u_stage_mode", stage_mode)
-	if barrier_mat != null:
-		barrier_mat.set_shader_parameter("u_accent", Vector3(accent.r, accent.g, accent.b))
-		barrier_mat.set_shader_parameter("u_stage_mode", stage_mode)
-	var orbit_mat: Material = _get_star_orbit_material()
-	for i in range(_ring_mats.size()):
-		var rm: StandardMaterial3D = _ring_mats[i]
-		# 切场时也还原首条灯带，只有双层星轨共用 GDQuest4 星光。
-		ring_ornaments[i].material_override = orbit_mat if i > 0 and orbit_mat != null else rm
-		var rc: Color = StageThemes.ring_color(stage_mode, accent, i)
-		rm.albedo_color = rc
-		rm.emission = rc
-	if sun_light != null:
-		sun_light.light_color = _sun_base_color
-		sun_light.light_specular = 0.35 if stage_mode == StageThemes.FROST_CITADEL else 1.0
-		sun_light.light_energy = StageThemes.sun_energy(stage_mode)
-	if rim_light != null:
-		rim_light.light_color = _rim_base_color
-	if fill_light != null:
-		fill_light.light_color = Color(0.60, 0.80, 1.0) if stage_mode == StageThemes.FROST_CITADEL else Color(1.0, 0.78, 0.52)
-		fill_light.light_specular = 0.0 if stage_mode == StageThemes.FROST_CITADEL else 1.0
-		fill_light.light_energy = 0.20 if stage_mode == StageThemes.FROST_CITADEL else 0.42
-	if world_env != null and world_env.environment != null:
-		world_env.environment.fog_light_color = _stage_fog_color
-		world_env.environment.fog_density = StageThemes.fog_density(stage_mode)
-	_ensure_cyber_skyline()
-	var show_skyline := (stage_mode == StageThemes.CYBER_TOWER)
-	_cyber_skyline.visible = show_skyline
-	if show_skyline:
-		for sm in _skyline_dim_mats:
-			_register_dim_mat(sm)
 
 func build_stage(stage_id: String) -> void:
 	current_stage_id = stage_id
@@ -450,13 +212,13 @@ func build_stage(stage_id: String) -> void:
 	arena_radius = _effective_radius(stage_base_r)
 	var xy_scale: float = arena_radius / maxf(0.01, stage_base_r)
 	if xy_scale > 1.001:
-		_expand_stage_layout(xy_scale)
-	_resize_arena(xy_scale)
+		ArenaLayoutBuilder.expand_stage_layout(self, xy_scale)
+	ArenaLayoutBuilder.resize_arena(self, xy_scale)
 
-	var accent: Color = stage_info.get("accent", Color(0.42, 0.78, 1.0))
+	var accent: Color = stage_info.get("accent", Color(0.42, 0.78, 1.0)) as Color
 	_stage_dim_mats.clear()
-	_apply_stage_palette(_stage_mode, accent)
-	_adapt_stadium_layout(xy_scale if GameState.is_giant_radius(arena_radius) else 1.0)
+	ArenaLightingRig.apply_stage_palette(self, _stage_mode, accent)
+	ArenaLayoutBuilder.adapt_stadium_layout(self, xy_scale if GameState.is_giant_radius(arena_radius) else 1.0)
 
 	_clear_stage_props()
 	_build_stage_decor()
@@ -471,50 +233,12 @@ func build_stage(stage_id: String) -> void:
 		AudioManager.play_bgm(stage_id, 0.6)
 
 
-func _resize_arena(xy_scale: float) -> void:
-	_stadium.visible = _stage_mode != StageThemes.BAMBOO_VALLEY
-	# 旧场地沿用原始看台尺寸，竹谷的石环与结界贴合实际边界；超大场全部贴合新边界。
-	var match_boundary: bool = _stage_mode == StageThemes.BAMBOO_VALLEY or GameState.is_giant_radius(arena_radius)
-	var visual_radius: float = arena_radius if match_boundary else GameState.ARENA_RADIUS
-	if _disc_mesh != null:
-		_disc_mesh.top_radius = visual_radius + 1.0
-		_disc_mesh.bottom_radius = visual_radius + 2.8
-		_rim_mesh.inner_radius = visual_radius - 0.1
-		_rim_mesh.outer_radius = visual_radius + 2.2
-		_wall_mesh.top_radius = visual_radius
-		_wall_mesh.bottom_radius = visual_radius
-	if _floor_col_shape != null:
-		_floor_col_shape.radius = arena_radius + 1.5
-	if floor_mat != null:
-		floor_mat.set_shader_parameter("arena_radius", arena_radius)
-		floor_mat.set_shader_parameter("u_ring_scale", xy_scale)
-	if barrier_mat != null:
-		barrier_mat.set_shader_parameter("u_band_repeat", 24.0 * xy_scale)
-	if fill_light != null:
-		fill_light.omni_range = 36.0 * xy_scale
-	if sun_light != null:
-		sun_light.directional_shadow_max_distance = 130.0 if xy_scale <= 1.001 else 240.0
-	_update_boundary_collision(arena_radius)
-
-
 func _clear_stage_props() -> void:
 	if stage_root == null:
 		stage_root = Node3D.new()
 		stage_root.name = "StagePropsRoot"
 		add_child(stage_root)
-	# BO3 切回合/训练重置反复重建：剔除即将随旧场地释放的装饰注册根与阴影备份，
-	# 仅保留常驻看台/天际线，杜绝悬垂引用与备份数组无限增长。
-	var kept_roots: Array[Node] = []
-	for root in _far_decor_roots:
-		if is_instance_valid(root) and not stage_root.is_ancestor_of(root):
-			kept_roots.append(root)
-	_far_decor_roots = kept_roots
-	var kept_backup: Array[Dictionary] = []
-	for entry in _decor_shadow_backup:
-		var gi: GeometryInstance3D = entry["node"]
-		if is_instance_valid(gi) and not stage_root.is_ancestor_of(gi):
-			kept_backup.append(entry)
-	_decor_shadow_backup = kept_backup
+	ArenaLayoutBuilder.prune_stage_decor_tracking(self)
 	if _atmosphere != null:
 		stage_root.remove_child(_atmosphere)
 		_atmosphere.queue_free()
@@ -527,7 +251,7 @@ func _clear_stage_props() -> void:
 		stage_root.remove_child(_frost_decor)
 		_frost_decor.queue_free()
 		_frost_decor = null
-	for c in stage_root.get_children():
+	for c: Node in stage_root.get_children():
 		c.queue_free()
 	jump_pads.clear()
 	destructibles.clear()
@@ -566,8 +290,8 @@ func _build_jump_pads(accent: Color) -> void:
 	var pads: Array = stage_info.get("jump_pads", [])
 	if _updraft_base_mesh == null:
 		_updraft_base_mesh = StageProps.UpdraftPad.make_base_mesh()
-	for jp in pads:
-		var pad := StageProps.UpdraftPad.new()
+	for jp: Dictionary in pads:
+		var pad: StageProps.UpdraftPad = StageProps.UpdraftPad.new()
 		stage_root.add_child(pad)
 		pad.setup(jp["pos"], float(jp.get("radius", 1.65)), float(jp.get("launch_velocity", 16.5)), jp.get("color", accent), _updraft_base_mesh)
 		jump_pads.append(pad)
@@ -576,260 +300,20 @@ func _build_jump_pads(accent: Color) -> void:
 
 func _build_destructibles() -> void:
 	var ds: Array = stage_info.get("destructibles", [])
-	for d in ds:
-		var prop := StageProps.DestructibleProp.new()
+	for d: Dictionary in ds:
+		var prop: StageProps.DestructibleProp = StageProps.DestructibleProp.new()
 		stage_root.add_child(prop)
 		prop.setup(d["pos"], float(d.get("radius", 1.0)), float(d.get("height", 3.4)), float(d.get("hp", 110.0)), str(d.get("kind", "crystal_pillar")), str(d.get("drop_kind", "mp")))
 		destructibles.append(prop)
 
 
-# ============================================================
-# 共享资源
-# ============================================================
-func _init_shared_assets() -> void:
-	_stone_mat = StandardMaterial3D.new()
-	_stone_mat.albedo_color = Color(0.13, 0.15, 0.23)
-	_stone_mat.roughness = 0.58
-	_stone_mat.metallic = 0.28
-
-	_stone_dark_mat = StandardMaterial3D.new()
-	_stone_dark_mat.albedo_color = Color(0.085, 0.095, 0.155)
-	_stone_dark_mat.roughness = 0.66
-	_stone_dark_mat.metallic = 0.18
-
-	_gold_mat = StandardMaterial3D.new()
-	_gold_mat.albedo_color = Color(0.72, 0.55, 0.26)
-	_gold_mat.roughness = 0.32
-	_gold_mat.metallic = 0.9
-
-	_gem_cyan_mat = StandardMaterial3D.new()
-	_gem_cyan_mat.albedo_color = Color(0.35, 0.80, 1.0)
-	_gem_cyan_mat.emission_enabled = true
-	_gem_cyan_mat.emission = Color(0.30, 0.72, 1.0)
-	_gem_cyan_mat.emission_energy_multiplier = 2.8
-
-	_gem_purple_mat = StandardMaterial3D.new()
-	_gem_purple_mat.albedo_color = Color(0.75, 0.42, 1.0)
-	_gem_purple_mat.emission_enabled = true
-	_gem_purple_mat.emission = Color(0.70, 0.38, 1.0)
-	_gem_purple_mat.emission_energy_multiplier = 2.6
-
-	_flame_mat = StandardMaterial3D.new()
-	_flame_mat.albedo_color = Color(1.0, 0.62, 0.22)
-	_flame_mat.emission_enabled = true
-	_flame_mat.emission = Color(1.0, 0.58, 0.18)
-	_flame_mat.emission_energy_multiplier = 3.4
-
-	_spark_mesh = SphereMesh.new()
-	_spark_mesh.radius = 0.05
-	_spark_mesh.height = 0.1
-	_spark_mesh.radial_segments = 6
-	_spark_mesh.rings = 3
-
-	_spark_draw_mat = StandardMaterial3D.new()
-	_spark_draw_mat.albedo_color = Color(1.0, 0.72, 0.32)
-	_spark_draw_mat.emission_enabled = true
-	_spark_draw_mat.emission = Color(1.0, 0.62, 0.22)
-	_spark_draw_mat.emission_energy_multiplier = 2.6
-	_spark_mesh.material = _spark_draw_mat
-
-
-# ============================================================
-# 1. 环境：动态星云极光黄昏天空 + 电影级三点光 + 克制后处理
-# ============================================================
-func _build_environment() -> void:
-	world_env = WorldEnvironment.new()
-	var env := Environment.new()
-	env.background_mode = Environment.BG_SKY
-
-	var sky := Sky.new()
-	sky_mat = ShaderMaterial.new()
-	var sky_shader := Shader.new()
-	sky_shader.code = ArenaShaders.SKY
-	sky_mat.shader = sky_shader
-	sky.sky_material = sky_mat
-	env.sky = sky
-
-	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = 0.50
-
-	# ACES + 克制的 bloom + SSAO 接地感 + 柔和远景雾
-	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_exposure = 1.0
-	env.glow_enabled = true
-	env.glow_intensity = 0.48
-	env.glow_strength = 0.80
-	env.glow_bloom = 0.05
-	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_ADDITIVE
-	env.ssao_enabled = true
-	env.ssao_radius = 2.2
-	env.ssao_intensity = 2.6
-	env.fog_enabled = true
-	env.fog_light_color = DAY_FOG
-	env.fog_density = 0.0036
-	env.fog_sky_affect = 0.35
-
-	world_env.environment = env
-	add_child(world_env)
-
-	# ---- 主光：暖金夕照（清晰长斜影，绝不过曝）----
-	sun_light = DirectionalLight3D.new()
-	sun_light.rotation_degrees = Vector3(-38.0, 28.0, 0.0)
-	sun_light.light_color = WARM_SUN
-	sun_light.light_energy = 1.45
-	sun_light.shadow_enabled = true
-	sun_light.shadow_blur = 1.2
-	sun_light.directional_shadow_max_distance = 130.0
-	add_child(sun_light)
-
-	# ---- 冷青轮廓背光（凸显发丝与服饰边缘）----
-	rim_light = DirectionalLight3D.new()
-	rim_light.rotation_degrees = Vector3(-22.0, -152.0, 0.0)
-	rim_light.light_color = Color(0.46, 0.74, 1.0)
-	rim_light.light_energy = 0.92
-	add_child(rim_light)
-
-	# ---- 地面中央低饱和暖微补光 ----
-	fill_light = OmniLight3D.new()
-	fill_light.position = Vector3(0.0, 4.5, 0.0)
-	fill_light.light_color = Color(1.0, 0.78, 0.52)
-	fill_light.light_energy = 0.42
-	fill_light.omni_range = 36.0
-	fill_light.omni_attenuation = 1.6
-	add_child(fill_light)
-
-
-# ============================================================
-# 2. 世界坐标星阵大理石地板
-# ============================================================
-func _build_floor() -> void:
-	# 物理碰撞地板（契约：StaticBody3D + CylinderShape3D，y=0 顶面，完全不变）
-	var body := StaticBody3D.new()
-	var col := CollisionShape3D.new()
-	var cyl := CylinderShape3D.new()
-	cyl.radius = arena_radius + 1.5
-	cyl.height = 1.0
-	_floor_col_shape = cyl
-	col.shape = cyl
-	col.position.y = -0.5
-	body.add_child(col)
-	add_child(body)
-
-	var shader: Shader = STAGE_FLOOR_SHADER
-	floor_mat = ShaderMaterial.new()
-	floor_mat.shader = shader
-	floor_mat.set_shader_parameter("arena_radius", arena_radius)
-	floor_mat.set_shader_parameter("u_low_perf", _decor_lightweight())
-
-	var disc := MeshInstance3D.new()
-	var mesh := CylinderMesh.new()
-	mesh.top_radius = arena_radius + 1.0
-	mesh.bottom_radius = arena_radius + 2.8
-	mesh.height = 1.6
-	mesh.radial_segments = 96
-	_disc_mesh = mesh
-	disc.mesh = mesh
-	disc.position.y = -0.8
-	disc.material_override = floor_mat
-	add_child(disc)
-
-	# 外圈石质平台阶梯
-	var rim_mesh := MeshInstance3D.new()
-	var torus := TorusMesh.new()
-	torus.inner_radius = arena_radius - 0.1
-	torus.outer_radius = arena_radius + 2.2
-	torus.rings = 72
-	torus.ring_segments = 16
-	_rim_mesh = torus
-	rim_mesh.mesh = torus
-	rim_mesh.scale.y = 0.55
-	rim_mesh.position.y = 0.15
-	rim_mesh.material_override = _stone_mat
-	add_child(rim_mesh)
-
-
-# ============================================================
-# 边界能量墙（保留战斗范围提示）
-# ============================================================
-func _build_boundary_wall() -> void:
-	var sh := Shader.new()
-	sh.code = ArenaShaders.BARRIER
-	barrier_mat = ShaderMaterial.new()
-	barrier_mat.shader = sh
-
-	var wall := MeshInstance3D.new()
-	var cyl := CylinderMesh.new()
-	cyl.top_radius = arena_radius
-	cyl.bottom_radius = arena_radius
-	cyl.height = 5.5
-	cyl.radial_segments = 96
-	cyl.cap_top = false
-	cyl.cap_bottom = false
-	_wall_mesh = cyl
-	wall.mesh = cyl
-	wall.position.y = 2.75
-	wall.material_override = barrier_mat
-	add_child(wall)
-
-
-# ============================================================
-# 对外契约：无量空处领域过渡（日光/雾气/地板/天空 → 黑洞星空）
-# ============================================================
 func set_domain_blend(blend: float, accent_color: Color = Color(0.32, 0.78, 1.0), ink_color: Color = Color(0.02, 0.03, 0.08)) -> void:
-	var b: float = clampf(blend, 0.0, 1.0)
-	_domain_blend = b
-	if _atmosphere != null:
-		_atmosphere.set_domain_dim(b)
-	if _frost_decor != null:
-		_frost_decor.set_domain_dim(b)
-	if _bamboo_decor != null:
-		_bamboo_decor.set_domain_dim(b)
-	var dim_mul := lerpf(1.0, 0.10, b)
-	if floor_mat:
-		floor_mat.set_shader_parameter("u_domain", b)
-	if sky_mat:
-		sky_mat.set_shader_parameter("u_domain", b)
-	if sun_light:
-		var base_e := StageThemes.sun_energy(_stage_mode)
-		sun_light.light_energy = lerpf(base_e, 0.42, b)
-		sun_light.light_specular = lerpf(0.35 if _stage_mode == StageThemes.FROST_CITADEL else 1.0, 0.06, b)
-		sun_light.light_color = _sun_base_color.lerp(VOID_SUN.lerp(Color.WHITE, 0.65), b)
-	if rim_light:
-		rim_light.light_energy = lerpf(0.92, 0.85, b)
-		rim_light.light_specular = lerpf(1.0, 0.045, b)
-		var rim_tint := Color(0.80, 0.90, 1.0).lerp(accent_color, 0.30)
-		rim_light.light_color = _rim_base_color.lerp(rim_tint, b)
-	if fill_light:
-		fill_light.light_energy = lerpf(0.20, 0.10, b) if _stage_mode == StageThemes.FROST_CITADEL else lerpf(0.42, 0.22, b)
-	if world_env and world_env.environment:
-		var env: Environment = world_env.environment
-		env.ambient_light_sky_contribution = lerpf(1.0, 0.12, b)
-		env.ambient_light_color = Color.BLACK.lerp(Color(0.84, 0.88, 1.0), b)
-		env.ambient_light_energy = lerpf(0.50, 0.26, b)
-		env.fog_light_color = _stage_fog_color.lerp(VOID_FOG.lerp(ink_color, 0.80), b)
-		var base_fog := StageThemes.fog_density(_stage_mode)
-		env.fog_density = lerpf(base_fog, 0.0048, b)
-		env.glow_intensity = lerpf(0.48, 0.16, b)
-		env.glow_strength = lerpf(0.80, 0.32, b)
-		env.glow_bloom = lerpf(0.05, 0.0, b)
-	for entry in _stage_dim_mats:
-		var m: StandardMaterial3D = entry.get("mat") as StandardMaterial3D
-		if m == null:
-			continue
-		m.albedo_color.a = float(entry["base_alpha"]) * dim_mul
-		if m.emission_enabled:
-			m.emission_energy_multiplier = float(entry["base_emit"]) * dim_mul
-	for pad in jump_pads:
-		if is_instance_valid(pad) and not pad.is_queued_for_deletion() and pad.has_method("set_domain_dim"):
-			pad.set_domain_dim(b)
-	for prop in destructibles:
-		if is_instance_valid(prop) and not prop.is_queued_for_deletion() and prop.has_method("set_domain_dim"):
-			prop.set_domain_dim(b)
+	ArenaLightingRig.set_domain_blend(self, blend, accent_color, ink_color)
 
 
 func _process(delta: float) -> void:
 	time_acc += delta
-	if _wind_mat:
+	if _wind_mat != null:
 		_wind_mat.set_shader_parameter("u_time", time_acc)
 		# ArenaMain 在建场后才加载画质设置，对战中也可切换。
 		if _is_mobile:
@@ -840,11 +324,11 @@ func _process(delta: float) -> void:
 				_arena_has_low_perf = _arena_parent != null and _arena_parent.has_method("_is_low_perf")
 			if _arena_has_low_perf:
 				set_low_perf(bool(_arena_parent.call("_is_low_perf")))
-	if floor_mat:
+	if floor_mat != null:
 		floor_mat.set_shader_parameter("u_time", time_acc)
-	if sky_mat:
+	if sky_mat != null:
 		sky_mat.set_shader_parameter("u_time", time_acc)
-	if barrier_mat:
+	if barrier_mat != null:
 		barrier_mat.set_shader_parameter("u_time", time_acc)
 
 	# 星环反向缓旋
@@ -863,21 +347,19 @@ func _process(delta: float) -> void:
 		rocks[i].position.y = ny
 
 
-# ============================================================
 # 远景装饰阴影策略（移动端 / 低配 GPU 减负）
-# ============================================================
 func set_low_perf(enabled: bool) -> void:
 	if enabled == _low_perf:
 		return
 	_low_perf = enabled
-	var lw := _decor_lightweight()
+	var lw: bool = _decor_lightweight()
 	if _wind_mat != null:
 		_wind_mat.set_shader_parameter("low_perf", enabled)
 	if floor_mat != null:
 		floor_mat.set_shader_parameter("u_low_perf", lw)
 	if _bamboo_decor != null:
 		_bamboo_decor.set_low_perf(enabled)
-	_refresh_decor_shadow_policy()
+	ArenaLayoutBuilder.refresh_decor_shadow_policy(self)
 
 
 func _decor_lightweight() -> bool:
@@ -890,30 +372,4 @@ func _register_far_decor(root: Node) -> void:
 		return
 	_far_decor_roots.append(root)
 	if _decor_lightweight():
-		_set_decor_shadows_off(root)
-
-
-## 递归关闭装饰网面阴影（含根节点自身）；原本已 OFF 的（粒子/灯条/导引）不记录备份，避免恢复时误开。
-func _set_decor_shadows_off(root: Node) -> void:
-	if not is_instance_valid(root):
-		return
-	if root is GeometryInstance3D:
-		var self_gi := root as GeometryInstance3D
-		if self_gi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
-			_decor_shadow_backup.append({"node": self_gi, "mode": self_gi.cast_shadow})
-			self_gi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	for child in root.get_children():
-		_set_decor_shadows_off(child)
-
-
-## 画质切换时刷新：低配关闭全部注册装饰阴影；桌面按备份逐网面恢复原始模式。
-func _refresh_decor_shadow_policy() -> void:
-	if _decor_lightweight():
-		for root in _far_decor_roots:
-			_set_decor_shadows_off(root)
-	else:
-		for entry in _decor_shadow_backup:
-			var gi: GeometryInstance3D = entry["node"]
-			if is_instance_valid(gi):
-				gi.cast_shadow = int(entry["mode"])
-		_decor_shadow_backup.clear()
+		ArenaLayoutBuilder.set_decor_shadows_off(self, root)
