@@ -164,7 +164,7 @@ static func _twist(base: Quaternion, p: float, r: float, y: float) -> Quaternion
 # [spine_fold_deg, shoulder_hunch_deg, head_snap, hold_sec, decay_rate, min_dur, max_dur]
 const BONE_PROFILES: Dictionary = {
 	KEY_LIGHT: [0.0, 0.0, 1.38, 0.0, 12.5, 0.08, 0.65],
-	KEY_GUT_FOLD: [30.0, 18.0, 0.78, 0.15, 7.5, 0.28, 0.75],
+	KEY_GUT_FOLD: [42.0, 26.0, 0.78, 0.15, 7.5, 0.28, 0.75],
 	KEY_KNOCKDOWN: [-14.0, -14.0, 1.15, 0.18, 5.5, 0.75, 0.75],
 	KEY_SHOCKWAVE: [-22.0, -20.0, 1.25, 0.10, 8.0, 0.24, 0.70],
 	KEY_LAUNCH: [-24.0, -14.0, 1.10, 0.12, 6.5, 0.65, 0.65],
@@ -226,17 +226,17 @@ static func compute_body_pose(pose_key: String, local_hit: Vector3, progress: fl
 		KEY_GETUP:
 			return _pose_getup(p, back_sign, side_sign)
 		KEY_GUT_FOLD:
-			var snap: float = smoothstep(0.0, 0.14, p)
+			var snap: float = smoothstep(0.0, 0.11, p)
 			var hold: float = 1.0 - smoothstep(0.56, 0.96, p)
 			var fold: float = snap * hold
 			var shock: float = 1.0 - smoothstep(0.0, 0.16, p)
-			var pitch: float = -deg_to_rad(31.0) * fold + hit_z * 0.09 * shock
+			var pitch: float = -deg_to_rad(46.0) * fold + hit_z * 0.09 * shock
 			var roll: float = -hit_x * 0.16 * fold + side_sign * 0.045 * fold
 			var yaw: float = hit_x * 0.22 * fold
-			var off_y: float = -0.155 * fold
+			var off_y: float = -0.22 * fold
 			var off_z: float = hit_z * 0.18 * (1.0 - smoothstep(0.20, 0.86, p))
 			return _pack(Vector3(pitch, yaw, roll), Vector3(hit_x * 0.05 * fold, off_y, off_z),
-					-0.052 * fold, 0.74, 26.0, 0.76, 0.42, -0.22, 0.32)
+					-0.052 * fold, 0.74, 26.0, 0.95, 0.42, -0.28, 0.32)
 		KEY_SHOCKWAVE:
 			var blast: float = smoothstep(0.0, 0.11, p) * (1.0 - smoothstep(0.32, 0.94, p))
 			var lift: float = 0.060 * smoothstep(0.0, 0.18, p) * (1.0 - smoothstep(0.24, 0.72, p))

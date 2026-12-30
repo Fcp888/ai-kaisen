@@ -43,9 +43,12 @@ class Layer extends MeshInstance3D:
 			Mode.SPARK:
 				at += velocity * age + Vector3.DOWN * 7.0 * age * age
 				stretch *= inv
+				alpha = inv * inv * tint.a
 			Mode.WAVE:
-				var r: float = lerpf(size.z, size.x, 1.0 - inv * inv * inv)
+				var inv2: float = inv * inv
+				var r: float = lerpf(size.z, size.x, 1.0 - inv2 * inv2)
 				stretch = Vector3(r, size.y, r)
+				alpha = inv2 * tint.a
 			Mode.SLASH:
 				stretch = Vector3(1.0 + t * 0.85, 0.14, 1.0 + t * 0.85)
 			Mode.BLADE:
@@ -157,13 +160,10 @@ class FxPool extends RefCounted:
 
 static func _shared_sphere_mesh() -> SphereMesh:
 	return VfxLib.shared_sphere()
-
 static func _shared_shockwave_torus() -> TorusMesh:
-	return VfxLib.shared_torus(&"wave", 0.72, 1.0, 48)
-
+	return VfxLib.shared_torus(&"wave", 0.86, 1.0, 48)
 static func _shared_dust_torus() -> TorusMesh:
-	return VfxLib.shared_torus(&"dust", 0.55, 0.95, 24)
-
+	return VfxLib.shared_torus(&"dust", 0.62, 0.96, 24)
 static func _shared_slash_torus(heavy: bool) -> TorusMesh:
 	return VfxLib.shared_torus(&"heavy", 1.15, 1.55, 32) if heavy else VfxLib.shared_torus(&"light", 0.75, 0.98, 32)
 
@@ -380,14 +380,17 @@ static func spawn_fx_burst(arena: ArenaMain, pos: Vector3, color: Color, count: 
 				arena.spawn_skill_cast_burst(f, CombatIds.CHAR_CHATGPT, CombatIds.SLOT_E)
 				return
 	var pool: FxPool = _pool(arena)
+	var base_a: float = clampf(color.a, 0.45, 1.0)
 	for i: int in mini(count, pool.particles.available - 12):
-		var layer: Layer = pool.particles.take(Mode.SPARK, pos, maxf(life, 0.05) * randf_range(0.7, 1.25))
+		var layer: Layer = pool.particles.take(Mode.SPARK, pos, maxf(life, 0.05) * randf_range(0.58, 0.96))
 		if layer == null:
 			break
+		var is_core: bool = (i % 3 == 0)
 		layer.mesh = pool.sphere
-		layer.size *= maxf(size_s * randf_range(0.5, 1.1), 0.02)
-		layer.velocity = Vector3(randf_range(-7.5, 7.5), randf_range(1.5, 8.5), randf_range(-7.5, 7.5))
-		layer.tint = color
+		layer.size *= maxf(size_s * randf_range(0.28, 0.62) * (0.78 if is_core else 1.0), 0.015)
+		layer.velocity = Vector3(randf_range(-8.2, 8.2), randf_range(1.6, 8.8), randf_range(-8.2, 8.2))
+		layer.tint = Color(color.lerp(Color.WHITE, 0.72 if is_core else 0.16),
+				base_a * (randf_range(0.66, 0.72) if is_core else randf_range(0.58, 0.65)))
 		_track(arena, layer)
 
 static func spawn_slash_arc(arena: ArenaMain, pos: Vector3, yaw: float, color: Color, heavy: bool) -> void:
@@ -405,18 +408,14 @@ static func spawn_slash_arc(arena: ArenaMain, pos: Vector3, yaw: float, color: C
 
 static func spawn_shockwave(arena: ArenaMain, pos: Vector3, color: Color, max_r: float, duration: float) -> void:
 	_wave(arena, pos, Vector3.UP, color, max_r, duration, false)
-
 static func spawn_dust_ring(arena: ArenaMain, pos: Vector3, color: Color, max_r: float) -> void:
 	spawn_landing_puff(arena, pos, color, max_r)
-
 static func spawn_landing_puff(arena: ArenaMain, pos: Vector3, color: Color = Color(0.80, 0.86, 0.95), max_r: float = 1.6) -> void:
 	pos.y = maxf(0.08, pos.y)
 	_wave(arena, pos, Vector3.UP, color, max_r, 0.34, true)
-
 static func spawn_wall_jump_puff(arena: ArenaMain, pos: Vector3, normal: Vector3) -> void:
 	if normal.is_finite() and not normal.is_zero_approx():
 		_wave(arena, pos, normal.normalized(), Color(0.78, 0.85, 0.88), 0.5, 0.24, true)
-
 static func _wave(arena: ArenaMain, pos: Vector3, axis: Vector3, color: Color, radius: float, life: float,
 		dust: bool, cap: Vector2 = Vector2.ZERO, lead: bool = false) -> void:
 	if not is_instance_valid(arena) or not arena._arena_live() or not is_finite(radius) or radius <= 0.0:
@@ -426,8 +425,8 @@ static func _wave(arena: ArenaMain, pos: Vector3, axis: Vector3, color: Color, r
 	if layer != null:
 		layer.mesh = pool.dust if dust else pool.wave
 		layer.heading = Quaternion(Vector3.UP, axis)
-		layer.size = Vector3(radius, 0.16, minf(0.35, radius * 0.24)) if dust else Vector3(radius, 0.25, 0.6)
-		layer.tint = Color(color, 0.45 if dust else 0.9)
+		layer.size = Vector3(radius, 0.10, minf(0.32, radius * 0.22)) if dust else Vector3(radius, 0.11, minf(0.42, radius * 0.26))
+		layer.tint = Color(color if dust else color.lerp(Color.WHITE, 0.24), clampf(color.a, 0.35, 1.0) * (0.38 if dust else 0.56))
 		_track(arena, layer)
 	if dust and not pool.low and (axis.y < 0.9 or radius >= 1.5) and pool.particles.available >= 14:
 		var tangent: Vector3 = Vector3.RIGHT if axis.y > 0.9 else axis.cross(Vector3.UP).normalized()

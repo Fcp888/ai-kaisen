@@ -93,12 +93,15 @@ func _notification(what: int) -> void:
 		_suppress_overlapping_intro()
 
 func _suppress_overlapping_intro() -> void:
+	if not is_inside_tree():
+		return
 	var node: Node = get_parent()
 	for _step: int in range(4):
-		if node == null:
+		if not is_instance_valid(node):
 			return
-		var intro_item: CanvasItem = node.get("_stage_intro") as CanvasItem
-		if is_instance_valid(intro_item):
+		var raw_intro: Variant = node.get("_stage_intro")
+		if raw_intro != null and is_instance_valid(raw_intro) and raw_intro is CanvasItem:
+			var intro_item: CanvasItem = raw_intro as CanvasItem
 			if intro_item.visible:
 				intro_item.visible = false
 			return

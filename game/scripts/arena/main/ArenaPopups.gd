@@ -101,7 +101,7 @@ static func clear_popups(arena: ArenaMain) -> void:
 
 static func _status_kind(message: String) -> String:
 	var msg := message.to_lower()
-	if "对顶" in msg or "对拼" in msg or "clash" in msg:
+	if "对顶" in msg or "对拼" in msg or "共振" in msg or "湮灭" in msg or "clash" in msg:
 		return "clash"
 	if "闪避" in msg or "perfect dodge" in msg:
 		return "perfect"
@@ -303,17 +303,31 @@ static func spawn_damage_text(arena: ArenaMain, pos: Vector3, amount: int, heavy
 	_spawn(arena, pos, "-" + str(amount), kind, Color.WHITE, target, tier, is_ban)
 
 
+static func _clash_callout_text(clash_count: int) -> String:
+	if clash_count >= 4:
+		return "四极湮灭!"
+	if clash_count == 3:
+		return "三角共振!"
+	return "阵法对顶!"
+
+
 static func _clash_callout(arena: ArenaMain) -> void:
 	if not arena.is_clash_active() or arena.match_state != "fighting":
 		arena.remove_meta(CLASH_SHOWN)
 		return
-	if arena.has_meta(CLASH_SHOWN) or (ArenaMain._live(arena.domain_cutin) and arena.domain_cutin.is_playing_cutin()):
+	var clash_count: int = maxi(2, arena.domain_overlay.clash_count)
+	var shown_count: int = int(arena.get_meta(CLASH_SHOWN, 0))
+	if shown_count >= clash_count or (ArenaMain._live(arena.domain_cutin) and arena.domain_cutin.is_playing_cutin()):
 		return
-	arena.set_meta(CLASH_SHOWN, true)
-	var owner := arena.domain_overlay.owner_fighter as Node3D
-	var challenger := arena.domain_overlay.challenger_fighter as Node3D
+	arena.set_meta(CLASH_SHOWN, clash_count)
+	var msg: String = _clash_callout_text(clash_count)
+	if clash_count >= 3:
+		spawn_status_text(arena, arena.get_active_domain_center(), msg, Color.WHITE)
+		return
+	var owner: Node3D = arena.domain_overlay.owner_fighter as Node3D
+	var challenger: Node3D = arena.domain_overlay.challenger_fighter as Node3D
 	if ArenaMain._live(owner) and ArenaMain._live(challenger):
-		spawn_status_text(arena, (owner.global_position + challenger.global_position) * 0.5, "阵法对顶!", Color.WHITE)
+		spawn_status_text(arena, (owner.global_position + challenger.global_position) * 0.5, msg, Color.WHITE)
 
 
 static func update(arena: ArenaMain, delta: float) -> void:

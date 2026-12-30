@@ -114,6 +114,10 @@ static func radial_knockback_dir(pos: Vector3, center: Vector3, idx: int, count:
 	return Vector3(cos(angle), 0.0, sin(angle))
 
 
+static func _boost_arc_color(c: Color) -> Color:
+	return Color.from_hsv(c.h, clampf(c.s * 1.25 + 0.08, 0.0, 1.0), clampf(c.v * 1.10, 0.0, 1.0), 1.0)
+
+
 func _make_add_mat(col: Color) -> StandardMaterial3D:
 	var mat: StandardMaterial3D = StandardMaterial3D.new()
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED; mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
@@ -151,13 +155,13 @@ func build(canopy: Node3D, initial_radius: float) -> void:
 	root_node.add_child(core_root)
 	var orb_mesh: SphereMesh = SphereMesh.new()
 	orb_mesh.radius = 0.68; orb_mesh.height = 1.36; orb_mesh.radial_segments = 16; orb_mesh.rings = 10
-	core_mat = _make_add_mat(Color(1.0, 0.96, 0.82, 0.92))
+	core_mat = _make_add_mat(Color(0.82, 0.78, 0.68, 0.62))
 	core_orb = _add_mesh(core_root, "CoreOrb", orb_mesh, core_mat, true)
 
 	var ring_mesh: TorusMesh = TorusMesh.new()
 	ring_mesh.outer_radius = 1.65; ring_mesh.inner_radius = 1.50; ring_mesh.rings = 32; ring_mesh.ring_segments = 6
 	for i: int in range(3):
-		var rmat: StandardMaterial3D = _make_add_mat(Color(1.0, 0.90, 0.55, 0.82))
+		var rmat: StandardMaterial3D = _make_add_mat(Color(0.95, 0.84, 0.50, 0.60))
 		var rnode: MeshInstance3D = _add_mesh(core_root, "InterferenceRing%d" % i, ring_mesh, rmat, true)
 		rnode.scale = Vector3.ONE * (1.0 + float(i) * 0.34)
 		ring_nodes.append(rnode); ring_mats.append(rmat)
@@ -168,7 +172,8 @@ func build(canopy: Node3D, initial_radius: float) -> void:
 		for i: int in range(MAX_PARTICIPANTS):
 			var amat: ShaderMaterial = ShaderMaterial.new(); amat.shader = arc_shader
 			amat.set_shader_parameter("seed", 19.0 + float(i) * 23.0)
-			amat.set_shader_parameter("intensity", 2.1); amat.set_shader_parameter("jaggedness", 0.85)
+			amat.set_shader_parameter("intensity", 2.35); amat.set_shader_parameter("jaggedness", 0.85)
+			amat.set_shader_parameter("core_width", 0.036); amat.set_shader_parameter("glow_width", 0.25)
 			amat.set_shader_parameter("restrike_rate", 16.0); amat.set_shader_parameter("duty", 0.92)
 			tether_mats.append(amat); tether_arcs.append(_add_mesh(root_node, "MultiTetherArc%d" % i, shared_quad, amat))
 
@@ -207,14 +212,14 @@ func configure(clash_count: int, participants: Array[Dictionary], active_radius:
 			chord_mats[i].albedo_color = Color(edge.r, edge.g, edge.b, 0.72)
 			ray_mats[i].albedo_color = Color(c_a.r, c_a.g, c_a.b, 0.44)
 		if i < tether_mats.size():
-			var ct: Color = _colors[i] if i < _colors.size() else Color.WHITE
+			var ct: Color = _boost_arc_color(_colors[i] if i < _colors.size() else Color.WHITE)
 			tether_mats[i].set_shader_parameter("glow_color", ct)
-			tether_mats[i].set_shader_parameter("core_color", ct.lightened(0.70))
+			tether_mats[i].set_shader_parameter("core_color", ct.lightened(0.38))
 			tether_arcs[i].visible = false
 	for i: int in range(ring_nodes.size()):
 		ring_nodes[i].visible = (i < 2) or (_active_count >= 4)
-		var rc: Color = _colors[i % maxi(_colors.size(), 1)] if not _colors.is_empty() else Color(1.0, 0.88, 0.55)
-		ring_mats[i].albedo_color = Color(rc.r, rc.g, rc.b, 0.82)
+		var rc: Color = _colors[i % maxi(_colors.size(), 1)] if not _colors.is_empty() else Color(0.95, 0.84, 0.50)
+		ring_mats[i].albedo_color = Color(rc.r, rc.g, rc.b, 0.60)
 	core_orb.visible = true; warning_sparks.visible = false
 
 
@@ -264,14 +269,14 @@ func update(elapsed: float, instability: float, time_left: float, low_perf: bool
 	var pulse: float = 1.0 + (0.16 + 0.28 * inst) * sin(elapsed * (10.0 + inst * 20.0))
 	core_orb.scale = Vector3.ONE * pulse * (1.18 if n >= 4 else 1.0)
 	if not _colors.is_empty():
-		var c_mix: Color = _colors[int(floor(elapsed * (4.0 + inst * 8.0))) % _colors.size()].lerp(Color(1.0, 0.96, 0.82), 0.45 + 0.45 * inst)
-		core_mat.albedo_color = Color(c_mix.r, c_mix.g, c_mix.b, 0.92)
+		var c_mix: Color = _colors[int(floor(elapsed * (4.0 + inst * 8.0))) % _colors.size()].lerp(Color(0.88, 0.84, 0.74), 0.24 + 0.24 * inst)
+		core_mat.albedo_color = Color(c_mix.r * 0.82, c_mix.g * 0.82, c_mix.b * 0.82, 0.62)
 	for i: int in range(ring_nodes.size()):
 		if not ring_nodes[i].visible:
 			continue
 		var rspeed: float = (1.6 + float(i) * 0.85 + inst * 4.2) * (1.0 if i % 2 == 0 else -1.0)
 		ring_nodes[i].rotation = Vector3(0.65 + float(i) * 0.55, elapsed * rspeed, elapsed * rspeed * 0.72)
-		ring_mats[i].albedo_color.a = clampf((0.55 + 0.40 * inst) * (0.75 + 0.25 * sin(elapsed * 19.0 + float(i) * 2.1)), 0.25, 0.98)
+		ring_mats[i].albedo_color.a = clampf((0.40 + 0.28 * inst) * (0.75 + 0.25 * sin(elapsed * 19.0 + float(i) * 2.1)), 0.20, 0.68)
 
 	var core_world: Vector3 = center_pos + Vector3(0.0, CORE_HEIGHT, 0.0)
 	if not low_perf and not headless and not tether_arcs.is_empty():
@@ -288,7 +293,7 @@ func update(elapsed: float, instability: float, time_left: float, low_perf: bool
 			var ref: Vector3 = Vector3.UP if absf(x.y) < 0.99 else Vector3.RIGHT
 			var y: Vector3 = (ref - x * x.dot(ref)).normalized()
 			arc.global_transform = Transform3D(Basis(d, y, x.cross(y)), (start_p + core_world) * 0.5)
-			tether_mats[i].set_shader_parameter("intensity", 1.85 + inst * 1.75)
+			tether_mats[i].set_shader_parameter("intensity", 2.15 + inst * 1.95)
 			tether_mats[i].set_shader_parameter("jaggedness", 0.72 + inst * 0.75)
 			arc.visible = true
 
@@ -323,11 +328,11 @@ func update_shatter(shatter: float) -> void:
 	var s: float = clampf(shatter, 0.0, 1.0)
 	var fade: float = 1.0 - smoothstep(0.0, 0.92, s)
 	core_orb.scale = Vector3.ONE * (1.2 + s * 4.8)
-	core_mat.albedo_color.a = fade * 0.9
+	core_mat.albedo_color.a = fade * 0.62
 	for i: int in range(ring_nodes.size()):
 		if ring_nodes[i].visible:
 			ring_nodes[i].scale = Vector3.ONE * ((1.0 + float(i) * 0.34) * (1.0 + s * 3.6))
-			ring_mats[i].albedo_color.a = fade * 0.8
+			ring_mats[i].albedo_color.a = fade * 0.60
 	for i: int in range(MAX_PARTICIPANTS):
 		if rift_nodes[i].visible: rift_mats[i].albedo_color.a = fade * 0.8
 		if chord_nodes[i].visible: chord_mats[i].albedo_color.a = fade * 0.7

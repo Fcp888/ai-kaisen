@@ -272,6 +272,9 @@ static func apply_domain_clash_result(arena: ArenaMain, defender: Node, challeng
 				f.take_hit(70.0, away.normalized() * 12.0 + Vector3.UP * 6.0, true, null, 0.0)
 
 
+static func _show_clash_banner(arena: ArenaMain, cnt: int) -> void:
+	arena.hud.show_banner("四重领域对抗 · 四极湮灭!" if cnt >= 4 else ("三重领域对抗 · 三角共振!" if cnt == 3 else "阵法对顶 · 双领域展开！"), Color(1.0, 0.72, 0.35) if cnt >= 4 else (Color(1.0, 0.88, 0.48) if cnt == 3 else Color(1.0, 0.90, 0.45)), 1.6)
+
 static func _start_clash(arena: ArenaMain, caster: FighterController, cid: String, d_col: Color) -> bool:
 	arena._clear_domain_trap_state()
 	if ArenaMain._live(arena.domain_cutin):
@@ -281,7 +284,7 @@ static func _start_clash(arena: ArenaMain, caster: FighterController, cid: Strin
 	arena._spawn_domain_portal(caster)
 	arena.domain_overlay.start_clash(arena.domain_overlay.owner_fighter, caster, 5.0)
 	arena.clash_tick_timer = 0.0
-	arena.hud.show_banner("阵法对顶 · 双领域展开！", Color(1.0, 0.90, 0.45), 1.6)
+	_show_clash_banner(arena, arena.domain_overlay.clash_count)
 	arena.add_screen_shake(0.55); arena.trigger_fov_punch(-4.5)
 	if arena.hud.has_method("set_screen_fx"): arena.hud.set_screen_fx("ult_flash", 0.55)
 	arena.spawn_shockwave(arena.get_active_domain_center() + Vector3.UP * 0.25, Color(1.0, 0.92, 0.65), 24.0)
@@ -293,7 +296,6 @@ static func _start_clash(arena: ArenaMain, caster: FighterController, cid: Strin
 		arena.screen_fx.trigger_shockwave(clash_uv, 0.72, 0.072, 0.042); arena.screen_fx.trigger_radial_blur(clash_uv, 0.072, 0.58)
 		arena.screen_fx.trigger_chromatic(9.5, 0.36); arena.screen_fx.trigger_glitch(0.24, 0.22)
 	return arena.domain_overlay.clash_active
-
 
 static func _join_multi_clash(arena: ArenaMain, caster: FighterController, cid: String, d_col: Color) -> bool:
 	if arena.domain_overlay.clash_count >= MultiFx.MAX_PARTICIPANTS or arena.domain_overlay.clash_casters.has(caster):
@@ -311,7 +313,7 @@ static func _join_multi_clash(arena: ArenaMain, caster: FighterController, cid: 
 			arena._clear_local_virtual_move()
 	arena._spawn_domain_portal(caster)
 	var cnt: int = arena.domain_overlay.clash_count
-	arena.hud.show_banner("四重领域对抗 · 四极湮灭临界！" if cnt >= 4 else "三重领域对抗 · 三角共振！", Color(1.0, 0.72, 0.35) if cnt >= 4 else Color(1.0, 0.88, 0.48), 1.6)
+	_show_clash_banner(arena, cnt)
 	arena.add_screen_shake(0.80 if cnt >= 4 else 0.66); arena.trigger_fov_punch(-5.2 if cnt >= 4 else -4.8)
 	arena.spawn_shockwave(arena.get_active_domain_center() + Vector3.UP * 0.28, Color(1.0, 0.86, 0.52), 25.5)
 	arena.spawn_shockwave(caster.global_position + Vector3(0.0, 0.28, 0.0), d_col, 17.5)
