@@ -5,6 +5,7 @@ class_name SkillKits
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const RangeRules = preload("res://scripts/combat/SkillRangeRules.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 const Skills = preload("res://scripts/fighter/modules/FighterSkills.gd")
 const E_CAST_FX := "e_cast_fx"
@@ -175,14 +176,16 @@ static func _shockwave_hit(fighter: FighterController, foe: FighterController, a
 static func _whale_r(fighter: FighterController, aim: Vector3, _spawn_pos: Vector3, dmg_mul: float) -> bool:
 	AudioManager.play("impact_whale", -2.0)
 	var target_w: FighterController = fighter._resolve_aim_target()
-	var center: Vector3 = target_w.global_position if target_w != null else (
-		fighter.global_position + Vector3(aim.x, 0.0, aim.z).normalized() * 8.0)
+	var in_range: bool = target_w != null and RangeRules.is_target_in_range(fighter, target_w, fighter.char_id, CombatIds.SLOT_R)
+	var flat_aim: Vector3 = fighter._unit_or(Vector3(aim.x, 0.0, aim.z), RangeRules.resolve_manual_forward(fighter))
+	var center: Vector3 = target_w.global_position if in_range else (
+		fighter.global_position + flat_aim * 8.0)
 	if fighter.arena_ref != null:
 		fighter.arena_ref.spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.18, 0.72, 1.0), 7.5)
 		if fighter.arena_ref is Node3D:
 			VfxLib.spawn_pulse(fighter.arena_ref, CombatIds.CHAR_WHALE, center + Vector3.UP * 0.12,
 					Vector3.UP, Color("#093eac"), Color("#50dcff"), 4.65, 0.5, 3.0, 0.3)
-	if target_w != null:
+	if in_range:
 		if fighter._has_melee_los(fighter.global_position + Vector3(0, 1.05, 0),
 				target_w.global_position + Vector3(0, 1.05, 0), target_w):
 			var pull: Vector3 = fighter._unit_or(
@@ -291,6 +294,8 @@ static func _gemini_e(fighter: FighterController, aim: Vector3, _spawn_pos: Vect
 static func _gemini_r(fighter: FighterController, aim: Vector3, _spawn_pos: Vector3, dmg_mul: float) -> bool:
 	AudioManager.play("skill_supernova", 0.5)
 	var target_g: FighterController = fighter._resolve_living_enemy()
-	var rain_center: Vector3 = target_g.global_position if target_g != null else (
-		fighter.global_position + Vector3(aim.x, 0.0, aim.z).normalized() * 8.0)
+	var in_range: bool = target_g != null and RangeRules.is_target_in_range(fighter, target_g, fighter.char_id, CombatIds.SLOT_R)
+	var flat_aim: Vector3 = fighter._unit_or(Vector3(aim.x, 0.0, aim.z), RangeRules.resolve_manual_forward(fighter))
+	var rain_center: Vector3 = target_g.global_position if in_range else (
+		fighter.global_position + flat_aim * 12.0)
 	return fighter.arena_ref.spawn_star_rain(fighter, rain_center, 11, 36.0 * dmg_mul)

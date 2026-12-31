@@ -3,6 +3,7 @@ extends RefCounted
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const RangeRules = preload("res://scripts/combat/SkillRangeRules.gd")
 const FighterAnimDriver = preload("res://scripts/fighter/modules/FighterAnimDriver.gd")
 const FighterLocomotion = preload("res://scripts/fighter/modules/FighterLocomotion.gd")
 const FighterMelee = preload("res://scripts/fighter/modules/FighterMelee.gd")
@@ -165,11 +166,18 @@ static func try_skill(fighter: FighterController, slot: String) -> bool:
 	prepare_action(fighter)
 	apply_skill_resource_cost(fighter, slot)
 	var aim_target: FighterController = fighter._resolve_aim_target()
-	if aim_target != null and not fighter.is_ai and not fighter.lock_on:
-		fighter.opponent = aim_target
-	elif not fighter.is_ai and not fighter.lock_on:
-		fighter._face_free_input()
-	var aim: Vector3 = fighter.get_aim_direction()
+	var out_of_range: bool = (RangeRules.is_slot_range_gated(slot)
+		and aim_target != null
+		and not RangeRules.is_target_in_range(fighter, aim_target, fighter.char_id, slot))
+	var aim: Vector3 = Vector3.FORWARD
+	if out_of_range:
+		aim = RangeRules.resolve_manual_forward(fighter)
+	else:
+		if aim_target != null and not fighter.is_ai and not fighter.lock_on:
+			fighter.opponent = aim_target
+		elif not fighter.is_ai and not fighter.lock_on:
+			fighter._face_free_input()
+		aim = fighter.get_aim_direction()
 	if not Vector2(aim.x, aim.z).is_zero_approx():
 		fighter.rotation.y = atan2(-aim.x, -aim.z)
 	fighter.remote_action_only = false

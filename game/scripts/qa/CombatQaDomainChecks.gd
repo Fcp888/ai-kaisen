@@ -1,6 +1,7 @@
 extends RefCounted
 
 const VfxLibrary = preload("res://scripts/combat/VfxLibrary.gd")
+const SkillRangeRules = preload("res://scripts/combat/SkillRangeRules.gd")
 const STEP: float = 1.0 / 60.0
 
 static func _check(qa: Node, ok: bool, label: String) -> void:
@@ -390,5 +391,68 @@ static func run_wave4_domain_and_ko(qa: Node) -> void:
 		and (dummy.silence_label == null or dummy.silence_label.text.is_empty())
 	_check(qa, timers_clean and orbs_clean and visuals_clean,
 		"mid-match KO clears domain/shield/deep_think/orbit orbs and status visuals (timers=%s orbs=%s visuals=%s)" % [timers_clean, orbs_clean, visuals_clean])
+	player.reset_for_new_round(Vector3.LEFT * 4.0, Vector3.RIGHT * 4.0)
+	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)
+	run_skill_range_mode_a(qa)
+
+## Wave P 技能射程门禁与模式 A（超距不锁直发）确定性回归：
+## 仅 Q/R 启用射程门禁，E/F 恒不门禁；超距 Q 不转向锁远端目标仍进 CD，E 保持原锁准逻辑。
+static func run_skill_range_mode_a(qa: Node) -> void:
+	var player: FighterController = qa.get("player") as FighterController
+	var dummy: FighterController = qa.get("dummy") as FighterController
+	_check(qa, SkillRangeRules.is_slot_range_gated("Q") and SkillRangeRules.is_slot_range_gated("R")
+		and not SkillRangeRules.is_slot_range_gated("E") and not SkillRangeRules.is_slot_range_gated("F"),
+		"SkillRangeRules gates only Q/R and keeps E/F ungated")
+	var ranges_ok: bool = (is_equal_approx(SkillRangeRules.get_slot_range("whale", "Q"), 24.0)
+		and is_equal_approx(SkillRangeRules.get_slot_range("whale", "R"), 18.0)
+		and is_equal_approx(SkillRangeRules.get_slot_range("chatgpt", "Q"), 25.0)
+		and is_equal_approx(SkillRangeRules.get_slot_range("chatgpt", "R"), 22.0)
+		and is_equal_approx(SkillRangeRules.get_slot_range("claude", "Q"), 20.0)
+		and is_equal_approx(SkillRangeRules.get_slot_range("claude", "R"), 9.5)
+		and is_equal_approx(SkillRangeRules.get_slot_range("gemini", "Q"), 24.0)
+		and is_equal_approx(SkillRangeRules.get_slot_range("gemini", "R"), 22.0))
+	_check(qa, ranges_ok, "SkillRangeRules Q/R ranges match all 4 characters")
+	var old_char: String = player.char_id
+	var old_lock: bool = player.lock_on
+	player.char_id = "whale"
+	player.reset_for_new_round(Vector3.ZERO, Vector3(0.0, 0.0, -10.0))
+	dummy.reset_for_new_round(Vector3(24.0, 0.0, 0.0), Vector3.ZERO)
+	_check(qa, SkillRangeRules.is_target_in_range(player, dummy, "whale", "Q")
+		and not SkillRangeRules.is_target_in_range(player, dummy, "whale", "R")
+		and not SkillRangeRules.is_target_in_range(player, dummy, "claude", "Q")
+		and SkillRangeRules.is_target_in_range(player, dummy, "chatgpt", "Q"),
+		"SkillRangeRules boundary check at 24.0m")
+	dummy.global_position = Vector3(24.05, 0.0, 0.0)
+	_check(qa, not SkillRangeRules.is_target_in_range(player, dummy, "whale", "Q")
+		and SkillRangeRules.is_target_in_range(player, dummy, "whale", "E")
+		and SkillRangeRules.is_target_in_range(player, dummy, "whale", "F"),
+		"SkillRangeRules rejects Q at 24.05m while E/F remain unrestricted")
+	# 模式 A：超距 Q 不转向锁定远端目标，仍成功释放并进 CD；E 保持原逻辑不受门禁影响。
+	dummy.global_position = Vector3(30.0, 0.0, 0.0)
+	player.lock_on = true
+	player.opponent = dummy
+	player.wish_dir = Vector3.ZERO
+	player.rotation.y = 0.0
+	player.mp = player.max_mp
+	player.cooldowns["Q"] = 0.0
+	var q_ok: bool = player.try_skill("Q")
+	_check(qa, q_ok and float(player.cooldowns["Q"]) > 0.0
+		and absf(wrapf(player.rotation.y, -PI, PI)) < 0.05
+		and player.cast_aim.dot(Vector3.FORWARD) > 0.95,
+		"Mode A out-of-range Q fires straight without turning to lock distant target")
+	player._abort_cast(false)
+	player.reset_for_new_round(Vector3.ZERO, Vector3(0.0, 0.0, -10.0))
+	player.lock_on = true
+	player.opponent = dummy
+	player.wish_dir = Vector3.ZERO
+	player.rotation.y = 0.0
+	player.mp = player.max_mp
+	player.cooldowns["E"] = 0.0
+	var e_ok: bool = player.try_skill("E")
+	_check(qa, e_ok and float(player.cooldowns["E"]) > 0.0 and player.cast_aim.dot(Vector3.RIGHT) > 0.95,
+		"Slot E keeps original targeting unaffected by range gate")
+	player._abort_cast(false)
+	player.char_id = old_char
+	player.lock_on = old_lock
 	player.reset_for_new_round(Vector3.LEFT * 4.0, Vector3.RIGHT * 4.0)
 	dummy.reset_for_new_round(Vector3.RIGHT * 4.0, Vector3.LEFT * 4.0)
