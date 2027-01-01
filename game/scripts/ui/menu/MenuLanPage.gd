@@ -10,6 +10,7 @@ const MenuRosterPage = preload("res://scripts/ui/menu/MenuRosterPage.gd")
 const LanSlotRow = preload("res://scripts/ui/menu/LanSlotRow.gd")
 const LanBeaconList = preload("res://scripts/ui/menu/LanBeaconList.gd")
 const LanIpHelper = preload("res://scripts/ui/menu/LanIpHelper.gd")
+const LanLayout = preload("res://scripts/ui/menu/MenuLanLayout.gd")
 
 const LAN_SCAN_DOTS: Array[String] = LanBeaconList.LAN_SCAN_DOTS
 const CLOSED_INK := LanSlotRow.CLOSED_INK
@@ -79,105 +80,46 @@ func build(root: Control) -> void:
 	if is_instance_valid(page_lan):
 		return
 	var compact: bool = root.get_viewport().get_visible_rect().size.y < 777
-	page_lan = PanelContainer.new()
-	page_lan.set_anchors_preset(Control.PRESET_LEFT_WIDE)
-	page_lan.offset_left = 44
-	page_lan.offset_top = 74 if compact else 80
-	page_lan.offset_bottom = -20 if compact else -28
-	page_lan.add_theme_stylebox_override("panel", MenuStyle.style_box(Color(0.04, 0.06, 0.13, 0.84), Color(0.38, 0.92, 0.66, 0.48), 1, 12, 4))
+	page_lan = LanLayout.make_page(compact)
 	root.add_child(page_lan)
 	# 两页各用自己的实例方法，避免同一根节点上的静态 Callable 判重。
 	if not root.resized.is_connected(_fit_page):
 		root.resized.connect(_fit_page)
 	_fit_page()
 
-	var mg := MarginContainer.new()
-	mg.add_theme_constant_override("margin_left", 16)
-	mg.add_theme_constant_override("margin_right", 16)
-	mg.add_theme_constant_override("margin_top", 6 if compact else 12)
-	mg.add_theme_constant_override("margin_bottom", 6 if compact else 12)
-	page_lan.add_child(mg)
-
-	var stack := VBoxContainer.new()
-	stack.add_theme_constant_override("separation", 4)
-	mg.add_child(stack)
-	var lan_scroll := ScrollContainer.new()
-	lan_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	lan_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
-	lan_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	lan_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	lan_scroll.follow_focus = true
-	stack.add_child(lan_scroll)
-
-	var vb := VBoxContainer.new()
-	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	vb.add_theme_constant_override("separation", 2 if compact else 5)
-	lan_scroll.add_child(vb)
-
-	_build_fighters(vb)
+	var stack: VBoxContainer = LanLayout.build_stack(page_lan, compact)
+	var vb: VBoxContainer = LanLayout.build_scroll(stack, compact)
+	LanLayout.build_fighters(vb, lan_char_cards, _select_fighter)
 	lan_ip_label = LanIpHelper.build_invite_card(vb, compact, _options, refresh_lan_ip, set_lan_status)
 	_host_controls = VBoxContainer.new()
 	_host_controls.add_theme_constant_override("separation", 2)
 	vb.add_child(_host_controls)
-	_build_host_controls(_host_controls, compact)
+	lan_room_input = LanLayout.build_host_controls(_host_controls, compact, _create_room)
 	_discovery.build_discovery(vb, compact)
 	_manual_controls = VBoxContainer.new()
 	vb.add_child(_manual_controls)
 	lan_ip_input = LanIpHelper.build_manual_join(_manual_controls, compact, submit_manual_join, paste_invite_endpoint)
 	_discovery.bind_controls(_host_controls, _manual_controls)
-	_build_match_rules(vb, compact)
+	LanLayout.build_match_rules(vb, compact, _options, set_lan_config, _on_local_mode_selected, _lan_scale_buttons)
 	_build_lobby(vb, compact)
 	# 连接失败、等待原因和开战按钮不随房间列表滚走。
 	stack.add_child(lan_status_label)
-	_build_start_button(stack, compact)
+	lan_start_btn = LanLayout.build_start_button(stack, compact, _start_match)
 	refresh_lan_lobby()
 
 func _fit_page() -> void:
 	if is_instance_valid(page_lan):
 		MenuRosterPage.fit_setup_page(page_lan)
 
-func _build_fighters(vb: VBoxContainer) -> void:
-	# 顶部角色快切
-	var my_hdr := Label.new()
-	my_hdr.text = "我方出战角色"
-	my_hdr.add_theme_font_size_override("font_size", 13)
-	my_hdr.add_theme_color_override("font_color", Color(0.55, 0.96, 0.74))
-	vb.add_child(my_hdr)
-	var crow := HBoxContainer.new()
-	crow.add_theme_constant_override("separation", 8)
-	for cid in GameState.CHAR_ORDER:
-		var mc := MenuStyle.mini_avatar(cid, func():
-			AudioManager.play("ui_click", -2.0)
-			GameState.local_char_id = cid
-			NetworkManager.send_char_choice(cid)
-			preview_requested.emit(cid)
-		)
-		crow.add_child(mc)
-		lan_char_cards[cid] = mc
-	vb.add_child(crow)
+func _select_fighter(cid: String) -> void:
+	AudioManager.play("ui_click", -2.0)
+	GameState.local_char_id = cid
+	NetworkManager.send_char_choice(cid)
+	preview_requested.emit(cid)
 
-func _build_host_controls(vb: VBoxContainer, compact: bool) -> void:
-	# 创建房间
-	var h_lbl := Label.new()
-	h_lbl.text = "创建房间（作为房主）"
-	h_lbl.add_theme_font_size_override("font_size", 13)
-	h_lbl.add_theme_color_override("font_color", Color(0.98, 0.82, 0.44))
-	vb.add_child(h_lbl)
-	var host_row := HBoxContainer.new()
-	host_row.add_theme_constant_override("separation", 10)
-	lan_room_input = LineEdit.new()
-	lan_room_input.max_length = NetworkManager.ROOM_NAME_MAX
-	lan_room_input.placeholder_text = "房间名（默认 AI角斗场房间）"
-	lan_room_input.custom_minimum_size = Vector2(0, 36 if compact else 40)
-	lan_room_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	var b_host := Button.new()
-	b_host.text = "创建房间"
-	b_host.custom_minimum_size = Vector2(126, 36 if compact else 40)
-	MenuStyle.style_button(b_host, Color(0.08, 0.24, 0.18, 0.92), Color(0.12, 0.36, 0.26, 1.0), Color(0.38, 0.92, 0.66, 0.72), Color(0.68, 1.0, 0.84, 1.0), 8)
-	b_host.pressed.connect(_create_room)
-	host_row.add_child(lan_room_input)
-	host_row.add_child(b_host)
-	vb.add_child(host_row)
+func _start_match() -> void:
+	AudioManager.play("ui_click")
+	NetworkManager.host_start_match()
 
 func _create_room() -> void:
 	if NetworkManager.peer != null or NetworkManager.is_hosting or NetworkManager.is_client_connected:
@@ -210,89 +152,15 @@ func _refresh_discovery() -> void:
 	elif _discovery.get_room_count() == 0:
 		set_lan_status("正在重新搜房。热点若限制设备互访，请换用同一 Wi-Fi 或尝试手动直连。")
 
-func _build_match_rules(vb: VBoxContainer, compact: bool) -> void:
-	# 局域网房间场地与赛制选择（主机同步广播）
-	var lcfg_row := HBoxContainer.new()
-	lcfg_row.add_theme_constant_override("separation", 4)
-	for sid in GameState.get_stage_order():
-		var lsb := MenuStyle.stage_button(sid, 26 if compact else 30)
-		var s_id2: String = sid
-		lsb.pressed.connect(func():
-			AudioManager.play("ui_click", -2.0)
-			set_lan_config(s_id2, int(GameState.match_format))
-		)
-		lcfg_row.add_child(lsb)
-		_options.lan_stage_btns[sid] = lsb
-	vb.add_child(lcfg_row)
-	var lfmt_row := HBoxContainer.new()
-	lfmt_row.add_theme_constant_override("separation", 6)
-	for pair2 in MenuMatchOptions.FORMATS:
-		var lfb := Button.new()
-		lfb.text = str(pair2[1])
-		lfb.custom_minimum_size = Vector2(0, 26 if compact else 30)
-		lfb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		lfb.add_theme_font_size_override("font_size", 12)
-		var fid2: int = int(pair2[0])
-		lfb.pressed.connect(func():
-			AudioManager.play("ui_click", -2.0)
-			set_lan_config(GameState.selected_stage_id, fid2)
-		)
-		lfmt_row.add_child(lfb)
-		_options.lan_fmt_btns[fid2] = lfb
-	vb.add_child(lfmt_row)
-
-	var lan_domain_scale_row := _options.build_domain_scale_switches(26 if compact else 28)
-	vb.add_child(lan_domain_scale_row)
-	# 预览阶段和客户端发出选择后不会立刻收到房主广播，先读本机槽位。
-	for button: Button in _options.domain_mode_btns:
-		if button.get_parent() == lan_domain_scale_row and not button.pressed.is_connected(_on_local_mode_selected):
-			button.pressed.connect(_on_local_mode_selected)
-	for button: Button in _options.arena_scale_btns:
-		if button.get_parent() == lan_domain_scale_row:
-			_lan_scale_buttons.append(button)
-			if not button.pressed.is_connected(_on_local_mode_selected):
-				button.pressed.connect(_on_local_mode_selected)
-
-	_options.lan_domain_scale_hint = Label.new()
-	_options.lan_domain_scale_hint.name = "DomainScaleHintLabel"
-	_options.lan_domain_scale_hint.add_theme_font_size_override("font_size", 11)
-	_options.lan_domain_scale_hint.add_theme_color_override("font_color", Color("#f0d286"))
-	_options.lan_domain_scale_hint.autowrap_mode = TextServer.AUTOWRAP_OFF
-	_options.lan_domain_scale_hint.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	_options.lan_domain_scale_hint.mouse_filter = Control.MOUSE_FILTER_PASS
-	vb.add_child(_options.lan_domain_scale_hint)
-
 func _on_local_mode_selected() -> void:
 	# MenuMatchOptions 的按钮回调已先更新两页的提示和样式。
 	_last_modes = Vector2i(_options.get_domain_barrier_mode(), _options.get_arena_scale_mode())
 	_refresh_slots(int(GameState.match_format), NetworkManager.lobby_peers)
 
 func _build_lobby(vb: VBoxContainer, compact: bool) -> void:
-	# 对阵状态、4 槽位大厅预览与开始按钮
-	var status_card := PanelContainer.new()
-	status_card.add_theme_stylebox_override("panel", MenuStyle.style_box(Color(0.06, 0.08, 0.16, 0.80), Color(0.95, 0.78, 0.34, 0.38), 1, 8))
-	var smg := MarginContainer.new()
-	smg.add_theme_constant_override("margin_left", 8)
-	smg.add_theme_constant_override("margin_right", 8)
-	smg.add_theme_constant_override("margin_top", 4 if compact else 6)
-	smg.add_theme_constant_override("margin_bottom", 4 if compact else 6)
-	status_card.add_child(smg)
-	var svb := VBoxContainer.new()
-	svb.add_theme_constant_override("separation", 3 if compact else 4)
-	smg.add_child(svb)
 	lan_matchup_label = Label.new()
-	lan_matchup_label.add_theme_font_size_override("font_size", 13)
-	lan_matchup_label.add_theme_color_override("font_color", Color(0.94, 0.96, 1.0))
-	lan_matchup_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	svb.add_child(lan_matchup_label)
-
 	lan_slots_grid = GridContainer.new()
-	lan_slots_grid.columns = 4
-	lan_slots_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	lan_slots_grid.add_theme_constant_override("h_separation", 6)
-	lan_slots_grid.add_theme_constant_override("v_separation", 4)
-	lan_slots_grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	svb.add_child(lan_slots_grid)
+	var status_card: PanelContainer = LanLayout.make_lobby(compact, lan_matchup_label, lan_slots_grid)
 	lan_slot_cards.clear()
 	lan_slot_bars.clear()
 	lan_slot_heads.clear()
@@ -310,26 +178,8 @@ func _build_lobby(vb: VBoxContainer, compact: bool) -> void:
 	for slot_idx in range(4):
 		lan_slots_grid.add_child(make_lan_slot_card(slot_idx, compact))
 
-	lan_status_label = Label.new()
-	lan_status_label.text = "准备就绪：建房或加入房间后即可开战。"
-	lan_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	lan_status_label.add_theme_font_size_override("font_size", 12)
-	lan_status_label.add_theme_color_override("font_color", Color(1.0, 0.86, 0.40))
+	lan_status_label = LanLayout.make_status_label()
 	vb.add_child(status_card)
-
-func _build_start_button(vb: VBoxContainer, compact: bool) -> void:
-	lan_start_btn = Button.new()
-	lan_start_btn.text = "开始联机对战"
-	lan_start_btn.custom_minimum_size = Vector2(0, 36 if compact else 48)
-	lan_start_btn.disabled = true
-	lan_start_btn.add_theme_font_size_override("font_size", 17)
-	lan_start_btn.add_theme_color_override("font_color", Color(0.06, 0.10, 0.06))
-	MenuStyle.style_button(lan_start_btn, Color(0.38, 0.90, 0.62, 0.95), Color(0.54, 0.98, 0.74, 1.0), Color(0.75, 1.0, 0.88, 0.9), Color(0.95, 1.0, 0.96, 1.0), 8)
-	lan_start_btn.pressed.connect(func():
-		AudioManager.play("ui_click")
-		NetworkManager.host_start_match()
-	)
-	vb.add_child(lan_start_btn)
 
 func make_lan_slot_card(slot_idx: int, compact: bool = false) -> PanelContainer:
 	var parts: Dictionary = LanSlotRow.build_slot_card(slot_idx, compact, refresh_lan_lobby)
@@ -366,16 +216,7 @@ func refresh_lan_cards() -> void:
 	var selected: String = GameState.local_char_id
 	if _last_character == selected or lan_char_cards.is_empty():
 		return
-	for cid in lan_char_cards:
-		if not _last_character.is_empty() and cid != selected and cid != _last_character:
-			continue
-		var btn: Button = lan_char_cards[cid]
-		var info: Dictionary = GameState.get_char(cid)
-		var sel: bool = (cid == selected)
-		var st := btn.get_theme_stylebox("normal") as StyleBoxFlat
-		if st:
-			st.border_color = info["accent"] if sel else Color(0.32, 0.40, 0.56, 0.50)
-			st.set_border_width_all(2 if sel else 1)
+	LanLayout.refresh_fighters(lan_char_cards, selected, _last_character)
 	_last_character = selected
 
 func refresh_lan_matchup() -> void:

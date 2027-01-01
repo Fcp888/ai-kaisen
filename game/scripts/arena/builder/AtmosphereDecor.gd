@@ -3,6 +3,7 @@ extends Node3D
 
 const StageThemes = preload("res://scripts/arena/builder/StageThemes.gd")
 const StadiumDecor = preload("res://scripts/arena/builder/StadiumDecor.gd")
+const AmbientButterflies: GDScript = preload("res://scripts/arena/builder/AmbientButterflies.gd")
 
 var tint := StandardMaterial3D.new()
 var rings: StandardMaterial3D
@@ -13,6 +14,7 @@ var islets: Array[Node3D] = []
 var base_heights: Array[float] = []
 var landmark_colors := {}
 var _atmosphere_mats: Array[ShaderMaterial] = []
+var _butterflies: Node3D = null
 var _mobile := OS.has_feature("mobile")
 var _landmark_scale := 1.0
 var _rim_radius := GameState.ARENA_RADIUS
@@ -20,6 +22,11 @@ var _rim_radius := GameState.ARENA_RADIUS
 func setup(mode: int, radius: float) -> void:
 	_landmark_scale = GameState.get_giant_scale_ratio() if GameState.is_giant_radius(radius) else 1.0
 	_rim_radius = radius if GameState.is_giant_radius(radius) else GameState.ARENA_RADIUS
+	if mode == StageThemes.BAMBOO_VALLEY:
+		name = "BambooAtmosphereDecor"
+		set_process(false)
+		_mount_butterflies(mode, radius)
+		return
 	name = ["StarDustDecor", "SkyMistDecor", "CyberRainDecor"][mode]
 	set_process(mode != StageThemes.CYBER_TOWER)
 	var rain := mode == StageThemes.CYBER_TOWER
@@ -84,6 +91,15 @@ func setup(mode: int, radius: float) -> void:
 	particles.draw_pass_1 = mesh
 	add_child(particles)
 	_build_micro_atmosphere(mode)
+	_mount_butterflies(mode, radius)
+
+func _mount_butterflies(mode: int, radius: float) -> void:
+	if not AmbientButterflies.can_spawn(mode, _mobile):
+		return
+	var swarm: Node3D = AmbientButterflies.new()
+	swarm.call("setup", mode, radius, _mobile)
+	_butterflies = swarm
+	add_child(_butterflies)
 
 
 # 26 栋楼只提交一批朝场内的窗面。纹理坐标表示楼层，扫描头和余辉在同一遍绘制。
@@ -414,6 +430,8 @@ func set_domain_dim(blend: float) -> void:
 	var dim := lerpf(1.0, 0.1, blend)
 	for mat in _atmosphere_mats:
 		mat.set_shader_parameter("u_dim", dim)
+	if _butterflies != null and is_instance_valid(_butterflies):
+		_butterflies.call("set_domain_dim", dim)
 	for mat: StandardMaterial3D in landmark_colors:
 		var base: Color = landmark_colors[mat]
 		var faded := base * Color(dim, dim, dim)

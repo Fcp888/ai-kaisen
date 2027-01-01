@@ -5,6 +5,7 @@ class_name StageProps
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 const PropBuilders = preload("res://scripts/arena/props/StagePropBuilders.gd")
 const PropFx = preload("res://scripts/arena/props/StagePropFx.gd")
+const PropVisuals = preload("res://scripts/arena/StagePropVisuals.gd")
 
 
 static func _live_character(body: Node3D) -> bool:
@@ -59,15 +60,12 @@ class UpdraftPad extends Area3D:
 
 	const SURGE_TIME: float = 0.18
 	const LAUNCH_COOLDOWN: float = 0.60
-	var _surge_left: float = 0.0
 	var launch_velocity: float = 16.5
 	var pad_radius: float = 1.65
 	var pad_color: Color = Color(0.32, 0.88, 1.0)
 	var _cooldowns: Dictionary = {}
 	var _retry_overlap: bool = false
-	var _wind: MultiMesh = null
-	var _wind_index: int = 0
-	var _domain_dim: float = 0.0
+	var _fx: PropVisuals.Updraft = PropVisuals.Updraft.new(SURGE_TIME)
 
 	static func make_base_mesh() -> ArrayMesh:
 		return PropBuilders.make_updraft_base_mesh()
@@ -90,48 +88,24 @@ class UpdraftPad extends Area3D:
 		cs.position.y = 1.2
 		add_child(cs)
 
-		var base: MeshInstance3D = MeshInstance3D.new()
-		base.mesh = base_mesh if base_mesh != null else make_base_mesh()
-		base.scale = Vector3(radius, 1.0, radius)
-		base.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		add_child(base)
+		_fx.add_base(self, radius, base_mesh if base_mesh != null else make_base_mesh())
 		body_entered.connect(_on_body_entered)
 		set_process(false)
 		set_physics_process(false)
 
-	# 静止台位只上传一次。领域压暗和起跳增亮按实例独立更新。
 	func bind_wind(batch: MultiMesh, index: int) -> void:
-		if batch == null or index < 0 or index >= batch.instance_count:
-			_wind = null
-			return
-		_wind = batch
-		_wind_index = index
-		_wind.set_instance_transform(index, transform)
-		_wind.set_instance_color(index, pad_color)
-		_update_rings()
+		_fx.bind_wind(batch, index, transform, pad_color, pad_radius)
 
 	func set_domain_dim(b: float) -> void:
-		var dim: float = clampf(b, 0.0, 1.0)
-		if not is_equal_approx(dim, _domain_dim):
-			_domain_dim = dim
-			_update_rings()
-
-	func _update_rings() -> void:
-		if _wind != null and _wind_index < _wind.instance_count:
-			var factor: float = lerpf(1.0, 0.12, _domain_dim)
-			var boost: float = 0.35 * _surge_left / SURGE_TIME
-			_wind.set_instance_custom_data(_wind_index, Color(pad_radius, factor, boost, 0.0))
+		_fx.set_domain_dim(b, pad_radius)
 
 	func _process(delta: float) -> void:
-		_surge_left = maxf(0.0, _surge_left - delta)
-		_update_rings()
-		if _surge_left <= 0.0:
+		if not _fx.update(delta, pad_radius):
 			set_process(false)
 
 	func reset_pad() -> void:
 		_cooldowns.clear()
-		_surge_left = 0.0
-		_update_rings()
+		_fx.reset(pad_radius)
 		set_process(false)
 		# 重置时已站在台上的角色不会再次触发 body_entered。
 		_retry_overlap = true
@@ -140,8 +114,7 @@ class UpdraftPad extends Area3D:
 	func _exit_tree() -> void:
 		_cooldowns.clear()
 		_retry_overlap = false
-		_surge_left = 0.0
-		_wind = null
+		_fx.clear()
 
 	func _physics_process(delta: float) -> void:
 		if is_queued_for_deletion() or not monitoring:
@@ -191,11 +164,8 @@ class UpdraftPad extends Area3D:
 		cb.velocity.y = maxf(cb.velocity.y, launch_velocity)
 		ParkourController.refresh_air_charges(cb)
 		AudioManager.play("jump_pad", -1.5)
-		_surge_left = SURGE_TIME
 		set_process(true)
-		_update_rings()
-		var tint: Color = Color(pad_color, 0.82 * lerpf(1.0, 0.12, _domain_dim)).clamp(Color.TRANSPARENT, Color(0.92, 0.92, 0.92))
-		StageProps.spawn_ring(get_parent() as Node3D, global_position + Vector3.UP * 0.15, tint, pad_radius, pad_radius * 1.65, 0.26, Vector3.ZERO, 2.25)
+		_fx.play_launch(self, pad_radius, pad_color)
 		if StageProps._live_character(body):
 			pad_launched.emit(body, global_position)
 		return true
@@ -209,36 +179,12 @@ class EnergyPickup extends Area3D:
 	var kind: String = "mp"
 	var amount: float = 45.0
 	var _age: float = 0.0
-	var _release_offset: float = 0.0
-	var _orb: MeshInstance3D = null
-	var _float_root: Node3D = null
-	var _shell: StandardMaterial3D = null
-	var _core: StandardMaterial3D = null
-	var _halo: StandardMaterial3D = null
-	var _shaft: StandardMaterial3D = null
-	var _loot_beam: Node3D = null
-	var _pickup_ring: Node3D = null
-	var _pickup_ring_mat: StandardMaterial3D = null
-	var _dim_factor: float = 1.0
-	var _low_perf: bool = false
-
-	func _is_low_perf() -> bool:
-		if OS.has_feature("mobile"):
-			return true
-		var node: Node = get_parent()
-		while node != null:
-			if node.has_method("_is_low_perf"):
-				return bool(node.call("_is_low_perf"))
-			node = node.get_parent()
-		return false
+	var _fx: PropVisuals.Pickup = PropVisuals.Pickup.new(RELEASE_TIME, LIFETIME)
 
 	func setup(pos: Vector3, pickup_kind: String, release_offset: float = 0.0) -> void:
 		kind = pickup_kind if pickup_kind in ["hp", "ult", "mp"] else "mp"
 		position = Vector3(pos.x, maxf(0.95, pos.y), pos.z)
-		_release_offset = release_offset
-		_low_perf = _is_low_perf()
-		if not _low_perf and is_inside_tree():
-			_loot_beam = VfxLib.spawn_loot_beam(self, global_position, 0.72, _low_perf)
+		_fx.spawn_beam(self)
 		add_to_group("pickup")
 		monitoring = true
 		monitorable = true
@@ -261,16 +207,8 @@ class EnergyPickup extends Area3D:
 		cs.shape = sp
 		add_child(cs)
 
-		var vis: Dictionary = PropBuilders.build_pickup_visuals(self, col, position.y, _low_perf)
-		_float_root = vis.get("float_root") as Node3D
-		_orb = vis.get("orb") as MeshInstance3D
-		_shell = vis.get("shell") as StandardMaterial3D
-		_core = vis.get("core") as StandardMaterial3D
-		_halo = vis.get("halo") as StandardMaterial3D
-		_shaft = vis.get("shaft") as StandardMaterial3D
-		_pickup_ring = vis.get("pickup_ring") as Node3D
-		_pickup_ring_mat = vis.get("pickup_ring_mat") as StandardMaterial3D
-		_update_float()
+		_fx.build(self, col, release_offset)
+		_fx.update(_age, 0.0)
 		body_entered.connect(_on_body_entered)
 		set_physics_process(false)
 
@@ -282,42 +220,10 @@ class EnergyPickup extends Area3D:
 		if _age >= LIFETIME:
 			queue_free()
 			return
-		if _low_perf and previous_age >= RELEASE_TIME and floori(previous_age * 30.0) == floori(_age * 30.0):
-			return
-		if _orb != null:
-			_update_float()
-
-	func _update_float() -> void:
-		# 跟碎片从同一点散开，晶石原地展开、轻弹，判定球始终固定。
-		var formed: float = smoothstep(0.0, RELEASE_TIME, _age)
-		var wave: float = sin(_age * TAU / 2.2)
-		_float_root.position.y = lerpf(_release_offset, 0.19 * wave, formed) + 0.48 * formed * (1.0 - formed)
-		_float_root.rotation.y = _age * 1.75 + 0.52 * formed
-		_float_root.scale = Vector3.ONE * (0.46 + 0.54 * formed + 0.035 * wave)
-		_orb.rotation.x = wave * 0.16
-		var fade: float = _dim_factor * formed * clampf((LIFETIME - _age) / 2.0, 0.0, 1.0)
-		if _shaft != null:
-			_shaft.albedo_color.a = (0.21 + 0.05 * wave) * fade
-		_pickup_ring_mat.albedo_color.a = (0.38 + 0.14 * wave) * fade
-		var s: float = 1.0 + 0.06 * wave
-		_pickup_ring.scale = Vector3(s, 1.0, s)
+		_fx.update(_age, previous_age)
 
 	func set_domain_dim(b: float) -> void:
-		var factor: float = lerpf(1.0, 0.12, clampf(b, 0.0, 1.0))
-		if _shell == null or is_equal_approx(factor, _dim_factor):
-			return
-		var ratio: float = factor / _dim_factor
-		_dim_factor = factor
-		_shell.emission_energy_multiplier = 1.05 * _dim_factor
-		_core.emission_energy_multiplier = 1.65 * _dim_factor
-		_halo.emission_energy_multiplier = 0.95 * _dim_factor
-		_halo.albedo_color.a = 0.62 * _dim_factor
-		_pickup_ring_mat.albedo_color.a *= ratio
-		if _shaft != null:
-			_shaft.albedo_color.a *= ratio
-			_shaft.emission_energy_multiplier = 0.85 * _dim_factor
-		if is_instance_valid(_loot_beam):
-			_loot_beam.visible = _dim_factor > 0.5
+		_fx.set_domain_dim(b)
 
 	func _physics_process(_delta: float) -> void:
 		if is_queued_for_deletion() or not monitoring:
@@ -350,10 +256,7 @@ class EnergyPickup extends Area3D:
 			body.call("collect_pickup", kind, amount)
 		else:
 			body.set(kind, minf(float(body.get("max_" + kind)), float(body.get(kind)) + amount))
-		if is_inside_tree():
-			VfxLib.spawn_pickup_sparkle(get_parent(), global_position + Vector3(0.0, 0.6, 0.0), _is_low_perf())
-		if is_inside_tree() and _halo != null:
-			StageProps.spawn_ring(get_parent() as Node3D, _float_root.global_position, Color(_halo.albedo_color, 0.8 * _dim_factor), 0.52, 1.05, 0.22, Vector3.ZERO, 0.85)
+		_fx.play_collect(self)
 		if DisplayServer.get_name() != "headless" and is_instance_valid(AudioManager):
 			AudioManager.play_pickup(kind)
 		if StageProps._live_character(body):
@@ -373,34 +276,21 @@ class DestructibleProp extends StaticBody3D:
 	var prop_radius: float = 1.0
 	var prop_height: float = 3.6
 	var is_broken: bool = false
-	var _visual: Node3D = null
-	var _mat: StandardMaterial3D = null
-	var _shake: float = 0.0
 	var _base_pos: Vector3 = Vector3.ZERO
 	var _col_shape: CollisionShape3D = null
 	var _intact_layer: int = 1
 	var _intact_mask: int = 1
-	var _accent: StandardMaterial3D = null
-	var _domain_dim: float = 0.0
-	var _pulse: float = 0.0
-	var _pulse_speed: float = 3.2
-	var _frost: bool = false
-	var _bamboo: bool = false
-	var _base_color: Color = Color.WHITE
-	var _accent_color: Color = Color.WHITE
 	var _drop: EnergyPickup = null
-	var _chips: Array[MeshInstance3D] = []
-	var _ground_ring: MeshInstance3D = null
-	var _ground_mat: StandardMaterial3D = null
-	var _ground_fade: Tween = null
-	var _ground_opacity: float = 1.0
-	var _health_bar: PropFx.PropHealthBar = PropFx.PropHealthBar.new()
+	var _fx: PropVisuals.Breakable = PropVisuals.Breakable.new(RECOIL_TIME, FLASH_TIME)
+	# 保留场景 QA 读取的模型、材质和血条入口。
+	var _visual: Node3D:
+		get: return _fx.visual
+	var _mat: StandardMaterial3D:
+		get: return _fx.material
 	var _bar_root: Node3D:
-		get:
-			return _health_bar.root if _health_bar != null else null
+		get: return _fx.health_bar.root
 	var _bar_fill: MeshInstance3D:
-		get:
-			return _health_bar.fill if _health_bar != null else null
+		get: return _fx.health_bar.fill
 
 	func setup(pos: Vector3, radius: float, height: float, init_hp: float, kind: String, drop: String) -> void:
 		position = pos
@@ -421,43 +311,13 @@ class DestructibleProp extends StaticBody3D:
 		_col_shape.shape = cyl
 		_col_shape.position.y = height * 0.5
 		add_child(_col_shape)
-
-		_visual = Node3D.new()
-		add_child(_visual)
-
-		var mats: Dictionary = {}
-		if kind == "cooling_core":
-			mats = PropBuilders.build_core(_visual, radius, height)
-		else:
-			var parent_node: Node = get_parent()
-			var arena: Node = parent_node.get_parent() if parent_node != null else null
-			_frost = kind == "frost" or (kind == "crystal_pillar" and arena != null and arena.get("current_stage_id") == "frost_citadel")
-			_bamboo = kind == "bamboo" or (kind == "crystal_pillar" and arena != null and arena.get("current_stage_id") == "bamboo_valley")
-			mats = PropBuilders.build_crystal(_visual, radius, height, _frost, _bamboo)
-		_mat = mats.get("mat") as StandardMaterial3D
-		_accent = mats.get("accent") as StandardMaterial3D
-		PropBuilders.build_breakable_frame(_visual, radius, height, kind == "cooling_core", _accent)
-
-		var rim: TorusMesh = PropBuilders.ring(radius * 1.08, radius * 1.13)
-		rim.rings = 32
-		rim.ring_segments = 5
-		var tint: Color = _accent.albedo_color.clamp(Color.TRANSPARENT, Color(0.92, 0.92, 0.92))
-		_ground_mat = PropBuilders.material(Color(tint, 0.46), 0.0, 1.0)
-		_ground_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		# 独立于受击摇摆和破碎时立即隐藏的主体。
-		_ground_ring = PropBuilders.part(self, rim, _ground_mat, Vector3.UP * 0.04)
-		_refresh_damage_state()
-		_base_color = _mat.albedo_color
-		_accent_color = _accent.albedo_color
+		_fx.build(self, radius, height, kind, init_hp)
 
 	func _clear_break_effects() -> void:
 		if is_instance_valid(_drop) and not _drop.is_queued_for_deletion():
 			_drop.queue_free()
 		_drop = null
-		for chip: MeshInstance3D in _chips:
-			if is_instance_valid(chip) and not chip.is_queued_for_deletion():
-				chip.queue_free()
-		_chips.clear()
+		_fx.clear_chips()
 
 	func reset_prop() -> void:
 		if is_queued_for_deletion():
@@ -468,67 +328,32 @@ class DestructibleProp extends StaticBody3D:
 			collision_layer = _intact_layer
 			collision_mask = _intact_mask
 		is_broken = false
-		_shake = 0.0
-		_pulse = 0.0
-		_health_bar.reset_state(prop_kind, _bamboo)
 		position = _base_pos
-		_visual.rotation = Vector3.ZERO
-		_visual.show()
-		if _ground_fade != null and _ground_fade.is_valid():
-			_ground_fade.kill()
-		_ground_fade = null
-		_set_ground_opacity(1.0)
-		_ground_ring.show()
-		_mat.albedo_color = _base_color
-		_accent.albedo_color = _accent_color
-		_refresh_damage_state()
+		_fx.reset(prop_kind)
+		_fx.refresh_damage_state(self, hp, max_hp, prop_kind)
 		_col_shape.set_deferred("disabled", false)
 
 	func set_domain_dim(b: float) -> void:
 		var dim: float = clampf(b, 0.0, 1.0)
-		if not is_finite(dim) or dim == _domain_dim:
+		if not is_finite(dim) or dim == _fx.domain_dim:
 			return
-		_domain_dim = dim
-		if _ground_mat != null:
-			_set_ground_opacity(_ground_opacity)
-		_update_glow()
+		_fx.set_domain_dim(dim, hp, max_hp, prop_kind)
 		# 破碎后仍由场地广播，掉落物无需逐帧查询祖先节点。
 		if is_instance_valid(_drop) and not _drop.is_queued_for_deletion():
-			_drop.set_domain_dim(_domain_dim)
-
-	func _set_ground_opacity(value: float) -> void:
-		_ground_opacity = value
-		_ground_mat.albedo_color.a = 0.46 * value * lerpf(1.0, 0.12, _domain_dim)
-
-	# 色阶和频率只随血量改变，满血的普通晶柱与竹晶无需接收空闲帧。
-	func _refresh_damage_state() -> void:
-		_pulse_speed = PropFx.pulse_rate(hp / maxf(max_hp, 0.001))
-		set_process(hp > 0.0 and (hp < max_hp or _frost or prop_kind == "cooling_core"))
-		PropFx.apply_damage_colors(hp, max_hp, prop_kind, _frost, _bamboo, _mat, _accent)
-		_update_glow()
-
-	func _update_glow() -> void:
-		PropFx.update_prop_glow(hp, max_hp, prop_kind, _frost, _domain_dim, _pulse, _shake, RECOIL_TIME, FLASH_TIME, _mat, _accent)
+			_drop.set_domain_dim(dim)
 
 	func _process(delta: float) -> void:
 		if is_broken or is_queued_for_deletion() or delta <= 0.0 or not is_finite(delta):
 			return
-		_pulse += delta * _pulse_speed
-		if _shake > 0.0:
-			_shake = maxf(0.0, _shake - delta)
-			var remaining: float = _shake / RECOIL_TIME
-			_visual.rotation.z = 0.065 * remaining * sin(TAU * (1.0 - remaining))
-		_update_glow()
-		if _health_bar.is_active():
-			_health_bar.update(delta, hp, max_hp, prop_kind, _bamboo, _pulse)
+		_fx.update(delta, hp, max_hp, prop_kind)
 
 	func take_prop_damage(dmg: float, _hit_pos: Vector3 = Vector3.ZERO) -> bool:
 		if not is_inside_tree() or is_queued_for_deletion() or is_broken or not is_finite(dmg) or dmg <= 0.0:
 			return false
 		var prev_hp: float = hp
 		hp = maxf(0.0, hp - dmg)
-		_shake = RECOIL_TIME
-		_refresh_damage_state()
+		_fx.recoil()
+		_fx.refresh_damage_state(self, hp, max_hp, prop_kind)
 		if hp <= 0.0:
 			is_broken = true
 			# 形状延迟禁用，先同步切断双向碰撞，破碎回调里的射线和移动立即放行。
@@ -536,41 +361,31 @@ class DestructibleProp extends StaticBody3D:
 			_intact_mask = collision_mask
 			collision_layer = 0
 			collision_mask = 0
-			_health_bar.destroy()
+			_fx.health_bar.destroy()
 			if _col_shape != null:
 				_col_shape.set_deferred("disabled", true)
-			if _visual != null:
-				_visual.visible = false
-			_ground_fade = _ground_ring.create_tween()
-			_ground_fade.tween_method(_set_ground_opacity, 1.0, 0.0, 0.18)
-			_ground_fade.tween_callback(_ground_ring.hide)
+			_fx.hide_broken()
 			AudioManager.play_prop_break(prop_kind == "cooling_core")
 			var parent: Node3D = get_parent() as Node3D
 			if parent != null and parent.is_inside_tree() and not parent.is_queued_for_deletion():
-				var tint: Color = Color(0.95, 0.58, 0.12) if prop_kind == "cooling_core" or _bamboo else Color(0.22, 0.87, 0.95)
-				var burst: MeshInstance3D = StageProps.spawn_ring(parent, global_position + Vector3.UP * 0.08, Color(tint, 0.84 * lerpf(1.0, 0.12, _domain_dim)), prop_radius * 0.65, prop_radius + 1.85, 0.26)
-				if burst != null:
-					_chips.append(burst)
+				_fx.spawn_burst(parent, global_position, prop_kind, prop_radius)
 				var orb: EnergyPickup = EnergyPickup.new()
 				_drop = orb
 				parent.add_child(orb)
 				var origin: Vector3 = position + Vector3.UP * prop_height * 0.4
 				var pickup_pos: Vector3 = position + Vector3.UP
 				orb.setup(pickup_pos, drop_kind, origin.y - pickup_pos.y)
-				orb.set_domain_dim(_domain_dim)
-				if _frost or _bamboo:
-					PropFx.scatter_crystal(parent, origin, _mat, _accent, _bamboo, EnergyPickup.RELEASE_TIME, _chips)
+				orb.set_domain_dim(_fx.domain_dim)
+				_fx.scatter(parent, origin, EnergyPickup.RELEASE_TIME)
 			prop_broken.emit(self, global_position, prop_kind, drop_kind)
 			return true
 		AudioManager.play_prop_hit(hp / maxf(max_hp, 0.001), prop_kind == "cooling_core")
-		_health_bar.show_hit(self, prop_radius, prop_height, prop_kind, _bamboo, is_broken, prev_hp / maxf(max_hp, 0.001), hp / maxf(max_hp, 0.001), hp, max_hp, _pulse)
+		_fx.show_hit(self, prop_radius, prop_height, prop_kind, is_broken, prev_hp, hp, max_hp)
 		return false
 
 	func _exit_tree() -> void:
 		_clear_break_effects()
-		if _ground_fade != null and _ground_fade.is_valid():
-			_ground_fade.kill()
-		_ground_fade = null
+		_fx.stop_fade()
 
 
 static func make_climb_material(accent: Color) -> StandardMaterial3D:

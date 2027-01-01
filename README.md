@@ -2,13 +2,20 @@
 
 基于 **Godot 4.4.1** 与 **Blender 4.5.9 LTS** 制作的 3D 格斗游戏。支持离线对战和最多 4 人的局域网 ENet 联机，可选 1v1、2v2 或 4 人混战。
 
-> **v0.16.4 · 双端正式版（Win64 + 瘦身版 Android APK）**
+> **v0.16.5 · 本地提交版（未上传 Release；历史双端安装包见 Releases）**
 >
 > 已发布安装包见 [GitHub Releases](https://github.com/Fcp888/ai-kaisen/releases)（自动保留最新 3 个版本）。Android APK 已通过签名与 20:9 布局回归，真机长时帧率与手机端蓝牙路由仍待物理手机复测。
 
 - **5 张立体对战舞台**各有不同的高台、风柱与掩体，分别为星海神殿 / 浮空仙岛 / 霓虹算力塔 / 玄冰剑阁 / 青竹林谷。
 - **6 首专属 BGM** 均可无缝循环，大厅和每张舞台各有一首；桌面端支持蓝牙/耳机优先自动重绑与设置页热切换。
 - **7 档 AI** 可选新手、标准、困难、炼狱、宗师、魔王和镜影自学习。魔王有属性加成，镜影根据以往对局习惯调整打法并带时间衰减防过拟合。
+
+## v0.16.5 本轮改动（12 巨石瘦身与棘轮收紧 + 第 4 批程序化 VFX + 模式 A 范围门控）
+
+- **技能范围门控（模式 A）**　仅对 `Q`/`R` 技能生效（超距无锁直射并正常进入冷却），`E/小7` 与 `F/小8` 领域展开保持 100% 原样。
+- **12 个生产大文件彻底拆分瘦身**　`FighterController`、`ArenaMain`、`StageProps`、`FighterAI`、`MainMenu`、`HUD`、`ParkourController`、`VfxLibrary`、`NetworkManager`、`DomainCutin`、`MenuLanPage`、`MenuRosterPage` 全部压至 `<= 427` 行，同步下调 `tools/gd_line_limits.json` 棘轮门禁上限至 `<= 437` 行封死瘦身成果。
+- **第四批程序化 VFX 与着色器接入**　合入 7 组已审程序化特效模块（`AmbientButterflies`、`VictoryFireworksFx`、`FighterShieldFx`、`GroundSpikesFx`、`DomainPortalAccent`、`StageFoliageFx`、`CrystalClusterFx`）及 5 个零外部贴图 GLSL 着色器。
+- **全量回归验收**　完整 13 项 Master QA 全绿通过（`MASTER_QA_RESULT=ALL_PASS`、`0` 脚本错误、`0` `ObjectDB` 泄漏）。
 
 ## v0.16.4 本轮改动（Wave M 视觉与打击感精修）
 

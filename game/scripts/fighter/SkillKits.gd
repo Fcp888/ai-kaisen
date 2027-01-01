@@ -7,6 +7,7 @@ const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const RangeRules = preload("res://scripts/combat/SkillRangeRules.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
+const GroundSpikesFx = preload("res://scripts/combat/GroundSpikesFx.gd")
 const Skills = preload("res://scripts/fighter/modules/FighterSkills.gd")
 const E_CAST_FX := "e_cast_fx"
 
@@ -173,6 +174,10 @@ static func _shockwave_hit(fighter: FighterController, foe: FighterController, a
 		fighter.arena_ref.trigger_local_hitstop(fighter, foe, profile)
 
 
+static func _is_low_perf(arena: Node) -> bool:
+	return is_instance_valid(arena) and arena.has_method("_is_low_perf") and bool(arena.call("_is_low_perf"))
+
+
 static func _whale_r(fighter: FighterController, aim: Vector3, _spawn_pos: Vector3, dmg_mul: float) -> bool:
 	AudioManager.play("impact_whale", -2.0)
 	var target_w: FighterController = fighter._resolve_aim_target()
@@ -185,6 +190,7 @@ static func _whale_r(fighter: FighterController, aim: Vector3, _spawn_pos: Vecto
 		if fighter.arena_ref is Node3D:
 			VfxLib.spawn_pulse(fighter.arena_ref, CombatIds.CHAR_WHALE, center + Vector3.UP * 0.12,
 					Vector3.UP, Color("#093eac"), Color("#50dcff"), 4.65, 0.5, 3.0, 0.3)
+			GroundSpikesFx.spawn(fighter.arena_ref, center, Color("#38c8ff"), 4.6, 8, _is_low_perf(fighter.arena_ref))
 	if in_range:
 		if fighter._has_melee_los(fighter.global_position + Vector3(0, 1.05, 0),
 				target_w.global_position + Vector3(0, 1.05, 0), target_w):
@@ -225,6 +231,7 @@ static func _claude_r(fighter: FighterController, _aim: Vector3, spawn_pos: Vect
 		if fighter.arena_ref is Node3D:
 			VfxLib.spawn_pulse(fighter.arena_ref, CombatIds.CHAR_CLAUDE, spawn_pos,
 					-fighter.global_basis.z, Color("#ef3229"), Color("#ffb35a"), 3.15, 0.32)
+			GroundSpikesFx.spawn(fighter.arena_ref, fighter.global_position, Color("#ff4a2a"), 5.0, 9, _is_low_perf(fighter.arena_ref))
 	for cand in fighter._combat_targets():
 		var foe := cand as FighterController
 		if not fighter._is_live_enemy(foe):

@@ -2,6 +2,7 @@ extends Node3D
 ## 冰城的悬剑、符环、冰崖与风雪。
 
 const DistantRidges = preload("res://scripts/arena/builder/DistantRidges.gd")
+const CrystalClusterFx: GDScript = preload("res://scripts/arena/builder/CrystalClusterFx.gd")
 
 var swords: Array[MeshInstance3D] = []
 var rings: Array[MeshInstance3D] = []
@@ -12,6 +13,7 @@ var ice := StandardMaterial3D.new()
 var sword_mat: StandardMaterial3D
 var snow := StandardMaterial3D.new()
 var elapsed := 0.0
+var _crystal_clusters: Node3D = null
 
 func setup(radius: float) -> void:
 	ice.vertex_color_use_as_albedo = true
@@ -51,6 +53,12 @@ func setup(radius: float) -> void:
 	add_child(peaks)
 	_build_frost_band(radius)
 	_build_snow(radius)
+	var clusters: Node3D = CrystalClusterFx.new() as Node3D
+	if clusters != null and bool(clusters.call("setup", radius, OS.has_feature("mobile"))):
+		_crystal_clusters = clusters
+		add_child(_crystal_clusters)
+	elif clusters != null:
+		clusters.queue_free()
 	_process(0.0)
 
 func _instance(mesh: Mesh, label: String) -> MeshInstance3D:
@@ -240,6 +248,13 @@ func set_domain_dim(blend: float) -> void:
 	sword_mat.albedo_color = ice.albedo_color
 	sword_mat.emission_energy_multiplier = 0.45 * dim
 	snow.albedo_color = Color(0.86, 0.94, 0.96, 0.38 * dim)
+	if _crystal_clusters != null and is_instance_valid(_crystal_clusters):
+		_crystal_clusters.call("set_domain_dim", blend)
+
+
+func set_low_perf(enabled: bool) -> void:
+	if _crystal_clusters != null and is_instance_valid(_crystal_clusters):
+		_crystal_clusters.call("set_low_perf", enabled)
 
 func _process(delta: float) -> void:
 	elapsed += delta

@@ -2,6 +2,7 @@ extends Node3D
 ## 竹谷的竹林、月门、浮萤和台体外框。
 
 const DistantRidges = preload("res://scripts/arena/builder/DistantRidges.gd")
+const StageFoliageFx: GDScript = preload("res://scripts/arena/builder/StageFoliageFx.gd")
 
 var _rng := RandomNumberGenerator.new()
 var _batches := {}
@@ -19,6 +20,7 @@ var _hills := DistantRidges.new()
 var _rays := MultiMesh.new()
 var _ray_mat := ShaderMaterial.new()
 var _lightweight := OS.has_feature("mobile")
+var _wind_foliage: Node3D = null
 
 func setup(radius: float) -> void:
 	_rng.seed = 7314
@@ -93,6 +95,12 @@ func setup(radius: float) -> void:
 	_build_morning_rays(radius)
 	_build_fireflies(radius)
 	_build_reeds(radius, blades)
+	var foliage: Node3D = StageFoliageFx.new() as Node3D
+	if foliage != null and bool(foliage.call("setup", radius, _lightweight)):
+		_wind_foliage = foliage
+		add_child(_wind_foliage)
+	elif foliage != null:
+		foliage.queue_free()
 
 
 # 掠过外圈竹梢的斜光，局部 X 沿切线，始终在场界外。透明度在四条边上收零。
@@ -199,6 +207,8 @@ func set_low_perf(enabled: bool) -> void:
 	_rays.visible_instance_count = 0 if _lightweight else -1
 	_flies.visible_instance_count = 22 if _lightweight else -1
 	_reeds.visible_instance_count = 54 if _lightweight else -1
+	if _wind_foliage != null and is_instance_valid(_wind_foliage):
+		_wind_foliage.call("set_low_perf", _lightweight)
 
 func _build_fireflies(radius: float) -> void:
 	var mote := SphereMesh.new()
@@ -385,3 +395,5 @@ func set_domain_dim(blend: float) -> void:
 		mat.albedo_color = _tints[mat].darkened(blend * 0.78)
 	_lamp.emission_energy_multiplier = 0.55 * (1.0 - blend)
 	_leaf.albedo_color.a = 0.44 * (1.0 - blend)
+	if _wind_foliage != null and is_instance_valid(_wind_foliage):
+		_wind_foliage.call("set_domain_dim", blend)

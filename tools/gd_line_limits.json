@@ -13,24 +13,24 @@
     "game/scripts/qa/AllCharsCombatQA.gd": 435,
     "game/scripts/qa/ResponsiveLayoutQA.gd": 375,
     "game/scripts/qa/StageVisualQA.gd": 470,
-    "game/scripts/fighter/FighterController.gd": 651,
+    "game/scripts/fighter/FighterController.gd": 373,
     "game/scripts/qa/DomainModesQA.gd": 490,
-    "game/scripts/fighter/ParkourController.gd": 617,
-    "game/scripts/ui/MainMenu.gd": 614,
-    "game/scripts/arena/ArenaMain.gd": 611,
-    "game/scripts/arena/StageProps.gd": 595,
-    "game/scripts/ai/FighterAI.gd": 591,
-    "game/scripts/ui/menu/MenuLanPage.gd": 581,
-    "game/scripts/combat/VfxLibrary.gd": 571,
+    "game/scripts/fighter/ParkourController.gd": 436,
+    "game/scripts/ui/MainMenu.gd": 408,
+    "game/scripts/arena/ArenaMain.gd": 437,
+    "game/scripts/arena/StageProps.gd": 420,
+    "game/scripts/ai/FighterAI.gd": 370,
+    "game/scripts/ui/menu/MenuLanPage.gd": 432,
+    "game/scripts/combat/VfxLibrary.gd": 393,
     "game/scripts/fighter/modules/FighterVisuals.gd": 525,
-    "game/scripts/autoload/NetworkManager.gd": 531,
-    "game/scripts/ui/menu/MenuRosterPage.gd": 531,
-    "game/scripts/ui/HUD.gd": 518,
-    "game/scripts/ui/DomainCutin.gd": 472,
+    "game/scripts/autoload/NetworkManager.gd": 393,
+    "game/scripts/ui/menu/MenuRosterPage.gd": 414,
+    "game/scripts/ui/HUD.gd": 345,
+    "game/scripts/ui/DomainCutin.gd": 311,
     "game/scripts/autoload/AudioManager.gd": 458,
     "game/scripts/ui/MobileTouchControls.gd": 454
   },
   "temporary_headroom_notes": {
-    "note": "Tightened to exact post-Wave-D/E v0.16.2 baseline (max prod=623 lines, max QA=709 lines!)"
+    "note": "Tightened to post-Wave-W/X/Y/Z v0.16.5 baseline (12/13 prod monoliths <= 437 lines; only FighterVisuals.gd at 512/525)"
   }
 }

@@ -8,19 +8,20 @@ signal finished(char_id: String)
 
 const CutinRibbonDraw = preload("res://scripts/ui/cutin/CutinRibbonDraw.gd")
 const CutinPortraitMesh = preload("res://scripts/ui/cutin/CutinPortraitMesh.gd")
+const CutinBannerFlow = preload("res://scripts/ui/cutin/CutinBannerFlow.gd")
 
-const STREAK_OFFSETS: Array[float] = [0.0, 0.018, 0.17, 0.36, 0.39, 0.61, 0.78, 0.796]
+const STREAK_OFFSETS: Array[float] = CutinBannerFlow.STREAK_OFFSETS
 const MAX_DURATION: float = 6.0
-const BAND_H: float = 140.0
-const STRIP_H: float = 130.0
-const RIBBON_H: float = 220.0
-const RIBBON_SLOPE: float = 0.04
-const RIBBON_BLEED: float = 96.0
-const SEAL_SIZE: float = 88.0
-const SEAL_GAP: float = 16.0
-const TEXT_BLOCK_W: float = 500.0
-const BRACKET_PAD_X: float = 26.0
-const BRACKET_HALF_H: float = 59.0
+const BAND_H: float = CutinBannerFlow.BAND_H
+const STRIP_H: float = CutinBannerFlow.STRIP_H
+const RIBBON_H: float = CutinBannerFlow.RIBBON_H
+const RIBBON_SLOPE: float = CutinBannerFlow.RIBBON_SLOPE
+const RIBBON_BLEED: float = CutinBannerFlow.RIBBON_BLEED
+const SEAL_SIZE: float = CutinBannerFlow.SEAL_SIZE
+const SEAL_GAP: float = CutinBannerFlow.SEAL_GAP
+const TEXT_BLOCK_W: float = CutinBannerFlow.TEXT_BLOCK_W
+const BRACKET_PAD_X: float = CutinBannerFlow.BRACKET_PAD_X
+const BRACKET_HALF_H: float = CutinBannerFlow.BRACKET_HALF_H
 
 var _player: VideoStreamPlayer = null
 var _backdrop: ColorRect = null
@@ -155,59 +156,7 @@ func _compute_safe_insets() -> Vector4:
 
 ## 按当前视口逻辑尺寸 + SafeArea 重新排布：暗幕/斜切色带/立绘全屏铺满，文字组居中于安全区。
 func _layout_banner() -> void:
-	if not is_inside_tree() or is_queued_for_deletion() or not is_instance_valid(_banner_wrap) or not is_instance_valid(_banner_bar):
-		return
-	var w: float = _banner_wrap.size.x
-	var h: float = _banner_wrap.size.y
-	if w <= 1.0 or h <= 1.0:
-		return
-	var insets: Vector4 = _compute_safe_insets()
-	var safe_l: float = insets.x
-	var safe_t: float = insets.y
-	var safe_r: float = insets.z
-	var safe_b: float = insets.w
-	var cx: float = safe_l + maxf(w - safe_l - safe_r, 1.0) * 0.5
-	var cy: float = safe_t + maxf(h - safe_t - safe_b, 1.0) * 0.5
-	# 斜切主带：左右贴满（anchors 0..1），垂直中心对齐安全中心。
-	_banner_bar.offset_left = 0.0
-	_banner_bar.offset_right = 0.0
-	_banner_bar.offset_top = cy - BAND_H * 0.5
-	_banner_bar.offset_bottom = cy + BAND_H * 0.5
-	_banner_bar.pivot_offset = Vector2(0.0, BAND_H * 0.5)
-	# 「篆印 + 文字」整组：在安全区内水平居中。
-	var minimum: Vector2 = _banner_vb.get_combined_minimum_size()
-	var text_w: float = maxf(TEXT_BLOCK_W, minimum.x)
-	var text_h: float = maxf(BAND_H, minimum.y)
-	var group_w: float = SEAL_SIZE + SEAL_GAP + text_w
-	var safe_w: float = maxf(1.0, w - safe_l - safe_r - 12.0)
-	var safe_h: float = maxf(1.0, h - safe_t - safe_b - 12.0)
-	var fit: float = minf(1.0, minf(safe_w / (group_w + BRACKET_PAD_X * 2.0), safe_h / (text_h * 1.15)))
-	_content.pivot_offset = Vector2(cx, BAND_H * 0.5)
-	_content.scale = Vector2.ONE * fit
-	var group_left: float = cx - group_w * 0.5
-	var bracket_hw: float = group_w * 0.5 + BRACKET_PAD_X
-	_seal.position = Vector2(group_left, BAND_H * 0.5 - SEAL_SIZE * 0.5)
-	_seal.size = Vector2(SEAL_SIZE, SEAL_SIZE)
-	_seal.pivot_offset = Vector2(SEAL_SIZE, SEAL_SIZE) * 0.5
-	_banner_vb.position = Vector2(group_left + SEAL_SIZE + SEAL_GAP, (BAND_H - text_h) * 0.5)
-	_banner_vb.size = Vector2(text_w, text_h)
-	# 四角短折线：围住整组，留出等距呼吸区。
-	CutinRibbonDraw.layout_brackets(_brackets, cx, BAND_H, bracket_hw, BRACKET_HALF_H)
-	# 立绘窗贴右安全边；跳过提示同步避让。
-	_layout_portrait(w, safe_h, cx + bracket_hw * fit, safe_r, cy)
-	if _skip_label != null:
-		_skip_label.pivot_offset = Vector2(236.0, 28.0)
-		_skip_label.scale = Vector2.ONE * clampf((safe_w - 24.0) / 236.0, 0.01, 1.0)
-		_skip_label.offset_left = -260.0 - safe_r
-		_skip_label.offset_right = -24.0 - safe_r
-		_skip_label.offset_top = -44.0 - safe_b
-		_skip_label.offset_bottom = -16.0 - safe_b
-	# 尺寸/配色变化后重绘纯矢量层。
-	if _cutin_canvas != null:
-		_cutin_canvas.queue_redraw()
-	_banner_bar.queue_redraw()
-	if _seal != null:
-		_seal.queue_redraw()
+	CutinBannerFlow.layout_banner(self)
 
 func _load_portrait(c_info: Dictionary) -> void:
 	_last_portrait_key = ""
@@ -279,17 +228,7 @@ func try_play(char_id: String, clash_counter: bool = false, caster_slot: int = -
 	return true
 
 func _play_banner_sound(force_clash: bool = false) -> void:
-	if _active or not is_instance_valid(AudioManager) or AudioManager.is_queued_for_deletion() or not AudioManager.has_method("play"):
-		return
-	var sound: String = "impact_domain" if force_clash else "skill_domain"
-	for player: Node in AudioManager.get_children():
-		if player is AudioStreamPlayer and not player.is_queued_for_deletion() and player.playing and player.stream != null:
-			if player.stream.resource_path == "res://assets/audio/%s.wav" % sound:
-				return
-	if force_clash:
-		AudioManager.play("impact_domain", -1.5, 0.04)
-		return
-	AudioManager.play("skill_domain", -3.0)
+	CutinBannerFlow.play_banner_sound(self, force_clash)
 
 func _move_speedlines(progress: float) -> void:
 	if is_queued_for_deletion() or not is_instance_valid(_banner_bar):
@@ -302,40 +241,9 @@ func _move_speedlines(progress: float) -> void:
 			continue
 		_speedlines[i].position = Vector2(phase * span, -44.0)
 
-## 释放者形态回退链：显式槽位 → 开阵瞬间缓存（ArenaDomainFlow 在 try_play 前已按释放者槽位写入）
-## → 当前领域释放者槽位 → 已激活结界的 is_closed_barrier → 全局默认。
+## 释放者形态回退链：显式槽位 → 开阵瞬间缓存 → 当前领域释放者槽位 → 已激活结界的 is_closed_barrier → 全局默认。
 func _is_closed_domain_mode(caster_slot: int = -1) -> bool:
-	if caster_slot >= 0 and GameState.has_method("is_closed_domain"):
-		return bool(GameState.is_closed_domain(caster_slot))
-	var arena: Node = get_parent()
-	if arena != null and is_instance_valid(arena) and "_active_domain_closed_cache" in arena:
-		return bool(arena.get("_active_domain_closed_cache"))
-	var owner_slot: int = _current_domain_owner_slot(arena)
-	if owner_slot >= 0 and GameState.has_method("is_closed_domain"):
-		return bool(GameState.is_closed_domain(owner_slot))
-	var barrier_closed: Variant = _active_barrier_closed(arena)
-	if barrier_closed != null:
-		return bool(barrier_closed)
-	if GameState.has_method("is_closed_domain"):
-		return bool(GameState.call("is_closed_domain"))
-	var mode_v: Variant = GameState.get("domain_barrier_mode")
-	return true if mode_v == null else int(mode_v) == 0
-
-func _current_domain_owner_slot(arena: Node) -> int:
-	if arena == null or not is_instance_valid(arena) or not arena.has_method("get_domain_owner"):
-		return -1
-	var owner: Variant = arena.call("get_domain_owner")
-	if owner == null or not is_instance_valid(owner) or not ("fighter_slot" in owner):
-		return -1
-	return int(owner.get("fighter_slot"))
-
-func _active_barrier_closed(arena: Node) -> Variant:
-	if arena == null or not is_instance_valid(arena) or not ("domain_overlay" in arena):
-		return null
-	var overlay: Variant = arena.get("domain_overlay")
-	if overlay == null or not is_instance_valid(overlay) or not bool(overlay.get("is_active")):
-		return null
-	return overlay.get("is_closed_barrier")
+	return CutinBannerFlow.is_closed_domain_mode(self, caster_slot)
 
 func _apply_domain_mode_badge(clash_counter: bool = false, caster_slot: int = -1) -> bool:
 	var closed: bool = _is_closed_domain_mode(caster_slot)
@@ -345,89 +253,10 @@ func _apply_domain_mode_badge(clash_counter: bool = false, caster_slot: int = -1
 	return closed
 
 func _play_banner_cutin(char_id: String, clash_counter: bool = false, caster_slot: int = -1) -> void:
-	if not is_inside_tree() or not is_instance_valid(_banner_wrap) or is_queued_for_deletion():
-		return
-	if _banner_active:
-		_stop_banner_only()
-	_play_banner_sound(clash_counter)
-	var c_info: Dictionary = GameState.get_char(char_id)
-	var d_info: Dictionary = GameState.get_domain(char_id)
-	var palette: Array[Color] = _cutin_palette(char_id, d_info)
-	var pri: Color = palette[0]
-	var sec: Color = palette[1]
-	var closed_mode: bool = _apply_domain_mode_badge(clash_counter, caster_slot)
-	_banner_rule.text = _cutin_rule(char_id, d_info)
-	_banner_rule.visible = not _banner_rule.text.is_empty()
-	_banner_rule.add_theme_color_override("font_color", sec.lerp(Color("#e4eafa"), 0.70))
-	for i: int in _brackets.size():
-		var bar: ColorRect = _brackets[i]
-		bar.color = sec if i % 4 < 2 else pri
-		bar.pivot_offset.x = bar.size.x if i < 4 else 0.0
-		bar.scale.x = 0.0
-	_banner_sub.text = ("领域反制 · 阵法对顶  ·  %s" if clash_counter else "领域展开  ·  %s") % str(c_info.get("short", char_id))
-	_banner_sub.add_theme_color_override("font_color", sec.lightened(0.2))
-	_banner_title.text = "「 %s 」" % str(d_info.get("name", "领域展开"))
-	_banner_title.add_theme_color_override("font_color", Color("#f1dfc3"))
-	CutinRibbonDraw.apply_ribbon_theme(_banner_bar, _seal, pri, sec, closed_mode, clash_counter)
-	for i: int in _speedlines.size():
-		_speedlines[i].color = Color(pri if i % 2 == 0 else sec, 0.18 if i % 3 == 0 else 0.28)
-	# 立绘与全屏布局（按当前视口比例 + SafeArea 实时换算，不写死 16:9 像素）。
-	_portrait_pri = pri
-	_portrait_sec = sec
-	_banner_wrap.visible = true
-	_load_portrait(c_info)
-	_layout_banner()
-	_move_speedlines(0.0)
-	_backdrop.visible = false
-	_player.visible = false
-	_skip_label.visible = false
-	_banner_active = true
-	visible = true
-	_banner_wrap.modulate.a = 0.0
-	_banner_bar.scale = Vector2(1.0, 0.12)
-	_banner_bar.pivot_offset = Vector2(0.0, BAND_H * 0.5)
-	_seal.scale = Vector2(1.24, 1.24)
-	_seal.pivot_offset = Vector2(SEAL_SIZE, SEAL_SIZE) * 0.5
-	_portrait_root.position = Vector2(36.0, 0.0)
-	_banner_tween = create_tween().set_ignore_time_scale(true)
-	_banner_tween.set_parallel(true)
-	_banner_tween.tween_property(_banner_wrap, "modulate:a", 1.0, 0.08).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
-	_banner_tween.tween_property(_banner_bar, "scale:y", 1.0, 0.15).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	_banner_tween.tween_property(_seal, "scale", Vector2.ONE, 0.19).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	_banner_tween.tween_property(_portrait_root, "position", Vector2.ZERO, 0.17).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
-	for bar: ColorRect in _brackets:
-		_banner_tween.tween_property(bar, "scale:x", 1.0, 0.20).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	# 与角标展开并行，保留约 0.20 秒展开和 0.50 秒停留；先 set_parallel(false) 再用 parallel() 同步淡出。
-	_banner_tween.tween_method(_move_speedlines, 0.0, 1.0, 0.70)
-	_banner_tween.set_parallel(false)
-	_banner_tween.tween_property(_banner_wrap, "modulate:a", 0.0, 0.22).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
-	_banner_tween.parallel().tween_property(_banner_bar, "scale:y", 0.08, 0.22).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
-	_banner_tween.finished.connect(_stop_banner_only, CONNECT_ONE_SHOT)
+	CutinBannerFlow.play_banner_cutin(self, char_id, clash_counter, caster_slot)
 
 func _stop_banner_only() -> void:
-	if _banner_tween != null and _banner_tween.is_valid():
-		_banner_tween.kill()
-	_banner_tween = null
-	_banner_active = false
-	_portrait_tex = null
-	_last_portrait_key = ""
-	if is_instance_valid(_portrait_poly):
-		_portrait_poly.texture = null
-	if is_instance_valid(_portrait_root):
-		_portrait_root.position = Vector2.ZERO
-		_portrait_root.hide()
-	if is_instance_valid(_banner_bar):
-		_banner_bar.scale = Vector2.ONE
-	if is_instance_valid(_seal):
-		_seal.scale = Vector2.ONE
-	for bar: ColorRect in _brackets:
-		if is_instance_valid(bar):
-			bar.scale = Vector2.ONE
-	if is_instance_valid(_banner_wrap):
-		_banner_wrap.modulate.a = 1.0
-		_banner_wrap.visible = false
-	if not _active:
-		visible = false
+	CutinBannerFlow.stop_banner_only(self)
 
 func stop_cutin() -> void:
 	if _banner_active:

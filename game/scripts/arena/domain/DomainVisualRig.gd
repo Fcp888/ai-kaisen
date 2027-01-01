@@ -15,6 +15,7 @@ const SHADER_WALL: Shader = preload("res://shaders/domain_wall.gdshader")
 const SHADER_MOTES: Shader = preload("res://shaders/domain_motes.gdshader")
 const SHADER_BEAM: Shader = preload("res://shaders/domain_beam.gdshader")
 const SHADER_SHEEN: Shader = preload("res://shaders/domain_sheen.gdshader")
+const PortalAccent = preload("res://scripts/arena/domain/DomainPortalAccent.gd")
 
 var materials: Array[ShaderMaterial] = []
 var timed_materials: Array[ShaderMaterial] = []
@@ -35,6 +36,8 @@ var meridians: MultiMeshInstance3D = null
 var lat_rings: MultiMeshInstance3D = null
 var open_beam: MeshInstance3D = null
 var barrier_sheen: MeshInstance3D = null
+var portal_accent: MeshInstance3D = null
+var _portal_accent_color: Color = PortalAccent.CLAUDE_ORANGE_RED
 var halo_nodes: Array[MeshInstance3D] = []
 var halo_base_radii: Array[float] = []
 var halo_base_heights: Array[float] = []
@@ -292,6 +295,13 @@ func apply_detail(low: bool, is_closed_barrier: bool, clash_active: bool) -> voi
 		for layer: GeometryInstance3D in clash_layers:
 			if layer.visible:
 				timed_materials.append(layer.material_override as ShaderMaterial)
+	if low:
+		PortalAccent.clear(portal_accent)
+		portal_accent = null
+	elif portal_accent == null and canopy != null:
+		portal_accent = PortalAccent.attach(canopy, maxf(last_radius, BASE_RADIUS), _portal_accent_color, low)
+	if portal_accent != null:
+		PortalAccent.update_accent(portal_accent, maxf(last_radius, BASE_RADIUS), _portal_accent_color, 1.0)
 
 func apply_palette(center_pos: Vector3, domain_a: Dictionary, domain_b: Dictionary, clash_active: bool) -> void:
 	last_expand = -1.0
@@ -311,6 +321,7 @@ func apply_palette(center_pos: Vector3, domain_a: Dictionary, domain_b: Dictiona
 	floor_mat.set_shader_parameter("u_ink_b", domain_b["ink"])
 	floor_mat.set_shader_parameter("u_origin", Vector2.ZERO)
 	floor_mat.set_shader_parameter("u_shatter", -1.0)
+	_portal_accent_color = PortalAccent.resolve_domain_accent(domain_a, domain_b, clash_active)
 
 func update_visuals(elapsed: float, expand: float, clash_balance: float, active_radius: float, clash_active: bool, duration_left: float) -> bool:
 	for mat: ShaderMaterial in timed_materials:
@@ -328,6 +339,11 @@ func update_visuals(elapsed: float, expand: float, clash_balance: float, active_
 		curtain.position.x = split_x
 		for mat: ShaderMaterial in materials:
 			mat.set_shader_parameter(&"u_split_x", split_x)
+	if portal_accent != null:
+		var portal_fade: float = smoothstep(0.0, 0.85, expand)
+		if not clash_active and duration_left <= EXPIRY_SECONDS:
+			portal_fade *= clampf(duration_left / EXPIRY_SECONDS, 0.0, 1.0)
+		PortalAccent.update_accent(portal_accent, active_radius, _portal_accent_color, portal_fade)
 	if not clash_active and duration_left <= EXPIRY_SECONDS:
 		var closing: float = EXPIRY_SECONDS - duration_left
 		var radius_scale: float = lerpf(1.0, 0.91, smoothstep(0.0, EXPIRY_SECONDS, closing))
@@ -352,6 +368,8 @@ func get_expiry_radius() -> float:
 
 func enter_shatter(shatter: float, low_perf: bool, keep_magic: Node3D, keep_sw_ring: Node3D) -> void:
 	expiry_ring.visible = false
+	PortalAccent.clear(portal_accent)
+	portal_accent = null
 	# 碎裂阶段仅保留法阵燃尽与冲击环可见，其余穹顶叠层隐藏；下一轮 _begin/_apply_radius 恢复。
 	if keep_magic != null or keep_sw_ring != null:
 		canopy.visible = true
@@ -368,6 +386,8 @@ func update_shatter(shatter: float) -> void:
 		floor_mat.set_shader_parameter("u_shatter", shatter)
 
 func reset_all() -> void:
+	PortalAccent.clear(portal_accent)
+	portal_accent = null
 	if expiry_ring != null:
 		expiry_ring.visible = false
 	if curtain != null:

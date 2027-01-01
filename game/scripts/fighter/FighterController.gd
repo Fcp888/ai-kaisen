@@ -14,6 +14,8 @@ const FighterVisualPose = preload("res://scripts/fighter/modules/FighterVisualPo
 const FighterVisuals = preload("res://scripts/fighter/modules/FighterVisuals.gd")
 const FighterLifecycle = preload("res://scripts/fighter/modules/FighterLifecycle.gd")
 const FighterActionNet = preload("res://scripts/fighter/modules/FighterActionNet.gd")
+const FighterAimHelper = preload("res://scripts/fighter/modules/FighterAimHelper.gd")
+const FighterRuleHelper = preload("res://scripts/fighter/modules/FighterRuleHelper.gd")
 
 signal hp_changed(hp: float, max_hp: float)
 signal mp_changed(mp: float, max_mp: float)
@@ -217,71 +219,19 @@ var last_hit_kind: String = ""
 func _init() -> void:
 	for slot: String in CombatIds.ALL_SLOTS:
 		cooldowns[slot] = 0.0
-
-func _ready() -> void:
-	FighterLifecycle.on_ready(self)
-
-func _exit_tree() -> void:
-	FighterLifecycle.on_exit_tree(self)
-
-func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) -> void:
-	FighterLifecycle.setup_fighter(self, id, slot, local, ai, arena)
-
-func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void:
-	FighterLifecycle.reset_for_new_round(self, spawn_pos, face_pos)
-
-func _physics_process(delta: float) -> void:
-	FighterLifecycle.physics_step(self, delta)
-
-# KO 时胜方物理暂停，动画、闪光与残影仍需恢复。
-func _process(delta: float) -> void:
-	if is_local_hitstop_active() or flash_timer > 0.0:
-		var now: int = Time.get_ticks_usec()
-		if is_local_hitstop_active() and now >= _local_hitstop_until_usec:
-			clear_local_hitstop()
-		if flash_timer > 0.0:
-			FighterVisuals.fade_flash(self, now)
-	if not _ghosts.is_empty():
-		FighterVisuals.fade_ghosts(self, delta)
-
-func stop_round_actions() -> void:
-	FighterLifecycle.stop_round_actions(self)
-
-func _finish_ko(emit_signal: bool = true) -> void:
-	FighterLifecycle.finish_ko(self, emit_signal)
-
-func play_victory() -> void:
-	FighterLifecycle.play_victory(self)
-
-func is_local_hitstop_active() -> bool:
-	return _local_hitstop_until_usec > 0
-
-func is_training_dodge_frame() -> bool:
-	return state_name == "dodge" or (_dodge_invulnerable and invuln_timer > 0.0)
-
-func get_training_frame_state() -> int:
-	if hitstun_timer > 0.0 or silence_timer > 0.0 or state_name == "hit":
-		return 4
-	# 普攻和施法只结算一次，命中停顿期间也只标记实际触发帧。
-	if _training_release_frame == Engine.get_physics_frames() or is_training_dodge_frame():
-		return 2
-	if state_name == "attack":
-		return 3 if attack_hit_done else 1
-	if state_name == "cast":
-		return 3 if cast_fired else 1
-	return 0
-
-# 领域标签由 ArenaMain 按圈内范围刷新；若本帧角色物理先于 ArenaMain 执行，再向 ArenaMain 复核一次实时距离，
-# 确保开放领域出圈瞬间立即停掉 Claude 缓冷/封技与按量计费，而不必多等一帧。
-func _is_domain_debuff_live(cid: String) -> bool:
-	if domain_debuff_id != cid or is_dead:
-		return false
-	if is_instance_valid(arena_ref):
-		if arena_ref is ArenaMain:
-			return (arena_ref as ArenaMain).is_domain_debuff_active_on(self)
-		if arena_ref.has_method("is_domain_debuff_active_on"):
-			return bool(arena_ref.call("is_domain_debuff_active_on", self))
-	return true
+func _ready() -> void: FighterLifecycle.on_ready(self)
+func _exit_tree() -> void: FighterLifecycle.on_exit_tree(self)
+func setup_fighter(id: String, slot: int, local: bool, ai: bool, arena: Node) -> void: FighterLifecycle.setup_fighter(self, id, slot, local, ai, arena)
+func reset_for_new_round(spawn_pos: Vector3, face_pos: Vector3) -> void: FighterLifecycle.reset_for_new_round(self, spawn_pos, face_pos)
+func _physics_process(delta: float) -> void: FighterLifecycle.physics_step(self, delta)
+func _process(delta: float) -> void: FighterRuleHelper.process_visual_tick(self, delta)
+func stop_round_actions() -> void: FighterLifecycle.stop_round_actions(self)
+func _finish_ko(emit_signal: bool = true) -> void: FighterLifecycle.finish_ko(self, emit_signal)
+func play_victory() -> void: FighterLifecycle.play_victory(self)
+func is_local_hitstop_active() -> bool: return _local_hitstop_until_usec > 0
+func is_training_dodge_frame() -> bool: return state_name == "dodge" or (_dodge_invulnerable and invuln_timer > 0.0)
+func get_training_frame_state() -> int: return FighterRuleHelper.get_training_frame_state(self)
+func _is_domain_debuff_live(cid: String) -> bool: return FighterRuleHelper.is_domain_debuff_live(self, cid)
 #endregion
 
 #region 输入、取消判定和空中配额
@@ -290,70 +240,11 @@ func _handle_lock_toggle_input() -> void:
 		arena_ref.handle_local_lock_toggle(self)
 	else:
 		set_lock_on(not lock_on, true)
-
-func set_virtual_move(vec: Vector2) -> void:
-	virtual_move_vec = vec.limit_length(1.0)
-
-# 单一取消规则源：try_dodge / try_attack / try_skill / _can_jump 全部经此判定当前状态能否进入 action。
-# dodge 全程随时可跳取消；skill 在 0.12s 后可取消；attack 保持基线 state_timer <= 0.09 契约。
-func _can_cancel_into(action: String) -> bool:
-	if is_dead or hp <= 0.0 or is_queued_for_deletion() or state_name == "ko" or state_name == "victory":
-		return false
-	if is_instance_valid(arena_ref) and arena_ref is ArenaMain and (arena_ref.match_state == "ko" or arena_ref.match_state == "over"):
-		return false
-	if hitstun_timer > 0.0:
-		return false
-	if action == "skill" and silence_timer > 0.0:
-		return false
-	if action == "jump" and overload_timer > 0.0:
-		return false
-	match state_name:
-		"idle", "run", "jump", "hit":
-			return true
-		"dodge":
-			match action:
-				"skill":
-					return dodge_elapsed >= 0.12
-				"jump":
-					# 闪避全程随时可跳取消：地面闪避起跳算地面跳，空中闪避起跳只要 jumps_left > 0 即衔接二段跳。
-					return true
-				"dodge":
-					return false
-				_:
-					return state_timer <= 0.09
-		"attack":
-			if action == "attack":
-				if not attack_hit_done:
-					return false
-				var ap: float = clampf(attack_elapsed / maxf(attack_duration, 0.01), 0.0, 1.0)
-				return ap >= 0.62
-			return attack_hit_done
-		"cast":
-			if not cast_fired:
-				return false
-			return cast_elapsed >= cast_release_at + 0.14
-		"climb", "mantle":
-			return action == "attack" or action == "skill" or action == "dodge" or action == "jump"
-		_:
-			return false
-	return false
-
-func _can_jump() -> bool:
-	if is_dead or hitstun_timer > 0.0 or overload_timer > 0.0:
-		return false
-	# 土狼时间：刚离台 0.11s 内按跳仍算地面跳（不消耗二段跳次数）。
-	var coyote: bool = _coyote_timer > 0.0 and not is_on_floor()
-	if jumps_left <= 0 and not coyote:
-		return false
-	return _can_cancel_into("jump")
-
-func _perform_jump() -> void:
-	FighterActionNet.perform_jump(self)
-
-func _emit_air_charges() -> void:
-	air_charges_changed.emit(jumps_left, MAX_JUMPS, air_dashes_left, MAX_AIR_DASHES)
-
-# ParkourController 在翻越/蹬墙/边缘登台后回调：空中资源刷新并广播。
+func set_virtual_move(vec: Vector2) -> void: virtual_move_vec = vec.limit_length(1.0)
+func _can_cancel_into(action: String) -> bool: return FighterRuleHelper.can_cancel_into(self, action)
+func _can_jump() -> bool: return FighterRuleHelper.can_jump(self)
+func _perform_jump() -> void: FighterActionNet.perform_jump(self)
+func _emit_air_charges() -> void: air_charges_changed.emit(jumps_left, MAX_JUMPS, air_dashes_left, MAX_AIR_DASHES)
 func _on_air_charges_refreshed() -> void:
 	air_dashes_left = MAX_AIR_DASHES
 	_coyote_timer = 0.0
@@ -368,127 +259,37 @@ func set_lock_on(enabled: bool, play_sfx: bool = false) -> void:
 	if play_sfx:
 		AudioManager.play("ui_click", -2.0)
 	lock_changed.emit(lock_on)
-
-func is_soft_locked() -> bool:
-	return lock_on
-
-func _combat_targets() -> Array:
-	if is_instance_valid(arena_ref) and arena_ref.has_method("get_fighters"):
-		return arena_ref.get_fighters()
-	return [opponent] if is_instance_valid(opponent) else []
-
-func _is_live_enemy(foe: FighterController) -> bool:
-	return (is_instance_valid(foe) and foe != self and foe.is_inside_tree() and not foe.is_queued_for_deletion()
-		and not foe.is_dead and foe.hp > 0.0 and not GameState.are_allies(team_id, foe.team_id, GameState.match_format))
-
-func _resolve_living_enemy() -> FighterController:
-	if is_instance_valid(opponent) and _is_live_enemy(opponent):
-		return opponent
-	var best: FighterController = null
-	var best_d: float = INF
-	var candidates: Array = (arena_ref as ArenaMain).fighters if (is_instance_valid(arena_ref) and arena_ref is ArenaMain) else _combat_targets()
-	for cand: Variant in candidates:
-		var foe: FighterController = cand as FighterController
-		if not _is_live_enemy(foe):
-			continue
-		var d: float = global_position.distance_squared_to(foe.global_position)
-		if d < best_d:
-			best_d = d
-			best = foe
-	return best
-
-func _resolve_aim_target() -> FighterController:
-	if is_ai or lock_on:
-		return _resolve_living_enemy()
-	if is_instance_valid(arena_ref) and arena_ref.has_method("get_soft_lock_target"):
-		var soft: Variant = arena_ref.get_soft_lock_target(self)
-		if soft is FighterController and _is_live_enemy(soft as FighterController):
-			return soft as FighterController
-	return null
-
-func _face_free_input() -> void:
-	if wish_dir.length_squared() > 0.04:
-		rotation.y = atan2(-wish_dir.x, -wish_dir.z)
-	elif is_instance_valid(arena_ref) and arena_ref.has_method("get_camera_aim_direction"):
-		var cam_dir: Vector3 = arena_ref.get_camera_aim_direction(global_position + Vector3(0, 1.1, 0))
-		if cam_dir.is_finite() and not Vector2(cam_dir.x, cam_dir.z).is_zero_approx():
-			rotation.y = atan2(-cam_dir.x, -cam_dir.z)
-
-func _unit_or(direction: Vector3, fallback: Vector3) -> Vector3:
-	if not direction.is_finite() or direction.is_zero_approx():
-		return fallback
-	return direction.normalized()
-
-func _flat_dodge_direction(direction: Vector3) -> Vector3:
-	var flat: Vector3 = Vector3(direction.x, 0.0, direction.z)
-	if not flat.is_finite() or flat.is_zero_approx():
-		flat = -global_transform.basis.z
-		flat.y = 0.0
-	return _unit_or(flat, Vector3.FORWARD)
-
-func get_aim_direction() -> Vector3:
-	if aim_dir_override.is_finite() and aim_dir_override.length_squared() > 0.01:
-		return aim_dir_override.normalized()
-	var target: FighterController = _resolve_aim_target()
-	if target != null:
-		var to_op: Vector3 = (target.global_position + Vector3(0, 1.0, 0)) - (global_position + Vector3(0, 1.1, 0))
-		if to_op.is_finite() and not to_op.is_zero_approx():
-			return to_op.normalized()
-	if not is_ai and not lock_on and is_instance_valid(arena_ref) and arena_ref.has_method("get_camera_aim_direction"):
-		var cam_aim: Vector3 = arena_ref.get_camera_aim_direction(global_position + Vector3(0, 1.1, 0))
-		if cam_aim.is_finite() and not cam_aim.is_zero_approx():
-			return cam_aim.normalized()
-	return _unit_or(-global_transform.basis.z, Vector3.FORWARD)
-
-# 防穿模：近战与近中距瞬发技能视线检查（静态预载直调，零运行时反射开销）。
-func _has_melee_los(from_pos: Vector3, to_pos: Vector3, foe: FighterController) -> bool:
-	var exclude: Array[RID] = [get_rid()]
-	if foe != null and is_instance_valid(foe):
-		exclude.append(foe.get_rid())
-	return ObstacleSight.has_melee_los(get_world_3d(), from_pos, to_pos, exclude)
+func is_soft_locked() -> bool: return lock_on
+func _combat_targets() -> Array: return FighterAimHelper.combat_targets(self)
+func _is_live_enemy(foe: FighterController) -> bool: return FighterAimHelper.is_live_enemy(self, foe)
+func _resolve_living_enemy() -> FighterController: return FighterAimHelper.resolve_living_enemy(self)
+func _resolve_aim_target() -> FighterController: return FighterAimHelper.resolve_aim_target(self)
+func _face_free_input() -> void: FighterAimHelper.face_free_input(self)
+func _unit_or(direction: Vector3, fallback: Vector3) -> Vector3: return FighterAimHelper.unit_or(direction, fallback)
+func _flat_dodge_direction(direction: Vector3) -> Vector3: return FighterAimHelper.flat_dodge_direction(self, direction)
+func get_aim_direction() -> Vector3: return FighterAimHelper.get_aim_direction(self)
+func _has_melee_los(from_pos: Vector3, to_pos: Vector3, foe: FighterController) -> bool: return FighterAimHelper.has_melee_los(self, from_pos, to_pos, foe)
 #endregion
 
 #region 动作入口、反馈与联机同步 · FighterActionNet
-func try_dodge(dir_hint: Vector3) -> bool:
-	return FighterActionNet.try_dodge(self, dir_hint)
-
-func try_attack() -> bool:
-	return FighterActionNet.try_attack(self)
-
-func try_skill(slot: String) -> bool:
-	return FighterActionNet.try_skill(self, slot)
-
-func _has_cast_context() -> bool:
-	return (not is_dead and hp > 0.0 and is_inside_tree() and not is_queued_for_deletion()
-		and is_instance_valid(arena_ref) and arena_ref.is_inside_tree() and not arena_ref.is_queued_for_deletion()
-		and (not arena_ref is ArenaMain or (arena_ref.match_state != "ko" and arena_ref.match_state != "over")))
-
-func _execute_skill(slot: String, aim: Vector3) -> bool:
-	if not _has_cast_context() or not aim.is_finite() or not global_position.is_finite():
-		return false
-	if slot == CombatIds.SLOT_F:
-		return FighterSkills.activate_domain(self)
-	return SkillKits.execute(self, slot, aim)
-
+func try_dodge(dir_hint: Vector3) -> bool: return FighterActionNet.try_dodge(self, dir_hint)
+func try_attack() -> bool: return FighterActionNet.try_attack(self)
+func try_skill(slot: String) -> bool: return FighterActionNet.try_skill(self, slot)
+func _has_cast_context() -> bool: return FighterRuleHelper.has_cast_context(self)
+func _execute_skill(slot: String, aim: Vector3) -> bool: return FighterRuleHelper.execute_skill(self, slot, aim)
 func _character_color() -> Color:
 	var col: Color = char_info.get("color", Color.WHITE)
 	return col
-
 func _character_accent() -> Color:
 	var col: Color = char_info.get("accent", _character_color())
 	return col
-
-func _play_sfx(sound: String, pitch: float, volume_db: float) -> void:
-	AudioManager._play_sound(sound, volume_db, 0.0, pitch)
-
+func _play_sfx(sound: String, pitch: float, volume_db: float) -> void: AudioManager._play_sound(sound, volume_db, 0.0, pitch)
 func _vibrate_mobile(ms: int) -> void:
 	if not GameState.is_haptics_enabled():
 		return
 	if is_local_player and not is_ai and _is_mobile_platform:
 		Input.vibrate_handheld(ms)
-
-func _tick_remote_action(dt: float) -> void:
-	FighterActionNet.tick_remote_action(self, dt)
+func _tick_remote_action(dt: float) -> void: FighterActionNet.tick_remote_action(self, dt)
 
 @rpc("any_peer", "unreliable_ordered")
 func _rpc_sync_state(pos: Vector3, yaw: float, anim: String, rhp: float, rmp: float, rult: float, rdead: bool = false, rinvuln: bool = false) -> void:
@@ -512,140 +313,51 @@ func _rpc_skill_event(slot: String, pos: Vector3, yaw: float, aim: Vector3, barr
 #endregion
 
 #region 现有子模块转发（保留所有外部与子模块调用入口）
-func trigger_virtual_action(action: String) -> void:
-	FighterInput.trigger_virtual_action(self, action)
-
-func _buffer_action(action: String, dir_hint: Vector3) -> void:
-	FighterInput.buffer_action(self, action, dir_hint)
-
-func _consume_input_buffer() -> bool:
-	return FighterInput.consume_input_buffer(self)
-
-func _update_locomotion(dt: float) -> void:
-	FighterLocomotion.update_locomotion(self, dt)
-
-func _update_dodge(dt: float) -> void:
-	FighterLocomotion.update_dodge(self, dt)
-
-func _effective_arena_radius() -> float:
-	return FighterLocomotion.effective_arena_radius(self)
-
-func _attack_duration(step: int) -> float:
-	return FighterMelee.attack_duration(step)
-
-func _update_attack(dt: float) -> void:
-	FighterMelee.update_attack(self, dt)
-
-func _resolve_melee_hit() -> void:
-	FighterMelee.resolve_melee_hit(self)
-
-func _begin_cast(slot: String, aim: Vector3) -> void:
-	FighterSkills.begin_cast(self, slot, aim)
-
-func _abort_cast(show_tip: bool = true) -> void:
-	FighterSkills.abort_cast(self, show_tip)
-
-func _update_cast(dt: float) -> void:
-	FighterSkills.update_cast(self, dt)
-
-func _refund_unfired_cast(show_tip: bool = true) -> void:
-	FighterSkills.refund_unfired_cast(self, show_tip)
-
-func _check_surge_contact() -> void:
-	FighterSkills.check_surge_contact(self)
-
-func _clear_orbit_orbs() -> void:
-	FighterSkills.clear_orbit_orbs(self)
-
-func _spawn_orbit_orbs() -> void:
-	FighterSkills.spawn_orbit_orbs(self)
-
+func trigger_virtual_action(action: String) -> void: FighterInput.trigger_virtual_action(self, action)
+func _buffer_action(action: String, dir_hint: Vector3) -> void: FighterInput.buffer_action(self, action, dir_hint)
+func _consume_input_buffer() -> bool: return FighterInput.consume_input_buffer(self)
+func _update_locomotion(dt: float) -> void: FighterLocomotion.update_locomotion(self, dt)
+func _update_dodge(dt: float) -> void: FighterLocomotion.update_dodge(self, dt)
+func _effective_arena_radius() -> float: return FighterLocomotion.effective_arena_radius(self)
+func _attack_duration(step: int) -> float: return FighterMelee.attack_duration(step)
+func _update_attack(dt: float) -> void: FighterMelee.update_attack(self, dt)
+func _resolve_melee_hit() -> void: FighterMelee.resolve_melee_hit(self)
+func _begin_cast(slot: String, aim: Vector3) -> void: FighterSkills.begin_cast(self, slot, aim)
+func _abort_cast(show_tip: bool = true) -> void: FighterSkills.abort_cast(self, show_tip)
+func _update_cast(dt: float) -> void: FighterSkills.update_cast(self, dt)
+func _refund_unfired_cast(show_tip: bool = true) -> void: FighterSkills.refund_unfired_cast(self, show_tip)
+func _check_surge_contact() -> void: FighterSkills.check_surge_contact(self)
+func _clear_orbit_orbs() -> void: FighterSkills.clear_orbit_orbs(self)
+func _spawn_orbit_orbs() -> void: FighterSkills.spawn_orbit_orbs(self)
 func _tick_timers(dt: float) -> void:
 	FighterVitals.tick_timers(self, dt)
 	FighterInput.expire_buffer(self, dt)
-
-func collect_pickup(kind: String, amount: float) -> void:
-	FighterVitals.collect_pickup(self, kind, amount)
-
-func show_combat_status(message: String, tint: Color, use_shared_cooldown: bool = true) -> void:
-	FighterVitals.show_combat_status(self, message, tint, use_shared_cooldown)
-
-## 返回本次是否实际扣血。训练木桩可能在 hp_changed 回调中立即补满，不能事后比较血量。
-## 命中成功时同步记录受击类型，供空中挑飞低重力滞空（FighterLocomotion）消费。
+func collect_pickup(kind: String, amount: float) -> void: FighterVitals.collect_pickup(self, kind, amount)
+func show_combat_status(message: String, tint: Color, use_shared_cooldown: bool = true) -> void: FighterVitals.show_combat_status(self, message, tint, use_shared_cooldown)
 func take_hit(amount: float, impulse: Vector3, heavy: bool, attacker: Node, silence_dur: float = 0.0, melee: Dictionary = {}) -> bool:
 	var kind: String = _infer_hit_kind(amount, impulse, heavy, attacker, melee)
 	if FighterVitals.take_hit(self, amount, impulse, heavy, attacker, silence_dur, melee):
 		last_hit_kind = kind
 		return true
 	return false
-
-## 与 FighterVitals.take_hit 内部的 infer_hit_kind 保持同一输入（护盾/致死/来源距离/落地状态），
-## 供控制器在命中结算成功后记录受击类型，避免破坏 FighterVitals 的权威扣血路径。
-func _infer_hit_kind(amount: float, impulse: Vector3, heavy: bool, attacker: Node, melee: Dictionary) -> String:
-	var damage_mul: float = 0.65 if domain_buff_id == CombatIds.CHAR_CLAUDE else 1.0
-	if shield_timer > 0.0:
-		damage_mul = minf(damage_mul, 0.25)
-	var lethal: bool = (hp - amount * damage_mul) <= 0.0
-	var dist: float = 999.0
-	if attacker is Node3D and attacker != self:
-		dist = global_position.distance_to((attacker as Node3D).global_position)
-	return Feel.infer_hit_kind(str(melee.get("hit_kind", "")), heavy, impulse.y,
-			Vector2(impulse.x, impulse.z).length(), shield_timer > 0.0, is_on_floor(), lethal, dist)
-
-func take_domain_drain(hp_dmg: float, mp_loss: float) -> void:
-	FighterVitals.take_domain_drain(self, hp_dmg, mp_loss)
-
-func apply_overload(dur: float) -> void:
-	FighterVitals.apply_overload(self, dur)
-
-func _find_anim_player(n: Node) -> AnimationPlayer:
-	return FighterAnimDriver.find_anim_player(n)
-
-func _configure_loop_anims() -> void:
-	FighterAnimDriver.configure_loop_anims(anim_player)
-
-func clear_local_hitstop() -> void:
-	FighterAnimDriver.clear_local_hitstop(self)
-
-func apply_local_hitstop(duration: float, time_scale: float = 0.2, black_flash: bool = false, flash_strength: float = 0.9) -> void:
-	FighterAnimDriver.apply_local_hitstop(self, duration, time_scale, black_flash, flash_strength)
-
-func _play_anim(aname: String, blend: float = 0.12, speed_s: float = 1.0, restart: bool = false) -> void:
-	FighterAnimDriver.play_anim(self, aname, blend, speed_s, restart)
-
-func _should_play_landing(speed: float) -> bool:
-	return FighterAnimDriver.should_play_landing(self, speed)
-
-func _play_dodge_anim(p: float) -> void:
-	FighterAnimDriver.play_dodge_anim(self, p)
-
-func _play_attack_anim(p: float) -> void:
-	FighterAnimDriver.play_attack_anim(self, p)
-
-func _skill_clip(slot: String) -> String:
-	return FighterAnimDriver.skill_clip(self, slot)
-
-func _play_cast_anim() -> void:
-	FighterAnimDriver.play_cast_anim(self)
-
-func _reset_visual_pose() -> void:
-	FighterVisualPose.reset_visual_pose(self)
-
-func _brake_strength(speed: float) -> float:
-	return FighterVisualPose.brake_strength(self, speed)
-
-func _update_visual_status(dt: float) -> void:
-	FighterVisuals.update_visual_status(self, dt)
-
-func _spawn_dodge_ghost() -> void:
-	FighterVisuals.spawn_dodge_ghost(self)
-
-func _spawn_dust(pos: Vector3, col: Color, radius: float) -> void:
-	FighterVisuals.spawn_dust(self, pos, col, radius)
-
-func _flash_body(duration: float, tint: Color, energy: float) -> void:
-	FighterVisuals.flash_body(self, duration, tint, energy)
-
-func _spawn_directional_hit_sparks(impulse: Vector3, heavy: bool) -> void:
-	FighterVisuals.spawn_directional_hit_sparks(self, impulse, heavy)
+func _infer_hit_kind(amount: float, impulse: Vector3, heavy: bool, attacker: Node, melee: Dictionary) -> String: return FighterAimHelper.infer_hit_kind(self, amount, impulse, heavy, attacker, melee)
+func take_domain_drain(hp_dmg: float, mp_loss: float) -> void: FighterVitals.take_domain_drain(self, hp_dmg, mp_loss)
+func apply_overload(dur: float) -> void: FighterVitals.apply_overload(self, dur)
+func _find_anim_player(n: Node) -> AnimationPlayer: return FighterAnimDriver.find_anim_player(n)
+func _configure_loop_anims() -> void: FighterAnimDriver.configure_loop_anims(anim_player)
+func clear_local_hitstop() -> void: FighterAnimDriver.clear_local_hitstop(self)
+func apply_local_hitstop(duration: float, time_scale: float = 0.2, black_flash: bool = false, flash_strength: float = 0.9) -> void: FighterAnimDriver.apply_local_hitstop(self, duration, time_scale, black_flash, flash_strength)
+func _play_anim(aname: String, blend: float = 0.12, speed_s: float = 1.0, restart: bool = false) -> void: FighterAnimDriver.play_anim(self, aname, blend, speed_s, restart)
+func _should_play_landing(speed: float) -> bool: return FighterAnimDriver.should_play_landing(self, speed)
+func _play_dodge_anim(p: float) -> void: FighterAnimDriver.play_dodge_anim(self, p)
+func _play_attack_anim(p: float) -> void: FighterAnimDriver.play_attack_anim(self, p)
+func _skill_clip(slot: String) -> String: return FighterAnimDriver.skill_clip(self, slot)
+func _play_cast_anim() -> void: FighterAnimDriver.play_cast_anim(self)
+func _reset_visual_pose() -> void: FighterVisualPose.reset_visual_pose(self)
+func _brake_strength(speed: float) -> float: return FighterVisualPose.brake_strength(self, speed)
+func _update_visual_status(dt: float) -> void: FighterVisuals.update_visual_status(self, dt)
+func _spawn_dodge_ghost() -> void: FighterVisuals.spawn_dodge_ghost(self)
+func _spawn_dust(pos: Vector3, col: Color, radius: float) -> void: FighterVisuals.spawn_dust(self, pos, col, radius)
+func _flash_body(duration: float, tint: Color, energy: float) -> void: FighterVisuals.flash_body(self, duration, tint, energy)
+func _spawn_directional_hit_sparks(impulse: Vector3, heavy: bool) -> void: FighterVisuals.spawn_directional_hit_sparks(self, impulse, heavy)
 #endregion

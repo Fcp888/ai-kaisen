@@ -91,7 +91,7 @@
 
 ## 8. 第三方 MIT 版权声明与许可全文
 
-以下声明分别对应第 5 节的插件、第 6 节的 Shader 和第 9 节的第三批着色器。分发这些软件的副本或实质部分时，请一并保留相应版权声明、许可和免责声明。本项目原创部分的版权声明见 [LICENSE](LICENSE)。
+以下声明分别对应第 5 节的插件、第 6 节的 Shader、第 9 节的第三批着色器及第 10 节的第四批程序化特效参考。分发这些软件的副本或实质部分时，请一并保留相应版权声明、许可和免责声明。本项目原创部分的版权声明见 [LICENSE](LICENSE)。
 
 ```text
 MIT License
@@ -102,6 +102,7 @@ Copyright (c) 2026 jv18creator
 Copyright (c) 2023-present GDQuest
 Copyright (c) 2026 kelpekk | frogy
 Copyright (c) 2026 GonchoMaster Industries
+Copyright (c) VFX Sketchbook (Godot 4) Contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -139,6 +140,23 @@ SOFTWARE.
 - **HYPER Magic Circle** 版权行 `Copyright (c) 2026 GonchoMaster Industries`（https://gonchomaster.itch.io），来源 godotshaders.com。
 - **gennai** 4 个着色器版权行 `Copyright (c) 2026 gennai`（https://gennai.itch.io），来源 godotshaders.com，与第 5 节三个 `_fx` 插件作者为同一人。
 - 版权全文并入第 8 节 MIT 声明。
+
+## 10. 第四批程序化特效与着色器参考（8 组 MIT，已接入）
+
+本项目已合入第四批 7 个纯程序化 VFX 模块（`FighterShieldFx.gd`、`AmbientButterflies.gd`、`DomainPortalAccent.gd`、`GroundSpikesFx.gd`、`VictoryFireworksFx.gd`、`StageFoliageFx.gd`、`CrystalClusterFx.gd`）及 5 个零外部贴图 GLSL 着色器（`hex_force_field.gdshader`、`butterfly_wing.gdshader`、`portal_swirl_accent.gdshader`、`wind_foliage.gdshader`、`crystal_gem.gdshader`），均为零外部贴图纯程序化重写，设计与实现参考了以下 8 组已审 MIT 开源特效：
+
+| 上游仓库 / 项目 | 作者 / 版权人 | 许可 | 参考内容与项目对应模块 |
+|---|---|---|---|
+| **VFX Sketchbook (Godot 4)**（`force_field_preview`） | VFX Sketchbook Contributors | MIT | 六边形力场护盾蜂巢结构与边缘辉光思路（`FighterShieldFx.gd` / `hex_force_field.gdshader`） |
+| **GDQuest godot-shaders**（`ForceFieldDemo`） | GDQuest | MIT | 3D 球形力场 Fresnel 边缘过渡与脉冲扫描设计（`FighterShieldFx.gd` / `hex_force_field.gdshader`） |
+| **VFX Sketchbook (Godot 4)**（`sketch:butterflies_particles`） | VFX Sketchbook Contributors | MIT | 舞台环境光蝶粒子轨迹与双翼扑动着色器思路（`AmbientButterflies.gd` / `butterfly_wing.gdshader`） |
+| **VFX Sketchbook (Godot 4)**（`sketch:portal_preview`） | VFX Sketchbook Contributors | MIT | 领域漩涡门环面扭曲与旋转流光思路（`DomainPortalAccent.gd` / `portal_swirl_accent.gdshader`） |
+| **VFX Sketchbook (Godot 4)**（`sketch:earth_attack_preview`） | VFX Sketchbook Contributors | MIT | 地面突刺爆发与岩刺序列涌出节奏（`GroundSpikesFx.gd`） |
+| **VFX Sketchbook (Godot 4)**（`sketch:fireworks_preview`） | VFX Sketchbook Contributors | MIT | 胜利结算烟花绽放与多色粒子拖尾效果（`VictoryFireworksFx.gd`） |
+| **GDQuest godot-shaders**（`gdq3d:WindGrassDemo`） | GDQuest | MIT | 舞台风动植被顶点摆动与风场波纹着色器思路（`StageFoliageFx.gd` / `wind_foliage.gdshader`） |
+| **GDQuest godot-shaders**（`gdq3d:CrystalsDemo`） | GDQuest | MIT | 舞台晶簇折射高光与内部辉光着色器思路（`CrystalClusterFx.gd` / `crystal_gem.gdshader`） |
+
+- 上述 8 组参考均以零外部贴图纯程序化方式重写，未直接引入上游贴图或二进制资产；上游 MIT License 版权声明与全文均已并入第 8 节。
 
 ## 附录：待审评估素材（尚未合入 game/）
 

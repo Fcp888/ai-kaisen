@@ -5,6 +5,7 @@ const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Cc0Anims = preload("res://scripts/combat/Cc0AnimLoader.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 const FighterRingFx = preload("res://scripts/fighter/modules/FighterRingFx.gd")
+const FighterShieldFx = preload("res://scripts/fighter/modules/FighterShieldFx.gd")
 const GHOST_LIFE := 0.24
 const GHOST_LIMIT := 3
 const SKIP_BONE_KEYS := {"pelvis": true, "skirt": true, "tail": true, "clavicle": true}
@@ -124,11 +125,7 @@ static func build_indicators(fighter: FighterController) -> void:
 	var sm: SphereMesh = SphereMesh.new()
 	sm.radius = 1.25
 	sm.height = 2.5
-	var shmat: StandardMaterial3D = StandardMaterial3D.new()
-	shmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	shmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	shmat.albedo_color = Color(0.18, 0.76, 1.0, 0.17)
-	shmat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	var shmat: Material = FighterShieldFx.build_shield_material(ring.accent, _low_perf(fighter))
 	fighter.shield_mesh.mesh = sm
 	fighter.shield_mesh.position.y = 0.95
 	fighter.shield_mesh.material_override = shmat
@@ -201,6 +198,7 @@ static func _clear_combat_status(fighter: FighterController, closed: bool) -> vo
 	if is_instance_valid(fighter.shield_mesh):
 		fighter.shield_mesh.hide()
 		fighter.shield_mesh.rotation = Vector3.ZERO
+		FighterShieldFx.update_shield_pulse(fighter.shield_mesh.material_override, false, 0.0, 0.0)
 	if is_instance_valid(fighter.think_ring):
 		fighter.think_ring.hide()
 		fighter.think_ring.rotation = Vector3.ZERO
@@ -222,10 +220,14 @@ static func update_visual_status(fighter: FighterController, dt: float) -> void:
 		FighterRingFx.update_ring(fighter, ring, dt, _low_perf(fighter))
 	if fighter.shield_mesh != null:
 		var show_shield: bool = fighter.shield_timer > 0.0
-		if fighter.shield_mesh.visible != show_shield:
+		var shield_changed: bool = fighter.shield_mesh.visible != show_shield
+		if shield_changed:
 			fighter.shield_mesh.visible = show_shield
 		if show_shield:
 			fighter.shield_mesh.rotation.y += dt * 2.5
+		if show_shield or shield_changed:
+			FighterShieldFx.update_shield_pulse(fighter.shield_mesh.material_override, show_shield,
+				FighterShieldFx.compute_shield_ratio(fighter.shield_timer), FighterShieldFx.compute_hit_pulse(fighter.flash_timer))
 	if fighter.think_ring != null:
 		var show_think: bool = fighter.deep_think_timer > 0.0
 		if fighter.think_ring.visible != show_think:

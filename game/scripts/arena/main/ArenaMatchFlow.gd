@@ -1,6 +1,7 @@
 extends RefCounted
 ## 判定退场与胜负，处理 KO、局间清场和下一局开场。
 
+const VictoryFireworksFx = preload("res://scripts/arena/main/VictoryFireworksFx.gd")
 const INTRO_SECONDS := 1.6
 const READY_SECONDS := 0.24
 const KO_MSEC := 1100
@@ -185,6 +186,7 @@ static func reset_field(arena: ArenaMain) -> void:
 	arena._clear_spectate()
 	arena._clear_attacks()
 	arena._clear_round_fx()
+	VictoryFireworksFx.clear(arena)
 	ArenaMain.Targeting.reset_targeting(arena)
 	if is_instance_valid(arena.screen_fx):
 		arena.screen_fx.clear_all()
@@ -273,6 +275,10 @@ static func tick_ko(arena: ArenaMain) -> void:
 		if f == winner or GameState.are_allies(winner.team_id, f.team_id, GameState.match_format):
 			f.play_victory()
 			f._update_visual_status(0.0)
+	var w_info: Dictionary = GameState.get_char(winner.char_id)
+	var raw_col: Variant = w_info.get("color", Color(1.0, 0.86, 0.35))
+	var w_accent: Color = raw_col if raw_col is Color else Color(str(raw_col))
+	VictoryFireworksFx.trigger(arena, winner.global_position, w_accent, arena._is_low_perf())
 	var me: FighterController = arena.get_local_fighter()
 	var won := winner == me or GameState.are_allies(winner.team_id, me.team_id, GameState.match_format)
 	var win_text := "VICTORY!" if won else "K.O. — 败北"
