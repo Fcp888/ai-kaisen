@@ -3,26 +3,16 @@ extends RefCounted
 
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
 
+const RING_SHADER: Shader = preload("res://shaders/fighter_ring.gdshader")
+
 const WALL_FADE_OUT_SPEED: float = 12.0
 const WALL_FADE_IN_SPEED: float = 9.0
 const WALL_MIN_SCALE: float = 0.28
 const WALL_VIS_EPSILON: float = 0.02
 const WALL_RIM_NODE_NAME: String = "WallSlideRim"
-
-const WALL_RIM_SHADER: String = """
-shader_type spatial;
-render_mode unshaded, blend_add, depth_draw_never, cull_back;
-
-uniform vec4 u_color : source_color = vec4(0.5, 0.9, 1.0, 1.0);
-uniform float u_alpha = 0.0;
-
-void fragment() {
-	float ndv = clamp(abs(dot(normalize(NORMAL), normalize(VIEW))), 0.0, 1.0);
-	float rim = pow(1.0 - ndv, 2.5);
-	ALBEDO = u_color.rgb;
-	ALPHA = rim * u_alpha;
-}
-"""
+const SOFT_RING_NODE_NAME: String = "SoftFootRing"
+const SOFT_RING_SIZE: float = 2.08
+const SOFT_RING_ALPHA_SCALE: float = 0.72
 
 
 static func _retire(layer: Variant) -> void:
@@ -37,6 +27,45 @@ static func cleanup_orphan(fighter: FighterController) -> void:
 		_retire(orphan)
 
 
+static func _ensure_soft_ring(ring: Variant) -> MeshInstance3D:
+	if not is_instance_valid(ring) or ring.is_queued_for_deletion():
+		return null
+	var ring_mesh_node: MeshInstance3D = ring as MeshInstance3D
+	if ring_mesh_node != null and ring_mesh_node.mesh != null:
+		ring_mesh_node.mesh = null
+	var existing: MeshInstance3D = ring.get_node_or_null(SOFT_RING_NODE_NAME) as MeshInstance3D
+	if is_instance_valid(existing) and not existing.is_queued_for_deletion():
+		return existing
+	var soft: MeshInstance3D = MeshInstance3D.new()
+	soft.name = SOFT_RING_NODE_NAME
+	var quad: PlaneMesh = PlaneMesh.new()
+	quad.size = Vector2(SOFT_RING_SIZE, SOFT_RING_SIZE)
+	soft.mesh = quad
+	soft.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	soft.position = Vector3(0.0, -0.025, 0.0)
+	var smat: ShaderMaterial = ShaderMaterial.new()
+	smat.shader = RING_SHADER
+	smat.set_shader_parameter(&"u_mode", 0.0)
+	soft.material_override = smat
+	ring.add_child(soft)
+	return soft
+
+
+static func _sync_soft_ring(ring: Variant, tint: Color) -> void:
+	var soft: MeshInstance3D = _ensure_soft_ring(ring)
+	if not is_instance_valid(soft):
+		return
+	var smat: ShaderMaterial = soft.material_override as ShaderMaterial
+	if smat == null:
+		return
+	var glow: float = float(ring.combo_glow)
+	var pulse: float = 0.5 - 0.5 * cos(float(ring.phase) * TAU * 1.8) if (bool(ring.warning) or glow > 0.0) else 0.0
+	smat.set_shader_parameter(&"u_color", tint)
+	smat.set_shader_parameter(&"u_alpha", clampf(tint.a, 0.0, 1.0) * SOFT_RING_ALPHA_SCALE)
+	smat.set_shader_parameter(&"u_glow", glow)
+	smat.set_shader_parameter(&"u_pulse", pulse)
+
+
 static func reset_ring(fighter: FighterController, ring: Variant) -> void:
 	if is_instance_valid(ring):
 		ring.wall_fade = 0.0
@@ -44,12 +73,18 @@ static func reset_ring(fighter: FighterController, ring: Variant) -> void:
 		ring.visible = true
 		_retire(ring.wall_rim)
 		ring.wall_rim = null
+		_sync_soft_ring(ring, ring.base_color as Color)
 	cleanup_orphan(fighter)
 
 
 static func update_ring(fighter: FighterController, ring: Variant, dt: float, low_perf: bool) -> void:
+	if not is_instance_valid(ring):
+		return
 	var aura_active: bool = _update_aura(fighter, ring, dt, low_perf)
 	_update_wall_ring(fighter, ring, dt, aura_active)
+	var mat: StandardMaterial3D = ring.material_override as StandardMaterial3D
+	var tint: Color = mat.albedo_color if mat != null else (ring.base_color as Color)
+	_sync_soft_ring(ring, tint)
 
 
 static func _update_aura(fighter: FighterController, ring: Variant, dt: float, low_perf: bool) -> bool:
@@ -101,13 +136,12 @@ static func _ensure_wall_rim(fighter: FighterController, ring: Variant) -> MeshI
 	rim.mesh = cap
 	rim.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	rim.position = Vector3(0.0, 0.88, 0.0)
-	var sh: Shader = Shader.new()
-	sh.code = WALL_RIM_SHADER
 	var mat: ShaderMaterial = ShaderMaterial.new()
-	mat.shader = sh
+	mat.shader = RING_SHADER
 	var accent: Color = ring.accent
-	mat.set_shader_parameter("u_color", accent.lerp(Color.WHITE, 0.35))
-	mat.set_shader_parameter("u_alpha", 0.0)
+	mat.set_shader_parameter(&"u_mode", 1.0)
+	mat.set_shader_parameter(&"u_color", accent.lerp(Color.WHITE, 0.35))
+	mat.set_shader_parameter(&"u_alpha", 0.0)
 	rim.material_override = mat
 	rim.visible = false
 	fighter.add_child(rim)
@@ -144,7 +178,7 @@ static func _update_wall_ring(fighter: FighterController, ring: Variant, dt: flo
 			var rim_alpha: float = smoothstep(0.0, 1.0, fade) * (0.28 + 0.16 * pulse)
 			var rim_mat: ShaderMaterial = rim.material_override as ShaderMaterial
 			if rim_mat != null:
-				rim_mat.set_shader_parameter("u_alpha", rim_alpha)
+				rim_mat.set_shader_parameter(&"u_alpha", rim_alpha)
 			var offset: Vector3 = Vector3(0.0, 0.88, 0.0)
 			if fighter.wall_slide_normal.length_squared() > 0.0001:
 				var local_n: Vector3 = fighter.global_basis.inverse() * fighter.wall_slide_normal.normalized()

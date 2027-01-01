@@ -4,43 +4,14 @@ extends RefCounted
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const HitPose = preload("res://scripts/fighter/modules/HitReactionPose.gd")
+const CharacterFeelProfiles = preload("res://scripts/fighter/CharacterFeelProfiles.gd")
 const LANDING_SQUASH_TIME := 0.12
 const MIN_STRETCH := -0.055
 const MAX_STRETCH := 0.045
 
-# 角度均为模型局部弧度。原片已有手势与步幅，根节点只补重心和朝向。
-# stride 依次为满速前倾、转向增益、着地压缩。DeepSeek 在名册中的 ID 为 whale。
-const STYLES := {
-	CombatIds.CHAR_CHATGPT: { # 指挥，抬胸、指向、定住
-		"idle_rate": 0.82, "poise": Vector3(0.012, -0.060, 0.012),
-		"stride": Vector3(0.068, 0.93, 0.86), "hang": Vector3(0.035, -0.062, 0.018),
-		"guard": Vector3(-0.047, 0.105, -0.018), "intro": "Skill_Q",
-		"win": Vector3(0.042, -0.145, 0.023), "win_rate": 0.90,
-	},
-	CombatIds.CHAR_CLAUDE: { # 术士，侧身展开、缓收
-		"idle_rate": 0.73, "poise": Vector3(0.002, 0.095, -0.020),
-		"stride": Vector3(0.054, 0.78, 0.72), "hang": Vector3(0.054, 0.10, -0.035),
-		"guard": Vector3(-0.032, -0.162, 0.025), "intro": "Domain_Pose",
-		"win": Vector3(0.020, 0.205, -0.040), "win_rate": 0.74,
-	},
-	CombatIds.CHAR_GEMINI: { # 轻盈腾身，偏轴起落
-		"idle_rate": 1.09, "poise": Vector3(-0.022, 0.055, 0.032),
-		"stride": Vector3(0.104, 1.22, 0.79), "hang": Vector3(-0.058, 0.155, 0.085),
-		"guard": Vector3(-0.082, 0.185, 0.045), "intro": "Skill_E",
-		"win": Vector3(-0.026, 0.092, 0.068), "win_rate": 1.12,
-	},
-	CombatIds.CHAR_WHALE: { # 低重心蓄力，转肩回望
-		"idle_rate": 0.94, "poise": Vector3(-0.036, -0.105, -0.025),
-		"stride": Vector3(0.088, 1.06, 1.00), "hang": Vector3(-0.030, -0.115, -0.060),
-		"guard": Vector3(-0.105, -0.110, -0.035), "intro": "Skill_R",
-		"win": Vector3(0.062, -0.215, -0.055), "win_rate": 1.02,
-	},
-}
-
 static func style_for(char_id: String) -> Dictionary:
-	if char_id == "deepseek":
-		return STYLES[CombatIds.CHAR_WHALE]
-	return STYLES.get(char_id, STYLES[CombatIds.CHAR_CHATGPT])
+	var pose: Dictionary = CharacterFeelProfiles.of(char_id)["pose"] as Dictionary
+	return pose
 
 # 这里仅采样开场的重心曲线。物理暂停时由回合时钟推进，跳过倒计时也能精确归零。
 static func intro_pose(fighter: FighterController, progress: float) -> void:
@@ -263,10 +234,11 @@ static func update_procedural_body_lean(fighter: FighterController, dt: float) -
 		var p: float = clampf(fighter.dodge_elapsed / maxf(fighter.dodge_duration, 0.01), 0.0, 1.0)
 		var dash: Vector3 = to_local_space * fighter.dodge_dir
 		var drive: float = 1.0 - smoothstep(0.42, 1.0, p)
-		target_pitch = -0.03 + 0.11 * dash.z * drive
-		target_roll = -dash.x * 0.105 * drive
-		target_yaw = -dash.x * 0.075 * drive
-		var airborne := not fighter.is_on_floor() or fighter.takeoff_timer > 0.0
+		var d_mul: float = float(style.get("dodge_lean_mul", 1.0))
+		target_pitch = (-0.03 + 0.11 * dash.z * drive) * d_mul
+		target_roll = -dash.x * 0.105 * drive * d_mul
+		target_yaw = -dash.x * 0.075 * drive * d_mul
+		var airborne: bool = not fighter.is_on_floor() or fighter.takeoff_timer > 0.0
 		target_y = (0.016 if airborne else -0.023) * drive
 		target_stretch = (-0.014 if airborne else -0.04) * drive
 	elif fighter.state_name == "attack":
@@ -274,28 +246,29 @@ static func update_procedural_body_lean(fighter: FighterController, dt: float) -
 		# 弹簧有滞后，送肩和拧腰需略早于拳脚伸直。各段尾部均连续回到零。
 		var wind: float = smoothstep(0.0, 0.14, p) * (1.0 - smoothstep(0.14, 0.30, p))
 		var strike: float = smoothstep(0.14, 0.32, p) * (1.0 - smoothstep(0.42, 0.90, p))
+		var a_mul: float = float(style.get("attack_lean_mul", 1.0))
 		target_stretch = -0.045 * wind + 0.025 * strike
 		match fighter.attack_step:
 			1:
-				target_pitch = 0.09 * wind - 0.21 * strike
-				target_yaw = 0.24 * wind - 0.32 * strike
+				target_pitch = (0.09 * wind - 0.21 * strike) * a_mul
+				target_yaw = (0.24 * wind - 0.32 * strike) * a_mul
 			2:
-				target_pitch = 0.12 * wind - 0.26 * strike
-				target_yaw = -0.31 * wind + 0.40 * strike
+				target_pitch = (0.12 * wind - 0.26 * strike) * a_mul
+				target_yaw = (-0.31 * wind + 0.40 * strike) * a_mul
 				target_y = -0.035 * wind
 			3:
-				target_pitch = 0.08 * wind - 0.20 * strike
-				target_yaw = -0.60 * wind + 0.72 * strike
-				target_roll = -0.11 * wind + 0.16 * strike
+				target_pitch = (0.08 * wind - 0.20 * strike) * a_mul
+				target_yaw = (-0.60 * wind + 0.72 * strike) * a_mul
+				target_roll = (-0.11 * wind + 0.16 * strike) * a_mul
 			4:
 				var turn: float = smoothstep(0.24, 0.65, p)
 				var lift: float = sin(turn * PI)
 				var settle: float = smoothstep(0.56, 0.72, p) * (1.0 - smoothstep(0.72, 1.0, p))
 				# 原片已转胯，根节点仅随出腿小幅摆动。Gemini 自带旋踢。
 				if fighter.char_id != CombatIds.CHAR_GEMINI:
-					target_yaw = 0.22 * strike
-				target_pitch = 0.10 * wind - 0.19 * lift - 0.09 * settle
-				target_roll = 0.21 * lift
+					target_yaw = 0.22 * strike * a_mul
+				target_pitch = (0.10 * wind - 0.19 * lift - 0.09 * settle) * a_mul
+				target_roll = 0.21 * lift * a_mul
 				target_y = -0.055 * wind + 0.10 * lift - 0.045 * settle
 				target_stretch = -0.045 * wind + 0.03 * lift - 0.04 * settle
 	elif fighter.state_name == "cast":
@@ -361,6 +334,9 @@ static func apply_body_pose(fighter: FighterController, angles: Vector3, lift: f
 		stretch: float, damping: float, dt: float, pose_limits: Dictionary = {}) -> void:
 	if not is_instance_valid(fighter.model_root) or fighter.is_dead or fighter.state_name in ["ko", "victory"]:
 		return
+	var style: Dictionary = style_for(fighter.char_id)
+	var freq_mul: float = float(style.get("spring_freq_mul", 1.0))
+	var damp_mul: float = float(style.get("spring_damp_mul", 1.0))
 	var frequency: float = float(pose_limits.get("frequency",
 			24.0 if fighter.state_name in ["attack", "cast", "hit", "dodge"] else 18.0))
 	if not pose_limits.has("frequency"):
@@ -368,23 +344,26 @@ static func apply_body_pose(fighter: FighterController, angles: Vector3, lift: f
 			frequency = 22.0
 		elif fighter.state_name == "jump" or fighter.takeoff_timer > 0.0 and fighter.state_name in ["idle", "run"]:
 			frequency = 23.0
+	frequency *= freq_mul
+	var eff_damp: float = clampf(damping * damp_mul, 0.45, 0.98)
+	var yaw_damp: float = clampf(0.78 * damp_mul, 0.50, 0.98)
 	var pitch_lim: float = float(pose_limits.get("pitch_limit", 0.45))
 	var roll_lim: float = float(pose_limits.get("roll_limit", 0.34))
 	var y_min: float = float(pose_limits.get("y_min", -0.08))
 	var y_max: float = float(pose_limits.get("y_max", 0.32))
-	var result: Vector2 = spring_step(fighter.spring_pitch, fighter.spring_pitch_vel, angles.x, frequency, damping, dt)
+	var result: Vector2 = spring_step(fighter.spring_pitch, fighter.spring_pitch_vel, angles.x, frequency, eff_damp, dt)
 	fighter.spring_pitch = clampf(result.x, -pitch_lim, pitch_lim)
 	fighter.spring_pitch_vel = result.y
-	result = spring_step(fighter.spring_roll, fighter.spring_roll_vel, angles.z, frequency, damping, dt)
+	result = spring_step(fighter.spring_roll, fighter.spring_roll_vel, angles.z, frequency, eff_damp, dt)
 	fighter.spring_roll = clampf(result.x, -roll_lim, roll_lim)
 	fighter.spring_roll_vel = result.y
-	result = spring_step(fighter.spring_yaw, fighter.spring_yaw_vel, angles.y, frequency, 0.78, dt)
+	result = spring_step(fighter.spring_yaw, fighter.spring_yaw_vel, angles.y, frequency, yaw_damp, dt)
 	fighter.spring_yaw = clampf(result.x, -0.85, 0.85)
 	fighter.spring_yaw_vel = result.y
-	result = spring_step(fighter.spring_y, fighter.spring_y_vel, lift, 22.0, damping, dt)
+	result = spring_step(fighter.spring_y, fighter.spring_y_vel, lift, 22.0 * freq_mul, eff_damp, dt)
 	fighter.spring_y = clampf(result.x, y_min, y_max)
 	fighter.spring_y_vel = result.y
-	result = spring_step(fighter.spring_stretch, fighter.spring_stretch_vel, stretch, 27.0, 0.80, dt)
+	result = spring_step(fighter.spring_stretch, fighter.spring_stretch_vel, stretch, 27.0 * freq_mul, clampf(0.80 * damp_mul, 0.50, 0.98), dt)
 	fighter.spring_stretch = clampf(result.x, MIN_STRETCH, MAX_STRETCH)
 	fighter.spring_stretch_vel = result.y
 

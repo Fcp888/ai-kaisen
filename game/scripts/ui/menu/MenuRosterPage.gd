@@ -1,12 +1,10 @@
 extends RefCounted
 ## 单人和训练共用选人页。负责阵容、招式、难度和开局规则，跨页更新由信号通知主菜单。
-
 signal preview_requested(char_id: String)
 signal clip_requested(clip_name: String)
 signal keybinds_requested
 signal config_changed
 signal launch_requested
-
 const MenuStyle = preload("res://scripts/ui/menu/MenuStyle.gd")
 const MenuMatchOptions = preload("res://scripts/ui/menu/MenuMatchOptions.gd")
 const SingleSlotCard = preload("res://scripts/ui/menu/SingleSlotCard.gd")
@@ -107,6 +105,7 @@ var _shown_difficulty: int = -1
 var _roll_buttons: Array[Button] = []
 var _action_buttons: Array[Button] = []
 var _focus_frame: StyleBoxFlat = null
+var _slot_toggle_btn: Button = null
 
 func _init(options: MenuMatchOptions) -> void:
 	_options = options
@@ -124,8 +123,8 @@ static func difficulty_color(level: int) -> Color:
 static func fit_setup_page(page: Control) -> void:
 	var safe: Vector2 = page.get_parent_control().size
 	page.offset_right = 44.0 + clampf(roundf(safe.x * 0.48), 576.0, 680.0)
-	page.offset_top = 74.0 if safe.y < 777.0 else 80.0
-	page.offset_bottom = -20.0 if safe.y < 777.0 else -28.0
+	page.offset_top = 72.0 if safe.y < 777.0 else 80.0
+	page.offset_bottom = -8.0 if safe.y < 777.0 else -28.0
 
 func build(root: Control, input_capsule: Button) -> void:
 	if is_instance_valid(page_roster):
@@ -144,14 +143,13 @@ func build(root: Control, input_capsule: Button) -> void:
 	_focus_frame.draw_center = false
 
 	var mg: MarginContainer = MarginContainer.new()
-	mg.add_theme_constant_override("margin_left", 16)
-	mg.add_theme_constant_override("margin_right", 16)
-	mg.add_theme_constant_override("margin_top", 8 if compact else 12)
-	mg.add_theme_constant_override("margin_bottom", 8 if compact else 12)
+	for side: String in ["margin_left", "margin_right"]:
+		mg.add_theme_constant_override(side, 16)
+	for side: String in ["margin_top", "margin_bottom"]:
+		mg.add_theme_constant_override(side, 3 if compact else 12)
 	page_roster.add_child(mg)
-
 	var stack: VBoxContainer = VBoxContainer.new()
-	stack.add_theme_constant_override("separation", 6)
+	stack.add_theme_constant_override("separation", 2 if compact else 6)
 	mg.add_child(stack)
 	_roster_scroll = ScrollContainer.new()
 	_roster_scroll.follow_focus = true
@@ -160,10 +158,9 @@ func build(root: Control, input_capsule: Button) -> void:
 	_roster_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_roster_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	stack.add_child(_roster_scroll)
-
 	var vb: VBoxContainer = VBoxContainer.new()
 	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	vb.add_theme_constant_override("separation", 2 if compact else 4)
+	vb.add_theme_constant_override("separation", 0 if compact else 4)
 	_roster_scroll.add_child(vb)
 
 	RosterControls.build_header(vb, _roll_buttons, randomize_roster)
@@ -176,6 +173,16 @@ func build(root: Control, input_capsule: Button) -> void:
 	_slot_panel.build_format_rules(vb, compact, _on_format_changed)
 	_slot_panel.build_slot_cards(vb, compact, _focus_frame)
 	roster_mode_cta = RosterControls.build_actions(stack, input_capsule, _action_buttons, start_roster_match, _open_keybinds)
+	if compact:
+		for btn: Variant in roster_char_cards.values():
+			(btn as Button).custom_minimum_size.y = 86.0
+		for btn: Variant in _options.roster_stage_btns.values() + _options.roster_fmt_btns.values() + _options.roster_bo_btns.values() + roster_diff_btns.values() + _slot_panel.rule_buttons:
+			(btn as Button).custom_minimum_size.y = 22.0
+		for btn: Button in _action_buttons:
+			btn.custom_minimum_size.y = 38.0
+		roster_diff_hint.add_theme_font_size_override("font_size", 11)
+		_options.roster_stage_desc_label.add_theme_font_size_override("font_size", 10)
+		_setup_compact_slot_toggle()
 
 	refresh_enemy_cards()
 	refresh_diff_btns()
@@ -187,25 +194,33 @@ func build(root: Control, input_capsule: Button) -> void:
 	_reset_scroll_top()
 	_reset_scroll_top.call_deferred()
 
+func _setup_compact_slot_toggle() -> void:
+	slot_cards_list.visible = false
+	_slot_toggle_btn = Button.new()
+	_slot_toggle_btn.text = "▸ 展开"
+	_slot_toggle_btn.custom_minimum_size = Vector2(56, 22)
+	_slot_toggle_btn.add_theme_font_size_override("font_size", 11)
+	_slot_toggle_btn.add_theme_color_override("font_color", Color("#ffdf98"))
+	MenuStyle.style_button(_slot_toggle_btn, Color("#1a2236"), Color("#2a3754"), Color("#6d87b8"), Color("#ffda80"), 6)
+	_slot_toggle_btn.pressed.connect(_toggle_slot_cards)
+	var header: Control = slot_cards_title.get_parent() as Control
+	header.add_child(_slot_toggle_btn)
+	header.move_child(_slot_toggle_btn, 1)
+
+func _toggle_slot_cards() -> void:
+	AudioManager.play("ui_click", -2.0)
+	slot_cards_list.visible = not slot_cards_list.visible
+	_slot_toggle_btn.text = "▾ 收起" if slot_cards_list.visible else "▸ 展开"
+	_sync_focus_navigation()
+
 func _fit_page() -> void:
-	if is_instance_valid(page_roster):
-		fit_setup_page(page_roster)
-
+	if is_instance_valid(page_roster): fit_setup_page(page_roster)
 func _reset_scroll_top() -> void:
-	if is_instance_valid(_roster_scroll):
-		_roster_scroll.scroll_vertical = 0
-
-func _on_skill_clip_requested(clip_name: String) -> void:
-	clip_requested.emit(clip_name)
-
-func _on_slot_preview_requested(char_id: String) -> void:
-	preview_requested.emit(char_id)
-
-func _on_slot_config_changed_emit() -> void:
-	config_changed.emit()
-
-func _on_format_changed() -> void:
-	refresh_slot_cards()
+	if is_instance_valid(_roster_scroll): _roster_scroll.scroll_vertical = 0
+func _on_skill_clip_requested(clip_name: String) -> void: clip_requested.emit(clip_name)
+func _on_slot_preview_requested(char_id: String) -> void: preview_requested.emit(char_id)
+func _on_slot_config_changed_emit() -> void: config_changed.emit()
+func _on_format_changed() -> void: refresh_slot_cards()
 
 func _select_fighter(cid: String) -> void:
 	AudioManager.play("ui_click")
@@ -256,14 +271,9 @@ func _reset_habits() -> void:
 		roster_diff_hint.text = "清空学习档案失败 · " + error_string(err)
 		roster_diff_hint.tooltip_text = roster_diff_hint.text
 
-func teardown() -> void:
-	_slot_panel.bind_config_signal(false)
-
-func _on_roster_tree_entered() -> void:
-	_slot_panel.bind_config_signal(true)
-
-func _on_roster_tree_exited() -> void:
-	_slot_panel.bind_config_signal(false)
+func teardown() -> void: _slot_panel.bind_config_signal(false)
+func _on_roster_tree_entered() -> void: _slot_panel.bind_config_signal(true)
+func _on_roster_tree_exited() -> void: _slot_panel.bind_config_signal(false)
 
 func _on_slot_config_changed(slot: int) -> void:
 	if not is_instance_valid(page_roster):
@@ -275,8 +285,7 @@ func _on_slot_config_changed(slot: int) -> void:
 	if slot == 1 or slot < 0:
 		refresh_enemy_cards()
 
-func refresh_slot_cards(changed_slot: int = -1) -> void:
-	_slot_panel.refresh_slot_cards(roster_mode, changed_slot)
+func refresh_slot_cards(changed_slot: int = -1) -> void: _slot_panel.refresh_slot_cards(roster_mode, changed_slot)
 
 func _open_keybinds() -> void:
 	AudioManager.play("ui_click")

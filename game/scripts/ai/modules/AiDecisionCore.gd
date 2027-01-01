@@ -4,6 +4,7 @@ extends RefCounted
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const AiDomain = preload("res://scripts/ai/modules/AiDomain.gd")
 const AiParkour = preload("res://scripts/ai/modules/AiParkour.gd")
+const AiPersona = preload("res://scripts/ai/AiPersonaProfiles.gd")
 const NO_HINT: Dictionary = {}
 
 # 换目标只作废与旧敌人相关的意图。保留本局时间、闪避锁、领域掷骰和在途弹体感知。
@@ -47,7 +48,7 @@ static func reset_timers(ai: FighterAI) -> void:
 	ai._no_enemy_retry = 0.0
 	ai.think_timer = randf_range(0.0, FighterAI.THINK_INTERVAL[ai.difficulty] * 2.0) if ai.difficulty >= 3 else randf_range(0.15, 0.35)
 	ai.strafe_dir = 1.0 if randf() < 0.5 else -1.0
-	ai.strafe_timer = randf_range(0.9, 1.8)
+	ai.strafe_timer = maxf(0.45, randf_range(0.9, 1.8) * AiPersona.f(ai.style, "strafe_interval_mul", 1.0))
 	ai.scan_timer = 0.0
 	ai._threat_id = 0
 	ai._threat_tti = 99.0
@@ -245,9 +246,17 @@ static func tick_decision(ai: FighterAI, delta: float) -> void:
 	var chain: bool = ai.difficulty >= 3 and st == FighterAI.STATE_ATTACK and ai.combo_left > 0 and ai.fighter.attack_hit_done \
 			and ai._op.hitstun_timer > 0.0 and ai.fighter._can_cancel_into(FighterAI.STATE_ATTACK)
 	if (not busy or chain) and not escaping:
-		if not busy and ai._counter_window > 0.0 and ai._dist_flat < 4.2:
-			ai._counter_window = 0.0
-			ai._start_combo(randi_range(2, 3))
+		if not busy and ai._counter_window > 0.0:
+			if ai._dist_flat < 4.2:
+				ai._counter_window = 0.0
+				var melee_p: float = AiPersona.f(ai.style, "counter_melee_prob", 0.75) * (0.45 if AiPersona.is_low_hp_kite(ai) else 1.0)
+				if randf() < melee_p:
+					ai._start_combo(randi_range(3, 4) if ai.style == CombatIds.CHAR_CHATGPT and ai.difficulty >= 1 else randi_range(2, 3))
+				else:
+					ai.think_timer = 0.0
+			elif ai.style == CombatIds.CHAR_CLAUDE and ai._dist_flat <= ai._e_range.y:
+				ai._counter_window = 0.0
+				ai.think_timer = 0.0
 		if ai._continue_combo(delta):
 			return
 	if ai._after_combo_timer > 0.0:
@@ -262,11 +271,14 @@ static func tick_decision(ai: FighterAI, delta: float) -> void:
 		st = ai.fighter.state_name
 		busy = _busy(st)
 
-	# —— 6. 贴脸过久强制拉开（残血斩杀阶段不后撤）——
-	if not busy and ai.combo_left <= 0 and ai.pause_timer <= 0.0 and ai._dist_flat < 2.1 \
+	# —— 6. 贴脸过久强制拉开（按角色人格与低血风筝阈值动态调节；残血斩杀阶段不后撤）——
+	var low_kite: bool = AiPersona.is_low_hp_kite(ai)
+	var close_dist: float = AiPersona.f(ai.style, "close_retreat_dist", 2.1) + (0.65 if low_kite else 0.0)
+	var close_mul: float = AiPersona.f(ai.style, "close_limit_mul", 1.0) * (0.65 if low_kite else 1.0)
+	if not busy and ai.combo_left <= 0 and ai.pause_timer <= 0.0 and ai._dist_flat < close_dist \
 			and not escaping and not ai._peeling and not ai._opponent_execute():
 		ai._close_time += delta
-		if ai._close_time > FighterAI.CLOSE_LIMIT[ai.difficulty]:
+		if ai._close_time > FighterAI.CLOSE_LIMIT[ai.difficulty] * close_mul:
 			ai._close_time = 0.0
 			ai._start_backslide()
 	else:
@@ -331,7 +343,8 @@ static func tick_timers(ai: FighterAI, delta: float) -> void:
 	ai._counter_window = maxf(0.0, ai._counter_window - delta)
 	ai._obstacle_strafe_timer = maxf(0.0, ai._obstacle_strafe_timer - delta)
 	if ai.strafe_timer <= 0.0 and ai._obstacle_strafe_timer <= 0.0:
-		ai.strafe_timer = randf_range(0.9, 2.2)
+		var strafe_mul: float = AiPersona.f(ai.style, "strafe_interval_mul", 1.0) * (0.78 if AiPersona.is_low_hp_kite(ai) else 1.0)
+		ai.strafe_timer = maxf(0.45, randf_range(0.9, 2.2) * strafe_mul)
 		ai.strafe_dir = -1.0 if randf() < 0.5 else 1.0
 		if ai._cornered():
 			ai.strafe_dir = 1.0 if ai._side.dot(ai._center_dir()) > 0.0 else -1.0

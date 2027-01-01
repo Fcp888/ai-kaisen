@@ -19,6 +19,7 @@ var chord_nodes: Array[MeshInstance3D] = []; var chord_mats: Array[StandardMater
 var ray_nodes: Array[MeshInstance3D] = []; var ray_mats: Array[StandardMaterial3D] = []
 var tether_arcs: Array[MeshInstance3D] = []; var tether_mats: Array[ShaderMaterial] = []
 var core_root: Node3D = null; var core_orb: MeshInstance3D = null; var core_mat: StandardMaterial3D = null
+var core_outer_orb: MeshInstance3D = null; var core_outer_mat: StandardMaterial3D = null
 var ring_nodes: Array[MeshInstance3D] = []; var ring_mats: Array[StandardMaterial3D] = []
 var warning_sparks: MultiMeshInstance3D = null; var warning_spark_mat: StandardMaterial3D = null
 var _active_count: int = 0; var _colors: Array[Color] = []
@@ -117,6 +118,18 @@ static func radial_knockback_dir(pos: Vector3, center: Vector3, idx: int, count:
 static func _boost_arc_color(c: Color) -> Color:
 	return Color.from_hsv(c.h, clampf(c.s * 1.25 + 0.08, 0.0, 1.0), clampf(c.v * 1.10, 0.0, 1.0), 1.0)
 
+func _sample_smooth_color(phase: float) -> Color:
+	var n: int = _colors.size()
+	if n <= 0:
+		return Color(0.88, 0.84, 0.74)
+	if n == 1:
+		return _colors[0]
+	var wrapped: float = fposmod(phase, float(n))
+	var idx_a: int = int(floor(wrapped)) % n
+	var idx_b: int = (idx_a + 1) % n
+	var t: float = smoothstep(0.0, 1.0, wrapped - floor(wrapped))
+	return _colors[idx_a].lerp(_colors[idx_b], t)
+
 
 func _make_add_mat(col: Color) -> StandardMaterial3D:
 	var mat: StandardMaterial3D = StandardMaterial3D.new()
@@ -154,9 +167,13 @@ func build(canopy: Node3D, initial_radius: float) -> void:
 	core_root = Node3D.new(); core_root.name = "ResonanceCore"; core_root.position = Vector3(0.0, CORE_HEIGHT, 0.0)
 	root_node.add_child(core_root)
 	var orb_mesh: SphereMesh = SphereMesh.new()
-	orb_mesh.radius = 0.68; orb_mesh.height = 1.36; orb_mesh.radial_segments = 16; orb_mesh.rings = 10
-	core_mat = _make_add_mat(Color(0.82, 0.78, 0.68, 0.62))
+	orb_mesh.radius = 0.56; orb_mesh.height = 1.12; orb_mesh.radial_segments = 24; orb_mesh.rings = 14
+	core_mat = _make_add_mat(Color(0.95, 0.92, 0.86, 0.82))
 	core_orb = _add_mesh(core_root, "CoreOrb", orb_mesh, core_mat, true)
+	var outer_mesh: SphereMesh = SphereMesh.new()
+	outer_mesh.radius = 0.98; outer_mesh.height = 1.96; outer_mesh.radial_segments = 24; outer_mesh.rings = 14
+	core_outer_mat = _make_add_mat(Color(0.76, 0.84, 0.96, 0.36))
+	core_outer_orb = _add_mesh(core_root, "CoreOuterHalo", outer_mesh, core_outer_mat, true)
 
 	var ring_mesh: TorusMesh = TorusMesh.new()
 	ring_mesh.outer_radius = 1.65; ring_mesh.inner_radius = 1.50; ring_mesh.rings = 32; ring_mesh.ring_segments = 6
@@ -172,15 +189,17 @@ func build(canopy: Node3D, initial_radius: float) -> void:
 		for i: int in range(MAX_PARTICIPANTS):
 			var amat: ShaderMaterial = ShaderMaterial.new(); amat.shader = arc_shader
 			amat.set_shader_parameter("seed", 19.0 + float(i) * 23.0)
-			amat.set_shader_parameter("intensity", 2.35); amat.set_shader_parameter("jaggedness", 0.85)
-			amat.set_shader_parameter("core_width", 0.036); amat.set_shader_parameter("glow_width", 0.25)
-			amat.set_shader_parameter("restrike_rate", 16.0); amat.set_shader_parameter("duty", 0.92)
+			amat.set_shader_parameter("intensity", 2.55); amat.set_shader_parameter("jaggedness", 0.88)
+			amat.set_shader_parameter("core_width", 0.048); amat.set_shader_parameter("glow_width", 0.34)
+			amat.set_shader_parameter("restrike_rate", 16.0); amat.set_shader_parameter("duty", 0.94)
 			tether_mats.append(amat); tether_arcs.append(_add_mesh(root_node, "MultiTetherArc%d" % i, shared_quad, amat))
 
 	var spark_mm: MultiMesh = MultiMesh.new(); spark_mm.transform_format = MultiMesh.TRANSFORM_3D
+	spark_mm.use_colors = true
 	var sq: QuadMesh = QuadMesh.new(); sq.size = Vector2(0.45, 0.14)
 	spark_mm.mesh = sq; spark_mm.instance_count = SPARK_COUNT
-	warning_spark_mat = _make_add_mat(Color(1.0, 0.88, 0.48, 0.0))
+	warning_spark_mat = _make_add_mat(Color(1.0, 1.0, 1.0, 0.0))
+	warning_spark_mat.vertex_color_use_as_albedo = true
 	warning_sparks = MultiMeshInstance3D.new(); warning_sparks.name = "CollapseWarnSparks"
 	warning_sparks.multimesh = spark_mm; warning_sparks.material_override = warning_spark_mat
 	warning_sparks.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF; warning_sparks.visible = false
@@ -220,7 +239,11 @@ func configure(clash_count: int, participants: Array[Dictionary], active_radius:
 		ring_nodes[i].visible = (i < 2) or (_active_count >= 4)
 		var rc: Color = _colors[i % maxi(_colors.size(), 1)] if not _colors.is_empty() else Color(0.95, 0.84, 0.50)
 		ring_mats[i].albedo_color = Color(rc.r, rc.g, rc.b, 0.60)
-	core_orb.visible = true; warning_sparks.visible = false
+	core_orb.visible = true; core_outer_orb.visible = true; warning_sparks.visible = false
+	if warning_sparks != null and not _colors.is_empty():
+		var mm: MultiMesh = warning_sparks.multimesh
+		for i: int in range(SPARK_COUNT):
+			mm.set_instance_color(i, _colors[i % _colors.size()].lightened(0.28))
 
 
 func apply_radius(active_radius: float) -> void:
@@ -266,11 +289,17 @@ func update(elapsed: float, instability: float, time_left: float, low_perf: bool
 		ray_nodes[i].rotation = Vector3(0.0, -mid_a, 0.0)
 		ray_nodes[i].scale = Vector3(rift_len * 0.86, 1.0, 1.0 + 0.35 * sin(elapsed * 8.0 + float(i)))
 
-	var pulse: float = 1.0 + (0.16 + 0.28 * inst) * sin(elapsed * (10.0 + inst * 20.0))
-	core_orb.scale = Vector3.ONE * pulse * (1.18 if n >= 4 else 1.0)
+	var base_mul: float = 1.16 if n >= 4 else 1.0
+	var inner_pulse: float = 1.0 + (0.14 + 0.22 * inst) * sin(elapsed * (8.5 + inst * 14.0))
+	var outer_pulse: float = 1.08 + (0.18 + 0.24 * inst) * cos(elapsed * (6.2 + inst * 10.0))
+	core_orb.scale = Vector3.ONE * inner_pulse * base_mul
+	core_outer_orb.scale = Vector3.ONE * outer_pulse * base_mul
 	if not _colors.is_empty():
-		var c_mix: Color = _colors[int(floor(elapsed * (4.0 + inst * 8.0))) % _colors.size()].lerp(Color(0.88, 0.84, 0.74), 0.24 + 0.24 * inst)
-		core_mat.albedo_color = Color(c_mix.r * 0.82, c_mix.g * 0.82, c_mix.b * 0.82, 0.62)
+		var phase: float = elapsed * (0.95 + inst * 1.45)
+		var inner_c: Color = _sample_smooth_color(phase).lightened(0.36 + 0.14 * inst)
+		var outer_c: Color = _sample_smooth_color(phase + 0.5 * float(_colors.size()))
+		core_mat.albedo_color = Color(inner_c.r, inner_c.g, inner_c.b, 0.78 + 0.12 * inst)
+		core_outer_mat.albedo_color = Color(outer_c.r, outer_c.g, outer_c.b, 0.32 + 0.16 * inst)
 	for i: int in range(ring_nodes.size()):
 		if not ring_nodes[i].visible:
 			continue
@@ -293,15 +322,15 @@ func update(elapsed: float, instability: float, time_left: float, low_perf: bool
 			var ref: Vector3 = Vector3.UP if absf(x.y) < 0.99 else Vector3.RIGHT
 			var y: Vector3 = (ref - x * x.dot(ref)).normalized()
 			arc.global_transform = Transform3D(Basis(d, y, x.cross(y)), (start_p + core_world) * 0.5)
-			tether_mats[i].set_shader_parameter("intensity", 2.15 + inst * 1.95)
-			tether_mats[i].set_shader_parameter("jaggedness", 0.72 + inst * 0.75)
+			tether_mats[i].set_shader_parameter("intensity", 2.45 + inst * 2.15)
+			tether_mats[i].set_shader_parameter("jaggedness", 0.75 + inst * 0.78)
 			arc.visible = true
 
 	var show_warn: bool = not headless and (inst >= 0.55 or (time_left > 0.0 and time_left <= 1.5))
 	warning_sparks.visible = show_warn
 	if show_warn:
 		var warn_t: float = clampf(maxf((inst - 0.55) / 0.45, 1.0 - time_left / 1.5), 0.0, 1.0)
-		warning_spark_mat.albedo_color = Color(1.0, 0.86, 0.42, 0.35 + 0.62 * warn_t)
+		warning_spark_mat.albedo_color = Color(1.0, 1.0, 1.0, 0.38 + 0.58 * warn_t)
 		var mm: MultiMesh = warning_sparks.multimesh
 		var count: int = mm.visible_instance_count if low_perf else mm.instance_count
 		for i: int in range(count):
@@ -327,8 +356,10 @@ func update_shatter(shatter: float) -> void:
 		return
 	var s: float = clampf(shatter, 0.0, 1.0)
 	var fade: float = 1.0 - smoothstep(0.0, 0.92, s)
-	core_orb.scale = Vector3.ONE * (1.2 + s * 4.8)
-	core_mat.albedo_color.a = fade * 0.62
+	core_orb.scale = Vector3.ONE * (1.15 + s * 4.4)
+	core_mat.albedo_color.a = fade * 0.80
+	core_outer_orb.scale = Vector3.ONE * (1.28 + s * 5.6)
+	core_outer_mat.albedo_color.a = fade * 0.42
 	for i: int in range(ring_nodes.size()):
 		if ring_nodes[i].visible:
 			ring_nodes[i].scale = Vector3.ONE * ((1.0 + float(i) * 0.34) * (1.0 + s * 3.6))
@@ -351,4 +382,5 @@ func reset() -> void:
 	for i: int in range(ring_nodes.size()):
 		ring_nodes[i].visible = false; ring_nodes[i].scale = Vector3.ONE * (1.0 + float(i) * 0.34)
 	if core_orb != null: core_orb.scale = Vector3.ONE
+	if core_outer_orb != null: core_outer_orb.scale = Vector3.ONE; core_outer_orb.visible = false
 	if warning_sparks != null: warning_sparks.visible = false

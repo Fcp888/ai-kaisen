@@ -7,7 +7,6 @@ const StageThemes = preload("res://scripts/arena/builder/StageThemes.gd")
 const SkyCloudsFx = preload("res://scripts/arena/builder/SkyCloudsFx.gd")
 
 const STAR_SHADER: String = "res://assets/vfx_shaders/star_shader.gdshader"
-const STAR_NOISE: String = "res://assets/vfx_shaders/face_noise_direction.png"
 
 
 static func init_shared_assets(arena: ArenaBuilder) -> void:
@@ -126,16 +125,14 @@ static func get_star_orbit_material(arena: ArenaBuilder) -> ShaderMaterial:
 		return null
 	if arena._star_orbit_mat != null:
 		return arena._star_orbit_mat
-	if not ResourceLoader.exists(STAR_SHADER) or not ResourceLoader.exists(STAR_NOISE):
+	if not ResourceLoader.exists(STAR_SHADER):
 		return null
 	var shader: Shader = load(STAR_SHADER) as Shader
-	var noise: Texture2D = load(STAR_NOISE) as Texture2D
-	if shader == null or noise == null:
+	if shader == null:
 		return null
 	arena._star_orbit_mat = ShaderMaterial.new()
 	arena._star_orbit_mat.shader = shader
 	arena._star_orbit_mat.set_shader_parameter("albedo", Color(0.07, 0.05, 0.14))
-	arena._star_orbit_mat.set_shader_parameter("noise_direction_sampler", noise)
 	arena._star_orbit_mat.set_shader_parameter("shimmer_glow_intensity", 1.25)
 	return arena._star_orbit_mat
 

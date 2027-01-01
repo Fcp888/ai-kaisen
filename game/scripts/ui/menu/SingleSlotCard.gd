@@ -9,6 +9,7 @@ signal slot_barrier_toggled(slot: int, barrier_mode: int)
 signal slot_reset_requested(slot: int)
 
 const MenuStyle = preload("res://scripts/ui/menu/MenuStyle.gd")
+const MenuCharCrest = preload("res://scripts/ui/menu/MenuCharCrest.gd")
 
 const CLOSED_INK: Color = Color("#FFD484")
 const OPEN_INK: Color = Color("#65EBC8")
@@ -31,6 +32,8 @@ var _cached_char_id: String = ""
 var _accent_bar: ColorRect = null
 var _slot_tag: Label = null
 var _portrait_rect: TextureRect = null
+var _portrait_crest: Control = null
+var _card_corner: Control = null
 var char_option: OptionButton = null
 var diff_option: OptionButton = null
 var barrier_btn: Button = null
@@ -91,6 +94,7 @@ func _build_ui() -> void:
 	_portrait_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 	_portrait_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	row.add_child(_portrait_rect)
+	_portrait_crest = MenuCharCrest.attach_overlay(_portrait_rect, MenuCharCrest.MODE_PORTRAIT_BADGE, "PortraitCrest")
 
 	char_option = OptionButton.new()
 	char_option.name = "CharOption"
@@ -159,6 +163,7 @@ func _build_ui() -> void:
 		reset_btn.pressed.connect(_on_reset_pressed)
 		reset_btn.visible = false
 		row.add_child(reset_btn)
+	_card_corner = MenuCharCrest.attach_overlay(self, MenuCharCrest.MODE_CARD_CORNER, "CardCorner")
 
 func refresh(fmt: GameState.MatchFormat, is_training: bool) -> void:
 	var cfg: Dictionary = GameState.get_slot_config(slot_index)
@@ -177,25 +182,31 @@ func refresh(fmt: GameState.MatchFormat, is_training: bool) -> void:
 	_slot_tag.add_theme_color_override("font_color", role_ink)
 	_slot_tag.tooltip_text = str(team_info["tip"])
 
-	var border_col: Color = Color(role_ink, 0.78 if any_custom and slot_index > 0 else 0.40)
-	add_theme_stylebox_override("panel", MenuStyle.style_box(bg_col, border_col, 1, 7))
+	var emphasized: bool = any_custom and slot_index > 0
+	add_theme_stylebox_override("panel", MenuCharCrest.card_panel_style(cid, bg_col, role_ink, emphasized))
 
 	var info: Dictionary = GameState.get_char(cid)
-	var accent: Color = info.get("accent", Color.WHITE)
+	var accent: Color = MenuCharCrest.accent_color(cid)
 	_accent_bar.color = accent
 	if _cached_char_id != cid:
 		_cached_char_id = cid
 		_portrait_rect.texture = MenuStyle.load_portrait(cid)
+	if is_instance_valid(_portrait_crest):
+		_portrait_crest.call("set_crest", cid, is_char_custom and slot_index > 0)
+	if is_instance_valid(_card_corner):
+		_card_corner.call("set_crest", cid, emphasized)
 
 	_syncing = true
 	var char_idx: int = GameState.CHAR_ORDER.find(cid)
 	if char_idx >= 0 and char_option.selected != char_idx:
 		char_option.select(char_idx)
 	_style_char_option(accent, is_char_custom and slot_index > 0)
-	char_option.tooltip_text = "P%d 角色：%s%s" % [
+	var mech_hint: String = MenuCharCrest.mechanic_hint(cid)
+	char_option.tooltip_text = "P%d 角色：%s%s%s" % [
 		slot_index + 1,
 		str(info.get("name", cid)),
 		"（已单独指定）" if is_char_custom and slot_index > 0 else "",
+		"\n" + mech_hint if not mech_hint.is_empty() else "",
 	]
 
 	if diff_option != null:

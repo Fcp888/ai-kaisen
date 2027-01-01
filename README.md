@@ -2,13 +2,20 @@
 
 基于 **Godot 4.4.1** 与 **Blender 4.5.9 LTS** 制作的 3D 格斗游戏。支持离线对战和最多 4 人的局域网 ENet 联机，可选 1v1、2v2 或 4 人混战。
 
-> **v0.16.7 · 本地提交版（未上传 Release；历史双端安装包见 Releases）**
+> **v0.17.0 · 双端正式版（Win64 + 瘦身版 Android APK）**
 >
 > 已发布安装包见 [GitHub Releases](https://github.com/Fcp888/ai-kaisen/releases)（自动保留最新 3 个版本）。Android APK 已通过签名与 20:9 布局回归，真机长时帧率与手机端蓝牙路由仍待物理手机复测。
 
 - **5 张立体对战舞台**各有不同的高台、风柱与掩体，分别为星海神殿 / 浮空仙岛 / 霓虹算力塔 / 玄冰剑阁 / 青竹林谷。
 - **6 首专属 BGM** 均可无缝循环，大厅和每张舞台各有一首；桌面端支持蓝牙/耳机优先自动重绑与设置页热切换。
 - **7 档 AI** 可选新手、标准、困难、炼狱、宗师、魔王和镜影自学习。魔王有属性加成，镜影根据以往对局习惯调整打法并带时间衰减防过拟合。
+
+## v0.17.0 本轮改动（三轮深度批判与角色差异化重构 + 零内联着色器 + 零 NC-SA 合规）
+
+- **四角色彻底去同质化（八大维度全面分化）**　新增专属机制闭环（`WhaleBillingRules` 挂单拉扯结算 / `ClaudeVerdictRules` 真扇形消弹+审判破招 / `ChatgptDragonAura` 龙翼充盈强化 Q / `GeminiStarCombo` 3 层双星折射爆裂与疾速）、专属物理手感曲线（`CharacterFeelProfiles`）、专属 AI 战斗人格（`AiPersonaProfiles`）、专属程序化音色合成（`AudioCharSignature`，终结白龙娘零专属音效）、专属 3D 弹体剪影（补齐白龙娘龙炎光矛）、专属护盾/残影/高空圣物/脚下旋涡/命中火花/切入矢量徽记、HUD 血条/技能盘/雷达/选人卡主题与实时状态探针、以及 CC0 备用动作分化与骨骼气场姿态。
+- **平衡实测收敛（36 场 `BalanceSim`）**　四角色胜率从 `72.2% vs 27.8%`（极差 `44.4%`）收敛至 **`44.4% / 55.6% / 44.4% / 55.6%`**（极差仅 **`11.2%`**），领域开启次数从 `5 vs 17` 收敛至 **`13 / 14 / 14 / 16`**。
+- **工程与合规里程碑**　全仓 `244+` `.gd` **内联着色器清零（`19 → 0`）**；**彻底移除 `CC BY-NC-SA 4.0` 贴图**（`face_noise_direction.png` / `caustic_texture.png` / `water_shader.gdshader`，`star_shader.gdshader` 改纯程序化噪声）；`195/195` 生产脚本全部 `<= 450` 行；修复 `HudMechanicProbe` 分槽印记键名与 `remove_meta` / `get_meta` 守卫。
+- **全量回归与双端发版**　13 项 Master QA 全绿通过（`MASTER_QA_RESULT=ALL_PASS`、`0` 脚本报错、`0` 着色器报错、`0` `ObjectDB` 泄漏），Win64 PCK 与 Android APK 剔除全部 QA 与独立 Demo 场景（`QA=0`）。
 
 ## v0.16.7 本轮改动（全仓真·100% 生产脚本 <= 450 行达成 + 5 项 MIT 纯程序化特效合入）
 

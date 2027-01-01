@@ -9,6 +9,14 @@ const FighterVitals = preload("res://scripts/fighter/modules/FighterVitals.gd")
 const FighterVisualPose = preload("res://scripts/fighter/modules/FighterVisualPose.gd")
 const FighterVisuals = preload("res://scripts/fighter/modules/FighterVisuals.gd")
 const FighterActionNet = preload("res://scripts/fighter/modules/FighterActionNet.gd")
+const WhaleBillingRules = preload("res://scripts/fighter/modules/WhaleBillingRules.gd")
+const ChatgptDragonAura = preload("res://scripts/fighter/modules/ChatgptDragonAura.gd")
+const GeminiStarCombo = preload("res://scripts/fighter/modules/GeminiStarCombo.gd")
+
+static func _clear_char_mechanic_states(fighter: FighterController) -> void:
+	WhaleBillingRules.clear_state(fighter)
+	ChatgptDragonAura.clear_state(fighter)
+	GeminiStarCombo.clear_state(fighter)
 
 static func on_ready(fighter: FighterController) -> void:
 	# 在 AnimationPlayer 本帧采样后恢复速度，短至 16ms 的星弹也能压住一帧。物理顺序不变。
@@ -34,6 +42,7 @@ static func on_ready(fighter: FighterController) -> void:
 	fighter.net_target_yaw = fighter.rotation.y
 
 static func on_exit_tree(fighter: FighterController) -> void:
+	_clear_char_mechanic_states(fighter)
 	fighter.clear_local_hitstop()
 	fighter._skeleton_rig.dispose()
 	fighter.input_buffer.clear()
@@ -99,6 +108,9 @@ static func setup_fighter(fighter: FighterController, id: String, slot: int, loc
 	fighter.lock_changed.emit(fighter.lock_on)
 
 static func reset_for_new_round(fighter: FighterController, spawn_pos: Vector3, face_pos: Vector3) -> void:
+	_clear_char_mechanic_states(fighter)
+	if fighter.char_info.has("move_speed"):
+		fighter.move_speed = float(fighter.char_info["move_speed"])
 	fighter.clear_local_hitstop()
 	fighter._training_release_frame = -1
 	fighter.is_dead = false
@@ -235,6 +247,7 @@ static func physics_step(fighter: FighterController, delta: float) -> void:
 	if fighter.state_name == "cast" and not fighter.cast_fired and (fighter.hitstun_timer > 0.0 or fighter.silence_timer > 0.0):
 		fighter._abort_cast()
 	fighter._tick_timers(dt)
+	GeminiStarCombo.tick_speed_surge(fighter)
 	fighter._perfect_trail = maxf(0.0, fighter._perfect_trail - dt)
 	if fighter._perfect_trail > 0.0 or (fighter.state_name == "dodge" and fighter.ghost_count < 4):
 		fighter.ghost_timer -= dt
@@ -372,6 +385,7 @@ static func finish_ko(fighter: FighterController, emit_signal: bool = true) -> v
 	if fighter.is_dead:
 		return
 	fighter.is_dead = true
+	_clear_char_mechanic_states(fighter)
 	stop_round_actions(fighter)
 	fighter.hitstun_timer = 0.0
 	fighter.silence_timer = 0.0

@@ -7,8 +7,11 @@ const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const RangeRules = preload("res://scripts/combat/SkillRangeRules.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
-const GroundSpikesFx = preload("res://scripts/combat/GroundSpikesFx.gd")
 const Skills = preload("res://scripts/fighter/modules/FighterSkills.gd")
+const WhaleBilling = preload("res://scripts/fighter/modules/WhaleBillingRules.gd")
+const ClaudeVerdict = preload("res://scripts/fighter/modules/ClaudeVerdictRules.gd")
+const DragonAura = preload("res://scripts/fighter/modules/ChatgptDragonAura.gd")
+const GeminiCombo = preload("res://scripts/fighter/modules/GeminiStarCombo.gd")
 const E_CAST_FX := "e_cast_fx"
 
 # 表中只保存处理函数。施法者、目标和场景都在本次调用中取得。
@@ -35,7 +38,7 @@ static var _builtins: Dictionary = {
 		CombatIds.SLOT_Q: _gemini_q,
 		CombatIds.SLOT_E: _gemini_e,
 		CombatIds.SLOT_R: _gemini_r,
-		E_CAST_FX: _dark_orb,
+		E_CAST_FX: _prism_burst,
 	},
 }
 static var _custom_kits: Dictionary = {}
@@ -125,8 +128,8 @@ static func _sonic(arena: Node, caster: Node3D, pos: Vector3, low_perf: bool) ->
 				caster.global_basis.z, Color("#fcffff"), Color("#ffda83"), 1.82, 0.26, 0.0, 1.85)
 
 
-static func _dark_orb(arena: Node, _caster: Node3D, pos: Vector3, low_perf: bool) -> void:
-	VfxLib.spawn_dark_orb_impact(arena, pos + Vector3.UP * 1.15, 0.85, low_perf)
+static func _prism_burst(arena: Node, caster: Node3D, pos: Vector3, low_perf: bool) -> void:
+	GeminiCombo.spawn_prism_e_cast_fx(arena, caster, pos, low_perf)
 
 
 static func _generic_shot(fighter: FighterController, slot: String, aim: Vector3, spawn_pos: Vector3, dmg_mul: float) -> bool:
@@ -141,19 +144,21 @@ static func _generic_shot(fighter: FighterController, slot: String, aim: Vector3
 
 # 多发 Q 必须先尝试生成当前弹体，再合并结果。至少一发成功即算出手。
 static func _whale_q(fighter: FighterController, aim: Vector3, spawn_pos: Vector3, dmg_mul: float) -> bool:
+	WhaleBilling.ensure_arena_hook(fighter.arena_ref)
 	var emitted: bool = false
 	AudioManager.play("whoosh_light", 0.5)
 	for i in range(-1, 2):
 		var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 7.5))
-		emitted = Skills.spawn_proj(fighter, "orb", spawn_pos, d, 29.0, 52.0 * dmg_mul,
-				0.72, 2.2, 5.5, 1.2, 0.0, false, Color(0.22, 0.85, 1.0), 0.0, Feel.HIT_KIND_PROJECTILE) or emitted
+		var side_homing: float = 1.1 if i != 0 else 0.0
+		emitted = Skills.spawn_proj(fighter, "water", spawn_pos, d, 29.0, 50.0 * dmg_mul,
+				0.72, 2.2, 5.5, 1.2, 0.0, false, Color(0.22, 0.85, 1.0), side_homing, Feel.HIT_KIND_PROJECTILE) or emitted
 	return emitted
 
 
 static func _whale_e(fighter: FighterController, aim: Vector3, _spawn_pos: Vector3, dmg_mul: float) -> bool:
 	AudioManager.play("skill_whale", 3.5)
 	var w_pos: Vector3 = fighter.global_position + Vector3(0, 2.0, 0) + aim * 3.1
-	if not Skills.spawn_proj(fighter, "giant_whale", w_pos, aim, 23.0, 114.0 * dmg_mul,
+	if not Skills.spawn_proj(fighter, "giant_whale", w_pos, aim, 23.0, 111.0 * dmg_mul,
 			2.15, 2.4, 14.0, 5.5, 0.0, true, Color(0.25, 0.86, 1.0), 2.2, Feel.HIT_KIND_SHOCKWAVE):
 		return false
 	if fighter.arena_ref != null:
@@ -185,18 +190,14 @@ static func _whale_r(fighter: FighterController, aim: Vector3, _spawn_pos: Vecto
 	var flat_aim: Vector3 = fighter._unit_or(Vector3(aim.x, 0.0, aim.z), RangeRules.resolve_manual_forward(fighter))
 	var center: Vector3 = target_w.global_position if in_range else (
 		fighter.global_position + flat_aim * 8.0)
-	if fighter.arena_ref != null:
-		fighter.arena_ref.spawn_shockwave(center + Vector3(0, 0.2, 0), Color(0.18, 0.72, 1.0), 7.5)
-		if fighter.arena_ref is Node3D:
-			VfxLib.spawn_pulse(fighter.arena_ref, CombatIds.CHAR_WHALE, center + Vector3.UP * 0.12,
-					Vector3.UP, Color("#093eac"), Color("#50dcff"), 4.65, 0.5, 3.0, 0.3)
-			GroundSpikesFx.spawn(fighter.arena_ref, center, Color("#38c8ff"), 4.6, 8, _is_low_perf(fighter.arena_ref))
+	WhaleBilling.spawn_vortex_fx(fighter.arena_ref, center, _is_low_perf(fighter.arena_ref))
 	if in_range:
 		if fighter._has_melee_los(fighter.global_position + Vector3(0, 1.05, 0),
 				target_w.global_position + Vector3(0, 1.05, 0), target_w):
-			var pull: Vector3 = fighter._unit_or(
-					fighter.global_position - target_w.global_position, Vector3.ZERO) * 9.0 + Vector3(0, 4.5, 0)
-			_shockwave_hit(fighter, target_w, 92.0 * dmg_mul, pull)
+			var pull: Vector3 = WhaleBilling.compute_pull_impulse(fighter, target_w, flat_aim)
+			_shockwave_hit(fighter, target_w, 86.0 * dmg_mul, pull)
+			WhaleBilling.settle_billing_mark(fighter, target_w)
+			WhaleBilling.pull_nearby_enemies(fighter, target_w, center, dmg_mul, _shockwave_hit)
 	return true
 
 
@@ -206,7 +207,7 @@ static func _claude_q(fighter: FighterController, aim: Vector3, spawn_pos: Vecto
 	for i in [-1, 1]:
 		var d: Vector3 = aim.rotated(Vector3.UP, deg_to_rad(float(i) * 4.0))
 		emitted = Skills.spawn_proj(fighter, "blade", spawn_pos + Vector3(0, float(i) * 0.15, 0), d,
-				32.0, 62.0 * dmg_mul, 0.9, 2.0, 6.5, 1.0, 0.0, false, Color(1.0, 0.42, 0.30), 0.0, Feel.HIT_KIND_PROJECTILE) or emitted
+				32.0, 68.0 * dmg_mul, 0.9, 2.0, 6.5, 1.0, 0.0, false, Color(1.0, 0.42, 0.30), 0.0, Feel.HIT_KIND_PROJECTILE) or emitted
 	return emitted
 
 
@@ -224,35 +225,28 @@ static func _claude_e(fighter: FighterController, aim: Vector3, _spawn_pos: Vect
 	return true
 
 
-static func _claude_r(fighter: FighterController, _aim: Vector3, spawn_pos: Vector3, dmg_mul: float) -> bool:
-	AudioManager.play("skill_fengjin", -3.0)
-	if fighter.arena_ref != null:
-		fighter.arena_ref.spawn_shockwave(fighter.global_position + Vector3(0, 0.5, 0), Color(1.0, 0.15, 0.20), 8.5)
-		if fighter.arena_ref is Node3D:
-			VfxLib.spawn_pulse(fighter.arena_ref, CombatIds.CHAR_CLAUDE, spawn_pos,
-					-fighter.global_basis.z, Color("#ef3229"), Color("#ffb35a"), 3.15, 0.32)
-			GroundSpikesFx.spawn(fighter.arena_ref, fighter.global_position, Color("#ff4a2a"), 5.0, 9, _is_low_perf(fighter.arena_ref))
-	for cand in fighter._combat_targets():
-		var foe := cand as FighterController
-		if not fighter._is_live_enemy(foe):
-			continue
-		if fighter.global_position.distance_to(foe.global_position) < 9.5:
-			if not fighter._has_melee_los(fighter.global_position + Vector3(0, 1.05, 0),
-					foe.global_position + Vector3(0, 1.05, 0), foe):
-				continue
-			var away: Vector3 = foe.global_position - fighter.global_position
-			var push_dir: Vector3 = away.normalized() if away.length_squared() > 0.01 else -fighter.global_transform.basis.z
-			_shockwave_hit(fighter, foe, 108.0 * dmg_mul, push_dir * 18.0 + Vector3(0, 5.0, 0), 1.0)
-	return true
+static func _claude_r(fighter: FighterController, aim: Vector3, _spawn_pos: Vector3, dmg_mul: float) -> bool:
+	return ClaudeVerdict.execute_denial_wave(fighter, aim, dmg_mul, _is_low_perf(fighter.arena_ref), _shockwave_hit)
 
 
 static func _chatgpt_q(fighter: FighterController, aim: Vector3, spawn_pos: Vector3, dmg_mul: float) -> bool:
-	AudioManager.play("whoosh_light", 1.0)
-	return Skills.spawn_proj(fighter, "orb", spawn_pos, aim, 28.0, 112.0 * dmg_mul,
-			0.85, 2.5, 7.0, 2.0, 0.0, false, Color(0.86, 0.94, 1.0), 4.5, Feel.HIT_KIND_PROJECTILE)
+	var empowered: bool = DragonAura.consume_aura(fighter)
+	AudioManager.play("whoosh_heavy" if empowered else "whoosh_light", 1.5 if empowered else 1.0)
+	var spd: float = DragonAura.EMPOWERED_SPEED if empowered else 28.0
+	var dmg: float = (DragonAura.EMPOWERED_DAMAGE if empowered else 125.0) * dmg_mul
+	var rad: float = DragonAura.EMPOWERED_RADIUS if empowered else 0.85
+	if empowered:
+		DragonAura.spawn_empowered_cast_fx(fighter, spawn_pos, aim, _is_low_perf(fighter.arena_ref))
+	var fired: bool = Skills.spawn_proj(fighter, "dragon", spawn_pos, aim, spd, dmg,
+			rad, 2.5, 8.5 if empowered else 7.0, 2.4 if empowered else 2.0, 0.0, false,
+			Color(0.95, 0.98, 1.0) if empowered else Color(0.86, 0.94, 1.0), 4.8 if empowered else 4.5,
+			Feel.HIT_KIND_PROJECTILE)
+	if fired and empowered:
+		DragonAura.attach_empowered_q_hook(fighter, dmg_mul)
+	return fired
 
 
-# 龙翼只改变闪避状态。接触由控制器检测，仅触发局部顿帧和特效。
+# 龙翼只改变闪避状态并赋予突进后充盈。接触由控制器检测，绝不直接造成伤害或击飞。
 static func _chatgpt_e(fighter: FighterController, aim: Vector3, _spawn_pos: Vector3, _dmg_mul: float) -> bool:
 	fighter.dodge_clip = fighter._skill_clip(CombatIds.SLOT_E)
 	fighter._play_anim(fighter.dodge_clip, 0.04, 1.35)
@@ -269,16 +263,19 @@ static func _chatgpt_e(fighter: FighterController, aim: Vector3, _spawn_pos: Vec
 	fighter._spawn_dodge_ghost()
 	fighter._surge_pending = true
 	fighter.arena_ref.spawn_skill_cast_burst(fighter, fighter.char_id, CombatIds.SLOT_E)
+	DragonAura.grant_after_dash(fighter)
 	return true
 
 
 static func _chatgpt_r(fighter: FighterController, _aim: Vector3, _spawn_pos: Vector3, _dmg_mul: float) -> bool:
+	DragonAura.ensure_orb_hook(fighter.arena_ref)
 	AudioManager.play("shield", 1.5)
 	fighter._spawn_orbit_orbs()
 	return true
 
 
 static func _gemini_q(fighter: FighterController, aim: Vector3, spawn_pos: Vector3, dmg_mul: float) -> bool:
+	GeminiCombo.ensure_arena_hook(fighter.arena_ref)
 	var emitted: bool = false
 	AudioManager.play("skill_star", 1.5)
 	for i in range(-2, 3):
@@ -289,6 +286,7 @@ static func _gemini_q(fighter: FighterController, aim: Vector3, spawn_pos: Vecto
 
 
 static func _gemini_e(fighter: FighterController, aim: Vector3, _spawn_pos: Vector3, dmg_mul: float) -> bool:
+	GeminiCombo.ensure_arena_hook(fighter.arena_ref)
 	AudioManager.play("skill_supernova", 3.5)
 	if not fighter.arena_ref.spawn_gemini_supernova(fighter, aim, 7, 21.0 * dmg_mul):
 		return false

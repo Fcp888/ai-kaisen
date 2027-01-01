@@ -6,6 +6,9 @@ const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const Pose = preload("res://scripts/fighter/modules/FighterVisualPose.gd")
 const HitPose = preload("res://scripts/fighter/modules/HitReactionPose.gd")
 const RISE_FALLBACK := "cc0/cc0_ninja_jump"
+const JUMP_START_CLIP := "cc0/cc0_jump_start"
+const SWORD_CLIP := "cc0/cc0_sword"
+const DOMAIN_RAISE_CLIP := "cc0/cc0_domain_raise"
 const SPELL_ENTER := "cc0/cc0_spell_enter"
 const SPELL_SHOOT := "cc0/cc0_spell_shoot"
 const LAND_FALLBACK := "cc0/cc0_jump_land"
@@ -35,9 +38,9 @@ static func anim_blend(anim_cur: String, target: String, requested: float, logic
 		return 0.0
 	# 取消动作只混合两三帧，收势留长一点。命中、无敌与跳数仍按物理帧计算。
 	var eff_target: String = logical_target if not logical_target.is_empty() else target
-	var from_dash := anim_cur.begins_with("Dodge") or anim_cur == DODGE_FALLBACK
-	var from_wall := anim_cur == "Wall_Climb" or anim_cur == "Ledge_Mantle" or anim_cur == "Wall_Jump"
-	var from_air := anim_cur in ["Jump_Rise", RISE_FALLBACK, "Jump_Air", "Wall_Jump"]
+	var from_dash: bool = anim_cur.begins_with("Dodge") or anim_cur == DODGE_FALLBACK
+	var from_wall: bool = anim_cur == "Wall_Climb" or anim_cur == "Ledge_Mantle" or anim_cur == "Wall_Jump"
+	var from_air: bool = anim_cur in ["Jump_Rise", RISE_FALLBACK, JUMP_START_CLIP, "Jump_Air", "Wall_Jump"]
 	var from_land := anim_cur in ["Jump_Land", LAND_FALLBACK]
 	var from_down := anim_cur in ["Knockdown", "Hit_Knockdown", "Ground_Lie", "Downed", "Getup", "Get_Up", "Wakeup"]
 	if eff_target == "Wall_Climb":
@@ -52,7 +55,7 @@ static func anim_blend(anim_cur: String, target: String, requested: float, logic
 		return minf(requested, 0.12)
 	if eff_target in ["Getup", "Get_Up", "Wakeup"]:
 		return minf(requested, 0.10)
-	if target in ["Jump_Rise", RISE_FALLBACK]:
+	if target in ["Jump_Rise", RISE_FALLBACK, JUMP_START_CLIP]:
 		return minf(requested, 0.045 if from_dash or from_air or from_land or from_wall else 0.065)
 	if target.begins_with("Dodge") or target == DODGE_FALLBACK:
 		return minf(requested, 0.042 if from_air or from_land or from_wall else 0.055)
@@ -86,7 +89,9 @@ static func anim_blend(anim_cur: String, target: String, requested: float, logic
 		return 0.09 if anim_cur.begins_with("Melee_") else 0.065
 	if target == SPELL_SHOOT:
 		return 0.05
-	if target == SPELL_ENTER or target.begins_with("Skill_"):
+	if target == SWORD_CLIP:
+		return 0.055
+	if target == SPELL_ENTER or target == DOMAIN_RAISE_CLIP or target.begins_with("Skill_"):
 		return 0.065
 	return requested
 
@@ -170,7 +175,12 @@ static func play_anim(fighter: FighterController, aname: String, blend: float = 
 			and fighter.parkour != null and fighter.parkour.get_recommended_anim() == "Wall_Jump":
 		aname = "Wall_Jump"
 	var target: String = aname
-	if not fighter.anim_player.has_animation(aname):
+	if aname == "Jump_Rise":
+		if fighter.char_id == CombatIds.CHAR_GEMINI and fighter.jumps_left == 0 and has_anim(fighter.anim_player, RISE_FALLBACK):
+			target = RISE_FALLBACK
+		elif fighter.char_id == CombatIds.CHAR_CHATGPT and fighter.jumps_left > 0 and has_anim(fighter.anim_player, JUMP_START_CLIP):
+			target = JUMP_START_CLIP
+	if not fighter.anim_player.has_animation(target):
 		if aname == "Jump_Rise" and fighter.anim_player.has_animation(RISE_FALLBACK):
 			target = RISE_FALLBACK
 		elif aname == "Wall_Climb" and fighter.anim_player.has_animation("Jump_Air"):
@@ -225,10 +235,14 @@ static func play_anim(fighter: FighterController, aname: String, blend: float = 
 		speed_s *= float(Pose.style_for(fighter.char_id).idle_rate)
 	elif target == "Victory":
 		speed_s *= float(Pose.style_for(fighter.char_id).win_rate)
-	elif aname != "Ledge_Mantle" and target in ["Jump_Rise", RISE_FALLBACK] and fighter.takeoff_timer > 0.0:
-		# _update_locomotion 每帧请求 1.1 倍速，二段跳保留起跳时的快拍再收回。
-		var push := smoothstep(0.0, FighterController.TAKEOFF_TIME, fighter.takeoff_timer)
-		speed_s = lerpf(1.10, 1.25 if fighter.jumps_left == 0 else 1.15, push)
+	elif aname != "Ledge_Mantle" and target in ["Jump_Rise", RISE_FALLBACK, JUMP_START_CLIP]:
+		if fighter.takeoff_timer > 0.0:
+			var push: float = smoothstep(0.0, FighterController.TAKEOFF_TIME, fighter.takeoff_timer)
+			speed_s = lerpf(1.10, 1.25 if fighter.jumps_left == 0 else 1.15, push)
+		if target == JUMP_START_CLIP:
+			speed_s *= 1.35
+		elif target == RISE_FALLBACK and fighter.char_id == CombatIds.CHAR_GEMINI:
+			speed_s *= 1.18
 	var rate: float = clampf(speed_s, 0.05, 4.0) if is_finite(speed_s) else 1.0
 	var same_clip: bool = fighter.anim_cur == target
 	if same_clip and not restart:
@@ -257,15 +271,22 @@ static func should_play_landing(fighter: FighterController, speed: float) -> boo
 			has_anim(fighter.anim_player, "Jump_Land") or has_anim(fighter.anim_player, LAND_FALLBACK))
 
 static func play_dodge_anim(fighter: FighterController, p: float) -> void:
-	# 原生前闪 0.60 秒，侧闪/后闪 0.53 秒。仅短版 CC0 前闪使用较低倍率。
+	# 原生前闪 0.60 秒，侧闪/后闪 0.53 秒。CC0 前闪按角色节奏差异调速。
 	var rate: float = lerpf(1.65, 0.88, smoothstep(0.55, 1.0, p))
 	if fighter.dodge_clip == DODGE_FALLBACK:
-		rate = lerpf(1.26, 0.76, smoothstep(0.42, 1.0, p))
+		var t: float = smoothstep(0.42, 1.0, p)
+		if fighter.char_id == CombatIds.CHAR_GEMINI:
+			rate = lerpf(1.52, 0.92, t)
+		elif fighter.char_id == CombatIds.CHAR_CHATGPT:
+			rate = lerpf(1.38, 0.85, t)
+		else:
+			rate = lerpf(1.26, 0.76, t)
 	play_anim(fighter, fighter.dodge_clip, 0.055, rate, p == 0.0)
 
 static func dodge_clip_for_dir(fighter: FighterController, dir: Vector3) -> String:
 	var forward_clip: String = "Dodge"
-	if not has_anim(fighter.anim_player, "Dodge") and has_anim(fighter.anim_player, DODGE_FALLBACK):
+	var prefer_cc0: bool = fighter.char_id in [CombatIds.CHAR_CHATGPT, CombatIds.CHAR_GEMINI]
+	if (prefer_cc0 or not has_anim(fighter.anim_player, "Dodge")) and has_anim(fighter.anim_player, DODGE_FALLBACK):
 		forward_clip = DODGE_FALLBACK
 	var flat_dir: Vector3 = fighter._unit_or(Vector3(dir.x, 0.0, dir.z), Vector3.ZERO)
 	if flat_dir.length_squared() < 0.01:
@@ -328,41 +349,52 @@ static func skill_clip(fighter: FighterController, slot: String) -> String:
 	if slot == CombatIds.SLOT_F:
 		if has_anim(fighter.anim_player, "Domain_Custom"):
 			return "Domain_Custom"
-		if not has_anim(fighter.anim_player, "Domain_Pose") and has_anim(fighter.anim_player, "cc0/cc0_domain_raise"):
-			return "cc0/cc0_domain_raise"
+		if not has_anim(fighter.anim_player, "Domain_Pose") and has_anim(fighter.anim_player, DOMAIN_RAISE_CLIP):
+			return DOMAIN_RAISE_CLIP
 		return "Domain_Pose"
+	# 按 char_id 优先激活已挂载 CC0 差异动作，缺失时无缝回退至原生片段。
+	if slot == CombatIds.SLOT_Q:
+		if fighter.char_id == CombatIds.CHAR_CLAUDE and has_anim(fighter.anim_player, SWORD_CLIP):
+			return SWORD_CLIP
+		if (fighter.char_id == CombatIds.CHAR_WHALE
+				and has_anim(fighter.anim_player, SPELL_ENTER) and has_anim(fighter.anim_player, SPELL_SHOOT)):
+			return SPELL_SHOOT if fighter.cast_slot == slot and fighter.cast_fired else SPELL_ENTER
+	elif slot == CombatIds.SLOT_R:
+		if fighter.char_id == CombatIds.CHAR_CLAUDE and has_anim(fighter.anim_player, DOMAIN_RAISE_CLIP):
+			return DOMAIN_RAISE_CLIP
 	var custom: String = "Skill_%s" % slot
 	if has_anim(fighter.anim_player, custom):
 		return custom
 	if slot == CombatIds.SLOT_Q and has_anim(fighter.anim_player, SPELL_ENTER) and has_anim(fighter.anim_player, SPELL_SHOOT):
 		return SPELL_SHOOT if fighter.cast_slot == slot and fighter.cast_fired else SPELL_ENTER
-	if slot == CombatIds.SLOT_Q and fighter.char_id == CombatIds.CHAR_CLAUDE:
-		return "Punch_Cross"
-	if slot == CombatIds.SLOT_E and fighter.char_id == CombatIds.CHAR_CHATGPT:
-		return "Dodge"
-	if slot == CombatIds.SLOT_R and fighter.char_id in [CombatIds.CHAR_CHATGPT, CombatIds.CHAR_GEMINI]:
-		return "Domain_Pose"
 	return "Cast_Forward"
 
 static func play_cast_anim(fighter: FighterController) -> void:
 	var clip: String = skill_clip(fighter, fighter.cast_slot)
 	var rate: float = 1.05
+	var duration: float = maxf(fighter.cast_duration, 0.01)
+	var clip_len: float = get_clip_length(fighter.anim_player, clip)
 	if clip == "Skill_Q" or (fighter.cast_slot == CombatIds.SLOT_F and clip == "Domain_Pose"):
 		# 原生片连续播至收势，释放帧只由 cast_elapsed 判定。
-		var duration: float = maxf(fighter.cast_duration, 0.01)
-		rate = get_clip_length(fighter.anim_player, clip) / duration
+		rate = clip_len / duration
 		if clip == "Skill_Q" and fighter.char_id in [CombatIds.CHAR_WHALE, CombatIds.CHAR_GEMINI]:
 			# 连射首击在原片 7/28 处，比另两人的 8/26、9/29 早，放缓起手后平滑追齐。
 			rate *= lerpf(0.80, 1.10, smoothstep(0.22, 0.44, fighter.cast_elapsed / duration))
+	elif clip == SWORD_CLIP or clip == DOMAIN_RAISE_CLIP:
+		rate = clampf(clip_len / duration, 0.85, 2.40) if clip_len > 0.0 else 1.05
 	elif clip == SPELL_ENTER:
-		rate = get_clip_length(fighter.anim_player, clip) * 0.90 / maxf(fighter.cast_release_at, 0.01)
+		rate = clip_len * 0.90 / maxf(fighter.cast_release_at, 0.01)
 	elif clip == SPELL_SHOOT:
-		rate = get_clip_length(fighter.anim_player, clip) * 0.96 / maxf(fighter.cast_duration - fighter.cast_release_at, 0.01)
+		rate = clip_len * 0.96 / maxf(fighter.cast_duration - fighter.cast_release_at, 0.01)
 	elif fighter.cast_fired:
 		rate = lerpf(1.35, 0.92, smoothstep(0.16, 0.28, fighter.cast_elapsed - fighter.cast_release_at))
 	if fighter.cast_slot == CombatIds.SLOT_Q:
-		rate = minf(rate, 2.30)
-	play_anim(fighter, clip, 0.065, rate, fighter.cast_elapsed == 0.0)
+		rate = minf(rate, 2.40 if clip == SWORD_CLIP else 2.30)
+	var is_start: bool = fighter.cast_elapsed == 0.0
+	play_anim(fighter, clip, 0.065, rate, is_start)
+	if is_start and clip == SWORD_CLIP and clip_len > 0.0 and fighter.anim_cur == clip and is_instance_valid(fighter.anim_player):
+		# Claude 快刃跳过前 14% 冗长起手，使挥斩峰值精准对齐释放帧。
+		fighter.anim_player.seek(clip_len * 0.14, false)
 
 
 static func play_hit_reaction_anim(fighter: FighterController, pose_key: String,

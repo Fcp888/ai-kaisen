@@ -3,6 +3,7 @@ extends RefCounted
 
 const CutinRibbonDraw = preload("res://scripts/ui/cutin/CutinRibbonDraw.gd")
 const CutinDissolveFx = preload("res://scripts/ui/cutin/CutinDissolveFx.gd")
+const CutinCharEmblem = preload("res://scripts/ui/cutin/CutinCharEmblem.gd")
 
 const STREAK_OFFSETS: Array[float] = [0.0, 0.018, 0.17, 0.36, 0.39, 0.61, 0.78, 0.796]
 const BAND_H: float = 140.0
@@ -145,17 +146,21 @@ static func play_banner_cutin(dc: Variant, char_id: String, clash_counter: bool,
 	var banner_sub: Label = dc._banner_sub
 	banner_sub.text = ("领域反制 · 阵法对顶  ·  %s" if clash_counter else "领域展开  ·  %s") % str(c_info.get("short", char_id))
 	banner_sub.add_theme_color_override("font_color", sec.lightened(0.2))
+	var style: Dictionary = CutinCharEmblem.get_style(char_id)
 	var banner_title: Label = dc._banner_title
 	banner_title.text = "「 %s 」" % str(d_info.get("name", "领域展开"))
-	banner_title.add_theme_color_override("font_color", Color("#f1dfc3"))
+	banner_title.add_theme_color_override("font_color", style["title_color"] as Color)
 	var banner_bar: CutinRibbonDraw.SlantRibbon = dc._banner_bar
 	var seal: CutinRibbonDraw.SealEmblem = dc._seal
-	CutinRibbonDraw.apply_ribbon_theme(banner_bar, seal, pri, sec, closed_mode, clash_counter)
+	CutinRibbonDraw.apply_ribbon_theme(banner_bar, seal, pri, sec, closed_mode, clash_counter, char_id)
 	var burn_color: Color = CutinDissolveFx.resolve_burn_color(pri, sec, clash_counter)
 	CutinDissolveFx.prepare_target(banner_bar, burn_color)
 	var speedlines: Array[ColorRect] = dc._speedlines
+	var streak_deg: float = float(style["streak_deg"])
+	var cross_streaks: bool = bool(style["cross_streaks"])
 	for i: int in speedlines.size():
 		speedlines[i].color = Color(pri if i % 2 == 0 else sec, 0.18 if i % 3 == 0 else 0.28)
+		speedlines[i].rotation_degrees = -streak_deg if (cross_streaks and i % 2 == 1) else streak_deg
 	dc._portrait_pri = pri
 	dc._portrait_sec = sec
 	banner_wrap.visible = true
@@ -168,20 +173,28 @@ static func play_banner_cutin(dc: Variant, char_id: String, clash_counter: bool,
 	dc._banner_active = true
 	dc.visible = true
 	banner_wrap.modulate.a = 0.0
-	banner_bar.scale = Vector2(1.0, 0.12)
+	banner_bar.scale = Vector2(1.0, float(style["bar_scale_y0"]))
 	banner_bar.pivot_offset = Vector2(0.0, BAND_H * 0.5)
-	seal.scale = Vector2(1.24, 1.24)
+	var s0: float = float(style["seal_scale0"])
+	seal.scale = Vector2(s0, s0)
+	seal.rotation = float(style["seal_rot0"])
 	seal.pivot_offset = Vector2(SEAL_SIZE, SEAL_SIZE) * 0.5
 	var portrait_root: Node2D = dc._portrait_root
-	portrait_root.position = Vector2(36.0, 0.0)
+	portrait_root.position = Vector2(float(style["portrait_dx"]), 0.0)
+	var bar_trans: Tween.TransitionType = int(style["bar_trans"]) as Tween.TransitionType
+	var seal_trans: Tween.TransitionType = int(style["seal_trans"]) as Tween.TransitionType
+	var port_trans: Tween.TransitionType = int(style["portrait_trans"]) as Tween.TransitionType
 	var tw: Tween = dc.create_tween().set_ignore_time_scale(true)
 	tw.set_parallel(true)
-	tw.tween_property(banner_wrap, "modulate:a", 1.0, 0.08).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
-	tw.tween_property(banner_bar, "scale:y", 1.0, 0.15).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	tw.tween_property(seal, "scale", Vector2.ONE, 0.19).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	tw.tween_property(portrait_root, "position", Vector2.ZERO, 0.17).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tw.tween_property(banner_wrap, "modulate:a", 1.0, float(style["fade_dur"])).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tw.tween_property(banner_bar, "scale:y", 1.0, float(style["bar_dur"])).set_trans(bar_trans).set_ease(Tween.EASE_OUT)
+	tw.tween_property(seal, "scale", Vector2.ONE, float(style["seal_dur"])).set_trans(seal_trans).set_ease(Tween.EASE_OUT)
+	if not is_zero_approx(seal.rotation):
+		tw.tween_property(seal, "rotation", 0.0, float(style["seal_dur"])).set_trans(seal_trans).set_ease(Tween.EASE_OUT)
+	tw.tween_property(portrait_root, "position", Vector2.ZERO, float(style["portrait_dur"])).set_trans(port_trans).set_ease(Tween.EASE_OUT)
+	var b_dur: float = float(style["bracket_dur"])
 	for bar: ColorRect in brackets:
-		tw.tween_property(bar, "scale:x", 1.0, 0.20).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+		tw.tween_property(bar, "scale:x", 1.0, b_dur).set_trans(bar_trans).set_ease(Tween.EASE_OUT)
 	tw.tween_method(dc._move_speedlines, 0.0, 1.0, 0.70)
 	tw.set_parallel(false)
 	tw.tween_property(banner_wrap, "modulate:a", 0.0, 0.22).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
@@ -212,6 +225,7 @@ static func stop_banner_only(dc: Variant) -> void:
 	var seal: CutinRibbonDraw.SealEmblem = dc._seal
 	if is_instance_valid(seal):
 		seal.scale = Vector2.ONE
+		seal.rotation = 0.0
 	var brackets: Array[ColorRect] = dc._brackets
 	for bar: ColorRect in brackets:
 		if is_instance_valid(bar):

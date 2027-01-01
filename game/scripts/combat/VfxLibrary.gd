@@ -2,39 +2,35 @@ extends RefCounted
 
 const CombatFeelConfig = preload("res://scripts/combat/CombatFeelConfig.gd")
 const VfxAssetCache = preload("res://scripts/combat/VfxAssetCache.gd")
+const VfxCharProfiles = preload("res://scripts/combat/VfxCharProfiles.gd")
 const StrokeMesh = VfxAssetCache.StrokeMesh
 
 const SCENES: Dictionary = VfxAssetCache.SCENES
 const COMBAT_CORE: Array[String] = VfxAssetCache.COMBAT_CORE
-const SIZED_SCENES := {"lightning": true, "portal": true, "loot": true, "impact": true}
-const MANUAL_PLAY_SCENES := {"azure": true, "steel": true}
+const SIZED_SCENES: Dictionary = {"lightning": true, "portal": true, "loot": true, "impact": true}
+const MANUAL_PLAY_SCENES: Dictionary = {"azure": true, "steel": true}
 const MOTIF_CACHE_LIMIT: int = VfxAssetCache.MOTIF_CACHE_LIMIT
 const _EMPTY: Dictionary = {}
-const PORTAL_TINT_LAYERS := [
+const PORTAL_TINT_LAYERS: Array = [
 	{"path": ^"Void", "core": "void_core", "mid": "void_mid", "edge": "void_edge"},
 	{"path": ^"Swirl", "core": "swirl_core", "mid": "swirl_mid", "edge": "swirl_edge"},
 	{"path": ^"Rim", "core": "rim_core", "mid": "rim_mid", "edge": "rim_edge"},
 ]
-const PORTAL_COLOR_PARAMS := [["color_core", "core"], ["color_mid", "mid"], ["color_edge", "edge"]]
+const PORTAL_COLOR_PARAMS: Array = [["color_core", "core"], ["color_mid", "mid"], ["color_edge", "edge"]]
 const SWORD_SLASH_SHADER_PATH: String = VfxAssetCache.SWORD_SLASH_SHADER_PATH
+const CHAR_VFX_PROFILES: Dictionary = VfxCharProfiles.CHAR_VFX_PROFILES
 
 ## 在战斗加载阶段调用。仅缓存场景与共享渲染资源，重复调用不会创建节点或计时器。
 static func preload_combat_core() -> void:
 	VfxAssetCache.preload_combat_core()
-
-## 竞技场复用的几何体跟随战斗缓存销毁，缓存不持有节点。
 static func shared_torus(key: StringName, inner: float, outer: float, rings: int) -> TorusMesh:
 	return VfxAssetCache.shared_torus(key, inner, outer, rings)
-
 static func shared_sphere() -> SphereMesh:
 	return VfxAssetCache.shared_sphere()
-
 static func get_cache_stats() -> Dictionary:
 	return VfxAssetCache.get_cache_stats()
-
 static func clear_cache() -> void:
 	VfxAssetCache.clear_cache()
-
 static func _live(node: Node) -> bool:
 	return is_instance_valid(node) and not node.is_queued_for_deletion() and node.is_inside_tree()
 
@@ -117,9 +113,16 @@ static func _spawn(key: String, parent: Node, pos: Vector3, yaw: float, factor: 
 			fx.call(&"trigger")
 	return fx
 
-static func spawn_melee_slash(parent: Node, pos: Vector3, yaw: float, step: int, heavy: bool = false, low_perf: bool = false) -> Node3D:
+static func _resolve_char_id(char_id: String, color: Color) -> String:
+	return VfxCharProfiles.resolve_char_id(char_id, color)
+
+static func spawn_melee_slash(parent: Node, pos: Vector3, yaw: float, step: int, heavy: bool = false, low_perf: bool = false, char_id: String = "", color: Color = Color(0.0, 0.0, 0.0, 0.0)) -> Node3D:
 	if low_perf:
 		return null
+	var resolved: String = VfxCharProfiles.resolve_char_id(char_id, color)
+	if not resolved.is_empty() or color.a > 0.01:
+		var tint: Color = color if color.a > 0.01 else (combat_colors(resolved).get("primary", Color.CYAN) as Color)
+		return spawn_sword_slash_arc(parent, pos, yaw, tint, heavy or step >= 3, false, low_perf, resolved)
 	if heavy or step == 3 or step == 4:
 		return _spawn("slash", parent, pos, yaw, 1.35 if heavy else 1.15, 1.5)
 	return _spawn("azure", parent, pos, yaw, 0.95 if step == 2 else 0.85, 1.5)
@@ -131,21 +134,7 @@ static func spawn_hit_spark(parent: Node, pos: Vector3, heavy: bool, char_id: St
 	return _spawn("gold" if gold else "steel", parent, pos, 0.0, 1.15 if heavy else 0.85, 1.5)
 
 static func combat_colors(char_id: String) -> Dictionary:
-	var colors: Dictionary = CombatFeelConfig.get_accent_pair(char_id)
-	match char_id:
-		"whale":
-			colors.primary = Color("#0a66ff")
-			colors.core = colors.rim
-		"chatgpt":
-			colors.primary = Color("#e4f3ff")
-			colors.core = Color("#ffffff")
-		"claude":
-			colors.primary = Color("#ff5126")
-			colors.core = Color("#ffd470")
-		"gemini":
-			colors.primary = Color("#683eff")
-			colors.core = Color("#ffda74")
-	return colors
+	return VfxCharProfiles.combat_colors(char_id)
 
 ## 施法、尾迹、接触点共用同一轮廓。按 (style, primary, core, low_perf) 缓存网格，零重复建面与 PSO 抖动。
 static func motif_mesh(style: String, primary: Color, core: Color, low_perf: bool = false) -> StrokeMesh:
@@ -196,46 +185,31 @@ static func motif_mesh(style: String, primary: Color, core: Color, low_perf: boo
 				for i: int in 12:
 					mesh.band(3, 1.09, 0.14, core, i * TAU / 12.0, 0.42)
 				mesh.spray(16 if low_perf else 32, 2.1, 1.26, 0.032, primary, core)
-			"whale":
-				for i: int in 3:
-					mesh.band(slices, 1.0 - i * 0.18, 0.115 - i * 0.02, core if i == 1 else primary,
-							TAU * i / 3.0, 4.9, 0.35)
-			"claude":
-				mesh.band(4, 1.0, 0.11, primary, PI * 0.25)
-				mesh.band(4, 0.81, 0.035, core, PI * 0.25)
-				for i: int in 4:
-					mesh.band(4, 0.27, 0.09, core, PI * 0.25, TAU, 0.0, Vector3.RIGHT.rotated(Vector3.BACK, PI * i * 0.5) * 0.34)
-			"gemini":
-				mesh.band(4, 0.72, 0.07, primary)
-				for i: int in 4:
-					var spoke: Vector3 = Vector3.RIGHT.rotated(Vector3.BACK, PI * i * 0.5)
-					mesh.lance(-spoke * 0.28, spoke * 1.18, spoke.cross(Vector3.BACK) * 0.16, core)
-					mesh.lance(Vector3.ZERO, spoke.rotated(Vector3.BACK, PI * 0.25) * 0.7, spoke * 0.13, primary)
-			"chatgpt":
-				mesh.band(slices, 1.0, 0.045, core)
-				mesh.band(slices, 0.8, 0.075, primary)
-				for i: int in 2:
-					mesh.band(12, 1.14, 0.095, core if i == 0 else primary, PI * i - 0.85, 1.7, 0.16)
 			"dodge", "combo":
 				for i: int in 3:
 					mesh.band(10, 1.0, 0.075, primary, TAU * i / 3.0, 1.92, 0.16)
 					mesh.band(8, 0.88, 0.045, core, TAU * i / 3.0 + 0.38, 1.46, 0.26)
 			_:
-				mesh.band(slices, 1.0, 0.055, primary)
+				if not VfxCharProfiles.build_char_motif(mesh, style, slices, primary, core):
+					mesh.band(slices, 1.0, 0.055, primary)
 		mesh.surface_end()
 		VfxAssetCache.store_cached_motif(style, key, mesh)
 	return mesh
 
-static func new_motif_material() -> StandardMaterial3D:
-	return VfxAssetCache.new_motif_material()
+static func new_motif_material(char_id: String = "", primary: Color = Color(1.0, 1.0, 1.0, 1.0)) -> StandardMaterial3D:
+	var mat: StandardMaterial3D = VfxAssetCache.new_motif_material()
+	var energy: float = VfxCharProfiles.motif_energy(char_id, primary)
+	mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	mat.albedo_color = Color(energy, energy, energy, 1.0)
+	return mat
 
 static func attach_motif(parent: Node3D, style: String, primary: Color, core: Color,
-		low_perf: bool = false) -> MeshInstance3D:
+		low_perf: bool = false, char_id: String = "") -> MeshInstance3D:
 	if not _live(parent):
 		return null
 	var layer: MeshInstance3D = MeshInstance3D.new()
 	layer.mesh = motif_mesh(style, primary, core, low_perf)
-	layer.material_override = new_motif_material()
+	layer.material_override = new_motif_material(char_id if not char_id.is_empty() else style, primary)
 	layer.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	parent.add_child(layer)
 	return layer
@@ -334,16 +308,17 @@ static func _apply_portal_tint(fx: Node3D, palette: Dictionary) -> void:
 
 static func spawn_loot_beam(parent: Node, pos: Vector3, scale_val: float = 0.85, low_perf: bool = false) -> Node3D:
 	return null if low_perf else _spawn("loot", parent, pos, 0.0, scale_val, 0.0)
-
 static func spawn_dark_orb_impact(parent: Node, pos: Vector3, scale_val: float = 1.0, low_perf: bool = false) -> Node3D:
 	return null if low_perf else _spawn("impact", parent, pos, 0.0, scale_val, 2.0)
-
 static func spawn_stage_fireflies(parent: Node, center: Vector3, scale_val: float = 1.0, low_perf: bool = false) -> Node3D:
 	return null if low_perf else _spawn("fireflies", parent, center, 0.0, scale_val, 0.0)
 
-## 黑闪池在开场预设材质，单次斩弧沿用相同的着色器和参数。
-static func sword_material(color: Color, heavy: bool, black_flash: bool) -> ShaderMaterial:
-	return VfxAssetCache.sword_material(color, heavy, black_flash)
+## 黑闪池在开场预设材质，单次斩弧按 char_id 驱动专属弧度/厚度/噪波与自发光强度。
+static func sword_material(color: Color, heavy: bool, black_flash: bool, char_id: String = "") -> ShaderMaterial:
+	var mat: ShaderMaterial = VfxAssetCache.sword_material(color, heavy, black_flash)
+	if mat == null:
+		return null
+	return VfxCharProfiles.apply_sword_material(mat, color, heavy, black_flash, char_id)
 
 static func _get_slash_quad(heavy: bool, black_flash: bool) -> QuadMesh:
 	return VfxAssetCache.get_slash_quad(heavy, black_flash)
@@ -355,12 +330,13 @@ static func sword_rotation(yaw: float, heavy: bool, mat: ShaderMaterial) -> Quat
 	var tilt: float = randf_range(-0.34, 0.34)
 	return Quaternion(Vector3.UP, yaw) * Quaternion(Vector3.RIGHT, -PI * 0.5 + tilt) * Quaternion(Vector3.FORWARD, 0.30 if heavy else -0.22)
 
-## 第 3 批 MIT 弧光斩击（重击终结 / 黑闪暴击专属）：零贴图程序化新月斩弧，节点自管生命周期 0 泄漏。
+## 第 3 批 MIT 弧光斩击（轻/重击与黑闪通用）：按角色呈现专属色调、自发光与形态，节点自管生命周期 0 泄漏。
 static func spawn_sword_slash_arc(parent: Node, pos: Vector3, yaw: float, color: Color,
-		heavy: bool = false, black_flash: bool = false, low_perf: bool = false) -> Node3D:
+		heavy: bool = false, black_flash: bool = false, low_perf: bool = false, char_id: String = "") -> Node3D:
 	if low_perf or not _live(parent) or not pos.is_finite():
 		return null
-	var mat: ShaderMaterial = sword_material(color, heavy, black_flash)
+	var resolved: String = VfxCharProfiles.resolve_char_id(char_id, color)
+	var mat: ShaderMaterial = sword_material(color, heavy, black_flash, resolved)
 	if mat == null:
 		return null
 	var mesh: MeshInstance3D = MeshInstance3D.new()
@@ -371,7 +347,7 @@ static func spawn_sword_slash_arc(parent: Node, pos: Vector3, yaw: float, color:
 	if parent is Node3D:
 		pose = (parent as Node3D).global_transform.affine_inverse() * pose
 	mesh.transform = pose
-	var dur: float = 0.28 if black_flash else 0.22
+	var dur: float = 0.28 if black_flash else (0.22 if heavy else 0.17)
 	if _attach_and_auto_free(parent, mesh, dur + 0.12) == null:
 		return null
 	var tw: Tween = mesh.create_tween()
@@ -379,5 +355,6 @@ static func spawn_sword_slash_arc(parent: Node, pos: Vector3, yaw: float, color:
 		if is_instance_valid(mat):
 			mat.set_shader_parameter(&"progress", v)
 	, 0.02, 1.0, dur).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	VfxCharProfiles.attach_char_slash_sub(mesh, mat, tw, dur, resolved, heavy, black_flash)
 	tw.finished.connect(mesh.queue_free, Object.CONNECT_ONE_SHOT)
 	return mesh

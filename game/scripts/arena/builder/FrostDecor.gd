@@ -3,6 +3,7 @@ extends Node3D
 
 const DistantRidges = preload("res://scripts/arena/builder/DistantRidges.gd")
 const CrystalClusterFx: GDScript = preload("res://scripts/arena/builder/CrystalClusterFx.gd")
+const FROST_MIST_SHADER: Shader = preload("res://shaders/frost_mist_band.gdshader")
 
 var swords: Array[MeshInstance3D] = []
 var rings: Array[MeshInstance3D] = []
@@ -188,25 +189,8 @@ func _build_frost_band(radius: float) -> void:
 	band.cap_top = false
 	band.cap_bottom = false
 	band.height = 1.0
-	var shader := Shader.new()
-	shader.code = """
-shader_type spatial;
-render_mode unshaded, cull_front, depth_draw_never;
-varying vec3 local_pos;
-void vertex() {
-	local_pos = VERTEX;
-}
-void fragment() {
-	float a = atan(local_pos.z, local_pos.x);
-	float wave = sin(7.0 * a - TIME * 0.23);
-	float ripple = sin(13.0 * a + TIME * 0.17);
-	float y = local_pos.y - 0.06 * wave - 0.035 * ripple;
-	ALBEDO = vec3(0.15, 0.26, 0.39);
-	ALPHA = (0.11 + 0.02 * wave + 0.01 * ripple) * (1.0 - smoothstep(0.04, 0.40, abs(y)));
-}
-"""
 	var mat := ShaderMaterial.new()
-	mat.shader = shader
+	mat.shader = FROST_MIST_SHADER
 	var mist := _instance(band, "FrostMist")
 	mist.material_override = mat
 	mist.position.y = -0.1

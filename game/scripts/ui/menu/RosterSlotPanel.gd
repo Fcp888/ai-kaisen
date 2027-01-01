@@ -9,6 +9,7 @@ signal focus_sync_needed
 const MenuStyle = preload("res://scripts/ui/menu/MenuStyle.gd")
 const MenuMatchOptions = preload("res://scripts/ui/menu/MenuMatchOptions.gd")
 const SingleSlotCard = preload("res://scripts/ui/menu/SingleSlotCard.gd")
+const MenuCharCrest = preload("res://scripts/ui/menu/MenuCharCrest.gd")
 
 var _options: MenuMatchOptions
 var bo_row: HBoxContainer = null
@@ -18,6 +19,8 @@ var slot_cards_title: Label = null
 var slot_reset_all_btn: Button = null
 var slot_cards_list: VBoxContainer = null
 var slot_cards: Array[SingleSlotCard] = []
+var _slot_crest_strip: HBoxContainer = null
+var _slot_mini_crests: Array[Control] = []
 
 var _focus_layout: Vector3i = Vector3i(-1, -1, -1)
 var _focus_slots_key: String = ""
@@ -147,9 +150,23 @@ func build_slot_cards(vb: VBoxContainer, compact: bool, focus_frame: StyleBoxFla
 	slot_cards_title = Label.new()
 	slot_cards_title.name = "SingleSlotCardsTitle"
 	slot_cards_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	slot_cards_title.clip_text = true
+	slot_cards_title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	slot_cards_title.add_theme_font_size_override("font_size", 13)
 	slot_cards_title.add_theme_color_override("font_color", Color(0.98, 0.82, 0.44))
 	header.add_child(slot_cards_title)
+
+	_slot_crest_strip = HBoxContainer.new()
+	_slot_crest_strip.name = "SlotCrestStrip"
+	_slot_crest_strip.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_slot_crest_strip.add_theme_constant_override("separation", 3)
+	header.add_child(_slot_crest_strip)
+	_slot_mini_crests.clear()
+	for slot_i: int in range(GameState.DEFAULT_SLOT_CHARS.size()):
+		var badge: Control = MenuCharCrest.create_mini_crest(16.0)
+		badge.name = "SlotMiniCrest_%d" % slot_i
+		_slot_crest_strip.add_child(badge)
+		_slot_mini_crests.append(badge)
 
 	slot_reset_all_btn = Button.new()
 	slot_reset_all_btn.name = "ResetAllSlotsBtn"
@@ -219,8 +236,10 @@ func refresh_slot_cards(roster_mode: GameState.GameMode, changed_slot: int = -1)
 	var expected: int = GameState.get_expected_fighter_count()
 	var fmt: GameState.MatchFormat = GameState.match_format
 	var is_tr: bool = (roster_mode == GameState.GameMode.TRAINING)
+	var p1_cid: String = str(GameState.get_slot_config(0).get("char_id", GameState.CHAR_ORDER[0]))
 	if is_instance_valid(slot_cards_title):
 		slot_cards_title.text = "参战槽位配置（%d人 · 独立选角 / 强度 / 领域）" % expected
+		slot_cards_title.add_theme_color_override("font_color", Color(0.98, 0.82, 0.44).lerp(MenuCharCrest.secondary_color(p1_cid), 0.35))
 	var any_ai_custom: bool = false
 	for i: int in range(slot_cards.size()):
 		var card: SingleSlotCard = slot_cards[i]
@@ -230,6 +249,14 @@ func refresh_slot_cards(roster_mode: GameState.GameMode, changed_slot: int = -1)
 		if not active and card.visible:
 			move_row_focus(card, _options.roster_fmt_btns.get(GameState.match_format) as Button)
 		card.visible = active
+		if i < _slot_mini_crests.size() and is_instance_valid(_slot_mini_crests[i]):
+			var mini: Control = _slot_mini_crests[i]
+			mini.visible = active
+			if active:
+				var s_cid: String = str(GameState.get_slot_config(i).get("char_id", GameState.CHAR_ORDER[0]))
+				var s_name: String = str(GameState.get_char(s_cid).get("short", s_cid))
+				mini.call("set_crest", s_cid, i == 0 or GameState.is_slot_char_customized(i))
+				mini.tooltip_text = "P%d · %s" % [i + 1, s_name]
 		if active:
 			if changed_slot < 0 or changed_slot == i:
 				card.refresh(fmt, is_tr)

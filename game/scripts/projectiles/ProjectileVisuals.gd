@@ -1,14 +1,14 @@
 extends RefCounted
-## 弹体静态视觉构建与共享资源缓存（巨鲸、封禁、星辰、新月刃、漩涡与基础能量弹）。
+## 弹体静态视觉构建与共享资源缓存（巨鲸、封禁、星辰、白龙光矛、书页刃、水滴核与双子棱星）。
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const VfxLib = preload("res://scripts/combat/VfxLibrary.gd")
+const BOW_SHADER: Shader = preload("res://shaders/projectile_whale_bow.gdshader")
+const FLARE_SHADER: Shader = preload("res://shaders/projectile_star_flare.gdshader")
 
 static var _whale_scene: PackedScene = null
 static var _fengjin_scene: PackedScene = null
 static var _star_scene: PackedScene = null
-static var _bow_shader: Shader = null
-static var _flare_shader: Shader = null
 
 
 static func has_cached_props() -> bool:
@@ -19,8 +19,6 @@ static func clear_visual_cache() -> void:
 	_whale_scene = null
 	_fengjin_scene = null
 	_star_scene = null
-	_bow_shader = null
-	_flare_shader = null
 
 
 static func preload_props() -> void:
@@ -48,6 +46,35 @@ static func piece(parent: Node3D, mesh: Mesh, color: Color, pos: Vector3 = Vecto
 	parent.add_child(mesh_node)
 	mesh_node.position = pos
 	return mesh_node
+
+
+static func _glow_piece(parent: Node3D, mesh: Mesh, color: Color, emit: Color, energy: float, pos: Vector3 = Vector3.ZERO) -> MeshInstance3D:
+	var mi := piece(parent, mesh, color, pos)
+	var mat := mi.material_override as StandardMaterial3D
+	mat.emission_enabled = true
+	mat.emission = safe_color(emit)
+	mat.emission_energy_multiplier = energy
+	return mi
+
+
+static func _make_cone(top_r: float, bot_r: float, height: float, segs: int, cap_top: bool = true, cap_bot: bool = false) -> CylinderMesh:
+	var cone := CylinderMesh.new()
+	cone.top_radius = top_r
+	cone.bottom_radius = bot_r
+	cone.height = height
+	cone.radial_segments = segs
+	cone.cap_top = cap_top
+	cone.cap_bottom = cap_bot
+	return cone
+
+
+static func _make_ring(r_in: float, r_out: float, rings: int = 24, segs: int = 6) -> TorusMesh:
+	var tm := TorusMesh.new()
+	tm.inner_radius = r_in
+	tm.outer_radius = r_out
+	tm.rings = rings
+	tm.ring_segments = segs
+	return tm
 
 
 static func ball(parent: Node3D, pos: Vector3, size: Vector3, color: Color) -> MeshInstance3D:
@@ -136,31 +163,134 @@ static func add_prop(p: Projectile, scene: PackedScene) -> Node3D:
 	return instance as Node3D
 
 
+static func _build_whale_droplet(p: Projectile) -> void:
+	# 深海流线水滴泡核 + 交错水环（告别纯圆球）
+	var r: float = maxf(p.radius, 0.1)
+	var deep := Color(0.08, 0.56, 0.92)
+	var core := ball(p.visual_root, Vector3.FORWARD * r * 0.36, Vector3(0.46, 0.46, 0.72) * r, Color(p._accent, 0.92))
+	var cmat := core.material_override as StandardMaterial3D
+	cmat.emission_enabled = true
+	cmat.emission = p._accent
+	cmat.emission_energy_multiplier = 0.45
+	ball(p.visual_root, Vector3.FORWARD * r * 0.28, Vector3(0.66, 0.66, 1.05) * r, Color(p._primary, 0.46))
+	var tail := _make_cone(0.0, r * 0.58, r * 2.35, 12, false, false)
+	piece(p.visual_root, tail, Color(deep.lerp(p._primary, 0.55), 0.62), Vector3.BACK * r * 0.95).rotation.x = PI * 0.5
+	for i in range(2):
+		var ring := piece(p.visual_root, _make_ring(r * (0.64 + i * 0.22), r * (0.74 + i * 0.22), 20, 5),
+				Color(p._accent if i == 0 else p._primary, 0.66 - i * 0.16), Vector3.BACK * r * (0.18 + i * 0.55))
+		ring.rotation = Vector3(PI * 0.5 + (0.38 if i == 0 else -0.34), 0.0, 0.55 * float(i))
+	for side: float in [-1.0, 1.0]:
+		ball(p.visual_root, Vector3(side * 0.56, side * 0.18, 0.52) * r, Vector3(0.22, 0.22, 0.34) * r, Color(p._accent, 0.78))
+
+
+static func _build_claude_blade(p: Projectile) -> void:
+	# 扁平旋转书页刃片 / 羽毛镖 + 绯金锐利新月刃（移除圆球核）
+	var r: float = maxf(p.radius, 0.12)
+	var gold := Color(0.98, 0.78, 0.34)
+	for side: float in [-1.0, 1.0]:
+		var page := BoxMesh.new()
+		page.size = Vector3(r * 0.74, r * 0.05, r * 1.48)
+		var leaf := _glow_piece(p.visual_root, page, Color(p._primary, 0.92), p._primary, 0.36, Vector3(side * r * 0.30, 0.0, 0.0))
+		leaf.rotation = Vector3(0.0, side * 0.12, side * 0.30)
+		var trim := BoxMesh.new()
+		trim.size = Vector3(r * 0.10, r * 0.06, r * 1.54)
+		var edge := _glow_piece(p.visual_root, trim, Color(gold, 0.95), gold, 0.48, Vector3(side * r * 0.64, -r * 0.10, 0.0))
+		edge.rotation = leaf.rotation
+	for i in range(4):
+		var dart := BoxMesh.new()
+		dart.size = Vector3(r * 0.20, r * 0.04, r * 0.85)
+		var fin := piece(p.visual_root, dart, Color(p._accent if i % 2 == 0 else p._primary, 0.86))
+		fin.rotation.y = float(i) * PI * 0.5 + PI * 0.25
+		fin.position = Vector3(sin(fin.rotation.y), 0.0, cos(fin.rotation.y)) * r * 0.42
+	var s: float = clampf(r / 0.85, 0.65, 1.35)
+	var main_blade := make_arc_band(0.55 * s, 1.12 * s, 150.0, 18, Color(p.tint_color.r, p.tint_color.g, p.tint_color.b, 0.98))
+	p.visual_root.add_child(main_blade)
+	var core_blade := make_arc_band(0.55 * s, 0.78 * s, 150.0, 18, Color(p._accent, 0.9))
+	core_blade.position.z = -0.02
+	p.visual_root.add_child(core_blade)
+	for i in range(1 if p._low_perf else 3):
+		var fade: float = 0.5 - float(i) * 0.14
+		var trail := make_arc_band(0.55 * s, 1.12 * s, 150.0 - float(i) * 22.0, 14, Color(p.tint_color.r, p.tint_color.g, p.tint_color.b, fade))
+		trail.position.z = 0.18 + float(i) * 0.22
+		trail.rotation.z = deg_to_rad(10.0 + float(i) * 14.0)
+		p.visual_root.add_child(trail)
+		p.blade_trail_mats.append(trail.material_override as StandardMaterial3D)
+
+
+static func _build_chatgpt_lance(p: Projectile) -> void:
+	# 专属圣白黄金龙炎尖锥 / 羽翼光矛
+	var r: float = maxf(p.radius, 0.12)
+	var ivory := Color(0.96, 0.97, 1.0)
+	var gold := Color(1.0, 0.84, 0.36)
+	var tip := _make_cone(0.0, r * 0.42, r * 2.45, 4, false, true)
+	var tip_node := _glow_piece(p.visual_root, tip, Color(ivory, 0.96), ivory, 0.55, Vector3.FORWARD * r * 0.78)
+	tip_node.rotation = Vector3(-PI * 0.5, 0.0, PI * 0.25)
+	var shaft := _make_cone(0.0, r * 0.36, r * 2.35, 4, false, true)
+	var shaft_node := _glow_piece(p.visual_root, shaft, Color(gold, 0.86), gold, 0.42, Vector3.BACK * r * 1.15)
+	shaft_node.rotation = Vector3(PI * 0.5, 0.0, PI * 0.25)
+	var halo := _glow_piece(p.visual_root, _make_ring(r * 0.62, r * 0.72, 24, 5), Color(gold, 0.84), gold, 0.45, Vector3.BACK * r * 0.12)
+	halo.rotation.x = PI * 0.5
+	for side: float in [-1.0, 1.0]:
+		var outer_wing := BoxMesh.new()
+		outer_wing.size = Vector3(r * 1.38, r * 0.055, r * 0.36)
+		var ow := _glow_piece(p.visual_root, outer_wing, Color(ivory, 0.92), ivory, 0.38, Vector3(side * r * 0.72, r * 0.08, r * 0.34))
+		ow.rotation = Vector3(0.0, -side * 0.54, side * 0.18)
+		var inner_wing := BoxMesh.new()
+		inner_wing.size = Vector3(r * 0.92, r * 0.05, r * 0.26)
+		var iw := _glow_piece(p.visual_root, inner_wing, Color(gold, 0.88), gold, 0.44, Vector3(side * r * 0.52, -r * 0.12, r * 0.78))
+		iw.rotation = Vector3(0.0, -side * 0.62, -side * 0.22)
+	if r >= 0.75:
+		add_glow(p, Color(1.0, 0.92, 0.72), 0.75, 4.8)
+
+
+static func _build_gemini_prism(p: Projectile) -> void:
+	# 紫青双子错位棱镜菱星
+	var r: float = maxf(p.radius, 0.1)
+	var cyan := Color(0.28, 0.92, 1.0)
+	var violet := Color(0.76, 0.38, 1.0)
+	for i in range(2):
+		var side: float = -1.0 if i == 0 else 1.0
+		var col: Color = violet if i == 0 else cyan
+		var offset := Vector3(side * r * 0.34, side * r * 0.10, -side * r * 0.22)
+		var front := _glow_piece(p.visual_root, _make_cone(0.0, r * 0.44, r * 1.15, 4, false, true), Color(col, 0.92), col, 0.45, offset + Vector3.FORWARD * r * 0.55)
+		front.rotation = Vector3(-PI * 0.5, side * 0.22, PI * 0.25)
+		var back := _glow_piece(p.visual_root, _make_cone(0.0, r * 0.44, r * 1.15, 4, false, true), Color(p._accent, 0.84), col, 0.32, offset + Vector3.BACK * r * 0.55)
+		back.rotation = Vector3(PI * 0.5, side * 0.22, PI * 0.25)
+	var orbit_ring := piece(p.visual_root, _make_ring(r * 0.82, r * 0.90, 24, 5), Color(cyan.lerp(violet, 0.5), 0.72))
+	orbit_ring.rotation = Vector3(0.95, 0.45, 0.0)
+	p.star_flare_mat = ShaderMaterial.new()
+	p.star_flare_mat.shader = FLARE_SHADER
+	p.star_flare_mat.set_shader_parameter("u_col", Color(0.68, 0.58, 1.0))
+	var flare := MeshInstance3D.new()
+	var fpm := QuadMesh.new()
+	fpm.size = Vector2.ONE * (r * 2.5)
+	flare.mesh = fpm
+	flare.material_override = p.star_flare_mat
+	p.visual_root.add_child(flare)
+
+
 static func build_bolt(p: Projectile) -> void:
+	match p._visual_id:
+		CombatIds.CHAR_WHALE:
+			_build_whale_droplet(p)
+			return
+		CombatIds.CHAR_CLAUDE:
+			_build_claude_blade(p)
+			return
+		CombatIds.CHAR_CHATGPT:
+			_build_chatgpt_lance(p)
+			return
+		CombatIds.CHAR_GEMINI:
+			_build_gemini_prism(p)
+			return
 	var r: float = maxf(p.radius, 0.08)
 	var core := ball(p.visual_root, Vector3.FORWARD * r * 0.24, Vector3(0.78, 0.78, 2.1) * r, Color(p._accent, 0.91))
 	var mat := core.material_override as StandardMaterial3D
 	mat.emission_enabled = true
 	mat.emission = p._primary
 	mat.emission_energy_multiplier = 0.24
-	var cone := CylinderMesh.new()
-	cone.radial_segments = 16
-	cone.top_radius = 0.0
-	cone.bottom_radius = r * 0.62
-	cone.height = r * 2.8
-	cone.cap_bottom = false
+	var cone := _make_cone(0.0, r * 0.62, r * 2.8, 16, false, false)
 	piece(p.visual_root, cone, Color(p._primary, 0.28), Vector3.BACK * r * 1.12).rotation.x = PI * 0.5
-	for side: float in [-1.0, 1.0]:
-		var x: float = side
-		if p._visual_id == CombatIds.CHAR_CHATGPT:
-			var flame := CylinderMesh.new()
-			flame.radial_segments = 5
-			flame.top_radius = 0.0
-			flame.bottom_radius = r * 0.24
-			flame.height = r * 2.2
-			piece(p.visual_root, flame, Color(p._accent, 0.8), Vector3(x * 0.48, 0, 0.54) * r).rotation = Vector3(PI * 0.5, x * 0.45, 0)
-		elif p._visual_id == CombatIds.CHAR_WHALE:
-			ball(p.visual_root, Vector3(x * 0.49, 0, 0.46) * r, Vector3(0.56, 0.56, 0.95) * r, Color(p._primary, 0.78))
 
 
 static func build_seal(p: Projectile) -> void:
@@ -179,12 +309,10 @@ static func build_seal(p: Projectile) -> void:
 static func build_orbit(p: Projectile) -> void:
 	p._orbit = Node3D.new()
 	p.visual_root.add_child(p._orbit)
-	var ring := TorusMesh.new()
-	ring.rings = 64
-	ring.ring_segments = 6
-	ring.inner_radius = 1.68
-	ring.outer_radius = 1.72
-	piece(p._orbit, ring, Color(p._accent, 0.66)).rotation.x = 1.12
+	var ring_a := _make_ring(1.68, 1.72, 48, 6)
+	piece(p._orbit, ring_a, Color(p._accent, 0.66)).rotation.x = 1.12
+	var ring_b := _make_ring(1.48, 1.52, 48, 6)
+	piece(p._orbit, ring_b, Color(0.28, 0.92, 1.0, 0.58)).rotation = Vector3(-1.12, 0.42, 0.0)
 	for i in range(3):
 		var pos: Vector3 = Vector3.RIGHT.rotated(Vector3.UP, TAU * i / 3.0).rotated(Vector3.RIGHT, 1.12)
 		ball(p._orbit, pos * 1.7, Vector3.ONE * 0.15, Color(p._accent, 0.9))
@@ -218,11 +346,10 @@ static func build_visual(p: Projectile) -> void:
 			# 招牌大招：2.8~3.2 倍人物大的发光蓝鲸 + swim_surge 游动摆尾 + 破浪水幕锥形罩 + 尾流波纹环!
 			var w: Node3D = add_prop(p, _whale_scene)
 			if w != null:
-				w.scale = Vector3.ONE * 1.15  # 原模型已 5.0m 长 ≈ 2.94× 人物身高!
-				w.rotation.y = PI  # 修正 glTF +Z 朝前匹配 look_at(-Z)!
+				w.scale = Vector3.ONE * 1.15
+				w.rotation.y = PI
 				p.anim_player = find_anim_player(w)
 				if p.anim_player != null and p.anim_player.get_animation_list().size() > 0:
-					# 优先播放 swim_surge 游动摆尾动画
 					var pick: StringName = StringName(p.anim_player.get_animation_list()[0])
 					for an: String in p.anim_player.get_animation_list():
 						if an.to_lower().contains("swim"):
@@ -233,51 +360,21 @@ static func build_visual(p: Projectile) -> void:
 						a.loop_mode = Animation.LOOP_LINEAR
 					p.anim_player.play(pick)
 					p.anim_player.speed_scale = 2.1
-			# 头部破浪水幕锥形半透明能量罩（Shader 流动水纹，朝向前方 -Z）
-			if _bow_shader == null:
-				_bow_shader = Shader.new()
-				_bow_shader.code = """
-shader_type spatial;
-render_mode unshaded, cull_disabled, depth_draw_never;
-uniform float u_time = 0.0;
-
-void fragment() {
-	float flow = sin(UV.y * 24.0 - u_time * 9.0 + sin(UV.x * 18.0 + u_time * 5.0) * 1.5) * 0.5 + 0.5;
-	float flow2 = sin(UV.y * 11.0 - u_time * 6.0 + UV.x * 6.0) * 0.5 + 0.5;
-	vec3 col = mix(vec3(0.30, 0.85, 1.0), vec3(0.88, 0.98, 1.0), flow * 0.7 + flow2 * 0.3);
-	float a = (0.14 + flow * 0.22 + flow2 * 0.08) * (1.0 - UV.y * 0.45);
-	ALBEDO = col * 0.95;
-	ALPHA = a;
-}
-"""
 			p.bow_shield_mat = ShaderMaterial.new()
-			p.bow_shield_mat.shader = _bow_shader
+			p.bow_shield_mat.shader = BOW_SHADER
 			p.bow_shield = MeshInstance3D.new()
-			var cone := CylinderMesh.new()
-			cone.top_radius = 0.12
-			cone.bottom_radius = 1.75
-			cone.height = 3.4
-			cone.radial_segments = 32
-			cone.cap_top = false
-			cone.cap_bottom = false
-			p.bow_shield.mesh = cone
-			p.bow_shield.rotation_degrees.x = -90.0  # 锥尖朝向前方 -Z
+			p.bow_shield.mesh = _make_cone(0.12, 1.75, 3.4, 32, false, false)
+			p.bow_shield.rotation_degrees.x = -90.0
 			p.bow_shield.position = Vector3(0, 0, -2.9)
 			p.bow_shield.material_override = p.bow_shield_mat
 			p.visual_root.add_child(p.bow_shield)
-			# 两侧尾流波纹环 ×2（脉动扩张的青白激浪能量环）
 			for i in range(2):
 				var ring := MeshInstance3D.new()
-				var tm := TorusMesh.new()
-				tm.inner_radius = 1.65 + i * 0.5
-				tm.outer_radius = 1.85 + i * 0.5
 				var rmat := StandardMaterial3D.new()
 				rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 				rmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 				rmat.albedo_color = Color(p._primary.lerp(p._accent, i * 0.6), 0.4)
-				tm.rings = 48
-				tm.ring_segments = 6
-				ring.mesh = tm
+				ring.mesh = _make_ring(1.65 + i * 0.5, 1.85 + i * 0.5, 48, 6)
 				ring.rotation_degrees.x = 90.0
 				ring.position.z = 1.0 + i * 1.4
 				ring.material_override = rmat
@@ -287,30 +384,21 @@ void fragment() {
 			add_glow(p, Color(0.25, 0.82, 1.0), 1.15, 10.5)
 
 		"fengjin":
-			# 招牌大招：与巨鲸同大的 3D 立体黑红钢印「封禁」双字 + 猩红警示光环 + 环绕电弧锁链!
-			# 双面正读：去掉 PI 反转并移除中心红点，保证从发射者背后和对手迎面看都是端正的「封禁」!
 			var fj: Node3D = add_prop(p, _fengjin_scene)
 			if fj != null:
-				fj.scale = Vector3.ONE * 1.02  # 5.3m 宽 × 3.05m 高 ≈ 2.6× 人物体量!
+				fj.scale = Vector3.ONE * 1.02
 				fj.rotation.y = 0.0
 			build_seal(p)
 			var halo := MeshInstance3D.new()
-			var hm := TorusMesh.new()
-			if p._low_perf:
-				hm.rings = 32
-				hm.ring_segments = 6
-			hm.inner_radius = 2.95
-			hm.outer_radius = 3.16
+			var hm := _make_ring(2.95, 3.16, 32 if p._low_perf else 64, 6)
 			var hmat := StandardMaterial3D.new()
 			hmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 			hmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 			hmat.albedo_color = Color(p._primary, 0.48)
 			halo.mesh = hm
 			halo.rotation_degrees.x = 90.0
-			halo.position.z = 0.0
 			halo.material_override = hmat
 			p.visual_root.add_child(halo)
-			# 环绕四周跳跃的猩红警示电弧 / 锁链光环（4 条旋转能量短弧，XY 平面面向相机）
 			p.fengjin_arc_root = Node3D.new()
 			p.visual_root.add_child(p.fengjin_arc_root)
 			for i in range(4):
@@ -327,43 +415,8 @@ void fragment() {
 			var st: Node3D = add_prop(p, _star_scene)
 			if st != null:
 				st.scale = Vector3.ONE * (1.25 if is_big else 0.56)
-			# 十字交叉柔和紫粉星芒片（billboard 始终朝相机，晶莹四芒星辉）
-			if _flare_shader == null:
-				_flare_shader = Shader.new()
-				_flare_shader.code = """
-shader_type spatial;
-render_mode unshaded, cull_disabled, depth_draw_never;
-uniform float u_time = 0.0;
-uniform vec4 u_col : source_color = vec4(0.82, 0.48, 1.0, 1.0);
-
-void vertex() {
-	mat4 bb = mat4(
-		vec4(normalize(INV_VIEW_MATRIX[0].xyz), 0.0),
-		vec4(normalize(INV_VIEW_MATRIX[1].xyz), 0.0),
-		vec4(normalize(INV_VIEW_MATRIX[2].xyz), 0.0),
-		MODEL_MATRIX[3]
-	);
-	float sx = length(MODEL_MATRIX[0].xyz);
-	float sy = length(MODEL_MATRIX[1].xyz);
-	MODELVIEW_MATRIX = VIEW_MATRIX * bb;
-	MODELVIEW_MATRIX[0].xyz *= sx;
-	MODELVIEW_MATRIX[1].xyz *= sy;
-}
-
-void fragment() {
-	vec2 c = UV - 0.5;
-	float d = length(c);
-	float core = exp(-d * 9.0);
-	float flare = max(exp(-abs(c.x) * 26.0), exp(-abs(c.y) * 26.0)) * exp(-d * 4.5);
-	float tw = 0.85 + 0.15 * sin(u_time * 10.0);
-	float a = clamp((core * 1.1 + flare * 0.9) * tw, 0.0, 1.0);
-	vec3 col = mix(u_col.rgb, vec3(1.0, 0.85, 1.0), core * 0.7);
-	ALBEDO = col * 0.94;
-	ALPHA = a * u_col.a * 0.82;
-}
-"""
 			p.star_flare_mat = ShaderMaterial.new()
-			p.star_flare_mat.shader = _flare_shader
+			p.star_flare_mat.shader = FLARE_SHADER
 			p.star_flare_mat.set_shader_parameter("u_col", Color(0.82, 0.48, 1.0) if is_big else Color(0.70, 0.55, 1.0))
 			var flare := MeshInstance3D.new()
 			var fpm := QuadMesh.new()
@@ -374,23 +427,11 @@ void fragment() {
 			add_glow(p, Color(0.75, 0.42, 1.0), 1.1 if is_big else 0.55, 7.0 if is_big else 3.5)
 
 		"blade", "page", CombatIds.CHAR_CLAUDE:
-			build_bolt(p)
-			# Claude 书页光刃：弯弧新月能量刃造型（主刃弧 + 多片渐变拖尾弧片）
-			var main_blade := make_arc_band(0.55, 1.12, 150.0, 18, Color(p.tint_color.r, p.tint_color.g, p.tint_color.b, 0.98))
-			p.visual_root.add_child(main_blade)
-			# 刃口内侧亮白芯
-			var core_blade := make_arc_band(0.55, 0.78, 150.0, 18, Color(p._accent, 0.9))
-			core_blade.position.z = -0.02
-			p.visual_root.add_child(core_blade)
-			# 渐变拖尾弧片（错位跟随，层层衰减）
-			for i in range(1 if p._low_perf else 3):
-				var fade: float = 0.5 - float(i) * 0.14
-				var trail := make_arc_band(0.55, 1.12, 150.0 - float(i) * 22.0, 14, Color(p.tint_color.r, p.tint_color.g, p.tint_color.b, fade))
-				trail.position.z = 0.18 + float(i) * 0.22
-				trail.rotation.z = deg_to_rad(10.0 + float(i) * 14.0)
-				p.visual_root.add_child(trail)
-				p.blade_trail_mats.append(trail.material_override as StandardMaterial3D)
-
+			_build_claude_blade(p)
+		"dragon", CombatIds.CHAR_CHATGPT:
+			_build_chatgpt_lance(p)
+		"water", CombatIds.CHAR_WHALE:
+			_build_whale_droplet(p)
 		"vortex", "whirlpool":
 			build_vortex(p)
 		_:

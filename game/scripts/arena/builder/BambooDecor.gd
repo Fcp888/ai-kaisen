@@ -4,6 +4,7 @@ extends Node3D
 const DistantRidges = preload("res://scripts/arena/builder/DistantRidges.gd")
 const StageFoliageFx: GDScript = preload("res://scripts/arena/builder/StageFoliageFx.gd")
 const FlowerFieldFx: GDScript = preload("res://scripts/arena/builder/FlowerFieldFx.gd")
+const MORNING_RAYS_SHADER: Shader = preload("res://shaders/bamboo_morning_rays.gdshader")
 
 var _rng := RandomNumberGenerator.new()
 var _batches := {}
@@ -110,26 +111,7 @@ func setup(radius: float) -> void:
 
 # 掠过外圈竹梢的斜光，局部 X 沿切线，始终在场界外。透明度在四条边上收零。
 func _build_morning_rays(radius: float) -> void:
-	var shader := Shader.new()
-	shader.code = """
-shader_type spatial;
-render_mode unshaded, blend_add, depth_draw_never, cull_disabled;
-uniform float u_dim = 1.0;
-varying float strength;
-void vertex() {
-	float sway = sin(TIME * 0.21 + INSTANCE_CUSTOM.x);
-	VERTEX.x *= 1.32 - VERTEX.y * 0.68;
-	VERTEX.x += VERTEX.y * 1.55 + 0.07 * sway;
-	strength = (0.075 + 0.012 * sway) * INSTANCE_CUSTOM.y * u_dim;
-}
-void fragment() {
-	vec2 p = abs(UV * 2.0 - 1.0);
-	float edge = 1.0 - smoothstep(0.04, 1.0, p.x);
-	ALBEDO = mix(vec3(0.96, 0.76, 0.35), vec3(0.74, 0.82, 0.50), UV.y);
-	ALPHA = strength * edge * (1.0 - smoothstep(0.18, 1.0, p.y));
-}
-"""
-	_ray_mat.shader = shader
+	_ray_mat.shader = MORNING_RAYS_SHADER
 	_rays.transform_format = MultiMesh.TRANSFORM_3D
 	_rays.use_custom_data = true
 	_rays.mesh = QuadMesh.new()

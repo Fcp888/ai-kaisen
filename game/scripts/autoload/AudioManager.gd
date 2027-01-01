@@ -217,6 +217,12 @@ func play(sfx: String, volume_db: float = 0.0, pitch_jitter: float = 0.06) -> vo
 		return
 	_play_sound(sfx, volume_db, pitch_jitter, 1.0)
 
+func play_char_sfx(char_id: String, kind: String, vol_db: float = 0.0) -> void:
+	AudioProceduralSynth.play_char_sfx(self, char_id, kind, vol_db)
+
+func play_domain_signature(char_id: String) -> void:
+	AudioProceduralSynth.play_domain_signature(self, char_id)
+
 func play_air_dash(dodge_jump: bool = false) -> void:
 	AudioProceduralSynth.play_air_dash(self, dodge_jump)
 

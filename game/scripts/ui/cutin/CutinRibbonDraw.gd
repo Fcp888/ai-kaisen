@@ -1,5 +1,7 @@
 extends RefCounted
-## 领域过场纯 _draw() 抗锯齿矢量层（全屏暗幕、斜切色带、双环暗金篆印）与速度线/四角折线构建。
+## 领域过场纯 _draw() 抗锯齿矢量层（全屏暗幕、斜切色带、角色专属矢量印章）与速度线/四角折线构建。
+
+const CutinCharEmblem = preload("res://scripts/ui/cutin/CutinCharEmblem.gd")
 
 static func create_veil() -> CutinVeil:
 	var veil: CutinVeil = CutinVeil.new()
@@ -98,12 +100,19 @@ static func apply_ribbon_theme(
 	pri: Color,
 	sec: Color,
 	closed_mode: bool,
-	clash_counter: bool
+	clash_counter: bool,
+	char_id: String = ""
 ) -> void:
+	var style: Dictionary = CutinCharEmblem.get_style(char_id)
+	bar.char_id = char_id
+	bar.slope = float(style["slope"])
 	bar.pri = pri
 	bar.sec = sec
 	bar.is_closed_mode = closed_mode
 	bar.is_clash_mode = clash_counter
+	seal.char_id = char_id
+	seal.pri = pri
+	seal.sec = sec
 	seal.is_closed_mode = closed_mode
 	seal.is_clash_mode = clash_counter
 	seal.accent = sec if clash_counter else (
@@ -142,6 +151,7 @@ class CutinVeil extends Control:
 ## 斜切色带：主色氛围宽带 + 次色衬带 + 深墨斜切底板 + 上下双色斩线与外侧副线。
 ## 所有条带左右各外扩 bleed，并以逐顶点颜色在两端渐隐，超宽屏不会出现断头或露边。
 class SlantRibbon extends Control:
+	var char_id: String = ""
 	var pri: Color = Color(0.30, 0.80, 1.0)
 	var sec: Color = Color(0.90, 0.70, 0.30)
 	var slope: float = 0.04
@@ -200,12 +210,71 @@ class SlantRibbon extends Control:
 			var inner_col: Color = Color(pri.lerp(Color(1.0, 0.72, 0.36), 0.45), 0.38)
 			draw_line(Vector2(x0, _edge_y(x0, -half + 6.0)), Vector2(x1, _edge_y(x1, -half + 6.0)), inner_col, 1.1, true)
 			draw_line(Vector2(x0, _edge_y(x0, half - 6.0)), Vector2(x1, _edge_y(x1, half - 6.0)), inner_col, 1.1, true)
+		_draw_char_trim(x0, x1, half)
 
-## 极简几何双环暗金篆印：外环 + 内环 + 八方刻度 + 菱形阵眼 + 方印回纹。
-## 纯 _draw() 抗锯齿矢量线条：无外发光、无模糊阴影、无着色器。
+	func _draw_char_trim(x0: float, x1: float, half: float) -> void:
+		match char_id:
+			"whale":
+				# 深海浪涌波纹饰边 + 潮汐水泡点
+				var wave_col: Color = Color(pri.lerp(Color("#a8ecff"), 0.50), 0.52)
+				var dot_col: Color = Color("#e8c878", 0.65)
+				for side: float in [-1.0, 1.0]:
+					var pts: PackedVector2Array = PackedVector2Array()
+					var step: float = 28.0
+					var x: float = x0
+					while x <= x1:
+						var y_wave: float = sin(x * 0.045 + side * 1.2) * 3.2
+						pts.append(Vector2(x, _edge_y(x, side * (half + 15.0)) + y_wave))
+						x += step
+					if pts.size() >= 2:
+						draw_polyline(pts, wave_col, 1.3, true)
+					var bx: float = x0 + 48.0
+					while bx < x1:
+						draw_circle(Vector2(bx, _edge_y(bx, side * (half + 20.5))), 1.7, dot_col)
+						bx += 136.0
+			"claude":
+				# 律令赤金斜切刻齿与双断裁决纹
+				var notch_col: Color = Color(sec.lerp(Color("#ff6448"), 0.45), 0.68)
+				var x: float = x0 + 36.0
+				while x < x1:
+					for side: float in [-1.0, 1.0]:
+						var y_base: float = _edge_y(x, side * (half + 2.0))
+						draw_line(Vector2(x, y_base), Vector2(x + 9.0, y_base + side * 7.5), notch_col, 1.6, true)
+						draw_line(Vector2(x + 15.0, _edge_y(x + 15.0, side * (half + 14.0))), Vector2(x + 39.0, _edge_y(x + 39.0, side * (half + 14.0))), Color("#f6c562", 0.56), 1.4, true)
+					x += 84.0
+			"chatgpt":
+				# 圣白双金威仪细线 + 翠青菱形星芒节
+				var gold_line: Color = Color("#fff1c2", 0.62)
+				var teal_pip: Color = Color("#56e8d4", 0.72)
+				for side: float in [-1.0, 1.0]:
+					draw_line(Vector2(x0, _edge_y(x0, side * (half + 15.5))), Vector2(x1, _edge_y(x1, side * (half + 15.5))), gold_line, 1.2, true)
+					var px: float = x0 + 52.0
+					while px < x1:
+						var py: float = _edge_y(px, side * (half + 15.5))
+						var dia: PackedVector2Array = PackedVector2Array([
+							Vector2(px, py - 3.6), Vector2(px + 5.2, py), Vector2(px, py + 3.6), Vector2(px - 5.2, py)])
+						draw_colored_polygon(dia, teal_pip)
+						px += 120.0
+			"gemini":
+				# 双子错位紫青棱镜虚线段 + 微型星点
+				var vio_col: Color = Color("#b878ff", 0.74)
+				var cyan_col: Color = Color("#54f0ff", 0.74)
+				var gx: float = x0 + 24.0
+				var idx: int = 0
+				while gx < x1:
+					var col: Color = cyan_col if idx % 2 == 0 else vio_col
+					var shift: float = 13.0 if idx % 2 == 0 else 18.5
+					for side: float in [-1.0, 1.0]:
+						draw_line(Vector2(gx, _edge_y(gx, side * (half + shift))), Vector2(gx + 34.0, _edge_y(gx + 34.0, side * (half + shift))), col, 1.6, true)
+						draw_circle(Vector2(gx + 44.0, _edge_y(gx + 44.0, side * (half + shift))), 1.5, Color("#f6eeff", 0.78))
+					gx += 64.0
+					idx += 1
+
+## 角色专属纯 _draw() 抗锯齿矢量印章（委托 CutinCharEmblem 绘制，无外发光/着色器）。
 class SealEmblem extends Control:
-	var gold: Color = Color(0.85, 0.67, 0.34, 0.96)
-	var gold_dim: Color = Color(0.66, 0.50, 0.24, 0.90)
+	var char_id: String = ""
+	var pri: Color = Color(0.30, 0.80, 1.0)
+	var sec: Color = Color(0.90, 0.70, 0.30)
 	var accent: Color = Color(0.85, 0.67, 0.34, 0.96)
 	var is_closed_mode: bool = true
 	var is_clash_mode: bool = false
@@ -215,43 +284,4 @@ class SealEmblem extends Control:
 		var r_out: float = minf(size.x, size.y) * 0.5 - 2.5
 		if r_out <= 8.0:
 			return
-		var r_in: float = r_out - 5.6
-		var r_dia: float = r_in - 9.0
-		var ring_col: Color = Color("#ffe07a", 0.96) if is_clash_mode else gold.lerp(accent, 0.24)
-		# 双环：封闭结界为闭合整环，开放领域外环为八段虚弧呼应「无壁」。
-		if is_closed_mode or is_clash_mode:
-			draw_arc(c, r_out, 0.0, TAU, 72, ring_col, 2.4, true)
-		else:
-			for seg: int in 8:
-				var a0: float = TAU * float(seg) / 8.0 + 0.09
-				var a1: float = TAU * float(seg + 1) / 8.0 - 0.09
-				draw_arc(c, r_out, a0, a1, 10, ring_col, 2.2, true)
-		draw_arc(c, r_in, 0.0, TAU, 72, gold_dim, 1.3, true)
-		# 八方刻度：四正长刻线、四隅圆点
-		for i: int in 8:
-			var ang: float = TAU * float(i) / 8.0
-			var dir: Vector2 = Vector2(cos(ang), sin(ang))
-			if i % 2 == 0:
-				draw_line(c + dir * (r_in + 0.4), c + dir * (r_out - 1.2), gold, 1.7, true)
-			else:
-				draw_circle(c + dir * ((r_in + r_out) * 0.5), 1.6, gold_dim)
-		# 菱形阵眼 + 四正连线
-		var dia: PackedVector2Array = PackedVector2Array([
-			c + Vector2(0.0, -r_dia), c + Vector2(r_dia, 0.0), c + Vector2(0.0, r_dia), c + Vector2(-r_dia, 0.0), c + Vector2(0.0, -r_dia)])
-		draw_polyline(dia, gold_dim, 1.7, true)
-		for i: int in 4:
-			var ang: float = TAU * float(i) / 4.0
-			var dir: Vector2 = Vector2(cos(ang), sin(ang))
-			draw_line(c + dir * (r_dia + 1.2), c + dir * (r_in - 1.4), Color(gold_dim, 0.72), 1.2, true)
-		# 方印回纹印心
-		var sq: float = r_dia * 0.44
-		var sq_pts: PackedVector2Array = PackedVector2Array([
-			c + Vector2(-sq, -sq), c + Vector2(sq, -sq), c + Vector2(sq, sq), c + Vector2(-sq, sq), c + Vector2(-sq, -sq)])
-		draw_polyline(sq_pts, gold_dim, 1.5, true)
-		var s1: float = sq * 0.62
-		var s2: float = sq * 0.22
-		var meander: PackedVector2Array = PackedVector2Array([
-			c + Vector2(-s1, -s1), c + Vector2(s1, -s1), c + Vector2(s1, s1), c + Vector2(-s1, s1),
-			c + Vector2(-s1, -s2), c + Vector2(s2, -s2), c + Vector2(s2, s2), c + Vector2(-s2, s2)])
-		draw_polyline(meander, gold, 1.7, true)
-		draw_circle(c, 1.5, gold)
+		CutinCharEmblem.draw_seal(self, char_id, c, r_out, pri, sec, accent, is_closed_mode, is_clash_mode)

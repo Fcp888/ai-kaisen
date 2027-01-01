@@ -2,6 +2,7 @@ extends Control
 ## 右下角技能盘。冷却、缺蓝、封禁与领域就绪分别使用数字弧、警示字、红封和金色呼吸环。
 
 const HudStyle = preload("res://scripts/ui/hud/HudStyle.gd")
+const HudCharTheme = preload("res://scripts/ui/hud/HudCharTheme.gd")
 
 const TAU_F: float = 6.28318530718
 const READY_DURATION := 0.26
@@ -14,6 +15,8 @@ var is_melee: bool = false
 var is_ult: bool = false
 var accent: Color = Color(0.4, 0.85, 1.0)
 var accent2: Color = Color(0.4, 0.85, 1.0)
+var char_id: String = ""
+var _theme: Dictionary = HudCharTheme.of("")
 
 var style: StyleBoxFlat = null
 var pill_style: StyleBoxFlat = null
@@ -125,6 +128,46 @@ func sync_now() -> void:
 	_layout_labels()
 	_label_sig = ""
 	_apply_labels()
+
+func apply_char_theme(id: String) -> void:
+	var norm: String = id.strip_edges().to_lower()
+	if char_id == norm and not _theme.is_empty():
+		return
+	char_id = norm
+	_theme = HudCharTheme.of(char_id)
+	var border: Color = _theme["border"]
+	var sec: Color = _theme["secondary"]
+	var hi: Color = _theme["highlight"]
+	var bg: Color = _theme["disc_bg"]
+	var ult_c: Color = _theme["ult_ring"]
+	if is_melee:
+		accent = border
+		accent2 = sec
+		bg = bg.darkened(0.08)
+	elif is_ult:
+		accent = ult_c
+		accent2 = hi
+		bg = bg.darkened(0.16)
+	elif slot_id == "E":
+		accent = border.lerp(sec, 0.35)
+		accent2 = sec
+	elif slot_id == "R":
+		accent = sec
+		accent2 = border
+		bg = bg.darkened(0.06)
+	else:
+		accent = border
+		accent2 = sec
+	if style != null:
+		style.bg_color = bg
+		style.border_color = accent
+	if pill_style != null:
+		pill_style.border_color = Color(accent.r, accent.g, accent.b, 0.85)
+	if pill_gold_style != null:
+		pill_gold_style.border_color = Color(sec.r, sec.g, sec.b, 0.92)
+	_label_sig = ""
+	_apply_labels()
+	queue_redraw()
 
 func is_ready() -> bool:
 	return ready_enabled and not is_melee and not silenced and mp_enough and cd_value <= 0.0 and (not is_ult or ult_full)
@@ -267,19 +310,22 @@ func _draw() -> void:
 	draw_circle(c, r + 3.2, Color(0.01, 0.018, 0.03, 0.92), true, -1.0, true)
 	draw_style_box(style, rect)
 
-	# 2) 主题双环与方位刻度（纯细线抗锯齿圆弧）
+	# 2) 主题双环与方位刻度（按角色皮肤着色）
+	var sec_col: Color = _theme["secondary"]
+	var hi_col: Color = _theme["highlight"]
+	var pip_col: Color = _theme["pip_color"]
 	if is_melee:
 		var flash := clampf(attack_flash, 0.0, 1.0)
 		if flash > 0.01:
-			draw_circle(c, r - 2.5, Color(0.14, 0.50, 0.44, 0.62 * flash), true, -1.0, true)
-		var gold := Color(0.88, 0.74, 0.36).lerp(Color(1.0, 0.94, 0.62), flash)
-		draw_arc(c, r + 2.6, 0.0, TAU_F, 128, Color(gold.r, gold.g, gold.b, 0.94), 2.2, true)
-		draw_arc(c, r - 5.5, 0.0, TAU_F, 96, Color(0.88, 0.74, 0.36, 0.48 + 0.36 * flash), 1.2, true)
+			draw_circle(c, r - 2.5, Color(accent.r, accent.g, accent.b, 0.34 * flash), true, -1.0, true)
+		var ring_c := accent2.lerp(hi_col, flash)
+		draw_arc(c, r + 2.6, 0.0, TAU_F, 128, Color(ring_c.r, ring_c.g, ring_c.b, 0.94), 2.2, true)
+		draw_arc(c, r - 5.5, 0.0, TAU_F, 96, Color(accent2.r, accent2.g, accent2.b, 0.48 + 0.36 * flash), 1.2, true)
 		for a0 in [-168.0, -78.0, 12.0, 102.0]:
 			var start_a := deg_to_rad(float(a0))
-			draw_arc(c, r + 2.6, start_a, start_a + deg_to_rad(24.0), 12, Color(1.0, 0.88, 0.48, 0.80), 2.8, true)
+			draw_arc(c, r + 2.6, start_a, start_a + deg_to_rad(24.0), 12, Color(hi_col.r, hi_col.g, hi_col.b, 0.80), 2.8, true)
 		if flash > 0.01:
-			draw_arc(c, r + 4.5 + (1.0 - flash) * 9.0, 0.0, TAU_F, 96, Color(1.0, 0.90, 0.52, 0.82 * flash), 2.0, true)
+			draw_arc(c, r + 4.5 + (1.0 - flash) * 9.0, 0.0, TAU_F, 96, Color(hi_col.r, hi_col.g, hi_col.b, 0.82 * flash), 2.0, true)
 		var pip_y := c.y - r * 0.62
 		var lit_n := melee_step if melee_active else 0
 		for i in range(4):
@@ -288,27 +334,28 @@ func _draw() -> void:
 				Vector2(px, pip_y - 3.0), Vector2(px + 3.0, pip_y),
 				Vector2(px, pip_y + 3.0), Vector2(px - 3.0, pip_y)
 			])
-			var pcol := Color(1.0, 0.84, 0.36, 0.96) if i < lit_n else Color(0.32, 0.62, 0.60, 0.40)
+			var pcol := Color(pip_col.r, pip_col.g, pip_col.b, 0.96) if i < lit_n else Color(accent.r, accent.g, accent.b, 0.36)
 			draw_colored_polygon(pts, pcol)
 	elif is_ult:
-		draw_arc(c, r + 2.5, 0.0, TAU_F, 112, Color(0.24, 0.19, 0.08, 0.95), 4.4, true)
-		draw_arc(c, r - 5.5, 0.0, TAU_F, 96, Color(0.82, 0.66, 0.30, 0.45), 1.2, true)
+		draw_arc(c, r + 2.5, 0.0, TAU_F, 112, Color(accent.r * 0.32, accent.g * 0.32, accent.b * 0.32, 0.95), 4.4, true)
+		draw_arc(c, r - 5.5, 0.0, TAU_F, 96, Color(sec_col.r, sec_col.g, sec_col.b, 0.48), 1.2, true)
 	elif slot_id == "E":
-		draw_arc(c, r + 2.0, 0.0, TAU_F, 96, Color(0.40, 0.84, 1.0, 0.34), 1.2, true)
+		draw_arc(c, r + 2.0, 0.0, TAU_F, 96, Color(accent.r, accent.g, accent.b, 0.36), 1.2, true)
 		draw_arc(c, r + 2.0, deg_to_rad(-162.0), deg_to_rad(-18.0), 56, accent2, 2.8, true)
 		draw_arc(c, r + 2.0, deg_to_rad(18.0), deg_to_rad(162.0), 56, accent, 2.4, true)
 	elif slot_id == "R":
-		draw_arc(c, r + 2.0, 0.0, TAU_F, 96, Color(0.72, 0.52, 1.0, 0.45), 1.2, true)
+		draw_arc(c, r + 2.0, 0.0, TAU_F, 96, Color(accent.r, accent.g, accent.b, 0.45), 1.2, true)
 		draw_arc(c, r + 2.0, deg_to_rad(-155.0), deg_to_rad(-105.0), 20, accent2, 2.6, true)
 		draw_arc(c, r + 2.0, deg_to_rad(-75.0), deg_to_rad(-25.0), 20, accent2, 2.6, true)
-		draw_arc(c, r + 2.0, deg_to_rad(25.0), deg_to_rad(155.0), 48, Color(0.74, 0.54, 1.0, 0.88), 2.0, true)
+		draw_arc(c, r + 2.0, deg_to_rad(25.0), deg_to_rad(155.0), 48, Color(accent.r, accent.g, accent.b, 0.88), 2.0, true)
 	else:
 		draw_arc(c, r + 2.0, 0.0, TAU_F, 96, Color(accent.r, accent.g, accent.b, 0.36), 1.2, true)
 		draw_arc(c, r + 2.0, deg_to_rad(-210.0), deg_to_rad(-130.0), 28, accent, 2.4, true)
 		draw_arc(c, r + 2.0, deg_to_rad(30.0), deg_to_rad(110.0), 28, accent, 2.4, true)
 
 	if not silenced:
-		draw_arc(c, r - 3.5, deg_to_rad(-218.0), deg_to_rad(-142.0), 24, Color(1.0, 1.0, 1.0, 0.12), 1.4, true)
+		draw_arc(c, r - 3.5, deg_to_rad(-218.0), deg_to_rad(-142.0), 24, Color(hi_col.r, hi_col.g, hi_col.b, 0.16), 1.4, true)
+		HudCharTheme.draw_disc_ornaments(self, _theme, c, r, is_ult, is_melee)
 
 	# 3) 状态遮罩 / 充能弧 / 冷却弧
 	if not is_melee:
@@ -328,7 +375,7 @@ func _draw() -> void:
 				var spin := fposmod(anim_time * 34.0, 360.0)
 				for k in range(4):
 					var a_start := deg_to_rad(spin + float(k) * 90.0 - 8.0)
-					draw_arc(c, r - 1.5, a_start, a_start + deg_to_rad(16.0), 10, Color(1.0, 0.96, 0.80, 0.92), 2.2, true)
+					draw_arc(c, r - 1.5, a_start, a_start + deg_to_rad(16.0), 10, Color(hi_col.r, hi_col.g, hi_col.b, 0.92), 2.2, true)
 			else:
 				var ratio := clampf(ult_ratio, 0.0, 1.0)
 				draw_circle(c, r - 2.0, Color(0.02, 0.018, 0.03, 0.40 * (1.0 - ratio)), true, -1.0, true)

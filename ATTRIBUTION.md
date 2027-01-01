@@ -59,16 +59,12 @@
 
 上游许可原文见 [REEBOO Labs](https://github.com/reeboolabs/reeboo-stylized-vfx-free/blob/fddedf658887add1aa62c8bc532f08b43b23528a/LICENSE)、[gennai](https://github.com/kai777123/godot-4-free-vfx/blob/7549d83bce41f2a209348a17237f2abf76fac766/LICENSE) 和 [jv18creator](https://github.com/jv18creator/emberset-lite/blob/a6c102166f5080795884adc8fb7e44bfb800bd8d/LICENSE)。版权声明与 MIT 全文收录在第 8 节。
 
-## 6. GDQuest 着色器与贴图（两种许可）
+## 6. GDQuest 着色器与非商用贴图清理说明（v0.17.0）
 
-**GDQuest** 的 [Godot 4 VFX Assets](https://github.com/gdquest-demos/godot-4-VFX-assets) 对代码与美术素材采用[不同许可](https://github.com/gdquest-demos/godot-4-VFX-assets/blob/f6034a88877f6ea144ae487694cc8fde82d4da7f/LICENSE)。下列 4 个文件从上游复制至 `game/assets/vfx_shaders/`，仅调整存放路径，文件内容未改动。
+**GDQuest** 的 [Godot 4 VFX Assets](https://github.com/gdquest-demos/godot-4-VFX-assets) 对代码与美术素材采用[不同许可](https://github.com/gdquest-demos/godot-4-VFX-assets/blob/f6034a88877f6ea144ae487694cc8fde82d4da7f/LICENSE)。
 
-| 上游材质 | 代码 / Shader（MIT） | 配套贴图（CC BY-NC-SA 4.0） |
-|---|---|---|
-| [Iridescent · 虹彩星体](https://github.com/gdquest-demos/godot-4-VFX-assets/tree/f6034a88877f6ea144ae487694cc8fde82d4da7f/materials/iridescent/source) | `star_shader.gdshader` | `face_noise_direction.png` |
-| [3D Stylized Water · 风格化水面](https://github.com/gdquest-demos/godot-4-VFX-assets/tree/f6034a88877f6ea144ae487694cc8fde82d4da7f/materials/3d_stylized_water/source) | `water_shader.gdshader` | `caustic_texture.png` |
-
-**商用前需替换这两张 PNG**，并检查导出包中是否仍包含原图或其导入产物。两张贴图遵循 [CC BY-NC-SA 4.0（署名、非商业性使用、相同方式共享）](https://creativecommons.org/licenses/by-nc-sa/4.0/)。分享时须保留 GDQuest 署名、来源和许可链接，标明修改情况，分发改编贴图时按相同许可共享。许可及免责条款见[法律文本](https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode)。两个 Shader 的 MIT 条款见第 8 节。
+- **已于 `v0.17.0` 彻底移除两张 `CC BY-NC-SA 4.0` 贴图及未引用着色器**：`game/assets/vfx_shaders/face_noise_direction.png`、`caustic_texture.png` 与 `water_shader.gdshader`。
+- **`game/assets/vfx_shaders/star_shader.gdshader`** 已重写为纯程序化 2D 哈希价值噪声（`0` 张外部贴图），保留 MIT 思路声明与第 8 节版权全文；目前 `game/` 运行目录中 **不含任何 `CC BY-NC-SA 4.0` 资产**。
 
 ## 7. 运行时与预览用人形动作
 

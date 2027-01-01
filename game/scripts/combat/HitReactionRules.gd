@@ -4,6 +4,7 @@ extends RefCounted
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const CharacterFeelProfiles = preload("res://scripts/fighter/CharacterFeelProfiles.gd")
 
 const REACT_LIGHT := "light_recoil"
 const REACT_GUT_FOLD := "gut_fold"
@@ -72,16 +73,25 @@ static func clear_state(fighter: Node, clear_attacker_tags: bool = false) -> voi
 			if fighter.has_meta(tag_key):
 				fighter.remove_meta(tag_key)
 
-static func melee_impulse(step: int, away_dir: Vector3, dist: float, target_on_floor: bool) -> Vector3:
+static func melee_impulse(step: int, away_dir: Vector3, dist: float, target_on_floor: bool, attacker_id: String = "") -> Vector3:
 	var dir: Vector3 = Vector3(away_dir.x, 0.0, away_dir.z)
 	dir = dir.normalized() if dir.length_squared() > 0.0001 else Vector3.FORWARD
+	var horiz: float = 13.0 if (target_on_floor and dist <= POINT_BLANK_COMBO_DIST) else 13.5
+	var up: float = 4.6 if (target_on_floor and dist <= POINT_BLANK_COMBO_DIST) else 5.2
 	if step == 1:
-		return dir * 4.8 + Vector3.UP * 0.65
-	if step == 2:
-		return dir * 5.6 + Vector3.UP * 0.85
-	if step == 3:
-		return dir * 7.2 + Vector3.UP * 0.55
-	return dir * 13.0 + Vector3.UP * 4.6 if (target_on_floor and dist <= POINT_BLANK_COMBO_DIST) else dir * 13.5 + Vector3.UP * 5.2
+		horiz = 4.8
+		up = 0.65
+	elif step == 2:
+		horiz = 5.6
+		up = 0.85
+	elif step == 3:
+		horiz = 7.2
+		up = 0.55
+	if not attacker_id.is_empty():
+		var melee: Dictionary = CharacterFeelProfiles.of(attacker_id)["melee"] as Dictionary
+		horiz *= float(melee.get("kb_horiz_mul", 1.0))
+		up *= float(melee.get("kb_up_mul", 1.0))
+	return dir * horiz + Vector3.UP * up
 
 static func default_projectile_hit_kind(proj_type: String, explicit_kind: String) -> String:
 	if not explicit_kind.is_empty():
@@ -114,6 +124,13 @@ static func _is_vortex_pull(impulse: Vector3, attacker: Node, victim: Node, skil
 	to_atk.y = 0.0
 	return flat_imp.length_squared() >= 1.0 and to_atk.length_squared() >= 0.04 and flat_imp.normalized().dot(to_atk.normalized()) > 0.35
 
+static func _victim_weight(victim: FighterController) -> Dictionary:
+	if is_instance_valid(victim):
+		var prof: Dictionary = CharacterFeelProfiles.of(victim.char_id)
+		var weight: Dictionary = prof["weight"] as Dictionary
+		return weight
+	return {}
+
 ## 统一解析单次命中的反应层级。绝不修改 hit_kind，确保所有既有 QA 断言兼容。
 static func resolve_reaction(hit_kind: String, heavy: bool, amount: float, impulse: Vector3,
 		attacker: Node, victim: FighterController, attacker_dist: float,
@@ -122,7 +139,9 @@ static func resolve_reaction(hit_kind: String, heavy: bool, amount: float, impul
 		return _make_rule(REACT_KO, "", 0.0, 0.0, 20.0, 0.0, 12.0)
 	if shield_active or hit_kind == Feel.HIT_KIND_GUARD:
 		return _make_rule(REACT_GUARD, POSE_GUARD, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-	var base_stun: float = float(Feel.get_hit_kind_profile(hit_kind).get("hitstun", 0.18))
+	var weight: Dictionary = _victim_weight(victim)
+	var stun_mul: float = float(weight.get("hitstun_mul", 1.0))
+	var base_stun: float = float(Feel.get_hit_kind_profile(hit_kind).get("hitstun", 0.18)) * stun_mul
 	var step: int = int(melee.get("attack_step", 0))
 	var skill_origin: String = str(melee.get("skill_origin", ""))
 	var skill_slot: String = str(melee.get("skill_slot", ""))
@@ -136,7 +155,12 @@ static func resolve_reaction(hit_kind: String, heavy: bool, amount: float, impul
 	var ult_or_domain: bool = skill_slot == CombatIds.SLOT_F or skill_origin.contains("domain") or (heavy and amount >= 85.0 and horiz >= 9.0)
 	var close_heavy_skill: bool = heavy and (skill_origin.ends_with("_E") or skill_origin.ends_with("_R") or (hit_kind == Feel.HIT_KIND_SHOCKWAVE and amount >= 65.0 and horiz >= 8.0))
 	if is_on_floor and not grounded_kd and (close_combo or (attacker_dist <= POINT_BLANK_ULT_DIST and (ult_or_domain or close_heavy_skill))):
-		return _make_rule(REACT_KNOCKDOWN, POSE_KNOCKDOWN, KNOCKDOWN_LIE_TIME + KNOCKDOWN_GETUP_TIME, 10.5, 18.0, 4.2, 6.2, 1.0, true)
+		var lie_dur: float = float(weight.get("lie_time", KNOCKDOWN_LIE_TIME))
+		var getup_dur: float = float(weight.get("getup_time", KNOCKDOWN_GETUP_TIME))
+		var kd_rule: Dictionary = _make_rule(REACT_KNOCKDOWN, POSE_KNOCKDOWN, lie_dur + getup_dur, 10.5, 18.0, 4.2, 6.2, 1.0, true)
+		kd_rule["lie_duration"] = lie_dur
+		kd_rule["getup_duration"] = getup_dur
+		return kd_rule
 	match hit_kind:
 		Feel.HIT_KIND_LAUNCH:
 			return _make_rule(REACT_LAUNCH, POSE_AIR_LAUNCH, base_stun, 0.0, 16.0, 5.0, 12.0)
@@ -150,25 +174,28 @@ static func resolve_reaction(hit_kind: String, heavy: bool, amount: float, impul
 			return _make_rule(REACT_GUT_FOLD, POSE_GUT_FOLD, base_stun, 5.5 if horiz >= 3.5 else 0.0, 10.5, 0.0, 1.6, 0.92)
 		_:
 			if step == 3:
-				return _make_rule(REACT_GUT_FOLD, POSE_GUT_FOLD, 0.34, 6.2, 9.5, 0.0, 1.2, 0.92)
+				return _make_rule(REACT_GUT_FOLD, POSE_GUT_FOLD, 0.34 * stun_mul, 6.2, 9.5, 0.0, 1.2, 0.92)
 			return _make_rule(REACT_LIGHT, POSE_UPRIGHT, base_stun, 4.6 if step == 1 else (5.4 if step == 2 else 0.0), 10.0, 0.0, 3.5)
 
 static func shape_impulse(impulse: Vector3, flat_dir: Vector3, rule: Dictionary, attacker: Node, victim: FighterController) -> Vector3:
 	var scale: float = float(rule.get("recoil_scale", 1.0))
 	if not impulse.is_finite() or scale <= 0.0:
 		return Vector3.ZERO
+	var weight: Dictionary = _victim_weight(victim)
+	var kb_resist: float = float(weight.get("kb_resist", 1.0))
+	var launch_resist: float = float(weight.get("launch_resist", 1.0))
 	var dir: Vector3 = flat_dir
 	if dir.length_squared() < 0.0001 and attacker is Node3D and attacker != victim:
 		var away: Vector3 = victim.global_position - (attacker as Node3D).global_position
 		away.y = 0.0
 		dir = away.normalized() if away.length_squared() > 0.0001 else Vector3.ZERO
-	var horiz: float = Vector2(impulse.x, impulse.z).length() * scale
-	var min_h: float = float(rule.get("min_horiz", 0.0))
+	var horiz: float = Vector2(impulse.x, impulse.z).length() * scale * kb_resist
+	var min_h: float = float(rule.get("min_horiz", 0.0)) * kb_resist
 	var max_h: float = float(rule.get("max_horiz", 20.0))
 	if dir.length_squared() >= 0.0001 and (min_h > 0.0 or horiz > max_h):
 		horiz = clampf(maxf(horiz, min_h), 0.0, max_h)
-	var vy: float = impulse.y * scale
-	var min_u: float = float(rule.get("min_up", 0.0))
+	var vy: float = impulse.y * scale * (launch_resist if impulse.y > 0.0 else 1.0)
+	var min_u: float = float(rule.get("min_up", 0.0)) * launch_resist
 	var max_u: float = float(rule.get("max_up", 12.0))
 	if min_u > 0.0 or vy > max_u:
 		vy = clampf(maxf(vy, min_u), -12.0, max_u)
@@ -237,6 +264,7 @@ static func tick_reaction(fighter: FighterController, dt: float) -> void:
 	var phase: String = str(fighter.get_meta(META_KNOCKDOWN_PHASE, KD_PHASE_NONE))
 	var phase_t: float = maxf(0.0, float(fighter.get_meta(META_KNOCKDOWN_TIMER, 0.0)) - dt)
 	var lie_left: float = float(fighter.get_meta(META_KNOCKDOWN_LIE_LEFT, KNOCKDOWN_LIE_TIME))
+	var getup_t: float = float(_victim_weight(fighter).get("getup_time", KNOCKDOWN_GETUP_TIME))
 	if phase == KD_PHASE_AIR:
 		var air_age: float = float(fighter.get_meta(META_KNOCKDOWN_AIR_ELAPSED, 0.0)) + dt
 		fighter.set_meta(META_KNOCKDOWN_AIR_ELAPSED, air_age)
@@ -250,22 +278,22 @@ static func tick_reaction(fighter: FighterController, dt: float) -> void:
 			fighter._spawn_dust(fighter.global_position + Vector3(0.0, 0.06, 0.0), fighter._character_accent(), 1.35)
 		else:
 			fighter.set_meta(META_KNOCKDOWN_TIMER, phase_t)
-		fighter.hitstun_timer = maxf(fighter.hitstun_timer, lie_left + KNOCKDOWN_GETUP_TIME + 0.05)
+		fighter.hitstun_timer = maxf(fighter.hitstun_timer, lie_left + getup_t + 0.05)
 	elif phase == KD_PHASE_GROUND:
 		if phase_t <= 0.0:
 			fighter.set_meta(META_KNOCKDOWN_PHASE, KD_PHASE_GETUP)
-			fighter.set_meta(META_KNOCKDOWN_TIMER, KNOCKDOWN_GETUP_TIME)
+			fighter.set_meta(META_KNOCKDOWN_TIMER, getup_t)
 			fighter.set_meta(META_KNOCKDOWN_LIE_LEFT, 0.0)
 			fighter._dodge_invulnerable = false
 			fighter.invuln_timer = maxf(fighter.invuln_timer, float(fighter.get_meta(META_GETUP_INVULN, KNOCKDOWN_GETUP_INVULN)))
 			fighter.spring_y_vel += 0.85
 			fighter.spring_pitch_vel += 0.55
-			fighter.hitstun_timer = KNOCKDOWN_GETUP_TIME
+			fighter.hitstun_timer = getup_t
 		else:
 			fighter.set_meta(META_KNOCKDOWN_TIMER, phase_t)
 			fighter.set_meta(META_KNOCKDOWN_LIE_LEFT, phase_t)
 			fighter.spring_y = lerpf(fighter.spring_y, -0.075, minf(1.0, dt * 10.0))
-			fighter.hitstun_timer = maxf(fighter.hitstun_timer, phase_t + KNOCKDOWN_GETUP_TIME)
+			fighter.hitstun_timer = maxf(fighter.hitstun_timer, phase_t + getup_t)
 	elif phase == KD_PHASE_GETUP:
 		if phase_t <= 0.0:
 			fighter.hitstun_timer = 0.0

@@ -2,6 +2,7 @@ extends RefCounted
 ## 未开阵只看自己的槽位。开阵后只用场上真实形态、世界圆心、半径和捕获名单。
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
+const AiPersona = preload("res://scripts/ai/AiPersonaProfiles.gd")
 
 const CAPTURE_RANGE: float = 12.0
 const EDGE_GAP: float = 1.4
@@ -12,6 +13,8 @@ static func own_closed(ai: FighterAI) -> bool:
 static func cast_range(ai: FighterAI) -> float:
 	var closed: bool = own_closed(ai)
 	var reach: float = minf(GameState.get_domain_radius(closed), float(ai._tactics.get("ult_range", 18.0)))
+	if closed and ai.difficulty >= 2:
+		reach = minf(reach, AiPersona.f(ai.style, "domain_open_range", reach))
 	return minf(CAPTURE_RANGE, reach) if closed and ai.difficulty >= 2 else reach
 
 static func approaching_cast(ai: FighterAI) -> bool:
@@ -82,13 +85,16 @@ static func try_counter(ai: FighterAI) -> bool:
 		return false
 	if not domain_affects_me(ai.fighter, ai.fighter.arena_ref):
 		return false
+	var trapped: bool = enemy_closed_barrier_active(ai.fighter)
 	if not ai._domain_roll_done:
 		ai._domain_roll_done = true
-		ai._domain_roll_pass = randf() < FighterAI.DOMAIN_COUNTER[ai.difficulty]
+		var base_p: float = FighterAI.DOMAIN_COUNTER[ai.difficulty]
+		var counter_p: float = base_p if trapped else clampf(base_p * AiPersona.f(ai.style, "domain_counter_mul", 1.0), 0.10, 0.98)
+		ai._domain_roll_pass = randf() < counter_p
 		if ai.difficulty >= 2 and not ai._can_cast(CombatIds.SLOT_F):
 			ai._domain_kite_timer = 0.32
-	if not ai._domain_roll_pass and (ai.difficulty < 2 or (ai.fighter.hp >= ai.fighter.max_hp * 0.78 \
-			and not enemy_closed_barrier_active(ai.fighter))):
+	var hp_floor: float = AiPersona.f(ai.style, "domain_counter_hp_floor", 0.78)
+	if not ai._domain_roll_pass and (ai.difficulty < 2 or (ai.fighter.hp >= ai.fighter.max_hp * hp_floor and not trapped)):
 		return false
 	if not ai.fighter._can_cancel_into("skill") or not ai._cast(CombatIds.SLOT_F):
 		return false

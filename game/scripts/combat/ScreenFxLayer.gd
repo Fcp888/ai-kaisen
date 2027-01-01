@@ -14,55 +14,8 @@ const SHADER_PATHS := {
 }
 ## 速度线和色散共享一次屏幕拷贝。对顶细边只做透明叠绘，无需抓取屏幕。
 const EFFECT_ORDER: Array[String] = ["shockwave", "radial_blur", "chromatic", "glitch", "clash", "invert"]
-const EDGE_SHADER := """
-shader_type canvas_item;
-render_mode unshaded;
-uniform sampler2D frame_tex : hint_screen_texture, repeat_disable, filter_linear;
-uniform vec2 focus_uv = vec2(0.5);
-uniform float intensity : hint_range(0.0, 16.0) = 0.0;
-uniform float streaks : hint_range(0.0, 1.0) = 0.0;
-uniform float progress : hint_range(0.0, 1.0) = 0.0;
-
-void fragment() {
-	vec2 pixel = max(SCREEN_PIXEL_SIZE, vec2(0.000001));
-	vec2 p = (SCREEN_UV - clamp(focus_uv, vec2(0.25), vec2(0.75))) * vec2(pixel.y / pixel.x, 1.0);
-	vec2 direction = p / max(length(p), 0.0001);
-	vec2 border = abs(SCREEN_UV * 2.0 - 1.0);
-	float edge = smoothstep(0.53, 1.0, max(border.x, border.y));
-	vec2 split = direction * pixel * clamp(intensity, 0.0, 16.0) * edge;
-	vec3 base = texture(frame_tex, SCREEN_UV).rgb;
-	base.r = texture(frame_tex, clamp(SCREEN_UV + split, vec2(0.0), vec2(1.0))).r;
-	base.b = texture(frame_tex, clamp(SCREEN_UV - split, vec2(0.0), vec2(1.0))).b;
-	// 按角度固定分束，随脉冲向外掠过。中心和准星区域不做分色或提亮。
-	float angle = atan(p.y, abs(p.x) < 0.00001 ? 0.00001 : p.x);
-	float sector = (angle / 6.2831853 + 0.5) * 112.0;
-	float seed = fract(sin(floor(sector) * 91.173) * 4375.13);
-	float ray = 1.0 - smoothstep(0.012, 0.075, abs(fract(sector) - 0.5));
-	float trail = smoothstep(0.02, 0.21, edge - seed * 0.48 - clamp(progress, 0.0, 1.0) * 0.42);
-	float alpha = ray * trail * edge * (0.35 + 0.65 * seed) * clamp(streaks, 0.0, 1.0);
-	COLOR = vec4(mix(base, vec3(0.84, 0.94, 1.0), alpha * 0.30), 1.0);
-}
-"""
-const CLASH_SHADER := """
-shader_type canvas_item;
-render_mode unshaded;
-uniform float power_level : hint_range(0.0, 1.0) = 0.0;
-uniform float balance : hint_range(-1.0, 1.0) = 0.0;
-uniform float phase = 0.0;
-
-void fragment() {
-	vec2 dist = min(UV, vec2(1.0) - UV) / max(SCREEN_PIXEL_SIZE, vec2(0.000001));
-	float edge = min(dist.x, dist.y);
-	float seam = 0.50 + 0.40 * clamp(balance, -1.0, 1.0);
-	float side = smoothstep(-0.04, 0.04, UV.x - seam);
-	float wave = sin((abs(UV.x - seam) + 0.38 * UV.y) * 29.0 - phase);
-	float glint = 1.0 - smoothstep(0.4, 2.6, abs(edge - 4.5 - 1.8 * wave));
-	float halo = 1.0 - smoothstep(0.0, 27.0, edge);
-	vec3 tint = mix(vec3(0.30, 0.89, 1.0), vec3(1.0, 0.53, 0.24), side);
-	float a = (glint * 0.43 + halo * 0.13) * (0.78 + 0.22 * wave);
-	COLOR = vec4(tint, clamp(a * power_level, 0.0, 0.56));
-}
-"""
+const EDGE_SHADER: Shader = preload("res://shaders/screen_edge_fx.gdshader")
+const CLASH_SHADER: Shader = preload("res://shaders/screen_clash_edge.gdshader")
 
 ## 低配探针：由 ArenaMain 注入 _is_low_perf（真实源为 SettingsPanel.perf_mode_enabled）。
 var low_perf_probe: Callable = Callable()
@@ -105,8 +58,7 @@ func _build_nodes() -> void:
 	for key: String in EFFECT_ORDER:
 		var shader: Shader
 		if key == "chromatic" or key == "clash":
-			shader = Shader.new()
-			shader.code = EDGE_SHADER if key == "chromatic" else CLASH_SHADER
+			shader = EDGE_SHADER if key == "chromatic" else CLASH_SHADER
 		else:
 			var path: String = str(SHADER_PATHS.get(key, ""))
 			if ResourceLoader.exists(path):

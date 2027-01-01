@@ -89,8 +89,7 @@ var _skill_bindings: Dictionary = {}
 
 static func badge_frame(ink: Color) -> StyleBoxFlat:
 	var frame: StyleBoxFlat = MenuStyle.style_box(Color("#091123F2"), Color(ink, 0.72), 1, 6)
-	frame.content_margin_left = 5
-	frame.content_margin_right = 5
+	frame.content_margin_left = 5; frame.content_margin_right = 5
 	return frame
 
 func build_stats(vb: VBoxContainer, compact: bool) -> void:
@@ -98,13 +97,11 @@ func build_stats(vb: VBoxContainer, compact: bool) -> void:
 	var info_panel: PanelContainer = PanelContainer.new()
 	info_panel.add_theme_stylebox_override("panel", MenuStyle.style_box(Color(0.07, 0.10, 0.19, 0.76), Color(0.32, 0.48, 0.72, 0.38), 1, 8))
 	var img: MarginContainer = MarginContainer.new()
-	img.add_theme_constant_override("margin_left", 14)
-	img.add_theme_constant_override("margin_right", 14)
-	img.add_theme_constant_override("margin_top", 5 if compact else 8)
-	img.add_theme_constant_override("margin_bottom", 5 if compact else 8)
+	img.add_theme_constant_override("margin_left", 14); img.add_theme_constant_override("margin_right", 14)
+	img.add_theme_constant_override("margin_top", 3 if compact else 8); img.add_theme_constant_override("margin_bottom", 3 if compact else 8)
 	info_panel.add_child(img)
 	var ivb: VBoxContainer = VBoxContainer.new()
-	ivb.add_theme_constant_override("separation", 4 if compact else 5)
+	ivb.add_theme_constant_override("separation", 2 if compact else 5)
 	img.add_child(ivb)
 
 	var name_r: HBoxContainer = HBoxContainer.new()
@@ -128,8 +125,7 @@ func build_stats(vb: VBoxContainer, compact: bool) -> void:
 	mechanic_badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	hero_record = Label.new()
 	var pill: StyleBoxFlat = MenuStyle.style_box(Color("#30291f"), Color("#80683e"), 1, 10)
-	pill.content_margin_left = 8
-	pill.content_margin_right = 8
+	pill.content_margin_left = 8; pill.content_margin_right = 8
 	hero_record.add_theme_stylebox_override("normal", pill)
 	hero_record.add_theme_font_size_override("font_size", 11)
 	hero_record.add_theme_color_override("font_color", Color("#e1c486"))
@@ -156,12 +152,12 @@ func build_skills(vb: VBoxContainer, compact: bool, focus_frame: StyleBoxFlat) -
 	# 交互式技能栏（点击可预览说明 + 联动右侧角色动作演示！）
 	var s_hdr: Label = Label.new()
 	s_hdr.text = "技能与键位    ·    选择技能预览动作"
-	s_hdr.add_theme_font_size_override("font_size", 13)
+	s_hdr.add_theme_font_size_override("font_size", 12 if compact else 13)
 	s_hdr.add_theme_color_override("font_color", Color(0.98, 0.82, 0.44))
 	vb.add_child(s_hdr)
 
 	var card: VBoxContainer = VBoxContainer.new()
-	card.add_theme_constant_override("separation", 2)
+	card.add_theme_constant_override("separation", 1 if compact else 2)
 	vb.add_child(card)
 	for slot: String in ["attack", "Q", "E", "R", "F"]:
 		var row: HBoxContainer = HBoxContainer.new()
@@ -171,7 +167,8 @@ func build_skills(vb: VBoxContainer, compact: bool, focus_frame: StyleBoxFlat) -
 			card.add_child(row)
 		else:
 			var tb: Button = Button.new()
-			tb.custom_minimum_size.y = 20 if compact else 24
+			tb.custom_minimum_size.y = 18 if compact else 24
+			tb.add_theme_font_size_override("font_size", 11 if compact else 13)
 			var sl: String = slot
 			tb.pressed.connect(func() -> void:
 				AudioManager.play("ui_click", -2.0)
@@ -189,11 +186,10 @@ func build_skills(vb: VBoxContainer, compact: bool, focus_frame: StyleBoxFlat) -
 			var cell: Label = Label.new()
 			cell.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			cell.custom_minimum_size.x = width
-			cell.add_theme_font_size_override("font_size", 12 if compact else 13)
-			if width == 106:
-				cell.add_theme_color_override("font_color", Color("#ACDBFF"))
-			elif width == 124:
-				cell.add_theme_color_override("font_color", Color("#CEE5FF"))
+			cell.add_theme_font_size_override("font_size", 11 if compact else 13)
+			cell.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+			if width == 106: cell.add_theme_color_override("font_color", Color("#ACDBFF"))
+			elif width == 124: cell.add_theme_color_override("font_color", Color("#CEE5FF"))
 			cell.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 			cell.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 			if width == 0:
@@ -297,4 +293,7 @@ func _style_skill(tb: Button, sl: String, accent: Color, selected: bool) -> void
 	else:
 		MenuStyle.style_button(tb, Color(0.07, 0.10, 0.19, 0.85), Color(0.13, 0.18, 0.30, 0.94), Color(0.30, 0.40, 0.56, 0.48), accent, 6)
 		tb.add_theme_color_override("font_color", Color(0.84, 0.90, 0.98))
+	for state: String in ["normal", "hover", "pressed", "disabled"]:
+		var sb: StyleBoxFlat = tb.get_theme_stylebox(state) as StyleBoxFlat
+		if sb != null: sb.content_margin_top = 0.0; sb.content_margin_bottom = 0.0
 	tb.add_theme_stylebox_override("focus", _focus_frame)

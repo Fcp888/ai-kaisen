@@ -3,29 +3,7 @@ extends RefCounted
 
 const MenuStyle = preload("res://scripts/ui/menu/MenuStyle.gd")
 
-const SKY_SHADER_CODE: String = """
-shader_type sky;
-uniform float u_time = 0.0;
-float hash21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-void sky() {
-	vec3 dir = EYEDIR;
-	float th = clamp(dir.y, 0.0, 1.0);
-	vec3 col = mix(vec3(0.28, 0.14, 0.34), vec3(0.032, 0.050, 0.155), smoothstep(0.0, 0.55, th));
-	col = mix(vec3(0.022, 0.028, 0.078), col, smoothstep(-0.20, 0.03, dir.y));
-	float wave1 = sin(dir.x * 2.8 + u_time * 0.18) * cos(dir.z * 2.4 - u_time * 0.12);
-	float wave2 = sin(dir.x * 5.2 - dir.z * 3.6 + u_time * 0.25) * 0.5;
-	float aur = smoothstep(-0.25, 0.85, wave1 + wave2);
-	float curtain = aur * smoothstep(0.02, 0.26, th) * (1.0 - smoothstep(0.42, 0.92, th));
-	vec3 ac = mix(vec3(0.14, 0.78, 0.74), vec3(0.54, 0.28, 0.96), 0.5 + 0.5 * sin(dir.x * 1.8 - u_time * 0.10));
-	col += ac * curtain * 0.34;
-	vec2 sp = dir.xz / (abs(dir.y) + 0.65) * 48.0;
-	vec2 cell = floor(sp); vec2 fr = fract(sp) - 0.5;
-	float sv = hash21(cell);
-	float star = (1.0 - smoothstep(0.0, 0.11, length(fr))) * step(0.84, sv);
-	col += vec3(0.92, 0.95, 1.0) * star * (0.55 + 0.45 * sin(u_time * 2.2 + sv * 30.0)) * smoothstep(0.05, 0.35, th);
-	COLOR = col;
-}
-"""
+const SKY_SHADER: Shader = preload("res://shaders/showcase_sky.gdshader")
 
 var _stage_root: Node3D
 var rim: DirectionalLight3D = null
@@ -64,33 +42,31 @@ func _build_environment() -> void:
 	e.background_mode = Environment.BG_SKY
 	var sky: Sky = Sky.new()
 	menu_sky_mat = ShaderMaterial.new()
-	var sh: Shader = Shader.new()
-	sh.code = SKY_SHADER_CODE
-	menu_sky_mat.shader = sh
+	menu_sky_mat.shader = SKY_SHADER
 	sky.sky_material = menu_sky_mat
 	e.sky = sky
 	e.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	e.ambient_light_energy = 0.74
+	e.ambient_light_energy = 0.56
 	e.tonemap_mode = Environment.TONE_MAPPER_ACES
 	e.glow_enabled = true
-	e.glow_intensity = 0.42
-	e.glow_strength = 0.70
-	e.glow_bloom = 0.04
+	e.glow_intensity = 0.30
+	e.glow_strength = 0.65
+	e.glow_bloom = 0.02
 	env.environment = e
 	world_env = env
 	_stage_root.add_child(env)
 
 func _build_lights_and_camera(cam_pos: Vector3, cam_look: Vector3) -> void:
 	var sun: DirectionalLight3D = DirectionalLight3D.new()
-	sun.rotation_degrees = Vector3(-30, 34, 0)
-	sun.light_color = Color(1.0, 0.91, 0.78)
-	sun.light_energy = 1.68
+	sun.rotation_degrees = Vector3(-40.0, 46.0, 0.0)
+	sun.light_color = Color(1.0, 0.93, 0.84)
+	sun.light_energy = 1.24
 	_stage_root.add_child(sun)
 
 	rim = DirectionalLight3D.new()
-	rim.rotation_degrees = Vector3(-18, -148, 0)
+	rim.rotation_degrees = Vector3(-18.0, -148.0, 0.0)
 	rim.light_color = Color(0.45, 0.78, 1.0)
-	rim.light_energy = 0.78
+	rim.light_energy = 0.62
 	_stage_root.add_child(rim)
 
 	camera = Camera3D.new()
@@ -318,7 +294,7 @@ func reset_visuals() -> void:
 	if ped_mat:
 		ped_mat.emission_energy_multiplier = 0.35
 	if is_instance_valid(rim):
-		rim.light_energy = 0.78
+		rim.light_energy = 0.62
 
 func set_sky_time(menu_time: float) -> void:
 	if menu_sky_mat:
@@ -330,7 +306,7 @@ func update_rim_breath(menu_time: float, entry_ratio: float) -> void:
 	# 只调能量，颜色仍交给换人补间。深色角色适度补光，浅色皮肤不过曝。
 	var luminance: float = rim.light_color.get_luminance()
 	var breathe: float = sin(menu_time * TAU / 3.8 - 0.4)
-	var energy: float = 0.84 - 0.12 * luminance + 0.052 * breathe + 0.14 * entry_ratio
+	var energy: float = 0.66 - 0.12 * luminance + 0.045 * breathe + 0.12 * entry_ratio
 	if absf(energy - rim.light_energy) >= 0.002:
 		rim.light_energy = energy
 

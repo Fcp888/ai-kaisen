@@ -1,6 +1,8 @@
 extends RefCounted
 ## 程序化短音效 PCM 合成、战斗/UI 音效触发与 4P 声道池限流调度模块。
 
+const AudioCharSignature = preload("res://scripts/autoload/audio/AudioCharSignature.gd")
+
 const PRIORITY_AMBIENT: int = 0
 const PRIORITY_NORMAL: int = 1
 const PRIORITY_SPECIAL: int = 2
@@ -113,6 +115,8 @@ static func make_accent(key: String, seconds: float) -> AudioStreamWAV:
 
 
 static func sfx_priority(sfx: String) -> int:
+	if sfx.begins_with("sig_"):
+		return PRIORITY_CRITICAL if sfx.ends_with("_domain") else PRIORITY_SPECIAL
 	match sfx:
 		"ko", "skill_domain", "impact_domain", "ui_click":
 			return PRIORITY_CRITICAL
@@ -215,7 +219,8 @@ static func play_voice(am: Node, sfx: String, volume_db: float, pitch_jitter: fl
 	if bool(am._released) or bool(am.sfx_muted) or bool(am._app_paused) or bool(am._unfocused) \
 			or not am.is_inside_tree() or am.is_queued_for_deletion():
 		return false
-	if sfx != "ui_click" and not am.can_process():
+	var is_ui_sfx: bool = sfx == "ui_click" or sfx.ends_with("_select")
+	if not is_ui_sfx and not am.can_process():
 		return false
 	var sound: AudioStream = am._streams.get(sfx) as AudioStream
 	var master_vol: float = float(am.master_volume)
@@ -223,17 +228,17 @@ static func play_voice(am: Node, sfx: String, volume_db: float, pitch_jitter: fl
 		return false
 	var now_ms: int = Time.get_ticks_msec()
 	var throttled: Dictionary = am.THROTTLED_SFX
-	var interval: int = int(throttled.get(sfx, ACCENT_COOLDOWNS.get(sfx, 0)))
+	var interval: int = int(throttled.get(sfx, ACCENT_COOLDOWNS.get(sfx, AudioCharSignature.get_cooldown_ms(sfx))))
 	var last_sfx_ms: Dictionary = am._last_sfx_ms
 	if interval > 0 and now_ms - int(last_sfx_ms.get(sfx, -interval)) < interval:
 		return false
 	var target: AudioStreamPlayer = acquire_voice(am, sfx)
 	if target == null:
 		return false
-	target.process_mode = Node.PROCESS_MODE_ALWAYS if sfx == "ui_click" else Node.PROCESS_MODE_INHERIT
+	target.process_mode = Node.PROCESS_MODE_ALWAYS if is_ui_sfx else Node.PROCESS_MODE_INHERIT
 	target.stream_paused = false
 	target.stream = sound
-	var trim_db: float = float(am.SFX_TRIM_DB.get(sfx, 0.0))
+	var trim_db: float = float(am.SFX_TRIM_DB.get(sfx, AudioCharSignature.get_trim_db(sfx)))
 	target.volume_db = clampf(
 		target.volume_db + volume_db + trim_db + float(am.sfx_volume_db) + linear_to_db(maxf(master_vol, 0.01)),
 		-60.0, 6.0
@@ -244,7 +249,7 @@ static func play_voice(am: Node, sfx: String, volume_db: float, pitch_jitter: fl
 		pitch *= 1.0 + am._pitch_rng.randf_range(-spread, spread)
 	var base_p: float = clampf(pitch, MIN_PITCH, MAX_PITCH) if is_finite(pitch) else 1.0
 	target.base_pitch = base_p
-	target.pitch_scale = base_p * (1.0 if sfx == "ui_click" else lerpf(1.0, 0.90, float(am._ko_mix)))
+	target.pitch_scale = base_p * (1.0 if is_ui_sfx else lerpf(1.0, 0.90, float(am._ko_mix)))
 	target.play()
 	if not target.has_stream_playback():
 		return false
@@ -307,11 +312,14 @@ static func play_ko_impact(am: Node) -> void:
 	am._refresh_duck()
 
 
-static func play_skill_ready(am: Node, is_domain: bool = false) -> void:
+static func play_skill_ready(am: Node, is_domain: bool = false, char_id: String = "") -> void:
+	var bias: float = AudioCharSignature.get_pitch_bias(char_id)
 	if is_domain:
-		play_sound(am, "pickup_orb", -4.5, 0.0, 0.67)
+		play_sound(am, "pickup_orb", -4.5, 0.0, clampf(0.67 * bias, MIN_PITCH, MAX_PITCH))
 	else:
-		play_sound(am, "pickup_orb", -7.5, 0.0, 1.50)
+		play_sound(am, "pickup_orb", -7.5, 0.0, clampf(1.50 * bias, MIN_PITCH, MAX_PITCH))
+	if not AudioCharSignature.normalize_char_id(char_id).is_empty():
+		play_char_sfx(am, char_id, "ready", -4.0 if is_domain else -6.5)
 
 
 static func play_pickup(am: Node, kind: String = "mp") -> void:
@@ -347,15 +355,18 @@ static func play_ui(am: Node, kind: String) -> void:
 	play_sound(am, "ui_click", -9.0 if kind == "hover" else -1.5, 0.0, pitch)
 
 
-static func play_hit_combo(am: Node, heavy: bool, combo_count: int) -> void:
+static func play_hit_combo(am: Node, heavy: bool, combo_count: int, char_id: String = "") -> void:
 	var step: int = clampi(combo_count, 1, 15)
 	var bonus_db: float = 0.0
 	if step >= 10:
 		bonus_db = 1.6
 	elif step >= 5:
 		bonus_db = 0.8
-	var mix: Vector2 = impact_variation(am._pitch_rng, step)
+	var bias: float = AudioCharSignature.get_pitch_bias(char_id)
+	var mix: Vector2 = impact_variation(am._pitch_rng, step, bias)
 	play_voice(am, "hit_heavy" if heavy else "hit_light", bonus_db + linear_to_db(mix.y), 0.0, mix.x)
+	if not AudioCharSignature.normalize_char_id(char_id).is_empty():
+		play_char_sfx(am, char_id, "hit", (-3.5 if heavy else -5.5) + bonus_db * 0.5)
 
 
 static func play_prop_hit(am: Node, hp_ratio: float, is_core: bool = false) -> void:
@@ -374,3 +385,38 @@ static func play_prop_break(am: Node, is_core: bool = false) -> void:
 		play_voice(am, "impact_domain", -7.0, 0.0, 1.18)
 	else:
 		play_sound(am, "pillar_break", -1.0, 0.0, 1.06)
+
+
+static func char_combo_pitch(char_id: String, combo_count: int = 1) -> float:
+	return clampf(combo_pitch(combo_count) * AudioCharSignature.get_pitch_bias(char_id), MIN_PITCH, MAX_PITCH)
+
+
+static func play_char_sfx(am: Node, char_id: String, kind: String, vol_db: float = 0.0) -> void:
+	var cid: String = AudioCharSignature.normalize_char_id(char_id)
+	if cid.is_empty() or not is_finite(vol_db):
+		return
+	var spec: Dictionary = AudioCharSignature.resolve_kind(kind)
+	var base_kind: String = str(spec["base"])
+	var sfx_key: String = AudioCharSignature.ensure_stream(am._streams, cid, base_kind)
+	if sfx_key.is_empty():
+		return
+	var pitch: float = clampf(float(spec["pitch"]), MIN_PITCH, MAX_PITCH)
+	play_voice(am, sfx_key, vol_db + float(spec["db"]), float(spec["jitter"]), pitch)
+
+
+static func play_domain_signature(am: Node, char_id: String) -> void:
+	var cid: String = AudioCharSignature.normalize_char_id(char_id)
+	if cid.is_empty():
+		return
+	var profile: Dictionary = AudioCharSignature.get_profile(cid)
+	var sfx_key: String = AudioCharSignature.ensure_stream(am._streams, cid, "domain")
+	if sfx_key.is_empty():
+		return
+	var dom_pitch: float = float(profile.get("domain_pitch", 1.0))
+	play_voice(am, sfx_key, -1.0, 0.0, dom_pitch)
+	var ratios: Array = AudioCharSignature.get_harmonic_ratios(cid)
+	if ratios.size() >= 2:
+		var overtone_key: String = AudioCharSignature.ensure_stream(am._streams, cid, "select")
+		if not overtone_key.is_empty():
+			var overtone_pitch: float = clampf(float(ratios[1]) * 0.72, MIN_PITCH, MAX_PITCH)
+			play_voice(am, overtone_key, -9.5, 0.0, overtone_pitch)

@@ -3,6 +3,7 @@ extends RefCounted
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const AiDomain = preload("res://scripts/ai/modules/AiDomain.gd")
+const AiPersona = preload("res://scripts/ai/AiPersonaProfiles.gd")
 const AREA_WINDUP: int = -2
 
 ## 仅在换敌采样时看全场。分数单位是米，越小越优先；近似同分保留原锁定。
@@ -78,10 +79,11 @@ static func _peel_value(ally: FighterController, foe: FighterController) -> floa
 ## 以最大化最近追兵的脱离角为准。两侧夹击时沿垂直方向脱围，不归一化相消的合力。
 static func _escape_pressure(ai: FighterAI, enemies: Array[FighterController]) -> Vector3:
 	var incoming: Array[Vector3] = []
+	var press_r: float = AiPersona.f(ai.style, "ffa_pressure_radius", 9.0)
 	for foe in enemies:
 		var offset: Vector3 = foe.global_position - ai.fighter.global_position
 		var distance: float = offset.length()
-		if distance >= 9.0 or (foe.opponent != ai.fighter and distance > FighterAI.REACH_HEAVY):
+		if distance >= press_r or (foe.opponent != ai.fighter and distance > FighterAI.REACH_HEAVY):
 			continue
 		offset.y = 0.0
 		incoming.append(offset.normalized() if not offset.is_zero_approx() else Vector3.FORWARD)
@@ -178,10 +180,11 @@ static func _evade(ai: FighterAI, direction: Vector3, impact: float, strong: boo
 	if not ai.fighter.try_dodge(direction):
 		return false
 	ai._dodge_lock = FighterAI.DODGE_LOCK[ai.difficulty]
-	ai._counter_window = 0.62 if ai.difficulty >= 2 else 0.0
+	ai._counter_window = 0.62 * AiPersona.f(ai.style, "counter_window_mul", 1.0) if ai.difficulty >= 2 else 0.0
 	ai._dodge_jump_after = -1.0
 	# 跳会回收闪避无敌。预估打击越过自己后再切跳，不提前浪费这次闪避。
-	if strong and grounded and ai.difficulty >= 2 and randf() < FighterAI.JUMP_CANCEL[ai.difficulty]:
+	var jc_p: float = clampf(FighterAI.JUMP_CANCEL[ai.difficulty] * AiPersona.f(ai.style, "jump_cancel_mul", 1.0), 0.0, 0.92)
+	if strong and grounded and ai.difficulty >= 2 and randf() < jc_p:
 		ai._dodge_jump_after = clampf(impact + 0.055, 0.14, 0.28)
 	return true
 
@@ -219,7 +222,7 @@ static func try_evade(ai: FighterAI, busy: bool) -> bool:
 	if step != ai._opp_step_seen:
 		ai._opp_step_seen = step
 		ai._opp_react_at = ai._clock + FighterAI.REACTION[ai.difficulty]
-		var chance: float = FighterAI.CANCEL_DODGE[ai.difficulty]
+		var chance: float = clampf(FighterAI.CANCEL_DODGE[ai.difficulty] * AiPersona.f(ai.style, "cancel_dodge_mul", 1.0), 0.0, 0.94)
 		if melee and step < 3:
 			chance *= 0.5
 		if melee and ai._mirroring_player() and ai._finisher > 0:
@@ -237,12 +240,22 @@ static func try_evade(ai: FighterAI, busy: bool) -> bool:
 	var d: Vector3 = (-ai._dir + ai._side * ai.strafe_dir * 0.7).normalized()
 	if ai._cornered():
 		d = (ai._side * ai.strafe_dir + ai._center_dir() * 0.6).normalized()
+	else:
+		var fwd_bias: float = AiPersona.f(ai.style, "dodge_forward_bias", 0.0) - (0.30 if AiPersona.is_low_hp_kite(ai) else 0.0)
+		if fwd_bias > 0.2 and not area and ai._dist_flat > 2.0 and not AiDomain.holding_enemy_edge(ai):
+			var cut: Vector3 = (ai._dir * fwd_bias + ai._side * ai.strafe_dir * 0.92).normalized()
+			if ai._dash_path_clear(cut):
+				d = cut
+		elif fwd_bias < -0.2:
+			d = (-ai._dir * 1.15 + ai._side * ai.strafe_dir * 0.55).normalized()
+		elif absf(fwd_bias) < 0.1 and ai.style == CombatIds.CHAR_CLAUDE:
+			d = (-ai._dir * 0.35 + ai._side * ai.strafe_dir * 0.95).normalized()
 	if not _evade(ai, d, remain, area or step >= 3):
 		return false
 	ai._opp_dodge_go = false
 	return true
 
-## 选择闪避方向：优先垂直于弹道、远离弹道线；贴墙不往墙外闪，也不闪进对手怀里
+## 选择闪避方向：优先垂直于弹道、远离弹道线；贴墙不往墙外闪，安全前提下按角色人格微调前切或后拉
 static func pick_dodge_dir(ai: FighterAI, lat: Vector3) -> Vector3:
 	var d: Vector3 = lat
 	if d.length_squared() < 0.04:
@@ -252,4 +265,12 @@ static func pick_dodge_dir(ai: FighterAI, lat: Vector3) -> Vector3:
 		d = ai._side * (1.0 if ai._side.dot(outward) < 0.0 else -1.0)
 	if d.dot(ai._dir) > 0.6:
 		d = ai._side * (1.0 if d.dot(ai._side) >= 0.0 else -1.0)
+	if not ai._cornered() and not AiDomain.holding_enemy_edge(ai):
+		var fwd_bias: float = AiPersona.f(ai.style, "dodge_forward_bias", 0.0) - (0.28 if AiPersona.is_low_hp_kite(ai) else 0.0)
+		if fwd_bias > 0.2 and ai._dist_flat > 3.2:
+			var cut: Vector3 = (d.normalized() + ai._dir * 0.28).normalized()
+			if ai._dash_path_clear(cut):
+				d = cut
+		elif fwd_bias < -0.2:
+			d = (d.normalized() - ai._dir * 0.28).normalized()
 	return d.normalized() if d.length_squared() > 0.01 else ai._side * ai.strafe_dir

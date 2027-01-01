@@ -3,11 +3,9 @@ extends RefCounted
 
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const AiDomain = preload("res://scripts/ai/modules/AiDomain.gd")
+const AiPersona = preload("res://scripts/ai/AiPersonaProfiles.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
-
 const COOLING_CORE: String = "cooling_core"
-const RANGED_PUNISH: Array[String] = [CombatIds.SLOT_E, CombatIds.SLOT_Q]
-const CLOSE_PUNISH: Array[String] = [CombatIds.SLOT_Q, CombatIds.SLOT_E]
 
 ## 困难及以上：第三拳命中（对手重度硬直）后直接取消成技能；炼狱及以上允许截断第 4 拳直接取消
 static func special_cancel(ai: FighterAI) -> bool:
@@ -48,7 +46,7 @@ static func try_punish_dodge_end(ai: FighterAI) -> bool:
 	var landing: Vector3 = ai._op.global_position + flat_vel * remain * 0.75 + Vector3(0.0, 1.0, 0.0)
 	var from: Vector3 = ai.fighter.global_position + Vector3(0.0, 1.1, 0.0)
 
-	var order: Array[String] = RANGED_PUNISH if ai._dist_flat >= 6.0 else CLOSE_PUNISH
+	var order: Array[String] = AiPersona.punish_order(ai.style, ai._dist_flat >= 6.0)
 	for slot: String in order:
 		if slot == CombatIds.SLOT_E:
 			if ai._mobility_e or not ai._can_cast(CombatIds.SLOT_E):
@@ -67,7 +65,8 @@ static func think_execute(ai: FighterAI) -> void:
 		if ai._dist_flat < 3.9:
 			ai._start_combo(mini(FighterAI.COMBO_MAX[ai.difficulty], ai._combo_cap))
 		return
-	if ai._dist_flat < 3.7 and absf(ai._op.global_position.y - ai.fighter.global_position.y) < 1.8:
+	var melee_d: float = 3.7 if AiPersona.b(ai.style, "execute_rush_melee", true) and not AiPersona.is_low_hp_kite(ai) else 2.6
+	if ai._dist_flat < melee_d and absf(ai._op.global_position.y - ai.fighter.global_position.y) < 1.8:
 		ai._start_combo(mini(FighterAI.COMBO_MAX[ai.difficulty], ai._combo_cap))
 		return
 	if not ai._mobility_e and ai._can_cast(CombatIds.SLOT_E) and ai._dist_flat >= ai._e_range.x and ai._dist_flat <= ai._e_range.y:
@@ -182,7 +181,8 @@ static func decide(ai: FighterAI) -> void:
 		return
 	if try_follow_up(ai):
 		return
-	if ai._opponent_execute() and not ai._giant_far_engage():
+	var exec_hp: float = AiPersona.f(ai.style, "execute_hp_ratio", 0.28)
+	if (ai._opponent_execute() or (ai.difficulty >= FighterAI.DIFF_MASTER and ai._breakaway.is_zero_approx() and ai._op.max_hp > 0.0 and ai._op.hp < ai._op.max_hp * exec_hp)) and not ai._giant_far_engage():
 		think_execute(ai)
 		return
 	if try_detonate_cooling_core(ai):
@@ -255,9 +255,11 @@ static func try_ultimate(ai: FighterAI) -> bool:
 		return false
 	if ai._expect_domain():
 		return false
-	var locked: bool = ai._opponent_locked()
-	if ai.difficulty >= 2 or locked or ai.style == CombatIds.CHAR_CHATGPT or ai.style == CombatIds.CHAR_GEMINI \
-			or ai._ult_wait >= FighterAI.ULT_PATIENCE[ai.difficulty]:
+	var locked: bool = ai._opponent_locked() or ai._opponent_recovering()
+	var low_op: bool = ai._op.max_hp > 0.0 and ai._op.hp < ai._op.max_hp * 0.45
+	var wait_cap: float = minf(FighterAI.ULT_PATIENCE[ai.difficulty], AiPersona.f(ai.style, "domain_max_wait", 1.0)) if ai.difficulty >= 2 else FighterAI.ULT_PATIENCE[ai.difficulty]
+	var ready_win: bool = (locked or ai._can_cast(CombatIds.SLOT_E) or ai._can_cast(CombatIds.SLOT_R)) if ai.style == CombatIds.CHAR_GEMINI else (locked or low_op or not AiPersona.b(ai.style, "domain_wait_lock", false))
+	if (ai.difficulty >= 2 and ready_win) or (ai.difficulty < 2 and (locked or ai.style == CombatIds.CHAR_CHATGPT)) or ai._ult_wait >= wait_cap:
 		ai._ult_wait = 0.0
 		return ai._cast(CombatIds.SLOT_F)
 	ai._ult_wait += FighterAI.THINK_INTERVAL[ai.difficulty]
@@ -271,31 +273,32 @@ static func think_silenced(ai: FighterAI) -> void:
 	if ai._dist_flat < 5.0 and ai.difficulty >= 1 and randf() < 0.45:
 		ai._start_backslide()
 
-## 小鲸鲸 v0.3：中远距水弹风筝 + E 巨鲸冲击抓硬直/中距压制
+## 小鲸鲸：深海控场风筝手 —— 优先 R 漩涡接 Q/E 连招，对手贴脸果断反推拉距
 static func think_whale(ai: FighterAI) -> void:
 	var rate: float = FighterAI.SKILL_RATE[ai.difficulty]
-	# 1) E 巨鲸冲击（4m~22m）：对手硬直/收招/施法时高意愿抓死，平时中距压制
+	# 1) R 深海漩涡起手（手握 Q/E 时优先控场拉扯接连招）
+	if ai._can_cast(CombatIds.SLOT_R) and ai._dist_flat > 4.8 and ai._dist_flat < 18.5:
+		var pr: float = (0.85 if ai._can_cast(CombatIds.SLOT_Q) or ai._opponent_locked() else 0.58) * rate
+		if randf() < pr and ai._cast(CombatIds.SLOT_R):
+			return
+	# 2) E 巨鲸冲击抓硬直/中距压制
 	if ai._can_cast(CombatIds.SLOT_E) and ai._dist_flat > ai._e_range.x and ai._dist_flat < ai._e_range.y:
-		var p: float = (0.9 if ai._opponent_locked() or ai._opponent_recovering() else 0.45) * rate
+		var p: float = (0.92 if ai._opponent_locked() or ai._opponent_recovering() else 0.48) * rate
 		if randf() < p and ai._cast(CombatIds.SLOT_E, ai._aim_at_opponent(ai._e_speed)):
 			return
-	# 2) 中远距思维水弹
-	if ai._can_cast(CombatIds.SLOT_Q) and ai._dist_flat > 4.2 and ai._dist_flat < 24.0 and randf() < 0.80 * rate:
+	# 3) 中远距思维水弹风筝
+	if ai._can_cast(CombatIds.SLOT_Q) and ai._dist_flat > 4.0 and ai._dist_flat < 24.0 and randf() < 0.84 * rate:
 		ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed))
 		return
-	# 3) 深海漩涡：把跑远 / 起跳的对手拽回来（贴脸放等于白给）
-	if ai._can_cast(CombatIds.SLOT_R) and ai._dist_flat > 5.0 and ai._dist_flat < 18.0 and randf() < 0.55 * rate:
-		ai._cast(CombatIds.SLOT_R)
-		return
-	# 4) 被贴脸：水弹贴脸三连 / 短体术 / 拉开
-	if ai._dist_flat < 3.2:
-		if ai._can_cast(CombatIds.SLOT_Q) and randf() < 0.55 * rate and ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed)):
+	# 4) 被贴脸：优先水弹反推 / 果断后滑拉开，减少硬拼体术
+	if ai._dist_flat < 3.5:
+		if ai._can_cast(CombatIds.SLOT_Q) and randf() < 0.72 * rate and ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed)):
 			return
-		if randf() < 0.6:
-			ai._start_combo(randi_range(1, 3))
-			return
-		if randf() < 0.5:
+		if not ai._cornered() and not ai._enemy_closed_barrier_active() and randf() < 0.68:
 			ai._start_backslide()
+			return
+		if randf() < 0.55:
+			ai._start_combo(randi_range(1, 2))
 
 ## R 在 0.20s 前摇后按三维球判定。先排除高台隔层、无敌和正被击退出圈的目标。
 static func claude_r_in_reach(ai: FighterAI) -> bool:
@@ -313,10 +316,11 @@ static func think_claude(ai: FighterAI) -> void:
 			and ai._dist > FighterAI.REACH_LIGHT and ai._dist < 22.0 and ai._can_cast(CombatIds.SLOT_Q) and randf() < rate:
 		if ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed)):
 			return
-	# 1) E 封禁制裁（4m~16m）：对手收招/施法时高意愿打断，平时中距压制
+	# 1) E 封禁制裁（4m~16m）：专盯敌方起手/施法/收招破招封技，平时冷静留招
 	if ai._can_cast(CombatIds.SLOT_E) and ai._dist_flat > ai._e_range.x \
 			and ai._dist_flat < ai._e_range.y and ai._op.invuln_timer <= 0.22:
-		var p: float = (0.92 if ai._opponent_recovering() or ai._opponent_locked() else 0.38) * rate
+		var windup: bool = ai._op.state_name == FighterAI.STATE_CAST or ai._op.state_name == FighterAI.STATE_ATTACK
+		var p: float = (0.96 if windup or ai._opponent_recovering() or ai._opponent_locked() else 0.30) * rate
 		if randf() < p and ai._cast(CombatIds.SLOT_E, ai._aim_at_opponent(ai._e_speed)):
 			return
 	# 2) 对手贴脸 / 硬直时接「拒绝请求」震开（判定半径 9.5m）
@@ -351,7 +355,7 @@ static func think_chatgpt(ai: FighterAI) -> void:
 			and ai._dist_flat >= 3.6 and ai._dist_flat < 20.0 and randf() < 0.92 * rate:
 		if ai._cast(CombatIds.SLOT_R):
 			return
-	if can_surge and not locked and randf() < 0.85 * rate:
+	if can_surge and not locked and randf() < 0.92 * rate:
 		if ai._cast(CombatIds.SLOT_E, ai._aim_flat()):
 			return
 	# 3) 贴身追击
@@ -383,14 +387,19 @@ static func think_gemini(ai: FighterAI) -> void:
 	if ai._can_cast(CombatIds.SLOT_Q) and ai._dist_flat > 1.4 and ai._dist_flat < q_max and randf() < 0.82 * rate:
 		ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed))
 		return
-	# 3) 四角星雨：对手被控 / 站桩 / 远距离时封走位
-	if ai._can_cast(CombatIds.SLOT_R) and ai._dist_flat > 4.0 and randf() < (0.75 if ai._opponent_locked() else 0.45) * rate:
+	# 3) 四角星雨：占领高台俯射或对手被控时极高意愿倾泻星雨
+	var high_adv: bool = ai.fighter.global_position.y - ai._op.global_position.y > 1.2
+	if ai._can_cast(CombatIds.SLOT_R) and ai._dist_flat > 3.6 and randf() < (0.90 if high_adv or ai._opponent_locked() else 0.52) * rate:
 		ai._cast(CombatIds.SLOT_R)
 		return
-	# 4) 贴身短连段
-	if ai._dist_flat < 3.4 and randf() < 0.75:
-		ai._start_combo(randi_range(2, 3))
-		return
+	# 4) 贴身短连段（低血时改为灵动后滑拉开反打）
+	if ai._dist_flat < 3.4:
+		if AiPersona.is_low_hp_kite(ai) and not ai._cornered() and not ai._enemy_closed_barrier_active():
+			ai._start_backslide()
+			return
+		if randf() < 0.75:
+			ai._start_combo(randi_range(2, 3))
+			return
 	think_melee_and_space(ai)
 
 ## 超大场追击时穿插预判 Q，优先用位移拉近距离。
@@ -401,19 +410,15 @@ static func think_giant_far(ai: FighterAI) -> void:
 	if ai.move_mode != FighterAI.MOVE_SLIDE:
 		ai.move_mode = FighterAI.MOVE_APPROACH
 	var rate: float = FighterAI.SKILL_RATE[ai.difficulty]
-	# 白龙娘 E 龙翼突进为前冲位移（约 5~7m），超大场远距直接用来缩短间距。
-	if ai._mobility_e and ai.difficulty >= 1 and ai._can_cast(CombatIds.SLOT_E) and randf() < 0.75 * rate:
-		if ai._cast(CombatIds.SLOT_E, ai._aim_flat()):
-			return
+	if ai._mobility_e and ai.difficulty >= 1 and ai._can_cast(CombatIds.SLOT_E) and randf() < 0.75 * rate and ai._cast(CombatIds.SLOT_E, ai._aim_flat()):
+		return
 	var locked: bool = ai._opponent_locked()
-	if locked and ai.difficulty >= 1:
-		if not ai._mobility_e and ai._can_cast(CombatIds.SLOT_E) and ai._dist_flat <= ai._e_range.y * 1.15:
-			if ai._cast(CombatIds.SLOT_E, ai._aim_at_opponent(ai._e_speed)):
-				return
-	if ai._dist_flat <= 48.0 and ai._clock >= ai._giant_q_at and ai._can_cast(CombatIds.SLOT_Q):
-		if randf() < (0.75 if locked else 0.22) * rate:
-			if ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed)):
-				ai._giant_q_at = ai._clock + 2.8
+	if locked and ai.difficulty >= 1 and not ai._mobility_e and ai._can_cast(CombatIds.SLOT_E) and ai._dist_flat <= ai._e_range.y * 1.15:
+		if ai._cast(CombatIds.SLOT_E, ai._aim_at_opponent(ai._e_speed)):
+			return
+	if ai._dist_flat <= 48.0 and ai._clock >= ai._giant_q_at and ai._can_cast(CombatIds.SLOT_Q) and randf() < (0.75 if locked else 0.22) * rate:
+		if ai._cast(CombatIds.SLOT_Q, ai._aim_at_opponent(ai._q_speed)):
+			ai._giant_q_at = ai._clock + 2.8
 
 ## 通用：近身起体术连段，否则交给距离带走位
 static func think_melee_and_space(ai: FighterAI) -> void:

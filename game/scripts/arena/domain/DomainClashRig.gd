@@ -26,6 +26,16 @@ var sw_mesh: PlaneMesh = null
 var sw_t: float = -1.0
 var arcs: Array[MeshInstance3D] = []
 var arc_mats: Array[ShaderMaterial] = []
+var dual_core_root: Node3D = null
+var dual_inner_orb: MeshInstance3D = null
+var dual_outer_orb: MeshInstance3D = null
+var dual_core_ring: MeshInstance3D = null
+var dual_inner_mat: StandardMaterial3D = null
+var dual_outer_mat: StandardMaterial3D = null
+var dual_ring_mat: StandardMaterial3D = null
+var _color_a: Color = Color(0.28, 0.84, 1.0)
+var _color_b: Color = Color(0.92, 0.42, 0.78)
+var _dual_shatter: bool = false
 var multi_fx: MultiFx = MultiFx.new()
 
 func _load_shader(path: String) -> Shader:
@@ -129,10 +139,12 @@ func build(root: Node3D, canopy: Node3D, initial_radius: float) -> void:
 			var mat: ShaderMaterial = ShaderMaterial.new()
 			mat.shader = arc_shader
 			mat.set_shader_parameter("seed", 17.0 if i == 0 else 63.0)
-			mat.set_shader_parameter("intensity", 1.8)
-			mat.set_shader_parameter("jaggedness", 0.8)
-			mat.set_shader_parameter("restrike_rate", 14.0)
-			mat.set_shader_parameter("duty", 0.9)
+			mat.set_shader_parameter("intensity", 2.35)
+			mat.set_shader_parameter("core_width", 0.045)
+			mat.set_shader_parameter("glow_width", 0.30)
+			mat.set_shader_parameter("jaggedness", 0.85)
+			mat.set_shader_parameter("restrike_rate", 16.0)
+			mat.set_shader_parameter("duty", 0.94)
 			var arc: MeshInstance3D = MeshInstance3D.new()
 			arc.name = "ClashArc%d" % i
 			arc.mesh = quad
@@ -142,7 +154,42 @@ func build(root: Node3D, canopy: Node3D, initial_radius: float) -> void:
 			canopy.add_child(arc)
 			arcs.append(arc)
 			arc_mats.append(mat)
+	_build_dual_core(canopy)
 	multi_fx.build(canopy, initial_radius)
+
+func _make_core_mat(col: Color) -> StandardMaterial3D:
+	var mat: StandardMaterial3D = StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat.albedo_color = col
+	return mat
+
+func _build_dual_core(canopy: Node3D) -> void:
+	dual_core_root = Node3D.new(); dual_core_root.name = "DualClashCore"; dual_core_root.visible = false
+	canopy.add_child(dual_core_root)
+	var inner_mesh: SphereMesh = SphereMesh.new()
+	inner_mesh.radius = 0.44; inner_mesh.height = 0.88; inner_mesh.radial_segments = 24; inner_mesh.rings = 14
+	dual_inner_mat = _make_core_mat(Color(1.0, 0.96, 0.90, 0.82))
+	dual_inner_orb = MeshInstance3D.new(); dual_inner_orb.name = "DualInnerCore"
+	dual_inner_orb.mesh = inner_mesh; dual_inner_orb.material_override = dual_inner_mat
+	dual_inner_orb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	dual_core_root.add_child(dual_inner_orb)
+	var outer_mesh: SphereMesh = SphereMesh.new()
+	outer_mesh.radius = 0.82; outer_mesh.height = 1.64; outer_mesh.radial_segments = 24; outer_mesh.rings = 14
+	dual_outer_mat = _make_core_mat(Color(0.55, 0.85, 1.0, 0.36))
+	dual_outer_orb = MeshInstance3D.new(); dual_outer_orb.name = "DualOuterHalo"
+	dual_outer_orb.mesh = outer_mesh; dual_outer_orb.material_override = dual_outer_mat
+	dual_outer_orb.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	dual_core_root.add_child(dual_outer_orb)
+	var ring_mesh: TorusMesh = TorusMesh.new()
+	ring_mesh.outer_radius = 1.24; ring_mesh.inner_radius = 1.12; ring_mesh.rings = 32; ring_mesh.ring_segments = 6
+	dual_ring_mat = _make_core_mat(Color(0.95, 0.92, 0.84, 0.56))
+	dual_core_ring = MeshInstance3D.new(); dual_core_ring.name = "DualClashRing"
+	dual_core_ring.mesh = ring_mesh; dual_core_ring.material_override = dual_ring_mat
+	dual_core_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	dual_core_root.add_child(dual_core_ring)
 
 func apply_radius(active_radius: float, is_closed_barrier: bool, is_active: bool, radius_changed: bool) -> void:
 	if shield != null:
@@ -175,19 +222,37 @@ func apply_detail(low: bool, clash_active: bool, elapsed: float) -> void:
 	if low:
 		for arc: MeshInstance3D in arcs:
 			arc.visible = false
+		if dual_core_root != null:
+			dual_core_root.visible = false
 	multi_fx.apply_detail(low)
 
+func _apply_dual_arc_colors() -> void:
+	for i: int in range(arc_mats.size()):
+		var c: Color = _color_a if i == 0 else _color_b
+		var boosted: Color = Color.from_hsv(c.h, clampf(c.s * 1.2 + 0.08, 0.0, 1.0), clampf(c.v * 1.1, 0.0, 1.0), 1.0)
+		arc_mats[i].set_shader_parameter("glow_color", boosted)
+		arc_mats[i].set_shader_parameter("core_color", boosted.lightened(0.42))
+
 func apply_palette(domain_a: Dictionary, accent: Color, is_closed_barrier: bool, clash_active: bool) -> void:
-	# batch3：法阵逐笔绘制（对顶立即成阵）、结界球配色、冲击环复位、电弧辉光色。
+	var mode: int = int(domain_a.get("mode", 0))
+	_color_a = domain_a.get("primary", accent) as Color
+	_color_b = domain_a.get("secondary", accent) as Color
 	if magic_mat != null:
-		magic_mat.set_shader_parameter("color", domain_a["primary"])
-		magic_mat.set_shader_parameter("lit_color", domain_a["secondary"])
+		magic_mat.set_shader_parameter("color", _color_a)
+		magic_mat.set_shader_parameter("lit_color", _color_b)
+		magic_mat.set_shader_parameter("sign_count", 12 if mode == 0 else (16 if mode == 1 else (20 if mode == 2 else 24)))
+		magic_mat.set_shader_parameter("spin_speed", 0.35 if mode == 0 else (-0.75 if mode == 1 else (0.65 if mode == 2 else 1.15)))
 	if shield_mat != null and is_closed_barrier:
-		shield_mat.set_shader_parameter("shield_color", domain_a["primary"])
-		shield_mat.set_shader_parameter("hit_color", domain_a["secondary"])
+		shield_mat.set_shader_parameter("shield_color", _color_a)
+		shield_mat.set_shader_parameter("hit_color", _color_b)
+		shield_mat.set_shader_parameter("hex_scale", 6.0 if mode == 0 else (11.0 if mode == 1 else (7.5 if mode == 2 else 13.0)))
+		shield_mat.set_shader_parameter("line_width", 0.14 if mode == 0 else (0.24 if mode == 1 else (0.16 if mode == 2 else 0.20)))
+		shield_mat.set_shader_parameter("flow_speed", 0.90 if mode == 0 else (0.45 if mode == 1 else (1.15 if mode == 2 else 1.55)))
+	if sw_mat != null:
+		sw_mat.set_shader_parameter("streak_count", 32.0 if mode == 0 else (64.0 if mode == 1 else (48.0 if mode == 2 else 80.0)))
+		sw_mat.set_shader_parameter("streaks", 0.45 if mode == 0 else (0.85 if mode == 1 else (0.72 if mode == 2 else 0.90)))
 	if clash_active:
-		for mat: ShaderMaterial in arc_mats:
-			mat.set_shader_parameter("glow_color", accent)
+		_apply_dual_arc_colors()
 	trigger_sw_ring(accent)
 
 func set_shield_appear(expand: float, is_closed_barrier: bool) -> void:
@@ -250,21 +315,40 @@ func update(delta: float, elapsed: float, clash_active: bool, low_perf: bool, he
 	if sw_t >= 0.0:
 		advance_sw_ring(delta)
 	if clash_active and not low_perf and not headless and not arcs.is_empty() and multi_fx._active_count < 3:
-		_update_arcs(owner_fighter, challenger_fighter, center_pos, active_radius)
+		_update_arcs(elapsed, owner_fighter, challenger_fighter, center_pos, active_radius)
+	elif dual_core_root != null and not _dual_shatter:
+		dual_core_root.visible = false
 
 func configure_multi_clash(clash_count: int, participants: Array[Dictionary], active_radius: float) -> void:
 	multi_fx.configure(clash_count, participants, active_radius)
-	if clash_count >= 3:
+	if participants.size() >= 2:
+		_color_a = participants[0].get("color", _color_a) as Color
+		_color_b = participants[1].get("color", _color_b) as Color
+		_apply_dual_arc_colors()
+	if clash_count >= 3 or clash_count < 2:
 		for arc: MeshInstance3D in arcs:
 			arc.visible = false
+		if dual_core_root != null:
+			dual_core_root.visible = false
 
 func update_multi(elapsed: float, clash_count: int, instability: float, time_left: float, low_perf: bool, headless: bool, casters: Array[Node], center_pos: Vector3) -> void:
 	if clash_count >= 3:
 		multi_fx.update(elapsed, instability, time_left, low_perf, headless, casters, center_pos)
 
-## 对顶双电弧：局部 X 轴从 a 指向 b、缩放 X 为距离、位置放中点（着色器文档约定）。
-func _update_arcs(owner_fighter: Node, challenger_fighter: Node, center_pos: Vector3, active_radius: float) -> void:
-	# 两道电弧只差高度，共用一次端点读取和正交基计算。
+func _orient_arc(arc: MeshInstance3D, from_pos: Vector3, to_pos: Vector3) -> void:
+	var d: Vector3 = to_pos - from_pos
+	var dist_sq: float = d.length_squared()
+	if not is_finite(dist_sq) or dist_sq < 0.04:
+		arc.visible = false
+		return
+	var x: Vector3 = d.normalized()
+	var ref: Vector3 = Vector3.UP if absf(x.y) < 0.99 else Vector3.RIGHT
+	var y: Vector3 = (ref - x * x.dot(ref)).normalized()
+	arc.global_transform = Transform3D(Basis(d, y, x.cross(y)), (from_pos + to_pos) * 0.5)
+	arc.visible = true
+
+## 2 人领域对顶：施法者 A/B 各自阵营色电弧汇入中点双层柔光能量核，平滑融合双方色泽。
+func _update_arcs(elapsed: float, owner_fighter: Node, challenger_fighter: Node, center_pos: Vector3, active_radius: float) -> void:
 	var a: Node3D = owner_fighter as Node3D
 	var b: Node3D = challenger_fighter as Node3D
 	var start: Vector3 = center_pos - Vector3.RIGHT * active_radius * 0.25
@@ -272,26 +356,22 @@ func _update_arcs(owner_fighter: Node, challenger_fighter: Node, center_pos: Vec
 	if is_instance_valid(a) and a.is_inside_tree() and is_instance_valid(b) and b.is_inside_tree():
 		start = a.global_position
 		end = b.global_position
-	var d: Vector3 = end - start
-	var dist_sq: float = d.length_squared()
-	if not is_finite(dist_sq) or dist_sq < 0.05 * 0.05:
-		for arc: MeshInstance3D in arcs:
-			arc.visible = false
-		return
-	var x: Vector3 = d.normalized()
-	# 近竖直时改用 RIGHT 做正交化，避免弧面退化。
-	var ref: Vector3 = Vector3.UP if absf(x.y) < 0.99 else Vector3.RIGHT
-	var y: Vector3 = (ref - x * x.dot(ref)).normalized()
-	var axes: Basis = Basis(d, y, x.cross(y))
-	var midpoint: Vector3 = start * 0.5 + end * 0.5
-	for i: int in range(arcs.size()):
-		var arc: MeshInstance3D = arcs[i]
-		var lift: float = 1.4 if i == 0 else 2.2
-		var pose: Transform3D = Transform3D(axes, midpoint + Vector3.UP * lift)
-		if arc.global_transform != pose:
-			arc.global_transform = pose
-		if not arc.visible:
-			arc.visible = true
+	var core_world: Vector3 = (start + end) * 0.5 + Vector3.UP * 1.75
+	if dual_core_root != null:
+		dual_core_root.global_position = core_world
+		dual_core_root.visible = true
+		var blend: float = 0.5 + 0.5 * sin(elapsed * 2.4)
+		var inner_c: Color = _color_a.lerp(_color_b, blend).lightened(0.42)
+		var outer_c: Color = _color_b.lerp(_color_a, blend)
+		dual_inner_orb.scale = Vector3.ONE * (1.0 + 0.14 * sin(elapsed * 7.8))
+		dual_outer_orb.scale = Vector3.ONE * (1.06 + 0.18 * cos(elapsed * 5.2))
+		dual_inner_mat.albedo_color = Color(inner_c.r, inner_c.g, inner_c.b, 0.80)
+		dual_outer_mat.albedo_color = Color(outer_c.r, outer_c.g, outer_c.b, 0.36 + 0.08 * sin(elapsed * 6.0))
+		dual_core_ring.rotation = Vector3(0.55 + 0.25 * sin(elapsed * 1.8), elapsed * 2.2, elapsed * 1.4)
+		dual_ring_mat.albedo_color = Color(inner_c.r, inner_c.g, inner_c.b, 0.54)
+	if arcs.size() >= 2:
+		_orient_arc(arcs[0], start + Vector3.UP * 1.35, core_world)
+		_orient_arc(arcs[1], end + Vector3.UP * 1.35, core_world)
 
 func update_sparks(shatter: float, headless: bool, low_perf: bool, center: Vector3, radius: float) -> void:
 	if not is_instance_valid(sparks):
@@ -318,6 +398,9 @@ func update_sparks(shatter: float, headless: bool, low_perf: bool, center: Vecto
 func enter_shatter(accent: Color, shatter: float, headless: bool, low_perf: bool, center: Vector3, radius: float) -> void:
 	ripple_t = -1.0
 	magic_draw_t = -1.0
+	_dual_shatter = dual_core_root != null and dual_core_root.visible
+	for arc: MeshInstance3D in arcs:
+		arc.visible = false
 	trigger_sw_ring(accent)
 	if sparks != null and sparks.material_override is ShaderMaterial:
 		(sparks.material_override as ShaderMaterial).set_shader_parameter("pigment", accent)
@@ -326,30 +409,32 @@ func enter_shatter(accent: Color, shatter: float, headless: bool, low_perf: bool
 
 func update_shatter(delta: float, shatter: float, headless: bool, low_perf: bool, center: Vector3, radius: float) -> void:
 	update_sparks(shatter, headless, low_perf, center, radius)
-	# 碎裂阶段：法阵从边缘向内燃尽，冲击环继续扩散。
 	if magic_mat != null and not low_perf:
 		magic_mat.set_shader_parameter("fade_out", clampf(shatter, 0.0, 1.0))
+	if _dual_shatter and dual_core_root != null:
+		var s: float = clampf(shatter, 0.0, 1.0)
+		var fade: float = 1.0 - smoothstep(0.0, 0.92, s)
+		dual_inner_orb.scale = Vector3.ONE * (1.1 + s * 3.8)
+		dual_outer_orb.scale = Vector3.ONE * (1.2 + s * 4.8)
+		dual_inner_mat.albedo_color.a = fade * 0.80
+		dual_outer_mat.albedo_color.a = fade * 0.42
+		dual_ring_mat.albedo_color.a = fade * 0.54
 	advance_sw_ring(delta)
 	multi_fx.update_shatter(shatter)
 
 func reset() -> void:
-	magic_draw_t = -1.0
-	ripple_t = -1.0
-	sw_t = -1.0
-	if sparks != null:
-		sparks.visible = false
-	if magic_circle != null:
-		magic_circle.visible = false
+	magic_draw_t = -1.0; ripple_t = -1.0; sw_t = -1.0; _dual_shatter = false
+	if sparks != null: sparks.visible = false
+	if magic_circle != null: magic_circle.visible = false
 	if magic_mat != null:
 		magic_mat.set_shader_parameter("progress", 0.0)
 		magic_mat.set_shader_parameter("fade_out", 0.0)
-	if shield != null:
-		shield.visible = false
+	if shield != null: shield.visible = false
 	if shield_mat != null:
 		shield_mat.set_shader_parameter("appear", 0.0)
 		shield_mat.set_shader_parameter("hit_progress", 1.0)
-	if sw_ring != null:
-		sw_ring.visible = false
-	for arc: MeshInstance3D in arcs:
-		arc.visible = false
+	if sw_ring != null: sw_ring.visible = false
+	for arc: MeshInstance3D in arcs: arc.visible = false
+	if dual_core_root != null:
+		dual_core_root.visible = false; dual_inner_orb.scale = Vector3.ONE; dual_outer_orb.scale = Vector3.ONE
 	multi_fx.reset()

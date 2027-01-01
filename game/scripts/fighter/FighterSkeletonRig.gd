@@ -15,6 +15,9 @@ var _skeleton: Skeleton3D
 var _head_index: int = -1
 var _chest_index: int = -1
 var _hit_bones: PackedInt32Array = PackedInt32Array([-1, -1, -1, -1, -1])
+var _wing_roots: PackedInt32Array = PackedInt32Array()
+var _tail_chain: PackedInt32Array = PackedInt32Array()
+var _char_id: String = ""; var _persona_state: String = ""; var _persona_phase: float = 0.0; var _persona_action: float = 0.0
 var _screen: VisibleOnScreenNotifier3D
 var _target: Node3D
 var _head: LookAtModifier3D
@@ -61,8 +64,9 @@ func bind(model: Node3D) -> void:
 	model.add_child(_screen)
 
 ## 记录一次受击的叠加骨骼脉冲（只写数据，不要求骨架已绑定；headless 下也可供 QA 校验方向符号）。
-func note_hit(kind: String, local_dir: Vector3, _heavy: bool = false) -> void:
-	var bp: Dictionary = HitPose.compute_bone_profile(kind, local_dir, Feel.get_hit_kind_profile(kind))
+func note_hit(kind: String, local_dir: Vector3, _heavy: bool = false, char_id: String = "") -> void:
+	var cid: String = char_id if not char_id.is_empty() else _char_id
+	var bp: Dictionary = HitPose.compute_bone_profile(kind, local_dir, Feel.get_hit_kind_profile(kind), cid)
 	_hit_kind = kind
 	_hit_pose_key = str(bp["pose_key"])
 	_hit_dir_local = local_dir
@@ -109,19 +113,29 @@ func tick(fighter: FighterController, dt: float) -> void:
 	# 快速换场/重置瞬间根位置可能尚未写入有效值：跳过本帧，避免把 NaN 传进视线与弹簧。
 	if not fighter.global_position.is_finite():
 		return
-	var arena := fighter.arena_ref
-	var low_perf := is_instance_valid(arena) and arena.has_method("_is_low_perf") and bool(arena.call("_is_low_perf"))
+	_char_id = fighter.char_id
+	var arena: Node = fighter.arena_ref
+	var low_perf: bool = is_instance_valid(arena) and arena.has_method("_is_low_perf") and bool(arena.call("_is_low_perf"))
 	if (low_perf or not _skeleton.is_visible_in_tree() or not _screen.is_on_screen()
-			or fighter.is_dead or fighter.hp <= 0.0 or fighter.state_name in ["ko", "victory"]):
+			or fighter.is_dead or fighter.hp <= 0.0 or fighter.state_name == "ko"):
 		if _running:
 			reset_for_round()
 		return
 	if not _built:
 		_build(fighter)
+	_persona_state = fighter.state_name
+	_persona_phase += dt * 1.8
+	if fighter.state_name == "victory":
+		_set_weight(0.0); _clear_hit_state()
+		_persona_action = lerpf(_persona_action, 1.0, 1.0 - exp(-6.0 * dt))
+		return
 	if _running and fighter.global_position.distance_squared_to(_last_position) > TELEPORT_DISTANCE * TELEPORT_DISTANCE:
 		reset_for_round()
 	_last_position = fighter.global_position
 	_advance_hit_impulse(dt)
+	var hit_busy: bool = fighter.hitstun_timer > 0.0 or HitPose.is_downed_fighter(fighter) or fighter.state_name == "hit"
+	var act_goal: float = 1.0 if fighter.state_name in ["cast", "dodge"] else 0.0
+	_persona_action = 0.0 if hit_busy else lerpf(_persona_action, act_goal, 1.0 - exp(-10.0 * dt))
 	if not _running:
 		_running = true
 		if is_instance_valid(_spring):
@@ -303,9 +317,13 @@ class HitImpulseModifier:
 
 	func _process_modification() -> void:
 		var sk: Skeleton3D = get_skeleton()
-		if sk != null and rig != null:
-			HitPose.apply_hit_bones(sk, bones, rig.hit_pitch, rig.hit_roll, rig.hit_yaw,
-					rig._spine_fold, rig._shoulder_hunch, rig._head_snap)
+		if sk == null or rig == null:
+			return
+		HitPose.apply_hit_bones(sk, bones, rig.hit_pitch, rig.hit_roll, rig.hit_yaw,
+				rig._spine_fold, rig._shoulder_hunch, rig._head_snap)
+		if rig._hit_decay_until <= 0.0 and rig._persona_state not in ["hit", "ko", "knockdown", "ground_lie", "getup"]:
+			HitPose.apply_persona_bones(sk, bones, rig._wing_roots, rig._tail_chain,
+					rig._char_id, rig._persona_phase, rig._persona_action, rig._persona_state)
 
 
 func _spring_kind(bone_name: String) -> String:
@@ -337,16 +355,22 @@ func _build_springs() -> void:
 		var parent := _skeleton.get_bone_parent(root)
 		if parent >= 0 and kinds[parent] == kind and _skeleton.get_bone_children(parent).size() == 1:
 			continue
+		if kind == "wing" and not _wing_roots.has(root):
+			_wing_roots.append(root)
+		if kind == "tail" and _tail_chain.size() < 3 and not _tail_chain.has(root):
+			_tail_chain.append(root)
 		# 沿真实父子关系延伸。分叉点只作上一段末端，各分支从自己的根开始。
-		var tip := root
-		var children := _skeleton.get_bone_children(tip)
+		var tip: int = root
+		var children: PackedInt32Array = _skeleton.get_bone_children(tip)
 		while children.size() == 1:
-			var child := children[0]
+			var child: int = children[0]
 			if kinds[child] != kind and kinds[child] != "end":
 				break
 			if _skeleton.get_bone_rest(child).origin.length_squared() < 0.000001:
 				break
 			tip = child
+			if kind == "tail" and kinds[tip] == "tail" and _tail_chain.size() < 3 and not _tail_chain.has(tip):
+				_tail_chain.append(tip)
 			children = _skeleton.get_bone_children(tip)
 			if kinds[tip] == "end":
 				break
@@ -391,10 +415,8 @@ func _add_chain(root: int, tip: int, kind: String, extend_tip: bool) -> void:
 
 
 func reset_for_round() -> void:
-	_running = false
-	_aim = Vector3.ZERO
-	_set_weight(0.0)
-	_clear_hit_state()
+	_running = false; _aim = Vector3.ZERO; _persona_action = 0.0; _persona_state = ""
+	_set_weight(0.0); _clear_hit_state()
 	if is_instance_valid(_limits):
 		_limits.active = false
 	if is_instance_valid(_spring):
@@ -402,14 +424,12 @@ func reset_for_round() -> void:
 		if _spring.is_inside_tree():
 			_spring.reset()
 
-
 func dispose() -> void:
 	for node in [_head, _chest, _limits, _spring, _hit_mod, _target, _screen]:
 		if is_instance_valid(node) and not node.is_queued_for_deletion():
 			node.queue_free()
 	_head = null; _chest = null; _limits = null; _spring = null
 	_hit_mod = null; _target = null; _screen = null; _skeleton = null
-	_head_index = -1; _chest_index = -1
-	_hit_bones = PackedInt32Array([-1, -1, -1, -1, -1])
-	_built = false; _running = false; _weight = 0.0
-	_clear_hit_state()
+	_head_index = -1; _chest_index = -1; _hit_bones = PackedInt32Array([-1, -1, -1, -1, -1])
+	_wing_roots.clear(); _tail_chain.clear(); _char_id = ""; _persona_state = ""; _persona_action = 0.0
+	_built = false; _running = false; _weight = 0.0; _clear_hit_state()

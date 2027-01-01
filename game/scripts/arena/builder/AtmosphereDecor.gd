@@ -4,6 +4,10 @@ extends Node3D
 const StageThemes = preload("res://scripts/arena/builder/StageThemes.gd")
 const StadiumDecor = preload("res://scripts/arena/builder/StadiumDecor.gd")
 const AmbientButterflies: GDScript = preload("res://scripts/arena/builder/AmbientButterflies.gd")
+const SHADER_SCAN_WINDOWS: Shader = preload("res://shaders/atmosphere_scan_windows.gdshader")
+const SHADER_STAR_RIBBON: Shader = preload("res://shaders/atmosphere_star_ribbon.gdshader")
+const SHADER_BRIDGE_CLOUDS: Shader = preload("res://shaders/atmosphere_bridge_clouds.gdshader")
+const SHADER_RAIL_GUIDES: Shader = preload("res://shaders/atmosphere_rail_guides.gdshader")
 
 var tint := StandardMaterial3D.new()
 var rings: StandardMaterial3D
@@ -116,33 +120,7 @@ func _build_scan_windows(layout_scale: float) -> void:
 		var center := pose.origin + face.z * (size.x * 0.5 + 0.035)
 		batch.set_instance_transform(i, Transform3D(face * Basis.from_scale(Vector3(size.z, size.y, 1)), center))
 		batch.set_instance_custom_data(i, Color(fmod(i * 0.38197, 1.0), float(i % 2), roundf(size.y * 0.62), 1.0))
-	var shader := Shader.new()
-	shader.code = """
-shader_type spatial;
-render_mode unshaded, depth_draw_never;
-uniform float u_dim = 1.0;
-varying vec3 neon;
-varying vec3 window_data;
-void vertex() {
-	float offset = INSTANCE_CUSTOM.x;
-	neon = mix(vec3(0.045, 0.58, 0.84), vec3(0.56, 0.095, 0.85), INSTANCE_CUSTOM.y);
-	window_data = vec3(fract(TIME * 0.085 + offset) * 1.3 - 0.15, offset, INSTANCE_CUSTOM.z);
-}
-void fragment() {
-	vec2 grid = UV * vec2(7.0, window_data.z);
-	vec2 cell = floor(grid);
-	vec2 f = abs(fract(grid) - 0.5);
-	float lit = step(0.52, fract(dot(cell, vec2(0.319, 0.671)) + window_data.y));
-	float panes = (1.0 - smoothstep(0.24, 0.40, f.x)) * (1.0 - smoothstep(0.08, 0.23, f.y));
-	float rail = 1.0 - smoothstep(0.007, 0.020, abs(abs(UV.x - 0.5) - 0.43));
-	float trail = window_data.x - UV.y;
-	float head = 1.0 - smoothstep(0.0, 0.012, abs(trail));
-	float echo = smoothstep(-0.01, 0.0, trail) * (1.0 - smoothstep(0.0, 0.12, trail));
-	ALBEDO = mix(neon, vec3(0.68, 0.84, 0.97), head * 0.42);
-	ALPHA = u_dim * min(0.80, panes * (0.21 * lit + 0.42 * echo) + 0.43 * rail + 0.57 * head);
-}
-"""
-	_add_layer("TowerScanWindows", batch, shader, 0.0)
+	_add_layer("TowerScanWindows", batch, SHADER_SCAN_WINDOWS, 0.0)
 
 
 func _add_layer(label: String, batch: MultiMesh, shader: Shader, margin: float) -> void:
@@ -163,7 +141,7 @@ func _build_micro_atmosphere(mode: int) -> void:
 	var batch := MultiMesh.new()
 	batch.transform_format = MultiMesh.TRANSFORM_3D
 	batch.use_custom_data = true
-	var shader := Shader.new()
+	var shader: Shader = null
 	var rim := _rim_radius
 	match mode:
 		StageThemes.STAR_TEMPLE:
@@ -171,25 +149,7 @@ func _build_micro_atmosphere(mode: int) -> void:
 			fleck.size = Vector3(0.19, 0.046, 0.048)
 			batch.mesh = fleck
 			batch.instance_count = 24 if _mobile else 40
-			shader.code = """
-shader_type spatial;
-render_mode unshaded, depth_draw_never;
-uniform float u_dim = 1.0;
-varying float glow;
-void vertex() {
-	float phase = INSTANCE_CUSTOM.x + TIME * 0.23;
-	VERTEX.x *= 1.4 + INSTANCE_CUSTOM.y * 1.5;
-	VERTEX.x += 1.15 * sin(phase * 0.5);
-	VERTEX.y += 0.42 * sin(phase);
-	VERTEX.z += 0.38 * cos(phase);
-	glow = (0.48 + 0.18 * cos(phase)) * u_dim;
-}
-void fragment() {
-	ALBEDO = vec3(0.85, 0.47, 0.12);
-	EMISSION = vec3(0.16, 0.075, 0.01);
-	ALPHA = glow;
-}
-"""
+			shader = SHADER_STAR_RIBBON
 		StageThemes.SKY_ISLANDS:
 			# 一批交错的桥下云尾和岛腰云带。远层略倾斜，战斗低机位也能看到。
 			var cloud := PlaneMesh.new()
@@ -198,46 +158,13 @@ void fragment() {
 			cloud.subdivide_depth = 1
 			batch.mesh = cloud
 			batch.instance_count = 10 if _mobile else 16
-			shader.code = """
-shader_type spatial;
-render_mode unshaded, cull_disabled, depth_draw_never;
-uniform float u_dim = 1.0;
-varying float phase;
-varying float warmth;
-void vertex() {
-	phase = INSTANCE_CUSTOM.x + TIME * 0.12;
-	warmth = INSTANCE_CUSTOM.z;
-	VERTEX.x += 2.0 * sin(phase);
-	VERTEX.y += 0.26 * sin(phase + VERTEX.x * 0.5) - 0.025 * VERTEX.z;
-}
-void fragment() {
-	vec2 p = UV * 2.0 - 1.0;
-	p.y += 0.10 * sin(6.0 * p.x + phase);
-	float veil = 1.0 - smoothstep(0.12, 0.81, dot(p, p));
-	ALBEDO = mix(vec3(0.46, 0.72, 0.74), vec3(0.96, 0.79, 0.51), warmth * (0.72 + 0.28 * p.y));
-	ALPHA = (0.17 + 0.03 * sin(phase)) * veil * u_dim;
-}
-"""
+			shader = SHADER_BRIDGE_CLOUDS
 		StageThemes.CYBER_TOWER:
 			var dash := BoxMesh.new()
 			dash.size = Vector3(1.08, 0.085, 0.10)
 			batch.mesh = dash
 			batch.instance_count = 48 if _mobile else 96
-			shader.code = """
-shader_type spatial;
-render_mode unshaded;
-uniform float u_dim = 1.0;
-varying vec3 guide;
-varying float pulse;
-void vertex() {
-	guide = mix(vec3(0.03, 0.78, 0.90), vec3(0.90, 0.08, 0.62), INSTANCE_CUSTOM.y) * u_dim;
-	pulse = 0.32 + 0.16 * sin(INSTANCE_CUSTOM.x - TIME * 2.1);
-}
-void fragment() {
-	ALBEDO = guide * 0.52;
-	EMISSION = guide * pulse;
-}
-"""
+			shader = SHADER_RAIL_GUIDES
 	for i in range(batch.instance_count):
 		var angle := TAU * (i + 0.5) / batch.instance_count
 		var phase := angle * 4.0

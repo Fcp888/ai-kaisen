@@ -8,6 +8,7 @@ extends ProgressBar
 ## 青白护盾细框 + 黑描边实时血量数字 + 濒死满能量外端「反杀领域!」闪烁徽标 + 受击 UI 微震。
 
 const HudMeters = preload("res://scripts/ui/hud/HudMeters.gd")
+const HudCharTheme = preload("res://scripts/ui/hud/HudCharTheme.gd")
 
 const SKEW_PX := 12.0
 const SKEW_RATIO := 0.43
@@ -41,15 +42,55 @@ var _last_shield: bool = false
 var _last_critical: bool = false
 var _last_fill_col: Color = Color(-1.0, -1.0, -1.0, -1.0)
 var _needs_redraw: bool = true
+var char_id: String = ""
+var _explicit_char_id: String = ""
+var _theme: Dictionary = HudCharTheme.of("")
+var _hud_owner: Node = null
 
 func _init_styles(fill_col: Color) -> void:
 	HudMeters.init_custom_styles(self, fill_col)
 	_needs_redraw = true
 
+func set_char_theme(id: String) -> void:
+	var norm: String = id.strip_edges().to_lower()
+	_explicit_char_id = norm
+	if char_id != norm:
+		char_id = norm
+		_theme = HudCharTheme.of(char_id)
+		_needs_redraw = true
+		if visible:
+			queue_redraw()
+
+func _sync_char_theme() -> bool:
+	if not _explicit_char_id.is_empty():
+		return false
+	if not is_instance_valid(_hud_owner):
+		var node: Node = get_parent()
+		for _step in range(8):
+			if node == null:
+				break
+			if node.get("p1") != null or node.get("p2") != null:
+				_hud_owner = node
+				break
+			node = node.get_parent()
+	if not is_instance_valid(_hud_owner):
+		return false
+	var fighter: Variant = _hud_owner.get("p2" if is_right_side else "p1")
+	var next_id: String = ""
+	if fighter is Object and is_instance_valid(fighter):
+		next_id = str(fighter.get("char_id")).strip_edges().to_lower()
+	if next_id == char_id:
+		return false
+	char_id = next_id
+	_theme = HudCharTheme.of(char_id)
+	return true
+
 func _ready() -> void:
+	_sync_char_theme()
 	set_process(true)
 
 func reset_state() -> void:
+	_sync_char_theme()
 	ghost_value = -1.0
 	heal_flash = 0.0
 	heal_from_value = -1.0
@@ -160,6 +201,8 @@ func _process(delta: float) -> void:
 	if fill_col != _last_fill_col:
 		_last_fill_col = fill_col
 		dirty = true
+	if _sync_char_theme():
+		dirty = true
 
 	var ratio := clampf(cur / mx, 0.0, 1.0)
 	var near_death := ratio > 0.0008 and ratio < NEAR_DEATH_RATIO
@@ -222,9 +265,16 @@ func _draw() -> void:
 
 	draw_set_transform(shake_offset)
 
-	# 1) 深墨底槽 + 双层金属描边（外黑内暗金，无糊眼外发光）
+	# 1) 深墨底槽 + 双层金属描边（角色主题边框，无糊眼外发光）
+	var border_col: Color = _theme["border"]
+	var sec_col: Color = _theme["secondary"]
+	var hi_tint: Color = _theme["highlight"]
+	var trough_col: Color = _theme["trough_tint"]
+	var corner_style: String = str(_theme.get("corner_style", "default"))
 	draw_colored_polygon(_quad(0.0, 0.0, w, h, skew, mirror, 0.0, 1.0), Color(0.012, 0.016, 0.028, 0.97))
-	draw_colored_polygon(_quad(1.4, 1.4, w - 2.8, h - 2.8, skew * (h - 2.8) / h, mirror, 0.0, 1.0), Color(0.62, 0.49, 0.22, 0.96))
+	draw_colored_polygon(_quad(1.4, 1.4, w - 2.8, h - 2.8, skew * (h - 2.8) / h, mirror, 0.0, 1.0), Color(border_col.r, border_col.g, border_col.b, 0.96))
+	if corner_style == "jade_twin":
+		draw_polyline(_closed_poly(_quad(0.9, 0.9, w - 1.8, h - 1.8, skew * (h - 1.8) / h, mirror, 0.0, 1.0)), Color(sec_col, 0.88), 1.0, true)
 	var inset := 2.8
 	var tx := inset
 	var ty := inset
@@ -234,7 +284,7 @@ func _draw() -> void:
 		draw_set_transform(Vector2.ZERO)
 		return
 	var tskew := skew * th / h
-	draw_colored_polygon(_quad(tx, ty, tw, th, tskew, mirror, 0.0, 1.0), Color(0.040, 0.050, 0.078, 0.98))
+	draw_colored_polygon(_quad(tx, ty, tw, th, tskew, mirror, 0.0, 1.0), trough_col)
 
 	# 血槽内区（再内缩 1.2px 留出刻度呼吸空间）
 	var ix := tx + 1.2
@@ -283,13 +333,13 @@ func _draw() -> void:
 		var low_col := base.darkened(0.16)
 		low_col.a = 1.0
 		draw_colored_polygon(_quad(ix, iy, iw, ih, iskew, mirror, 0.0, ratio), low_col)
-		var hi_col := base.lightened(0.42)
+		var hi_col := base.lightened(0.38).lerp(hi_tint, 0.26)
 		hi_col.a = 0.88
 		draw_colored_polygon(_band_quad(ix, iy, iw, ih, iskew, mirror, 0.0, 0.42, 0.0, ratio), hi_col)
 		# 顶端 1px 镜面亮线 + 当前血量前缘锋利亮线
 		var t0 := _quad_pt(ix, iy, iw, ih, iskew, mirror, 0.0, 0.06)
 		var t1 := _quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 0.06)
-		draw_line(t0, t1, Color(1.0, 1.0, 1.0, 0.34), 1.0, true)
+		draw_line(t0, t1, Color(hi_tint.r, hi_tint.g, hi_tint.b, 0.42), 1.0, true)
 		var edge_top := _quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 0.0)
 		var edge_bot := _quad_pt(ix, iy, iw, ih, iskew, mirror, ratio, 1.0)
 		draw_line(edge_top, edge_bot, Color(1.0, 1.0, 1.0, 0.78), 1.6, true)
@@ -316,18 +366,12 @@ func _draw() -> void:
 		draw_polyline(_closed_poly(_quad(-2.4, -2.4, w + 4.8, h + 4.8, skew * (h + 4.8) / h, mirror, 0.0, 1.0)), Color(0.70, 0.97, 1.0, 0.78 + 0.20 * sp), 1.8, true)
 		draw_polyline(_closed_poly(_quad(-1.0, -1.0, w + 2.0, h + 2.0, skew * (h + 2.0) / h, mirror, 0.0, 1.0)), Color(0.92, 1.0, 1.0, 0.42), 1.0, true)
 
-	# 上沿菱标对齐 30% 刻度，两端短刻线沿斜切边向内收。
+	# 上沿 30% 斩杀标与两端角色角饰（按角色几何皮肤差异化绘制）。
 	if w >= skew + 24.0:
 		var pip_x := _quad_pt(ix, iy, iw, ih, iskew, mirror, 0.30, 0.0).x
-		draw_colored_polygon(PackedVector2Array([
-			Vector2(pip_x, 0.5), Vector2(pip_x + 3.5, 4.0),
-			Vector2(pip_x, 7.5), Vector2(pip_x - 3.5, 4.0),
-		]), Color(1.0, 0.79, 0.35))
-		var tick := Color(0.54, 0.39, 0.16, 0.95)
-		for end_index in range(2):
-			var corner := _quad_pt(ix, iy, iw, ih, iskew, mirror, float(end_index), 0.0)
-			var inward := 1.0 if (end_index == 0) != mirror else -1.0
-			draw_line(corner, corner + Vector2(5.0 * inward, 0.0), tick, 1.0)
+		var end_a := _quad_pt(ix, iy, iw, ih, iskew, mirror, 0.0, 0.0)
+		var end_b := _quad_pt(ix, iy, iw, ih, iskew, mirror, 1.0, 0.0)
+		HudCharTheme.draw_bar_ornaments(self, _theme, pip_x, end_a, end_b, mirror)
 
 	var font := get_theme_default_font()
 	# 6) 血槽内侧实时血量数字（黑描边清晰可读，靠内侧端）

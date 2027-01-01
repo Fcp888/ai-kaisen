@@ -2,6 +2,7 @@ extends RefCounted
 ## 看台、星环、浮石和光尘只创建一次。赛博天际线也常驻，切场时由 ArenaBuilder 调整可见性与尺度。
 
 const WindBannerFx = preload("res://scripts/arena/builder/WindBannerFx.gd")
+const AUDIENCE_LAMP_SHADER: Shader = preload("res://shaders/stadium_audience_lamps.gdshader")
 const TOWER_COUNT := 26
 
 
@@ -48,23 +49,8 @@ static func _build_stands_and_audience(arena: ArenaBuilder) -> void:
 	lamp_mesh.radial_segments = 6
 	lamp_mesh.rings = 2
 
-	var lamp_shader := Shader.new()
-	lamp_shader.code = """
-shader_type spatial;
-render_mode unshaded, cull_disabled;
-varying float v_phase;
-varying vec3 v_col;
-void vertex() {
-	v_phase = INSTANCE_CUSTOM.x;
-	v_col = COLOR.rgb;
-}
-void fragment() {
-	float pulse = 0.55 + 0.45 * sin(TIME * (1.1 + v_phase) + v_phase * 40.0);
-	ALBEDO = v_col * (0.45 + pulse * 0.9);
-}
-"""
 	var lamp_mat := ShaderMaterial.new()
-	lamp_mat.shader = lamp_shader
+	lamp_mat.shader = AUDIENCE_LAMP_SHADER
 
 	var per_tier := 56 if OS.has_feature("mobile") else 92
 	var total: int = per_tier * tier_data.size()

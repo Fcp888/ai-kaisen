@@ -2,7 +2,9 @@ extends RefCounted
 ## 解剖学受击姿态、腹击弯腰与倒地/躺地/起身曲线求解器。
 ## 只输出纯数值姿态与骨骼增量，不持有节点引用，不改碰撞体或物理状态。
 
+const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
+const FeelProfiles = preload("res://scripts/fighter/CharacterFeelProfiles.gd")
 
 const KEY_LIGHT: String = "light"
 const KEY_GUT_FOLD: String = "gut_fold"
@@ -83,15 +85,18 @@ static func resolve_active_key(fighter: FighterController) -> String:
 	return normalize_pose_key(raw_kind)
 
 static func resolve_progress(fighter: FighterController, pose_key: String) -> float:
+	var weight: Dictionary = FeelProfiles.weight_of(fighter.char_id)
+	var lie_span: float = maxf(float(weight.get("lie_time", 0.55)), 0.05)
+	var getup_span: float = maxf(float(weight.get("getup_time", 0.18)), 0.05)
 	if bool(fighter.get_meta(&"is_knockdown", false)):
 		var phase: String = str(fighter.get_meta(&"knockdown_phase", ""))
 		if phase == "air":
 			return clampf(float(fighter.get_meta(&"knockdown_air_elapsed", 0.0)) / 0.45, 0.0, 1.0)
 		var rem: float = float(fighter.get_meta(&"knockdown_timer", 0.0))
-		var span: float = 0.18 if phase == "getup" else 0.55
+		var span: float = getup_span if phase == "getup" else lie_span
 		return 1.0 - clampf(rem / span, 0.0, 1.0)
 	if pose_key in [KEY_KNOCKDOWN, KEY_GROUND_LIE, KEY_GETUP] and fighter.state_name != "hit":
-		var fallback_dur: float = 0.42 if pose_key == KEY_KNOCKDOWN else (0.55 if pose_key == KEY_GROUND_LIE else 0.48)
+		var fallback_dur: float = 0.42 if pose_key == KEY_KNOCKDOWN else (lie_span if pose_key == KEY_GROUND_LIE else getup_span)
 		var total: float = maxf(fighter.hitstun_duration, fallback_dur)
 		var left: float = fighter.state_timer if fighter.state_timer > 0.0 else fighter.hitstun_timer
 		return clampf(1.0 - left / total, 0.0, 1.0) if left > 0.0 else 1.0
@@ -160,6 +165,62 @@ static func apply_hit_bones(sk: Skeleton3D, bones: PackedInt32Array, pitch: floa
 static func _twist(base: Quaternion, p: float, r: float, y: float) -> Quaternion:
 	return (base * Quaternion.from_euler(Vector3(p, y, r))).normalized()
 
+# [chest_pitch_deg, head_pitch_deg, head_yaw_deg, head_roll_deg, wing_idle_deg, wing_action_deg, tail_sway_deg, tail_freq]
+const _RIG_PERSONA: Dictionary = {
+	CombatIds.CHAR_CHATGPT: [-5.0, -2.5, 0.0, 0.0, 12.0, 24.0, 0.0, 1.0],
+	CombatIds.CHAR_CLAUDE: [-2.0, -1.5, 6.0, -4.0, 0.0, 0.0, 0.0, 1.0],
+	CombatIds.CHAR_WHALE: [4.5, -2.5, 0.0, 0.0, 0.0, 0.0, 10.0, 1.6],
+	CombatIds.CHAR_GEMINI: [-2.0, 1.5, -4.0, 7.0, 0.0, 0.0, 0.0, 1.0],
+}
+
+## 在动画后处理阶段叠加轻量角色姿态气场（展翼/摆尾/歪头/微昂首），零节点分配。
+static func apply_persona_bones(sk: Skeleton3D, bones: PackedInt32Array, wing_bones: PackedInt32Array,
+		tail_bones: PackedInt32Array, char_id: String, breath_phase: float, action_weight: float,
+		state_name: String) -> void:
+	if char_id.is_empty():
+		return
+	var cid: String = FeelProfiles.normalize_id(char_id)
+	var cfg: Array = _RIG_PERSONA.get(cid, []) as Array
+	if cfg.is_empty():
+		return
+	var count: int = sk.get_bone_count()
+	var head: int = bones[0]
+	var chest: int = bones[1]
+	var breath: float = sin(breath_phase)
+	var act: float = clampf(action_weight, 0.0, 1.0)
+	if chest >= 0 and chest < count:
+		var cp: float = deg_to_rad(float(cfg[0])) * (1.0 + 0.25 * act)
+		var cy: float = deg_to_rad(8.0 * act) if cid == CombatIds.CHAR_GEMINI and state_name == "dodge" else 0.0
+		if not is_zero_approx(cp) or not is_zero_approx(cy):
+			sk.set_bone_pose_rotation(chest, _twist(sk.get_bone_pose_rotation(chest), cp, 0.0, cy))
+	if head >= 0 and head < count and head != chest:
+		var hp: float = deg_to_rad(float(cfg[1]) + breath * 1.2)
+		var hy: float = deg_to_rad(float(cfg[2]))
+		var hr: float = deg_to_rad(float(cfg[3]) + (breath * 3.0 if cid == CombatIds.CHAR_GEMINI else 0.0))
+		sk.set_bone_pose_rotation(head, _twist(sk.get_bone_pose_rotation(head), hp, hr, hy))
+	var wing_deg: float = lerpf(float(cfg[4]), float(cfg[5]), act)
+	if not is_zero_approx(wing_deg) and not wing_bones.is_empty():
+		var w_rad: float = deg_to_rad(wing_deg + breath * 2.0)
+		for i: int in wing_bones.size():
+			var b: int = wing_bones[i]
+			if b < 0 or b >= count:
+				continue
+			var bn: String = String(sk.get_bone_name(b)).to_lower()
+			var is_r: bool = bn.ends_with(".r") or bn.ends_with("_r") or "right" in bn or "右" in bn
+			var is_l: bool = bn.ends_with(".l") or bn.ends_with("_l") or "left" in bn or "左" in bn
+			var sgn: float = -1.0 if is_r or (not is_l and i % 2 == 1) else 1.0
+			sk.set_bone_pose_rotation(b, _twist(sk.get_bone_pose_rotation(b), 0.0, sgn * w_rad, sgn * w_rad * 0.45))
+	var tail_deg: float = float(cfg[6])
+	if not is_zero_approx(tail_deg) and not tail_bones.is_empty():
+		var freq: float = float(cfg[7]) * lerpf(1.0, 2.0, act)
+		var amp: float = lerpf(1.0, 1.4, act)
+		for i: int in tail_bones.size():
+			var b: int = tail_bones[i]
+			if b < 0 or b >= count:
+				continue
+			var sway: float = sin(breath_phase * freq - float(i) * 0.6) * deg_to_rad(tail_deg * (1.0 + 0.35 * float(i)) * amp)
+			sk.set_bone_pose_rotation(b, _twist(sk.get_bone_pose_rotation(b), 0.0, sway * 0.35, sway))
+
 
 # [spine_fold_deg, shoulder_hunch_deg, head_snap, hold_sec, decay_rate, min_dur, max_dur]
 const BONE_PROFILES: Dictionary = {
@@ -175,65 +236,85 @@ const BONE_PROFILES: Dictionary = {
 	KEY_KO: [-20.0, -16.0, 1.30, 0.0, 6.0, 0.70, 0.70],
 }
 
+# [recoil_mul, fold_mul, hunch_mul, head_snap_mul, decay_mul, hold_add, kd_bounce_mul, getup_roll_deg]
+const _HIT_VISUAL_DEFAULT: Array = [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 26.0]
+const _HIT_VISUALS: Dictionary = {
+	CombatIds.CHAR_CHATGPT: [0.78, 0.72, 0.85, 0.78, 1.18, 0.0, 0.70, 18.0],
+	CombatIds.CHAR_CLAUDE: [0.94, 0.92, 0.80, 0.94, 1.05, 0.0, 0.92, 16.0],
+	CombatIds.CHAR_WHALE: [1.02, 0.96, 1.00, 0.92, 0.88, 0.03, 0.88, 24.0],
+	CombatIds.CHAR_GEMINI: [1.22, 1.16, 1.10, 1.24, 1.04, 0.0, 1.35, 34.0],
+}
+
+static func _hit_visual_for(char_id: String) -> Array:
+	if char_id.is_empty():
+		return _HIT_VISUAL_DEFAULT
+	return _HIT_VISUALS.get(FeelProfiles.normalize_id(char_id), _HIT_VISUAL_DEFAULT) as Array
+
 ## 计算骨架叠加受击脉冲参数。严格保留 hit_pitch/hit_roll/hit_yaw 方向符号契约（正面 z>0 为正）。
-static func compute_bone_profile(raw_kind: String, local_dir: Vector3, prof: Dictionary) -> Dictionary:
+static func compute_bone_profile(raw_kind: String, local_dir: Vector3, prof: Dictionary,
+		char_id: String = "") -> Dictionary:
 	var pose_key: String = normalize_pose_key(raw_kind)
 	var sp: float = float(prof.get("spine_pitch", 0.14))
 	var sr: float = float(prof.get("spine_roll", 0.18))
 	var hr: float = float(prof.get("head_roll", 0.30))
 	var hitstun: float = float(prof.get("hitstun", 0.18))
-	var cfg: Array = BONE_PROFILES.get(pose_key, BONE_PROFILES[KEY_LIGHT])
+	var cfg: Array = BONE_PROFILES.get(pose_key, BONE_PROFILES[KEY_LIGHT]) as Array
+	var hv: Array = _hit_visual_for(char_id)
+	var recoil_m: float = float(hv[0])
 	var min_d: float = float(cfg[5])
 	var max_d: float = float(cfg[6])
 	var decay_until: float = min_d if is_equal_approx(min_d, max_d) else clampf(hitstun * 1.0 + 0.10, min_d, max_d)
 	return {
 		"pose_key": pose_key,
-		"hit_pitch": local_dir.z * sp,
-		"hit_roll": -local_dir.x * sr,
-		"hit_yaw": local_dir.x * sr * 0.5 + local_dir.x * hr * 0.5,
-		"spine_fold": deg_to_rad(float(cfg[0])),
-		"shoulder_hunch": deg_to_rad(float(cfg[1])),
-		"head_snap": float(cfg[2]),
-		"hold_time": float(cfg[3]),
-		"decay_rate": float(cfg[4]),
+		"hit_pitch": local_dir.z * sp * recoil_m,
+		"hit_roll": -local_dir.x * sr * recoil_m,
+		"hit_yaw": (local_dir.x * sr * 0.5 + local_dir.x * hr * 0.5) * recoil_m,
+		"spine_fold": deg_to_rad(float(cfg[0])) * float(hv[1]),
+		"shoulder_hunch": deg_to_rad(float(cfg[1])) * float(hv[2]),
+		"head_snap": float(cfg[2]) * float(hv[3]),
+		"hold_time": float(cfg[3]) + float(hv[5]),
+		"decay_rate": float(cfg[4]) * float(hv[4]),
 		"decay_until": decay_until,
 	}
-
 
 ## 计算根节点程序化受击姿态。model_root 本地 -Z 向前：负 pitch 前弯，正 pitch 后仰。
 static func compute_body_pose(pose_key: String, local_hit: Vector3, progress: float,
 		is_airborne: bool, breath_phase: float = 0.0, lean_scale: float = 1.0,
-		single_phase_kd: bool = false) -> Dictionary:
+		single_phase_kd: bool = false, char_id: String = "") -> Dictionary:
 	var p: float = clampf(progress, 0.0, 1.0)
 	var hit_z: float = 1.0 if local_hit.is_zero_approx() else clampf(local_hit.z, -1.0, 1.0)
 	var hit_x: float = clampf(local_hit.x, -1.0, 1.0)
 	var back_sign: float = 1.0 if hit_z >= -0.15 else -1.0
 	var side_sign: float = -1.0 if hit_x > 0.08 else (1.0 if hit_x < -0.08 else 1.0)
 	var scale_clamped: float = clampf(lean_scale, 0.5, 2.2)
+	var hv: Array = _hit_visual_for(char_id)
+	var recoil_m: float = float(hv[0])
+	var kd_bounce_m: float = float(hv[6])
+	var getup_roll: float = float(hv[7])
 
 	if pose_key == KEY_KNOCKDOWN and single_phase_kd:
 		if p < 0.38:
-			return _pose_knockdown(p / 0.38, back_sign, side_sign)
+			return _pose_knockdown(p / 0.38, back_sign, side_sign, kd_bounce_m)
 		if p < 0.68:
 			return _pose_ground_lie((p - 0.38) / 0.30, back_sign, side_sign, breath_phase)
-		return _pose_getup((p - 0.68) / 0.32, back_sign, side_sign)
+		return _pose_getup((p - 0.68) / 0.32, back_sign, side_sign, getup_roll)
 
 	match pose_key:
 		KEY_KNOCKDOWN:
-			return _pose_knockdown(p, back_sign, side_sign)
+			return _pose_knockdown(p, back_sign, side_sign, kd_bounce_m)
 		KEY_GROUND_LIE:
 			return _pose_ground_lie(p, back_sign, side_sign, breath_phase)
 		KEY_GETUP:
-			return _pose_getup(p, back_sign, side_sign)
+			return _pose_getup(p, back_sign, side_sign, getup_roll)
 		KEY_GUT_FOLD:
 			var snap: float = smoothstep(0.0, 0.11, p)
 			var hold: float = 1.0 - smoothstep(0.56, 0.96, p)
 			var fold: float = snap * hold
 			var shock: float = 1.0 - smoothstep(0.0, 0.16, p)
-			var pitch: float = -deg_to_rad(46.0) * fold + hit_z * 0.09 * shock
+			var pitch: float = -deg_to_rad(46.0) * float(hv[1]) * fold + hit_z * 0.09 * shock
 			var roll: float = -hit_x * 0.16 * fold + side_sign * 0.045 * fold
 			var yaw: float = hit_x * 0.22 * fold
-			var off_y: float = -0.22 * fold
+			var off_y: float = -0.22 * recoil_m * fold
 			var off_z: float = hit_z * 0.18 * (1.0 - smoothstep(0.20, 0.86, p))
 			return _pack(Vector3(pitch, yaw, roll), Vector3(hit_x * 0.05 * fold, off_y, off_z),
 					-0.052 * fold, 0.74, 26.0, 0.95, 0.42, -0.28, 0.32)
@@ -282,16 +363,16 @@ static func compute_body_pose(pose_key: String, local_hit: Vector3, progress: fl
 			# 轻击/普攻受击：清晰利落的整身后仰退步与甩头读感。
 			var env: float = smoothstep(0.0, 0.10, p) * (1.0 - smoothstep(0.16, 0.88, p))
 			var imp: float = 1.0 - smoothstep(0.04, 0.82, p)
-			var recoil: float = 0.23 * scale_clamped * imp
+			var recoil: float = 0.23 * scale_clamped * recoil_m * imp
 			return _pack(Vector3(hit_z * recoil, hit_x * recoil * 0.75, -hit_x * recoil * 0.88),
 					Vector3(hit_x * 0.06 * env, -0.026 * env, hit_z * 0.14 * clampf(scale_clamped, 0.7, 1.4) * env),
 					-0.044 * imp, 0.76, 26.0, 0.52, 0.40, -0.10, 0.32)
 
 
-static func _pose_knockdown(p: float, back_sign: float, side_sign: float) -> Dictionary:
+static func _pose_knockdown(p: float, back_sign: float, side_sign: float, bounce_mul: float = 1.0) -> Dictionary:
 	var fall_t: float = smoothstep(0.0, 0.68, p)
 	var b_phase: float = clampf((p - 0.64) / 0.36, 0.0, 1.0)
-	var bounce: float = sin(b_phase * PI) * smoothstep(0.60, 0.72, p) * (1.0 - smoothstep(0.84, 1.0, p))
+	var bounce: float = sin(b_phase * PI) * smoothstep(0.60, 0.72, p) * (1.0 - smoothstep(0.84, 1.0, p)) * bounce_mul
 	var pitch: float = back_sign * deg_to_rad(83.0) * fall_t - back_sign * deg_to_rad(6.0) * bounce
 	var roll: float = side_sign * deg_to_rad(18.0) * fall_t
 	var yaw: float = side_sign * 0.18 * fall_t
@@ -313,12 +394,12 @@ static func _pose_ground_lie(p: float, back_sign: float, side_sign: float, breat
 			-0.018 * settle + breathe * 0.3, 0.88, 18.0, 1.60, 0.65, -0.10, 0.34)
 
 
-static func _pose_getup(p: float, back_sign: float, side_sign: float) -> Dictionary:
+static func _pose_getup(p: float, back_sign: float, side_sign: float, getup_roll_deg: float = 26.0) -> Dictionary:
 	var push: float = smoothstep(0.28, 0.74, p)
 	var stand: float = smoothstep(0.70, 1.0, p)
 	var lie_pitch: float = back_sign * deg_to_rad(83.0)
 	var pitch: float = lerpf(lerpf(lie_pitch, -deg_to_rad(16.0), push), 0.0, stand)
-	var side_roll: float = side_sign * deg_to_rad(26.0) * smoothstep(0.0, 0.24, p) * (1.0 - smoothstep(0.36, 0.78, p))
+	var side_roll: float = side_sign * deg_to_rad(getup_roll_deg) * smoothstep(0.0, 0.24, p) * (1.0 - smoothstep(0.36, 0.78, p))
 	var roll: float = lerpf(side_sign * deg_to_rad(18.0), 0.0, push) + side_roll
 	var yaw: float = side_sign * 0.16 * (1.0 - push)
 	var crouch_dip: float = -0.095 * smoothstep(0.34, 0.62, p) * (1.0 - smoothstep(0.68, 0.98, p))

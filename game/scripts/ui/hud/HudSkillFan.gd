@@ -3,6 +3,7 @@ extends RefCounted
 
 const SkillDisc = preload("res://scripts/ui/hud/SkillDisc.gd")
 const HudMeters = preload("res://scripts/ui/hud/HudMeters.gd")
+const HudCharTheme = preload("res://scripts/ui/hud/HudCharTheme.gd")
 const Feel = preload("res://scripts/combat/CombatFeelConfig.gd")
 const SLOT_ACTIONS := {"Q": "skill_q", "E": "skill_e", "R": "skill_r", "F": "skill_f"}
 const _SLOTS := ["Q", "E", "R", "F"]
@@ -21,6 +22,17 @@ class MovementReadout extends Control:
 	var stamina := 100
 	var _last_mobile := false
 	var _cleared_dead := false
+	var char_id: String = ""
+	var _theme: Dictionary = HudCharTheme.of("")
+
+	func apply_char_theme(id: String) -> void:
+		var norm: String = id.strip_edges().to_lower()
+		if char_id == norm:
+			return
+		char_id = norm
+		_theme = HudCharTheme.of(char_id)
+		if visible:
+			queue_redraw()
 
 	func _init() -> void:
 		name = "MovementReadout"
@@ -56,13 +68,17 @@ class MovementReadout extends Control:
 		var show_ctrl := not mobile
 		if visible != show_ctrl:
 			visible = show_ctrl
-		var changed := _cleared_dead or _last_mobile != mobile or jumps != me.jumps_left \
+		var next_cid: String = me.char_id.strip_edges().to_lower()
+		var changed := _cleared_dead or _last_mobile != mobile or char_id != next_cid or jumps != me.jumps_left \
 			or dashes != me.air_dashes_left or airborne != air \
 			or can_jump != jump_ok or can_dodge != dodge_ok or stamina != climb
 		if not changed:
 			return
 		_cleared_dead = false
 		_last_mobile = mobile
+		if char_id != next_cid:
+			char_id = next_cid
+			_theme = HudCharTheme.of(char_id)
 		jumps = me.jumps_left
 		dashes = me.air_dashes_left
 		airborne = air
@@ -77,10 +93,16 @@ class MovementReadout extends Control:
 	func _draw() -> void:
 		var font := get_theme_default_font()
 		var muted := Color("#8998B2")
-		var jump_ink := Color("#A2DFFF") if can_jump else muted
-		var dash_ink := Color("#74F4D0") if can_dodge else muted
-		draw_rect(Rect2(0, 0, size.x, 24), Color("#0C1728E6"))
-		draw_rect(Rect2(0.5, 0.5, size.x - 1.0, 23.0), Color(0.62, 0.49, 0.22, 0.58), false, 1.0)
+		var bg_col: Color = _theme["readout_bg"]
+		var border_col: Color = _theme["border"]
+		var sec_col: Color = _theme["secondary"]
+		var jump_base: Color = _theme["readout_jump"]
+		var dash_base: Color = _theme["readout_dash"]
+		var jump_ink := jump_base if can_jump else muted
+		var dash_ink := dash_base if can_dodge else muted
+		draw_rect(Rect2(0, 0, size.x, 24), bg_col)
+		draw_rect(Rect2(0.5, 0.5, size.x - 1.0, 23.0), Color(border_col.r, border_col.g, border_col.b, 0.72), false, 1.0)
+		draw_rect(Rect2(1.0, 1.0, 2.0, 22.0), Color(sec_col.r, sec_col.g, sec_col.b, 0.85))
 		draw_string(font, Vector2(8, 17), "连跳", HORIZONTAL_ALIGNMENT_LEFT, -1, 12, jump_ink)
 		for i in range(FighterController.MAX_JUMPS):
 			draw_circle(Vector2(42 + i * 10, 12), 3.2, jump_ink, jumps > i, -1.0 if jumps > i else 1.0, true)
@@ -130,6 +152,7 @@ static func build(layer: Control, skill_cards: Dictionary) -> SkillDisc:
 	var movement := MovementReadout.new()
 	layer.add_child(movement)
 	skill_cards["Q"]["movement"] = movement
+	skill_cards["Q"]["melee_disc"] = melee_disc
 	return melee_disc
 
 static func _place_fan_disc(parent_ctrl: Control, disc: SkillDisc, center_off_from_br: Vector2, d: float) -> void:
@@ -226,7 +249,14 @@ static func refresh_labels(skill_cards: Dictionary, char_info: Dictionary, bound
 				disc.mouse_filter = Control.MOUSE_FILTER_IGNORE if touch_enabled else Control.MOUSE_FILTER_PASS
 			disc.base_cd = maxf(cd_max, 0.5) if is_finite(cd_max) else 0.5
 			disc.cd_total = maxf(disc.base_cd, disc.cd_value)
+			disc.apply_char_theme(bound_char_id)
 			disc.sync_now()
+	var melee_disc: SkillDisc = skill_cards.get("Q", {}).get("melee_disc") as SkillDisc
+	if is_instance_valid(melee_disc):
+		melee_disc.apply_char_theme(bound_char_id)
+	var movement: MovementReadout = skill_cards.get("Q", {}).get("movement") as MovementReadout
+	if is_instance_valid(movement):
+		movement.apply_char_theme(bound_char_id)
 
 static func _can_expand_domain(me: FighterController) -> bool:
 	var arena := me.arena_ref as ArenaMain
@@ -247,6 +277,7 @@ static func update_skills(skill_cards: Dictionary, me: FighterController, delta:
 	if is_instance_valid(movement):
 		movement.sync(me, touch_enabled)
 	var live := can_show_ready and not me.is_dead and me.hp > 0.0
+	var norm_cid: String = me.char_id.strip_edges().to_lower()
 	for slot: String in _SLOTS:
 		if not skill_cards.has(slot):
 			continue
@@ -254,6 +285,9 @@ static func update_skills(skill_cards: Dictionary, me: FighterController, delta:
 		var disc: SkillDisc = card.get("disc") as SkillDisc
 		if disc == null:
 			continue
+		var theme_changed: bool = disc.char_id != norm_cid
+		if theme_changed:
+			disc.apply_char_theme(norm_cid)
 		var prev_silenced := disc.silenced
 		var prev_mp := disc.mp_enough
 		var prev_ready_en := disc.ready_enabled
@@ -292,7 +326,7 @@ static func update_skills(skill_cards: Dictionary, me: FighterController, delta:
 			if disc.key_text != touch_txt:
 				disc.key_text = touch_txt
 		var animating := disc.ready_left > 0.0 or (disc.is_ult and ult_ready)
-		var dirty := not disc.has_meta(_FAN_SYNCED_META) or animating \
+		var dirty := not disc.has_meta(_FAN_SYNCED_META) or animating or theme_changed \
 			or disc.silenced != prev_silenced or disc.mp_enough != prev_mp \
 			or disc.ready_enabled != prev_ready_en or not is_equal_approx(disc.cd_value, prev_cd) \
 			or not is_equal_approx(disc.cd_total, prev_cd_total) or prev_ready_left > 0.0 \
