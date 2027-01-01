@@ -305,7 +305,7 @@ static func _shot_bamboo_clash(runner: Node) -> bool:
 	if p1_moved < 0.55 or p2_moved < 0.35 or offcenter_r < 8.0:
 		_fail(runner, "dyn_bamboo_offcenter_clash 偏心交锋位移不足: p1=%.2f p2=%.2f r=%.2f" % [p1_moved, p2_moved, offcenter_r])
 		return false
-	_mount_cam(runner, arena, mid + Vector3(-5.6, 3.1, 6.2), mid + Vector3(0.0, 1.2, 0.0), 58.0)
+	_mount_cam(runner, arena, mid + Vector3(-5.8, 3.8, -4.6), mid + Vector3(0.0, 1.2, 0.0), 58.0)
 	print("[DYN_QA][3] dyn_bamboo_offcenter_clash.png p1=%s(%.2fm,%s) p2=%s(%.2fm,%s)" % [_fmt_vec(p1.global_position), p1_moved, p1.state_name, _fmt_vec(p2.global_position), p2_moved, p2.state_name])
 	return await _capture_shot(runner, "dyn_bamboo_offcenter_clash.png")
 

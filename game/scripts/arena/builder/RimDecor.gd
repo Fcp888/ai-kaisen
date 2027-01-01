@@ -3,12 +3,14 @@ extends RefCounted
 
 const StageThemes = preload("res://scripts/arena/builder/StageThemes.gd")
 const StageGuides = preload("res://scripts/arena/builder/StageGuides.gd")
+const StageFlameFx = preload("res://scripts/arena/builder/StageFlameFx.gd")
 
 
 static func build_arches_and_pillars(arena: ArenaBuilder) -> void:
 	var lamp: StandardMaterial3D = _make_rim_lamp_material(arena)
 	_build_grand_arches(arena, lamp)
 	_build_torch_pillars(arena, lamp)
+	StageFlameFx.build_rim_flames(arena)
 	if arena._stage_mode == StageThemes.STAR_TEMPLE:
 		_build_pillar_halos(arena)
 

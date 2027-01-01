@@ -2,13 +2,20 @@
 
 基于 **Godot 4.4.1** 与 **Blender 4.5.9 LTS** 制作的 3D 格斗游戏。支持离线对战和最多 4 人的局域网 ENet 联机，可选 1v1、2v2 或 4 人混战。
 
-> **v0.16.5 · 本地提交版（未上传 Release；历史双端安装包见 Releases）**
+> **v0.16.6 · 本地提交版（未上传 Release；历史双端安装包见 Releases）**
 >
 > 已发布安装包见 [GitHub Releases](https://github.com/Fcp888/ai-kaisen/releases)（自动保留最新 3 个版本）。Android APK 已通过签名与 20:9 布局回归，真机长时帧率与手机端蓝牙路由仍待物理手机复测。
 
 - **5 张立体对战舞台**各有不同的高台、风柱与掩体，分别为星海神殿 / 浮空仙岛 / 霓虹算力塔 / 玄冰剑阁 / 青竹林谷。
 - **6 首专属 BGM** 均可无缝循环，大厅和每张舞台各有一首；桌面端支持蓝牙/耳机优先自动重绑与设置页热切换。
 - **7 档 AI** 可选新手、标准、困难、炼狱、宗师、魔王和镜影自学习。魔王有属性加成，镜影根据以往对局习惯调整打法并带时间衰减防过拟合。
+
+## v0.16.6 本轮改动（全仓生产脚本 <= 450 行达成 + 结算勋章/竹林机位修复 + 5 项 MIT 特效合入）
+
+- **全仓 100% 生产脚本 `<= 450` 行达成**　拆分最后一块 `> 450` 行生产脚本 `FighterVisuals.gd`（`519 -> 373` 行，`+ FighterGhostFx.gd`），同步将 `tools/gd_line_limits.json` 中 `FighterVisuals.gd` 棘轮上限由 `525` 下调至 `383` 锁死瘦身成果。
+- **结算勋章居中与竹林机位修复**　`RankStamp.gd` 改用 `_draw()` 精确居中绘制「评价 S+ · 绝世压制」文字，修复纵向偏下问题；优化 `DynamicQaChoreography.gd` 青竹林谷偏心交锋遮挡机位。
+- **5 项已审 MIT 特效与屏效合入**　新增 4 组零贴图纯程序化特效/屏效（`WindBannerFx.gd`、`FlowerFieldFx.gd`、`StageFlameFx.gd`、`ScreenFxLayer.gd` 反色闪帧）及 5 个独立着色器（`wind_banner.gdshader`、`stylized_flower.gdshader`、`stylized_flame.gdshader`、`impact_invert.gdshader`、`batch3/speed_lines.gdshader`）。
+- **全量回归验收**　13 项 Master QA 全绿通过（`MASTER_QA_RESULT=ALL_PASS`、`0` 脚本报错、`0` `ObjectDB` 泄漏），6 张关键新 GPU 截图复核全优，项目健康体检 `0 ERROR`。
 
 ## v0.16.5 本轮改动（12 巨石瘦身与棘轮收紧 + 第 4 批程序化 VFX + 模式 A 范围门控）
 

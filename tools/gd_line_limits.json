@@ -22,7 +22,7 @@
     "game/scripts/ai/FighterAI.gd": 370,
     "game/scripts/ui/menu/MenuLanPage.gd": 432,
     "game/scripts/combat/VfxLibrary.gd": 393,
-    "game/scripts/fighter/modules/FighterVisuals.gd": 525,
+    "game/scripts/fighter/modules/FighterVisuals.gd": 383,
     "game/scripts/autoload/NetworkManager.gd": 393,
     "game/scripts/ui/menu/MenuRosterPage.gd": 414,
     "game/scripts/ui/HUD.gd": 345,
@@ -31,6 +31,6 @@
     "game/scripts/ui/MobileTouchControls.gd": 454
   },
   "temporary_headroom_notes": {
-    "note": "Tightened to post-Wave-W/X/Y/Z v0.16.5 baseline (12/13 prod monoliths <= 437 lines; only FighterVisuals.gd at 512/525)"
+    "note": "Tightened to post-Wave-AB v0.16.6 baseline (100% prod scripts <= 437 lines; FighterVisuals.gd split to 373/383)"
   }
 }

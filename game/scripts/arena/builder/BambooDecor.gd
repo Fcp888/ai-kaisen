@@ -3,6 +3,7 @@ extends Node3D
 
 const DistantRidges = preload("res://scripts/arena/builder/DistantRidges.gd")
 const StageFoliageFx: GDScript = preload("res://scripts/arena/builder/StageFoliageFx.gd")
+const FlowerFieldFx: GDScript = preload("res://scripts/arena/builder/FlowerFieldFx.gd")
 
 var _rng := RandomNumberGenerator.new()
 var _batches := {}
@@ -21,6 +22,7 @@ var _rays := MultiMesh.new()
 var _ray_mat := ShaderMaterial.new()
 var _lightweight := OS.has_feature("mobile")
 var _wind_foliage: Node3D = null
+var _flower_field: RefCounted = null
 
 func setup(radius: float) -> void:
 	_rng.seed = 7314
@@ -101,6 +103,9 @@ func setup(radius: float) -> void:
 		add_child(_wind_foliage)
 	elif foliage != null:
 		foliage.queue_free()
+	_flower_field = FlowerFieldFx.new() as RefCounted
+	if _flower_field != null and not bool(_flower_field.call("attach", self, radius, _lightweight)):
+		_flower_field = null
 
 
 # 掠过外圈竹梢的斜光，局部 X 沿切线，始终在场界外。透明度在四条边上收零。
@@ -209,6 +214,8 @@ func set_low_perf(enabled: bool) -> void:
 	_reeds.visible_instance_count = 54 if _lightweight else -1
 	if _wind_foliage != null and is_instance_valid(_wind_foliage):
 		_wind_foliage.call("set_low_perf", _lightweight)
+	if _flower_field != null:
+		_flower_field.call("set_low_perf", _lightweight)
 
 func _build_fireflies(radius: float) -> void:
 	var mote := SphereMesh.new()
@@ -397,3 +404,5 @@ func set_domain_dim(blend: float) -> void:
 	_leaf.albedo_color.a = 0.44 * (1.0 - blend)
 	if _wind_foliage != null and is_instance_valid(_wind_foliage):
 		_wind_foliage.call("set_domain_dim", blend)
+	if _flower_field != null:
+		_flower_field.call("set_domain_dim", blend)

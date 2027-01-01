@@ -1,6 +1,7 @@
 extends RefCounted
 ## 看台、星环、浮石和光尘只创建一次。赛博天际线也常驻，切场时由 ArenaBuilder 调整可见性与尺度。
 
+const WindBannerFx = preload("res://scripts/arena/builder/WindBannerFx.gd")
 const TOWER_COUNT := 26
 
 
@@ -8,6 +9,12 @@ static func build(arena: ArenaBuilder) -> void:
 	_build_stands_and_audience(arena)
 	_build_sky_rings_and_rocks(arena)
 	_build_ambient_dust(arena)
+	var banner_theme: Dictionary = {
+		"primary": Color(0.14, 0.30, 0.66),
+		"secondary": Color(0.40, 0.20, 0.64),
+		"accent": Color(0.96, 0.78, 0.38),
+	}
+	WindBannerFx.attach(arena._stadium, arena.arena_radius, banner_theme, arena._decor_lightweight())
 
 
 # 三层中空环形看台 + MultiMesh 观众灯海（270+ 呼吸灯火）

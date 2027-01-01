@@ -10,9 +10,10 @@ const SHADER_PATHS := {
 	"shockwave": "res://assets/vfx_shaders/batch3/shockwave.gdshader",
 	"radial_blur": "res://assets/vfx_shaders/batch3/radial_blur.gdshader",
 	"glitch": "res://assets/vfx_shaders/batch3/glitch.gdshader",
+	"invert": "res://shaders/impact_invert.gdshader",
 }
 ## 速度线和色散共享一次屏幕拷贝。对顶细边只做透明叠绘，无需抓取屏幕。
-const EFFECT_ORDER: Array[String] = ["shockwave", "radial_blur", "chromatic", "glitch", "clash"]
+const EFFECT_ORDER: Array[String] = ["shockwave", "radial_blur", "chromatic", "glitch", "clash", "invert"]
 const EDGE_SHADER := """
 shader_type canvas_item;
 render_mode unshaded;
@@ -74,6 +75,8 @@ var _pulses: Dictionary = {}
 var _headless := false
 var _last_dashes := 0
 var _was_dodging := false
+var _was_clash: bool = false
+var _was_ko: bool = false
 var _pulse_wait := 0.0
 var _launch_stamps: Dictionary = {}
 
@@ -160,10 +163,17 @@ func sync_combat(arena: ArenaMain, me: FighterController, delta: float) -> void:
 		return
 	var fighting := arena.is_match_running()
 	var clash := fighting and arena.is_clash_active()
+	var is_ko: bool = arena.match_state == "ko"
 	var cutin := fighting and ArenaMain._live(arena.domain_cutin) and arena.domain_cutin.is_playing_cutin()
 	AudioManager.set_domain_mix(cutin, clash)
 	if clash:
 		trigger_domain_clash(arena.domain_overlay.clash_balance)
+	elif _was_clash and fighting:
+		trigger_impact_invert(0.07, 0.78)
+	if is_ko and not _was_ko:
+		trigger_impact_invert(0.075, 0.72)
+	_was_clash = clash
+	_was_ko = is_ko
 	if not fighting or me.is_dead or me.state_name != "dodge":
 		_was_dodging = false
 	var hp_ratio := me.hp / maxf(me.max_hp, 1.0)
@@ -258,12 +268,24 @@ func trigger_glitch(peak_strength: float = 0.26, duration: float = 0.24) -> void
 	}
 	_wake()
 
+func trigger_impact_invert(duration: float = 0.075, strength: float = 0.85) -> void:
+	if not _mats.has("invert"):
+		return
+	_pulses["invert"] = {
+		"t": 0.0,
+		"dur": _safe_f(duration, 0.075, 0.05, 0.25),
+		"peak": _safe_f(strength, 0.85, 0.0, 1.0),
+	}
+	_wake()
+
 ## 回合重置 / 退树时立刻清空全部脉冲并隐藏。
 func clear_all() -> void:
 	_pulses.clear()
 	_launch_stamps.clear()
 	_pulse_wait = 0.0
 	_was_dodging = false
+	_was_clash = false
+	_was_ko = false
 	_hush()
 
 ## 当前活跃特效名（按绘制顺序），供自动化 QA 断言触发与自然衰减归零。
@@ -339,6 +361,9 @@ func _apply_uniforms(key: String, p: Dictionary, t01: float) -> void:
 			var g_fade: float = 1.0 - smoothstep(0.55, 1.0, t01)
 			mat.set_shader_parameter("strength", float(p.get("peak", 0.26)) * g_fade)
 			mat.set_shader_parameter("time_offset", float(p.get("seed", 0.0)))
+		"invert":
+			var inv_fade: float = 1.0 - smoothstep(0.45, 1.0, t01)
+			mat.set_shader_parameter("strength", float(p.get("peak", 0.85)) * inv_fade)
 
 func _wake() -> void:
 	set_process(true)
