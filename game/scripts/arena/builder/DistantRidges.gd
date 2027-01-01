@@ -1,7 +1,10 @@
 extends MeshInstance3D
 ## 冰城与竹谷共用一张不投影的远山网格。山脚、林线与山脊用顶点色分层。
 
+const WindTreesFx: GDScript = preload("res://scripts/arena/builder/WindTreesFx.gd")
+
 var _ridge_mat := StandardMaterial3D.new()
+var _wind_trees: RefCounted = null
 
 
 func _slope(st: SurfaceTool, a: Vector3, b: Vector3, c: Vector3, d: Vector3, low: Color, high: Color) -> void:
@@ -66,7 +69,12 @@ func setup(radius: float, frozen: bool) -> void:
 	_ridge_mat.vertex_color_use_as_albedo = true
 	_ridge_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	material_override = _ridge_mat
+	_wind_trees = WindTreesFx.new() as RefCounted
+	if _wind_trees != null and not bool(_wind_trees.call("attach", self, radius, frozen)):
+		_wind_trees = null
 
 
 func set_domain_dim(blend: float) -> void:
 	_ridge_mat.albedo_color = Color.WHITE.darkened(0.82 * blend)
+	if _wind_trees != null:
+		_wind_trees.call("set_domain_dim", blend)

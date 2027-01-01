@@ -3,12 +3,14 @@ extends RefCounted
 
 const StageGuides = preload("res://scripts/arena/builder/StageGuides.gd")
 const StageThemes = preload("res://scripts/arena/builder/StageThemes.gd")
+const StageWaterFx = preload("res://scripts/arena/builder/StageWaterFx.gd")
 
 
 static func build(arena: ArenaBuilder, accent: Color) -> void:
 	var stage_materials: Dictionary = {}
 	_build_platforms(arena, accent, stage_materials)
 	_build_bridges(arena, accent, stage_materials)
+	StageWaterFx.build_stage_water(arena)
 
 
 static func _make_stage_mat(theme: String, accent: Color) -> StandardMaterial3D:

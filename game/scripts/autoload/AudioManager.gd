@@ -2,7 +2,10 @@ extends Node
 ## 立体声战斗音效管理器（池化并发播放 + 自动加载本地 wav）
 
 const AudioBgmMixer = preload("res://scripts/autoload/audio/AudioBgmMixer.gd")
+const AudioDeviceHelper = preload("res://scripts/autoload/AudioDeviceHelper.gd")
 const AudioProceduralSynth = preload("res://scripts/autoload/audio/AudioProceduralSynth.gd")
+const AUDIO_SETTINGS_PATH: String = AudioDeviceHelper.AUDIO_SETTINGS_PATH
+const AUDIO_SETTINGS_SECTION: String = AudioDeviceHelper.AUDIO_SETTINGS_SECTION
 
 signal output_route_changed()
 
@@ -60,15 +63,6 @@ var _last_output: String = ""
 var _retry_device_ms: int = 0
 var _device_watch_enabled: bool = false
 
-const AUDIO_SETTINGS_PATH: String = "user://settings.cfg"
-const AUDIO_SETTINGS_SECTION: String = "audio"
-const HEADPHONE_KEYWORDS: Array[String] = [
-	"耳机", "蓝牙", "headphone", "headset", "earphone", "earbud",
-	"airpods", "buds", "enco", "freebuds", "bluetooth", "wh-", "wf-", "bose", "jbl",
-]
-const HANDSFREE_KEYWORDS: Array[String] = [
-	"hands-free", "hands free", "handsfree", "ag audio", "免提", "通话",
-]
 const SFX_LIST: Array[String] = [
 	"whoosh_light", "whoosh_heavy", "hit_light", "hit_heavy",
 	"skill_whale", "impact_whale", "skill_fengjin", "impact_fengjin",
@@ -130,43 +124,16 @@ func poll_output_devices() -> void:
 		_sync_audio_output_device(false)
 
 func _load_output_device_pref() -> void:
-	var cfg: ConfigFile = ConfigFile.new()
-	if FileAccess.file_exists(AUDIO_SETTINGS_PATH) and cfg.load(AUDIO_SETTINGS_PATH) == OK:
-		var saved: Variant = cfg.get_value(AUDIO_SETTINGS_SECTION, "output_device", "Auto")
-		if saved is String and not saved.strip_edges().is_empty():
-			output_device_pref = saved.strip_edges()
+	output_device_pref = AudioDeviceHelper.load_output_device_pref(output_device_pref)
 
 func _save_output_device_pref() -> void:
-	var cfg: ConfigFile = ConfigFile.new()
-	if FileAccess.file_exists(AUDIO_SETTINGS_PATH):
-		var err: Error = cfg.load(AUDIO_SETTINGS_PATH)
-		if err != OK:
-			return
-	cfg.set_value(AUDIO_SETTINGS_SECTION, "output_device", output_device_pref)
-	cfg.save(AUDIO_SETTINGS_PATH)
+	AudioDeviceHelper.save_output_device_pref(output_device_pref)
 
 func get_available_output_devices() -> Array[String]:
-	var out: Array[String] = ["Auto", "Default"]
-	if DisplayServer.get_name() == "headless" or AudioServer.get_driver_name() == "Dummy":
-		return out
-	for dev: String in AudioServer.get_output_device_list():
-		var name_s: String = str(dev)
-		if not name_s.is_empty() and name_s != "Default" and not out.has(name_s):
-			out.append(name_s)
-	return out
+	return AudioDeviceHelper.get_available_output_devices()
 
 func get_output_device_label() -> String:
-	if output_device_pref == "Auto":
-		var cur: String = AudioServer.output_device
-		if cur.is_empty() or cur == "Default":
-			return "自动(耳机优先)"
-		return "自动·%s" % cur
-	if output_device_pref == "Default":
-		return "跟随系统默认"
-	if _device_watch_enabled and not _known_output_devices.has(output_device_pref):
-		var active: String = "系统默认" if _last_output in ["", "Default"] else _last_output
-		return "暂用 %s · 等待 %s" % [active, output_device_pref]
-	return output_device_pref
+	return AudioDeviceHelper.get_output_device_label(output_device_pref, _device_watch_enabled, _known_output_devices, _last_output)
 
 func set_output_device_pref(pref: String, persist: bool = true) -> void:
 	var cleaned: String = pref.strip_edges()
@@ -186,37 +153,13 @@ func cycle_output_device() -> String:
 	return next_pref
 
 func _is_handsfree_device(dev_name: String) -> bool:
-	var lower: String = dev_name.to_lower()
-	for kw: String in HANDSFREE_KEYWORDS:
-		if lower.contains(kw):
-			return true
-	return false
+	return AudioDeviceHelper.is_handsfree_device(dev_name)
 
 func _pick_preferred_headphone(devices: PackedStringArray) -> String:
-	var fallback_hf: String = ""
-	for raw: String in devices:
-		var dev: String = str(raw)
-		if dev.is_empty() or dev == "Default":
-			continue
-		var lower: String = dev.to_lower()
-		var matched: bool = false
-		for kw: String in HEADPHONE_KEYWORDS:
-			if lower.contains(kw):
-				matched = true
-				break
-		if not matched:
-			continue
-		if not _is_handsfree_device(dev):
-			return dev
-		if fallback_hf.is_empty():
-			fallback_hf = dev
-	return fallback_hf
+	return AudioDeviceHelper.pick_preferred_headphone(devices)
 
 func _resolve_output_device(pref: String, devices: PackedStringArray) -> String:
-	if pref == "Default" or (pref != "Auto" and not pref.is_empty() and devices.has(pref)):
-		return pref
-	var hp: String = _pick_preferred_headphone(devices)
-	return hp if not hp.is_empty() else "Default"
+	return AudioDeviceHelper.resolve_output_device(pref, devices)
 
 func _sync_audio_output_device(force_refresh: bool) -> void:
 	if not _device_watch_enabled or _released or _app_paused or _unfocused:

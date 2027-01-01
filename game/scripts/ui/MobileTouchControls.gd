@@ -6,6 +6,7 @@ class_name MobileTouchControls
 ## - 零外部贴图依赖，纯抗锯齿矢量绘制，无糊眼外发光
 
 const TouchLayout = preload("res://scripts/ui/touch/TouchLayout.gd")
+const TouchLayoutHelper = preload("res://scripts/ui/TouchLayoutHelper.gd")
 const TouchVisualDraw = preload("res://scripts/ui/touch/TouchVisualDraw.gd")
 
 signal move_vector_changed(vec: Vector2)
@@ -166,31 +167,7 @@ static func layout_scale_for(area_size: Vector2) -> float:
 	return TouchLayout.layout_scale_for(area_size)
 
 func _on_controls_resized() -> void:
-	if not size.is_finite() or size.x <= 0.0 or size.y <= 0.0:
-		_last_disc_rects.clear()
-		_skill_hit_circles.clear()
-		_touch_area = Rect2()
-		reset_touches()
-		if is_instance_valid(_action_layer):
-			_action_layer.queue_redraw()
-			_disc_layer.queue_redraw()
-		return
-	var area: Rect2 = _get_touch_area()
-	_last_disc_rects.clear()
-	# HUD 下一次延迟同步之前，按右下锚点平移旧热区，避免一帧内点到旧位置。
-	var next_scale: float = layout_scale_for(area.size)
-	if not is_equal_approx(_layout_scale, next_scale):
-		_skill_hit_circles.clear()
-	_layout_scale = next_scale
-	var shift: Vector2 = area.end - _touch_area.end
-	for info: Dictionary in _skill_hit_circles.values():
-		var center: Vector2 = info["center"]
-		info["center"] = center + shift
-	_touch_area = area
-	reset_touches()
-	_rebuild_aux_layout()
-	if is_instance_valid(_disc_layer):
-		_disc_layer.queue_redraw()
+	TouchLayoutHelper.handle_resized(self)
 
 func set_controls_active(active: bool) -> void:
 	if controls_active == active and visible == active:
@@ -336,43 +313,7 @@ func _rebuild_aux_layout() -> void:
 			_action_layer.queue_redraw()
 
 func _process(delta: float) -> void:
-	if delta <= 0.0 or not _input_enabled():
-		return
-	var finished: bool = false
-	if _returning_stick:
-		var home: Vector2 = get_stick_center()
-		_dynamic_stick_center = _dynamic_stick_center.lerp(home, clampf(delta * 14.0, 0.0, 1.0))
-		if _dynamic_stick_center.distance_squared_to(home) < 0.25:
-			_dynamic_stick_center = home
-			_returning_stick = false
-			finished = true
-		queue_redraw()
-	var redraw_discs: bool = _ult_ready and _skill_hit_circles.has("skill_f")
-	if redraw_discs:
-		_ult_pulse_time += delta
-	if not _action_pulses.is_empty():
-		var redraw_aux: bool = false
-		var decay: float = delta / PRESS_DURATION
-		for action: Variant in _action_pulses:
-			if _skill_hit_circles.has(action):
-				redraw_discs = true
-			else:
-				redraw_aux = true
-			var pulse: float = float(_action_pulses[action]) - decay
-			if pulse <= 0.0:
-				_expired_pulses.append(str(action))
-			else:
-				_action_pulses[action] = pulse
-		for action: String in _expired_pulses:
-			_action_pulses.erase(action)
-		_expired_pulses.clear()
-		if redraw_aux:
-			_action_layer.queue_redraw()
-		finished = finished or _action_pulses.is_empty()
-	if redraw_discs:
-		_disc_layer.queue_redraw()
-	if finished:
-		_sync_processing()
+	TouchLayoutHelper.step_process(self, delta, PRESS_DURATION)
 
 func _input(event: InputEvent) -> void:
 	TouchLayout.route_input(self, event)

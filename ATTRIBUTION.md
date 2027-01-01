@@ -141,9 +141,9 @@ SOFTWARE.
 - **gennai** 4 个着色器版权行 `Copyright (c) 2026 gennai`（https://gennai.itch.io），来源 godotshaders.com，与第 5 节三个 `_fx` 插件作者为同一人。
 - 版权全文并入第 8 节 MIT 声明。
 
-## 10. 第四批程序化特效与着色器参考（13 组 MIT，已接入）
+## 10. 第四批程序化特效与着色器参考（18 组 MIT，已接入）
 
-本项目已合入第四批 10 个纯程序化 VFX/屏效模块（`FighterShieldFx.gd`、`AmbientButterflies.gd`、`DomainPortalAccent.gd`、`GroundSpikesFx.gd`、`VictoryFireworksFx.gd`、`StageFoliageFx.gd`、`CrystalClusterFx.gd`、`WindBannerFx.gd`、`FlowerFieldFx.gd`、`StageFlameFx.gd` 及 `ScreenFxLayer.gd` 反色闪帧）、9 个零外部贴图 GLSL 着色器（`hex_force_field.gdshader`、`butterfly_wing.gdshader`、`portal_swirl_accent.gdshader`、`wind_foliage.gdshader`、`crystal_gem.gdshader`、`wind_banner.gdshader`、`stylized_flower.gdshader`、`stylized_flame.gdshader`、`impact_invert.gdshader`）以及 1 个 MIT 适配后处理着色器（`batch3/speed_lines.gdshader`），设计与实现参考了以下 13 组已审 MIT 开源特效：
+本项目已合入第四批 15 个纯程序化 VFX/屏效模块（`FighterShieldFx.gd`、`AmbientButterflies.gd`、`DomainPortalAccent.gd`、`GroundSpikesFx.gd`、`VictoryFireworksFx.gd`、`StageFoliageFx.gd`、`CrystalClusterFx.gd`、`WindBannerFx.gd`、`FlowerFieldFx.gd`、`StageFlameFx.gd`、`WindTreesFx.gd`、`SkyCloudsFx.gd`、`StageWaterFx.gd`、`DomainRelicFx.gd`、`CutinDissolveFx.gd` 及 `ScreenFxLayer.gd` 反色闪帧）、14 个零外部贴图 GLSL 着色器（`hex_force_field.gdshader`、`butterfly_wing.gdshader`、`portal_swirl_accent.gdshader`、`wind_foliage.gdshader`、`crystal_gem.gdshader`、`wind_banner.gdshader`、`stylized_flower.gdshader`、`stylized_flame.gdshader`、`impact_invert.gdshader`、`wind_tree_canopy.gdshader`、`sky_clouds.gdshader`、`water_ripple_pool.gdshader`、`impossible_cube.gdshader`、`ui_dissolve.gdshader`）以及 1 个 MIT 适配后处理着色器（`batch3/speed_lines.gdshader`），设计与实现参考了以下 18 组已审 MIT 开源特效：
 
 | 上游仓库 / 项目 | 作者 / 版权人 | 许可 | 参考内容与项目对应模块 |
 |---|---|---|---|
@@ -160,8 +160,13 @@ SOFTWARE.
 | **GDQuest godot-shaders**（`gdq3d:StylizedFireDemo`） | GDQuest | MIT | 舞台火盆风格化火焰扰动与分层亮芯着色器思路（`StageFlameFx.gd` / `stylized_flame.gdshader`，零外部贴图纯程序化重写） |
 | **GDQuest godot-shaders**（`gdq3d:InvertedColorsDemo`） | GDQuest | MIT | 重击/终结瞬间全屏反色闪帧着色器思路（`ScreenFxLayer.gd` / `impact_invert.gdshader`，零外部贴图纯程序化重写） |
 | **[Juicee](https://github.com/Kelpekk/Juicee)**（`b3:juicee_speed_lines`） | kelpekk \| frogy | MIT | 全屏放射速度线后处理着色器（`game/assets/vfx_shaders/batch3/speed_lines.gdshader`，基于上游 MIT 适配） |
+| **GDQuest godot-shaders**（`gdq3d:WindTreesDemo`） | GDQuest | MIT | 舞台风动树冠顶点摇曳着色器思路（`WindTreesFx.gd` / `wind_tree_canopy.gdshader`，零外部贴图纯程序化重写） |
+| **GDQuest godot-shaders**（`gdq3d:Clouds2DDemo`） | GDQuest | MIT | 天空程序化云层漂移与光影着色器思路（`SkyCloudsFx.gd` / `sky_clouds.gdshader`，零外部贴图纯程序化重写） |
+| **GDQuest godot-shaders**（`gdq3d:Water3DDemo`） | GDQuest | MIT | 舞台水池波纹反射与程序化水面着色器思路（`StageWaterFx.gd` / `water_ripple_pool.gdshader`，零外部贴图纯程序化重写） |
+| **GDQuest godot-shaders**（`gdq3d:ImpossibleCubeDemo`） | GDQuest | MIT | 领域异象几何与不可能立方体视错觉着色器思路（`DomainRelicFx.gd` / `impossible_cube.gdshader`，零外部贴图纯程序化重写） |
+| **GDQuest godot-shaders**（`gdq3d:Dissolve2DDemo`） | GDQuest | MIT | 领域特写 UI 噪声消融过渡着色器思路（`CutinDissolveFx.gd` / `ui_dissolve.gdshader`，零外部贴图纯程序化重写） |
 
-- 上述前 12 组参考均以零外部贴图纯程序化方式重写，未直接引入上游贴图或二进制资产；`b3:juicee_speed_lines`（`speed_lines.gdshader`）基于 Juicee 上游 MIT 着色器适配；全部上游 MIT License 版权声明与全文均已并入第 8 节。
+- 除 `b3:juicee_speed_lines`（`speed_lines.gdshader`，基于 Juicee 上游 MIT 着色器适配）外，上述其余 17 组参考均以零外部贴图纯程序化方式重写，未直接引入上游贴图或二进制资产；全部上游 MIT License 版权声明与全文均已并入第 8 节。
 
 ## 附录：待审评估素材（尚未合入 game/）
 

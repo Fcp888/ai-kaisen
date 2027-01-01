@@ -2,13 +2,19 @@
 
 基于 **Godot 4.4.1** 与 **Blender 4.5.9 LTS** 制作的 3D 格斗游戏。支持离线对战和最多 4 人的局域网 ENet 联机，可选 1v1、2v2 或 4 人混战。
 
-> **v0.16.6 · 本地提交版（未上传 Release；历史双端安装包见 Releases）**
+> **v0.16.7 · 本地提交版（未上传 Release；历史双端安装包见 Releases）**
 >
 > 已发布安装包见 [GitHub Releases](https://github.com/Fcp888/ai-kaisen/releases)（自动保留最新 3 个版本）。Android APK 已通过签名与 20:9 布局回归，真机长时帧率与手机端蓝牙路由仍待物理手机复测。
 
 - **5 张立体对战舞台**各有不同的高台、风柱与掩体，分别为星海神殿 / 浮空仙岛 / 霓虹算力塔 / 玄冰剑阁 / 青竹林谷。
 - **6 首专属 BGM** 均可无缝循环，大厅和每张舞台各有一首；桌面端支持蓝牙/耳机优先自动重绑与设置页热切换。
 - **7 档 AI** 可选新手、标准、困难、炼狱、宗师、魔王和镜影自学习。魔王有属性加成，镜影根据以往对局习惯调整打法并带时间衰减防过拟合。
+
+## v0.16.7 本轮改动（全仓真·100% 生产脚本 <= 450 行达成 + 5 项 MIT 纯程序化特效合入）
+
+- **全仓真·100% 生产脚本 `<= 450` 行达成**　完成最后两份 `> 450` 行生产脚本瘦身：`AudioManager.gd`（`458 -> 401` 行，`+ AudioDeviceHelper.gd`）与 `MobileTouchControls.gd`（`454 -> 395` 行，`+ TouchLayoutHelper.gd`），同步将 `tools/gd_line_limits.json` 两者棘轮上限分别下调至 `411` 与 `405` 锁死成果。
+- **5 项已审 MIT 纯程序化特效合入**　新增 5 组零外部贴图纯程序化特效（`WindTreesFx.gd`、`SkyCloudsFx.gd`、`StageWaterFx.gd`、`DomainRelicFx.gd`、`CutinDissolveFx.gd`）与 5 个独立着色器（`wind_tree_canopy.gdshader`、`sky_clouds.gdshader`、`water_ripple_pool.gdshader`、`impossible_cube.gdshader`、`ui_dissolve.gdshader`）。
+- **全量回归验收**　13 项 Master QA 全绿通过（`MASTER_QA_RESULT=ALL_PASS`、`0` 脚本报错、`0` 着色器报错、`0` `ObjectDB` 泄漏），关键 GPU 截图复核全优，项目健康体检 `0 ERROR` 且 `0` 条瘦身提示。
 
 ## v0.16.6 本轮改动（全仓生产脚本 <= 450 行达成 + 结算勋章/竹林机位修复 + 5 项 MIT 特效合入）
 

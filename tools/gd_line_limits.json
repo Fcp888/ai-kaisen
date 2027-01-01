@@ -27,10 +27,10 @@
     "game/scripts/ui/menu/MenuRosterPage.gd": 414,
     "game/scripts/ui/HUD.gd": 345,
     "game/scripts/ui/DomainCutin.gd": 311,
-    "game/scripts/autoload/AudioManager.gd": 458,
-    "game/scripts/ui/MobileTouchControls.gd": 454
+    "game/scripts/autoload/AudioManager.gd": 411,
+    "game/scripts/ui/MobileTouchControls.gd": 405
   },
   "temporary_headroom_notes": {
-    "note": "Tightened to post-Wave-AB v0.16.6 baseline (100% prod scripts <= 437 lines; FighterVisuals.gd split to 373/383)"
+    "note": "Tightened to post-Wave-AD v0.16.7 baseline (true 100.0% prod scripts <= 450 lines; AudioManager.gd 401/411, MobileTouchControls.gd 395/405)"
   }
 }

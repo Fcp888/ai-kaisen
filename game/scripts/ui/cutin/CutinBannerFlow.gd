@@ -2,6 +2,7 @@ extends RefCounted
 ## 领域过场全面屏 SafeArea 排布、结界形态判定与字幕斩入播放/复位流程。
 
 const CutinRibbonDraw = preload("res://scripts/ui/cutin/CutinRibbonDraw.gd")
+const CutinDissolveFx = preload("res://scripts/ui/cutin/CutinDissolveFx.gd")
 
 const STREAK_OFFSETS: Array[float] = [0.0, 0.018, 0.17, 0.36, 0.39, 0.61, 0.78, 0.796]
 const BAND_H: float = 140.0
@@ -150,6 +151,8 @@ static func play_banner_cutin(dc: Variant, char_id: String, clash_counter: bool,
 	var banner_bar: CutinRibbonDraw.SlantRibbon = dc._banner_bar
 	var seal: CutinRibbonDraw.SealEmblem = dc._seal
 	CutinRibbonDraw.apply_ribbon_theme(banner_bar, seal, pri, sec, closed_mode, clash_counter)
+	var burn_color: Color = CutinDissolveFx.resolve_burn_color(pri, sec, clash_counter)
+	CutinDissolveFx.prepare_target(banner_bar, burn_color)
 	var speedlines: Array[ColorRect] = dc._speedlines
 	for i: int in speedlines.size():
 		speedlines[i].color = Color(pri if i % 2 == 0 else sec, 0.18 if i % 3 == 0 else 0.28)
@@ -183,6 +186,7 @@ static func play_banner_cutin(dc: Variant, char_id: String, clash_counter: bool,
 	tw.set_parallel(false)
 	tw.tween_property(banner_wrap, "modulate:a", 0.0, 0.22).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 	tw.parallel().tween_property(banner_bar, "scale:y", 0.08, 0.22).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
+	CutinDissolveFx.bind_exit_tween(tw, banner_bar, burn_color, 0.22)
 	tw.finished.connect(dc._stop_banner_only, CONNECT_ONE_SHOT)
 	dc._banner_tween = tw
 
@@ -204,6 +208,7 @@ static func stop_banner_only(dc: Variant) -> void:
 	var banner_bar: CutinRibbonDraw.SlantRibbon = dc._banner_bar
 	if is_instance_valid(banner_bar):
 		banner_bar.scale = Vector2.ONE
+		CutinDissolveFx.reset_target(banner_bar)
 	var seal: CutinRibbonDraw.SealEmblem = dc._seal
 	if is_instance_valid(seal):
 		seal.scale = Vector2.ONE

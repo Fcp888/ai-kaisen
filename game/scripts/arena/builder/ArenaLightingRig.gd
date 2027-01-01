@@ -4,6 +4,7 @@ extends RefCounted
 const CombatIds = preload("res://scripts/combat/CombatIds.gd")
 const ArenaShaders = preload("res://scripts/arena/builder/ArenaShaders.gd")
 const StageThemes = preload("res://scripts/arena/builder/StageThemes.gd")
+const SkyCloudsFx = preload("res://scripts/arena/builder/SkyCloudsFx.gd")
 
 const STAR_SHADER: String = "res://assets/vfx_shaders/star_shader.gdshader"
 const STAR_NOISE: String = "res://assets/vfx_shaders/face_noise_direction.png"
@@ -224,6 +225,7 @@ static func apply_stage_palette(arena: ArenaBuilder, stage_mode: int, accent: Co
 	if show_skyline:
 		for sm: StandardMaterial3D in arena._skyline_dim_mats:
 			arena._register_dim_mat(sm)
+	SkyCloudsFx.sync_stage(arena, stage_mode)
 
 
 # 对外契约：无量空处领域过渡（日光/雾气/地板/天空 → 黑洞星空）
@@ -236,6 +238,7 @@ static func set_domain_blend(arena: ArenaBuilder, blend: float, accent_color: Co
 		arena._frost_decor.set_domain_dim(b)
 	if arena._bamboo_decor != null:
 		arena._bamboo_decor.set_domain_dim(b)
+	SkyCloudsFx.set_domain_dim(arena, b)
 	var dim_mul: float = lerpf(1.0, 0.10, b)
 	if arena.floor_mat != null:
 		arena.floor_mat.set_shader_parameter("u_domain", b)

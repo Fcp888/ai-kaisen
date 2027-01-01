@@ -16,6 +16,7 @@ const SHADER_MOTES: Shader = preload("res://shaders/domain_motes.gdshader")
 const SHADER_BEAM: Shader = preload("res://shaders/domain_beam.gdshader")
 const SHADER_SHEEN: Shader = preload("res://shaders/domain_sheen.gdshader")
 const PortalAccent = preload("res://scripts/arena/domain/DomainPortalAccent.gd")
+const RelicFx = preload("res://scripts/arena/domain/DomainRelicFx.gd")
 
 var materials: Array[ShaderMaterial] = []
 var timed_materials: Array[ShaderMaterial] = []
@@ -37,6 +38,8 @@ var lat_rings: MultiMeshInstance3D = null
 var open_beam: MeshInstance3D = null
 var barrier_sheen: MeshInstance3D = null
 var portal_accent: MeshInstance3D = null
+var relic_fx: Node3D = null
+var _low_perf: bool = false
 var _portal_accent_color: Color = PortalAccent.CLAUDE_ORANGE_RED
 var halo_nodes: Array[MeshInstance3D] = []
 var halo_base_radii: Array[float] = []
@@ -60,6 +63,7 @@ func build(root: Node3D, initial_radius: float) -> void:
 	_build_curtain(initial_radius)
 	_build_motes()
 	_build_open_beam()
+	relic_fx = RelicFx.create(canopy)
 
 func _material(shader: Shader) -> ShaderMaterial:
 	var mat: ShaderMaterial = ShaderMaterial.new()
@@ -273,6 +277,7 @@ func apply_radius(active_radius: float, is_closed_barrier: bool) -> bool:
 	return true
 
 func apply_detail(low: bool, is_closed_barrier: bool, clash_active: bool) -> void:
+	_low_perf = low
 	timed_materials.clear()
 	timed_materials.append(floor_mat)
 	timed_materials.append(mote_mat)
@@ -344,6 +349,8 @@ func update_visuals(elapsed: float, expand: float, clash_balance: float, active_
 		if not clash_active and duration_left <= EXPIRY_SECONDS:
 			portal_fade *= clampf(duration_left / EXPIRY_SECONDS, 0.0, 1.0)
 		PortalAccent.update_accent(portal_accent, active_radius, _portal_accent_color, portal_fade)
+	if relic_fx != null:
+		RelicFx.sync(relic_fx, expand > 0.15 and (clash_active or duration_left > 0.0), _portal_accent_color, elapsed, _low_perf)
 	if not clash_active and duration_left <= EXPIRY_SECONDS:
 		var closing: float = EXPIRY_SECONDS - duration_left
 		var radius_scale: float = lerpf(1.0, 0.91, smoothstep(0.0, EXPIRY_SECONDS, closing))
@@ -388,6 +395,8 @@ func update_shatter(shatter: float) -> void:
 func reset_all() -> void:
 	PortalAccent.clear(portal_accent)
 	portal_accent = null
+	if relic_fx != null:
+		RelicFx.sync(relic_fx, false, _portal_accent_color, 0.0, _low_perf)
 	if expiry_ring != null:
 		expiry_ring.visible = false
 	if curtain != null:
